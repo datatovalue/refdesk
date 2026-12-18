@@ -1,0 +1,203 @@
+<svg
+  xmlns="http://www.w3.org/2000/svg"
+  viewBox="0 0 920 436"
+  width="920"
+  height="436"
+  role="img"
+  aria-labelledby="rf-ba-title rf-ba-desc"
+>
+  <title id="rf-ba-title">Without Refdesk versus With Refdesk</title>
+  <desc id="rf-ba-desc">
+    Left: connecting AI assistants straight to BigQuery causes five failures: runaway cloud bills, accidental PII leaks,
+    different numbers every chat, zero usage visibility, and silent dead ends. Right: Refdesk governs queries with
+    1 Safety policies, 2 Shared definitions, and 3 Cost caps before reading approved BigQuery marts, captures
+    4 Usage telemetry and 5 Confirmed feedback in your project, and runs 6 Prioritized triage and What's New to fuel users safely.
+  </desc>
+  <style>
+        :root {
+          --rf-bg: #fafaf8;
+          --rf-surface: #ffffff;
+          --rf-surface-muted: #f3f3ef;
+          --rf-border: #d6d5ce;
+          --rf-ink: #141517;
+          --rf-ink-muted: #52555c;
+          --rf-accent: #1d4ed8;
+          --rf-accent-bg: #eff6ff;
+          --rf-accent-border: #93c5fd;
+          --rf-pass: #15803d;
+          --rf-pass-bg: #f0fdf4;
+          --rf-pass-border: #86efac;
+          --rf-fail: #b91c1c;
+          --rf-fail-bg: #fef2f2;
+          --rf-fail-border: #fca5a5;
+          --rf-sans: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+          --rf-mono: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, monospace;
+        }
+    .ba-panel-fail { fill: var(--rf-surface); stroke: var(--rf-fail-border); stroke-width: 1.25; }
+    .ba-panel-pass { fill: var(--rf-surface); stroke: var(--rf-accent-border); stroke-width: 1.25; }
+    .ba-card { fill: var(--rf-surface); stroke: var(--rf-border); stroke-width: 1; }
+    .ba-card-muted { fill: var(--rf-surface-muted); stroke: var(--rf-border); stroke-width: 1; }
+    .ba-card-fail { fill: var(--rf-fail-bg); stroke: var(--rf-fail-border); stroke-width: 1; }
+    .ba-card-accent { fill: var(--rf-accent-bg); stroke: var(--rf-accent); stroke-width: 1.5; }
+    .ba-card-pass { fill: var(--rf-pass-bg); stroke: var(--rf-pass-border); stroke-width: 1.25; }
+    .ba-pill { fill: var(--rf-surface); stroke: var(--rf-accent-border); stroke-width: 1; }
+    .ba-badge-fail { fill: var(--rf-fail-bg); stroke: var(--rf-fail-border); stroke-width: 1; }
+    .ba-badge-fail-t { font: 600 10px var(--rf-mono); letter-spacing: 0.06em; fill: var(--rf-fail); }
+    .ba-badge-accent { fill: var(--rf-accent-bg); stroke: var(--rf-accent-border); stroke-width: 1; }
+    .ba-badge-accent-t { font: 600 10px var(--rf-mono); letter-spacing: 0.06em; fill: var(--rf-accent); }
+    .ba-panel-h { font: 650 14px var(--rf-sans); fill: var(--rf-ink); }
+    .ba-h { font: 600 12.5px var(--rf-sans); fill: var(--rf-ink); }
+    .ba-h-pass { font: 650 12.5px var(--rf-sans); fill: var(--rf-ink); }
+    .ba-pill-h { font: 600 11.5px var(--rf-sans); fill: var(--rf-ink); }
+    .ba-pill-sub { font: 400 10.5px var(--rf-sans); fill: var(--rf-ink-muted); }
+    .ba-sub { font: 400 11.5px var(--rf-sans); fill: var(--rf-ink-muted); }
+    .ba-code { font: 500 10.5px var(--rf-mono); fill: var(--rf-ink); }
+    .ba-code-muted { font: 400 10.5px var(--rf-mono); fill: var(--rf-ink-muted); }
+    .ba-code-fail { font: 600 10.5px var(--rf-mono); fill: var(--rf-fail); }
+    .ba-code-pass { font: 600 10.5px var(--rf-mono); fill: var(--rf-pass); }
+    .ba-dot-fail { fill: var(--rf-fail); }
+    .ba-dot-fail-t { font: 700 10px var(--rf-sans); fill: var(--rf-surface); }
+    .ba-arr-fail { stroke: var(--rf-fail); stroke-width: 1.5; fill: none; }
+    .ba-arr-accent { stroke: var(--rf-accent); stroke-width: 1.5; fill: none; }
+    .ba-arr-pass { stroke: var(--rf-pass); stroke-width: 1.5; fill: none; }
+    .ba-arr-muted { stroke: var(--rf-ink-muted); stroke-width: 1.25; stroke-dasharray: 4 3; fill: none; }
+    .ba-head-fail { fill: var(--rf-fail); }
+    .ba-head-accent { fill: var(--rf-accent); }
+    .ba-head-pass { fill: var(--rf-pass); }
+    .ba-head-muted { fill: var(--rf-ink-muted); }
+    .ba-loop-pill { fill: var(--rf-pass-bg); stroke: var(--rf-pass-border); stroke-width: 1; }
+    .ba-loop-pill-t { font: 600 10px var(--rf-mono); fill: var(--rf-pass); letter-spacing: 0.03em; }
+  </style>
+  <defs>
+    <marker id="rf-ba-arr-fail" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" class="ba-head-fail" />
+    </marker>
+    <marker id="rf-ba-arr-accent" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" class="ba-head-accent" />
+    </marker>
+    <marker id="rf-ba-arr-pass" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" class="ba-head-pass" />
+    </marker>
+    <marker id="rf-ba-arr-muted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" class="ba-head-muted" />
+    </marker>
+  </defs>
+
+  <rect x="0.5" y="0.5" width="919" height="435" rx="8" fill="var(--rf-bg)" stroke="var(--rf-border)" stroke-width="1" />
+
+  <!-- LEFT COLUMN: WITHOUT REFDESK -->
+  <rect x="14" y="14" width="434" height="408" rx="8" class="ba-panel-fail" />
+  <rect x="32" y="30" width="136" height="22" rx="11" class="ba-badge-fail" />
+  <text x="100" y="45" text-anchor="middle" class="ba-badge-fail-t">WITHOUT REFDESK</text>
+  <text x="180" y="46" class="ba-panel-h">Direct AI → Warehouse</text>
+
+  <rect x="32" y="66" width="170" height="48" rx="6" class="ba-card" />
+  <text x="46" y="87" class="ba-h">AI Assistants</text>
+  <text x="46" y="104" class="ba-sub">Claude · Cursor · Chat</text>
+
+  <line x1="202" y1="90" x2="248" y2="90" class="ba-arr-fail" marker-end="url(#rf-ba-arr-fail)" />
+  <text x="225" y="81" text-anchor="middle" class="ba-code-fail">raw SQL</text>
+
+  <rect x="254" y="66" width="176" height="48" rx="6" class="ba-card-fail" />
+  <text x="268" y="87" class="ba-h">Raw BigQuery</text>
+  <text x="268" y="104" class="ba-sub">All tables &amp; raw PII</text>
+
+  <!-- 5 Failure Cards -->
+  <rect x="32" y="128" width="398" height="48" rx="6" class="ba-card-fail" />
+  <circle cx="54" cy="152" r="9" class="ba-dot-fail" />
+  <text x="54" y="156" text-anchor="middle" class="ba-dot-fail-t">1</text>
+  <text x="72" y="148" class="ba-h">Runaway cloud bills</text>
+  <text x="72" y="165" class="ba-sub">Unguarded full-table scans wreck BigQuery costs</text>
+
+  <rect x="32" y="184" width="398" height="48" rx="6" class="ba-card-fail" />
+  <circle cx="54" cy="208" r="9" class="ba-dot-fail" />
+  <text x="54" y="212" text-anchor="middle" class="ba-dot-fail-t">2</text>
+  <text x="72" y="204" class="ba-h">Accidental PII &amp; sensitive data leaks</text>
+  <text x="72" y="221" class="ba-sub">Raw customer fields &amp; staging data slip into answers</text>
+
+  <rect x="32" y="240" width="398" height="48" rx="6" class="ba-card-fail" />
+  <circle cx="54" cy="264" r="9" class="ba-dot-fail" />
+  <text x="54" y="268" text-anchor="middle" class="ba-dot-fail-t">3</text>
+  <text x="72" y="260" class="ba-h">Different numbers every chat</text>
+  <text x="72" y="277" class="ba-sub">AI invents new formulas for revenue, margin &amp; churn</text>
+
+  <rect x="32" y="296" width="398" height="48" rx="6" class="ba-card-fail" />
+  <circle cx="54" cy="320" r="9" class="ba-dot-fail" />
+  <text x="54" y="324" text-anchor="middle" class="ba-dot-fail-t">4</text>
+  <text x="72" y="316" class="ba-h">Zero visibility into who queries what</text>
+  <text x="72" y="333" class="ba-sub">No audit trail of usage, popular questions, or spend</text>
+
+  <rect x="32" y="352" width="398" height="48" rx="6" class="ba-card-fail" />
+  <circle cx="54" cy="376" r="9" class="ba-dot-fail" />
+  <text x="54" y="380" text-anchor="middle" class="ba-dot-fail-t">5</text>
+  <text x="72" y="372" class="ba-h">Silent dead ends</text>
+  <text x="72" y="389" class="ba-sub">No idea where people get stuck or what is missing</text>
+
+  <!-- RIGHT COLUMN: WITH REFDESK -->
+  <rect x="472" y="14" width="434" height="408" rx="8" class="ba-panel-pass" />
+  <rect x="490" y="30" width="118" height="22" rx="11" class="ba-badge-accent" />
+  <text x="549" y="45" text-anchor="middle" class="ba-badge-accent-t">WITH REFDESK</text>
+  <text x="620" y="46" class="ba-panel-h">Governed &amp; Two-Way Loop</text>
+
+  <!-- Tier 1: Users & AI -->
+  <rect x="524" y="66" width="364" height="48" rx="6" class="ba-card" />
+  <text x="540" y="87" class="ba-h">Data-Hungry Users &amp; AI Assistants</text>
+  <text x="540" y="104" class="ba-sub">Claude · Cursor · ChatGPT · IDE agents</text>
+
+  <line x1="706" y1="114" x2="706" y2="133" class="ba-arr-accent" marker-end="url(#rf-ba-arr-accent)" />
+  <text x="716" y="128" class="ba-code">POST /mcp</text>
+
+  <!-- Tier 2: Refdesk Gateway (Pillars 1-3) -->
+  <rect x="524" y="138" width="364" height="88" rx="6" class="ba-card-accent" />
+  <text x="538" y="159" class="ba-h">Refdesk Gateway</text>
+  <text x="668" y="159" class="ba-code-muted">Cloud Run · zero write IAM</text>
+
+  <rect x="536" y="172" width="108" height="42" rx="5" class="ba-pill" />
+  <text x="545" y="190" class="ba-pill-h">1 · Safety</text>
+  <text x="545" y="206" class="ba-pill-sub">Policies &amp; PII</text>
+
+  <rect x="652" y="172" width="108" height="42" rx="5" class="ba-pill" />
+  <text x="661" y="190" class="ba-pill-h">2 · Metrics</text>
+  <text x="661" y="206" class="ba-pill-sub">Shared logic</text>
+
+  <rect x="768" y="172" width="108" height="42" rx="5" class="ba-pill" />
+  <text x="777" y="190" class="ba-pill-h">3 · Cost Caps</text>
+  <text x="777" y="206" class="ba-pill-sub">Dry-run &amp; span</text>
+
+  <!-- Split arrows to BigQuery + Sinks -->
+  <line x1="610" y1="226" x2="610" y2="247" class="ba-arr-accent" marker-end="url(#rf-ba-arr-accent)" />
+  <text x="618" y="240" class="ba-code">SELECT</text>
+
+  <line x1="802" y1="226" x2="802" y2="247" class="ba-arr-accent" marker-end="url(#rf-ba-arr-accent)" />
+  <text x="810" y="240" class="ba-code">stdout</text>
+
+  <!-- Tier 3: Read-only BQ + Telemetry & Feedback (Pillars 4-5) -->
+  <rect x="524" y="252" width="174" height="68" rx="6" class="ba-card" />
+  <text x="538" y="272" class="ba-h">Read-Only BigQuery</text>
+  <text x="538" y="290" class="ba-sub">Approved marts only</text>
+  <text x="538" y="308" class="ba-code-pass">✓ Zero bad scans</text>
+
+  <rect x="714" y="252" width="174" height="68" rx="6" class="ba-card-muted" />
+  <text x="728" y="271" class="ba-pill-h">4 · Usage Telemetry</text>
+  <text x="728" y="289" class="ba-pill-h">5 · Feedback Card</text>
+  <text x="728" y="308" class="ba-sub">Sinks in your BQ</text>
+
+  <!-- Arrows to Tier 4 -->
+  <line x1="610" y1="320" x2="610" y2="341" class="ba-arr-muted" marker-end="url(#rf-ba-arr-muted)" />
+  <text x="618" y="335" class="ba-code-muted">schema</text>
+
+  <line x1="802" y1="320" x2="802" y2="341" class="ba-arr-pass" marker-end="url(#rf-ba-arr-pass)" />
+  <text x="810" y="335" class="ba-code">28d views</text>
+
+  <!-- Tier 4: Triage & Unlock Loop (Pillar 6) -->
+  <rect x="524" y="346" width="364" height="54" rx="6" class="ba-card-pass" />
+  <text x="538" y="368" class="ba-h-pass">6 · Prioritized Triage &amp; Unlock Loop</text>
+  <text x="538" y="387" class="ba-sub">Rank demand → checked spec &amp; PR → What's New</text>
+
+  <!-- Return loop up left lane -->
+  <path d="M 524 373 L 498 373 L 498 90 L 519 90" class="ba-arr-pass" marker-end="url(#rf-ba-arr-pass)" />
+  <g transform="translate(498, 232) rotate(-90)">
+    <rect x="-48" y="-10" width="96" height="20" rx="10" class="ba-loop-pill" />
+    <text x="0" y="4" text-anchor="middle" class="ba-loop-pill-t">What's New</text>
+  </g>
+</svg>

@@ -3,7 +3,11 @@ title: Feedback & Triage
 description: User-confirmed report_feedback, refdesk triage, synth-ticket, GitHub issues, and the triage-mcp maintainer server.
 ---
 
-Refdesk records two streams in the billing project: automatic query and lookup telemetry (`mcp_telemetry`) and user-confirmed gap reports (`mcp_feedback`). Maintainers turn both into tickets with the CLI or `refdesk triage-mcp`.
+import DemandFlywheelDiagram from "../../../components/diagrams/DemandFlywheelDiagram.astro";
+
+Refdesk records two streams in the billing project: automatic query and lookup telemetry (`mcp_telemetry`) and user-confirmed gap reports (`mcp_feedback`). Maintainers turn both into tickets and ranked demand specs with the CLI or `refdesk triage-mcp`.
+
+<DemandFlywheelDiagram caption="Steps 1–3 capture confirmed feedback in chat and rank 28-day demand clusters inside your own BigQuery project." />
 
 ## `report_feedback`
 

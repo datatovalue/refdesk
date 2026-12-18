@@ -3,53 +3,40 @@ title: Architecture
 description: Stateless Streamable HTTP, zero-write BigQuery IAM, log sinks, the demand loop, and data-residency boundaries.
 ---
 
+import ArchitectureLoopDiagram from "../../../components/diagrams/ArchitectureLoopDiagram.astro";
+import QueryShieldDiagram from "../../../components/diagrams/QueryShieldDiagram.astro";
+import DemandFlywheelDiagram from "../../../components/diagrams/DemandFlywheelDiagram.astro";
+
 Refdesk separates **read-only warehouse queries** from **telemetry and feedback capture**, so the gateway never needs write access to BigQuery.
 
-```text
-MCP Client (Claude / Cursor / IDE)
-   │  POST /mcp (Streamable HTTP, JSON response)
-   ▼
-AuthMiddleware (static REFDESK_KEYS or OAuth 2.1 / OIDC JWT)
-   │  sets client, actor_groups, salted hashed actor_id
-   ▼
-GatewayRuntime
-   ├─ list_tables / describe_table ──▶ cached BigQuery tables.get (300s TTL) + contract filter
-   ├─ list_metrics / get_metric / get_concept ──▶ group-filtered in-memory catalog
-   ├─ run_query ──▶ Lexer ──▶ sqlglot AST ──▶ PolicyEngine ──▶ BQ Dry-Run ──▶ BQ SELECT job
-   └─ report_feedback (readOnlyHint=False) ──▶ PII/secret/table-dump guard + rate limiter
-   │
-   └── structured JSON line on stdout
-          │
-          ▼
-   Cloud Logging Project Sinks (unique sink writer service accounts)
-          ├──▶ billing_project.mcp_telemetry (v_events, v_adoption_daily, v_metric_and_table_gaps,
-          │                                   v_recurring_queries, v_friction_sessions, v_demand_clusters)
-          └──▶ billing_project.mcp_feedback  (v_feedback, v_feedback_inbox, v_feedback_requesters)
-                     │
-                     ▼
-          refdesk triage / synth-ticket / triage-mcp / demand
-          (joins feedback + 30d telemetry + data_project INFORMATION_SCHEMA.COLUMNS)
-```
+<ArchitectureLoopDiagram caption="Lane 1 serves group-filtered catalog, metric definitions, and 4-gate SQL queries read-only. Lane 2 routes structured stdout JSON through Cloud Logging sinks into BigQuery for triage and demand ranking." />
+
+Inside `GatewayRuntime`, each authenticated `POST /mcp` call passes through `AuthMiddleware` (resolving `client`, `actor_groups`, and a salted hashed `actor_id` from static `REFDESK_KEYS` or an OAuth 2.1 / OIDC JWT) before reaching one of four tool surfaces:
+
+- **Catalog (`list_tables`, `describe_table`)** — cached BigQuery `tables.get` metadata (300 s TTL) filtered by the caller's contract and group policies, plus `whats_new` announcements.
+- **Semantic layer (`list_metrics`, `get_metric`, `get_concept`)** — group-filtered in-memory Stringline or YAML definitions.
+- **Query guard (`run_query`)** — four fail-closed gates before a read-only BigQuery `SELECT` job starts (see [Security & Cost Limits](/docs/security-and-limits/)).
+- **Feedback (`report_feedback`, `readOnlyHint=False`)** — client confirmation card, PII/secret/table-dump guard, and per-actor rate limiter.
+
+Cloud Logging project sinks route stdout events into `billing_project.mcp_telemetry` (`v_events`, `v_adoption_daily`, `v_metric_and_table_gaps`, `v_recurring_queries`, `v_friction_sessions`, `v_demand_clusters`) and `billing_project.mcp_feedback` (`v_feedback`, `v_feedback_inbox`, `v_feedback_requesters`), which `refdesk triage`, `synth-ticket`, `triage-mcp`, and `demand` join with `INFORMATION_SCHEMA.COLUMNS`.
+
+## Four-gate query shield
+
+Every `run_query` request is checked before BigQuery can scan or bill a single byte:
+
+<QueryShieldDiagram caption="If any gate rejects a query, Refdesk returns a bounded recovery message and logs the refusal without starting a BigQuery scan job." />
 
 ## Demand loop
 
-Every step after the view is a file or a commit a person can read.
+Every step after `mcp_telemetry.v_demand_clusters` is a file, issue, or git commit a person can read:
 
-```text
-mcp_telemetry.v_demand_clusters        28-day clusters of feedback, denials and recurring queries
-   │  refdesk demand / list_demand_clusters
-   ▼
-refdesk spec --cluster-key dc_... --live-bq --create-issue
-   │  spec.v1 in a GitHub issue (refdesk:demand + refdesk:tier-a or refdesk:tier-b)
-   ▼
-a maintainer adds refdesk:factory-ready  (Tier A only)
-   │
-   ▼
-factory: spec-check --stage pre → change + refdesk shipped-add → spec-check --stage post
-   │  Draft PR from a separate publisher identity; a required check re-runs spec-check --stage post
-   ▼
-merge → shipped.yaml → list_tables.whats_new and refdesk notify-shipped (Slack, optional requester DMs)
-```
+<DemandFlywheelDiagram caption="Repeated 28-day demand becomes an identifier-only spec issue, a tree-checked diff, and a What's New announcement." />
+
+1. **Cluster (`mcp_telemetry.v_demand_clusters`)** — groups 28 days of confirmed feedback, policy denials, and recurring queries (`refdesk demand` / `list_demand_clusters`).
+2. **Spec (`refdesk spec --cluster-key dc_... --live-bq --create-issue`)** — files an identifier-only `spec.v1` GitHub issue labeled `refdesk:demand` plus `refdesk:tier-a` or `refdesk:tier-b`.
+3. **Human approval (`refdesk:factory-ready`)** — a maintainer opts a narrow Tier A spec into the factory; Tier B stays with a human engineer.
+4. **Checked change (`spec-check --stage pre` / `--stage post`)** — a separate publisher identity opens a Draft PR after verifying that only the spec's target files and `shipped.yaml` changed; a required CI check re-runs `spec-check --stage post`.
+5. **Announce (`shipped.yaml`)** — feeds `list_tables.whats_new` for permitted groups and `refdesk notify-shipped` (Slack channel posts and optional requester DMs).
 
 Commands and recipes: [Demand & Factory](/docs/demand-and-factory/).
 

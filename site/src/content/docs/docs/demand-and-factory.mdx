@@ -3,7 +3,11 @@ title: Demand & Factory
 description: Demand clusters, spec v1 issues, spec-check, shipped.yaml, What's New and notify-shipped, plus the factory, dashboard and notification recipes.
 ---
 
+import DemandFlywheelDiagram from "../../../components/diagrams/DemandFlywheelDiagram.astro";
+
 Refdesk turns repeated demand into a reviewed change and tells the people who asked for it. Each step is a command you can run by hand; the recipes in `examples/` automate them without widening anyone's access. The full flow is on [Architecture](/docs/architecture/#demand-loop).
+
+<DemandFlywheelDiagram caption="From 28-day demand clusters in BigQuery to an identifier-only spec issue, a tree-checked diff, and a What's New announcement." />
 
 ## Configure
 

@@ -1,0 +1,114 @@
+---
+interface Props {
+  caption?: string;
+}
+
+const { caption } = Astro.props;
+---
+
+<figure class="rf-diagram not-content">
+  <div class="rf-diagram-scroll" role="region" tabindex="0" aria-label="Refdesk two-lane architecture: read-only query path and zero-write telemetry and triage loop">
+    <svg
+      xmlns="http://www.w3.org/2000/svg"
+      viewBox="0 0 920 336"
+      width="920"
+      height="336"
+      role="img"
+      aria-labelledby="rf-al-title rf-al-desc"
+    >
+      <title id="rf-al-title">Refdesk two-lane architecture: read-only query path and zero-write telemetry and feedback loop</title>
+      <desc id="rf-al-desc">
+        Lane 1: MCP clients call POST /mcp with a Bearer key or OAuth 2.1 JWT; Refdesk on Cloud Run enforces auth,
+        shared metrics, and the 4-gate SQL shield before running read-only SELECT jobs on BigQuery approved datasets.
+        Lane 2: Refdesk emits structured JSON on stdout; Cloud Logging sinks write events to mcp_telemetry and mcp_feedback
+        in the billing project; triage, demand, and spec-check join those views with INFORMATION_SCHEMA.COLUMNS.
+      </desc>
+      <style>
+        .al-card { fill: var(--rf-surface); stroke: var(--rf-border); stroke-width: 1; }
+        .al-card-accent { fill: var(--rf-surface); stroke: var(--rf-accent); stroke-width: 1.5; }
+        .al-card-pass { fill: var(--rf-pass-bg); stroke: var(--rf-pass-border); stroke-width: 1.25; }
+        .al-muted-box { fill: var(--rf-surface-muted); stroke: var(--rf-border); stroke-width: 1; }
+        .al-arrow { stroke: var(--rf-accent); stroke-width: 1.5; fill: none; }
+        .al-arrow-pass { stroke: var(--rf-pass); stroke-width: 1.5; fill: none; }
+        .al-arrow-muted { stroke: var(--rf-ink-muted); stroke-width: 1.25; stroke-dasharray: 4 3; fill: none; }
+        .al-head { fill: var(--rf-accent); }
+        .al-head-pass { fill: var(--rf-pass); }
+        .al-head-muted { fill: var(--rf-ink-muted); }
+        .al-kicker { font: 600 10px var(--rf-mono); letter-spacing: 0.06em; fill: var(--rf-accent); }
+        .al-h { font: 650 13px var(--rf-sans); fill: var(--rf-ink); }
+        .al-sub { font: 400 11.5px var(--rf-sans); fill: var(--rf-ink-muted); }
+        .al-code { font: 500 10.5px var(--rf-mono); fill: var(--rf-ink); }
+        .al-code-muted { font: 400 10.5px var(--rf-mono); fill: var(--rf-ink-muted); }
+      </style>
+      <defs>
+        <marker id="rf-al-arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" class="al-head" />
+        </marker>
+        <marker id="rf-al-arr-pass" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" class="al-head-pass" />
+        </marker>
+        <marker id="rf-al-arr-m" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" class="al-head-muted" />
+        </marker>
+      </defs>
+
+      <!-- Lane 1 -->
+      <text x="16" y="24" class="al-kicker">LANE 1 · READ-ONLY QUERY &amp; SEMANTIC PATH</text>
+
+      <rect x="16" y="38" width="212" height="98" rx="6" class="al-card" />
+      <text x="32" y="63" class="al-h">MCP Client</text>
+      <text x="32" y="83" class="al-sub">Claude · Cursor · ChatGPT · IDE</text>
+      <text x="32" y="109" class="al-code">Bearer key or OAuth 2.1 JWT</text>
+
+      <line x1="228" y1="87" x2="297" y2="87" class="al-arrow" marker-end="url(#rf-al-arr)" />
+      <text x="263" y="77" text-anchor="middle" class="al-code">POST /mcp</text>
+      <text x="263" y="103" text-anchor="middle" class="al-code-muted">JSON-RPC</text>
+
+      <rect x="302" y="38" width="268" height="98" rx="6" class="al-card-accent" />
+      <text x="318" y="63" class="al-h">Refdesk Gateway (Cloud Run)</text>
+      <text x="318" y="83" class="al-sub">Catalog · Shared metrics · 4-gate shield</text>
+      <text x="318" y="109" class="al-code">Zero BigQuery write IAM</text>
+
+      <line x1="570" y1="87" x2="637" y2="87" class="al-arrow-pass" marker-end="url(#rf-al-arr-pass)" />
+      <text x="604" y="77" text-anchor="middle" class="al-code">SELECT</text>
+      <text x="604" y="103" text-anchor="middle" class="al-code-muted">read-only</text>
+
+      <rect x="642" y="38" width="262" height="98" rx="6" class="al-card-pass" />
+      <text x="658" y="63" class="al-h">BigQuery Data Project</text>
+      <text x="658" y="83" class="al-sub">Approved datasets &amp; views only</text>
+      <text x="658" y="109" class="al-code">curated_mart.orders_daily</text>
+
+      <!-- Connectors between lanes -->
+      <path d="M 436 136 L 436 176 L 204 176 L 204 213" class="al-arrow" marker-end="url(#rf-al-arr)" />
+      <text x="320" y="168" text-anchor="middle" class="al-code">stdout JSON lines</text>
+
+      <path d="M 880 136 L 880 213" class="al-arrow-muted" marker-end="url(#rf-al-arr-m)" />
+      <text x="870" y="176" text-anchor="end" class="al-code-muted">INFORMATION_SCHEMA.COLUMNS</text>
+
+      <!-- Lane 2 -->
+      <text x="16" y="202" class="al-kicker">LANE 2 · ZERO-WRITE SINKS</text>
+
+      <rect x="16" y="218" width="212" height="98" rx="6" class="al-muted-box" />
+      <text x="32" y="243" class="al-h">Cloud Logging Sinks</text>
+      <text x="32" y="263" class="al-sub">Google-managed sink writers</text>
+      <text x="32" y="289" class="al-code">telemetry.v1 · feedback.v1</text>
+
+      <line x1="228" y1="267" x2="297" y2="267" class="al-arrow" marker-end="url(#rf-al-arr)" />
+      <text x="263" y="257" text-anchor="middle" class="al-code-muted">sink write</text>
+
+      <rect x="302" y="218" width="268" height="98" rx="6" class="al-card" />
+      <text x="318" y="243" class="al-h">BigQuery Billing Project</text>
+      <text x="318" y="263" class="al-sub">Partitioned log tables &amp; 28d views</text>
+      <text x="318" y="289" class="al-code">mcp_telemetry · mcp_feedback</text>
+
+      <line x1="570" y1="267" x2="637" y2="267" class="al-arrow" marker-end="url(#rf-al-arr)" />
+      <text x="604" y="257" text-anchor="middle" class="al-code-muted">28d views</text>
+
+      <rect x="642" y="218" width="262" height="98" rx="6" class="al-card-accent" />
+      <text x="658" y="243" class="al-h">Maintainer Triage &amp; Demand</text>
+      <text x="658" y="263" class="al-sub">Tickets, Tier A/B specs &amp; checks</text>
+      <text x="658" y="289" class="al-code">triage · demand · triage-mcp</text>
+    </svg>
+  </div>
+  {caption && <figcaption class="rf-diagram-caption">{caption}</figcaption>}
+</figure>

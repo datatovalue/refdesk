@@ -2,22 +2,29 @@
 
 [refdesk.dev](https://refdesk.dev) · [Documentation](https://refdesk.dev/docs/) · [JSON Schemas](https://refdesk.dev/docs/schemas/) · MIT License · BigQuery + Cloud Run + Terraform
 
-Refdesk is a self-hosted, read-only MCP gateway for BigQuery. People and AI agents query approved tables under column policies, cost caps and shared metric definitions. Failed queries and user feedback land in BigQuery inside your own GCP project, where Refdesk turns repeated demand into tickets, spec issues and checked changes.
+**The problem:** Business users are mega data-hungry. Connect Claude, Cursor, ChatGPT, or an IDE agent straight to your warehouse and five things break fast:
 
-```text
-Agent (Claude / Cursor / MCP)
-   │  POST /mcp (Bearer key or OAuth 2.1 JWT)
-   ▼
-Refdesk (Cloud Run, zero BigQuery write IAM) ──read-only──▶ BigQuery (approved datasets)
-   │
-   └──stdout JSON──▶ Cloud Logging ──sinks──▶ BigQuery (mcp_telemetry, mcp_feedback)
-                                                 │
-                                                 ▼
-                                    refdesk triage / synth-ticket / triage-mcp
-                                                 │
-                                                 ▼
-             v_demand_clusters → refdesk spec → issue → Draft PR → shipped.yaml → What's New + Slack
-```
+1. **Runaway cloud bills** — unguarded full-table scans wreck BigQuery costs.
+2. **Accidental PII & sensitive data leaks** — raw customer fields and staging data slip into answers.
+3. **Different numbers every chat** — the AI invents slightly different formulas for revenue, margin, or churn each time.
+4. **Zero visibility into who queries what** — no audit trail of usage, popular questions, or spend.
+5. **Silent dead ends** — no idea where people get stuck, what is missing, or why they gave up.
+
+**Refdesk** is a self-hosted, read-only MCP gateway for BigQuery on Cloud Run. It sits inside your own GCP project, enforces group policies, shared metric definitions, and hard scan caps before any query runs, and turns repeated data gaps into ranked specs and checked changes.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="site/public/diagrams/before-after-dark.svg">
+  <img alt="Without Refdesk versus With Refdesk: five direct-warehouse failures compared with Refdesk's governed read-only path and two-way demand loop" src="site/public/diagrams/before-after-light.svg" width="100%">
+</picture>
+
+## How Refdesk solves it
+
+1. **Control & Safety** — Read-only gateway with Cedar or YAML group and column policies, `personalData` PII blocks, OAuth 2.1 / Bearer auth, and zero BigQuery write IAM.
+2. **Shared Definitions & Business Logic** — One source of truth for metrics, concepts, and contracts ([Stringline](https://github.com/datatovalue/stringline) ODCS / Apache Ossie / OKF or standalone YAML, plus `export-skill --zip`) so every chat calculates the same number.
+3. **Cost Minimization** — Free BigQuery dry-run byte caps, `maximum_bytes_billed`, `max_partition_span_days` rules, row and 64 KiB response caps, and daily per-user or project Cloud Quotas before a query runs.
+4. **Usage Telemetry** — Structured JSON logs routed via Cloud Logging sinks into your own BigQuery project (`mcp_telemetry`), showing who queries what, what fails, and what costs money.
+5. **Frictionless Feedback** — One user-confirmed `report_feedback` card (`readOnlyHint=False`) right where someone gets stuck, blocking PII and pasted row dumps with zero external relay.
+6. **Prioritized Triage & Unlock Loop** — Inspect the inbox with `refdesk triage`, synthesize tickets via `synth-ticket` (`--latest`, `--feedback-id`, `--live-bq`) or `triage-mcp`, rank 28-day demand (`refdesk demand`), turn top gaps into specs and tree-checked changes (`spec`, `spec-check`), and announce What's New to keep fueling data hunger safely.
 
 ### Blocked before BigQuery runs
 
@@ -33,6 +40,11 @@ $ refdesk check-query --config examples/acme-commerce/gateway.yaml --groups grou
 }
 ```
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="site/public/diagrams/query-shield-dark.svg">
+  <img alt="Refdesk 4-gate query shield: Gate 1 SQL Lexer, Gate 2 Scope AST, Gate 3 Policies and Partition Span, Gate 4 Free Dry-Run before BigQuery runs" src="site/public/diagrams/query-shield-light.svg" width="100%">
+</picture>
+
 ### Synthesized from live warehouse metadata (excerpt)
 
 ```markdown
@@ -46,17 +58,10 @@ $ refdesk synth-ticket --config gateway.yaml --latest --live-bq
 ### `contracts/commerce/orders_daily.odcs.yaml` — Document `discount_code` in ODCS contract schema
 ```
 
-## Capabilities
-
-| Capability | What Refdesk does |
-|---|---|
-| **Table & column policies** | Checks Cedar or YAML group rules, contract column allowlists and `personalData` restrictions before BigQuery runs. |
-| **Hard cost caps** | Dry-run bytes, `maximum_bytes_billed`, row and size caps, partition filters, optional `max_partition_span_days`, daily Cloud Quotas. |
-| **Shared metrics** | Serves [Stringline](https://github.com/datatovalue/stringline) (ODCS, Apache Ossie, OKF) or standalone YAML as MCP tools, resources and an `export-skill --zip` Claude skill. |
-| **Team or per-user auth** | Group-bound Bearer keys for shared connectors; OAuth 2.1 / OIDC JWTs with salted, hashed actor IDs. |
-| **User-confirmed feedback** | `report_feedback` (`readOnlyHint=False`) shows an approval card, blocks PII and row dumps, and logs a CloudEvent to BigQuery. |
-| **Triage** | `refdesk triage` lists feedback. `synth-ticket` (`--latest`, `--feedback-id`, `--live-bq`) and the maintainer MCP's `synthesize_ticket` draft feedback tickets. `draft_cluster_spec` drafts demand specs, with opt-in `preview_spec_issue` and `create_spec_issue` for GitHub. |
-| **Demand to change** | `refdesk demand` ranks 28-day clusters, `spec` files `spec.v1` issues, `spec-check` checks the change, `shipped-add` records it, and `list_tables` (What's New) and `notify-shipped` announce it. |
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="site/public/diagrams/demand-flywheel-dark.svg">
+  <img alt="Refdesk 5-step demand flywheel: user gets stuck, confirmed feedback card, 28-day demand clusters ranked, Tier A/B spec and tree check, shipped What's New and Slack" src="site/public/diagrams/demand-flywheel-light.svg" width="100%">
+</picture>
 
 ## Install
 

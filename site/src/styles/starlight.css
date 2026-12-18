@@ -34,6 +34,25 @@
   --sl-line-height: 1.65;
   --sl-content-width: 46rem;
   --sl-sidebar-width: 17.5rem;
+
+  /* Shared diagram & visual component tokens (dark default in Starlight) */
+  --rf-bg: #111214;
+  --rf-surface: #181a1d;
+  --rf-surface-muted: #1f2227;
+  --rf-border: #2e323a;
+  --rf-ink: #eceef2;
+  --rf-ink-muted: #9ca3af;
+  --rf-accent: #60a5fa;
+  --rf-accent-bg: #151e32;
+  --rf-accent-border: #2b457d;
+  --rf-pass: #4ade80;
+  --rf-pass-bg: #14241b;
+  --rf-pass-border: #234d34;
+  --rf-fail: #f87171;
+  --rf-fail-bg: #241618;
+  --rf-fail-border: #5c2629;
+  --rf-sans: var(--sl-font);
+  --rf-mono: var(--sl-font-mono);
 }
 
 :root[data-theme="light"],
@@ -60,6 +79,23 @@
   --sl-color-hairline: #d6d5ce;
   --sl-color-hairline-light: #d6d5ce;
   --sl-color-hairline-shade: #e6e5de;
+
+  /* Shared diagram & visual component tokens (light in Starlight) */
+  --rf-bg: #fafaf8;
+  --rf-surface: #ffffff;
+  --rf-surface-muted: #f3f3ef;
+  --rf-border: #d6d5ce;
+  --rf-ink: #141517;
+  --rf-ink-muted: #52555c;
+  --rf-accent: #1d4ed8;
+  --rf-accent-bg: #eff6ff;
+  --rf-accent-border: #93c5fd;
+  --rf-pass: #15803d;
+  --rf-pass-bg: #f0fdf4;
+  --rf-pass-border: #86efac;
+  --rf-fail: #b91c1c;
+  --rf-fail-bg: #fef2f2;
+  --rf-fail-border: #fca5a5;
 }
 
 @media (min-width: 50em) {
@@ -127,4 +163,135 @@
 
 .pagination-links a:hover {
   border-color: var(--sl-color-accent);
+}
+
+/* Shared diagrams & 6-pillars grid inside Starlight docs */
+.rf-diagram {
+  margin: 1.25rem 0;
+  border: 1px solid var(--rf-border);
+  border-radius: 8px;
+  background: var(--rf-bg);
+  max-width: 100%;
+  overflow: hidden;
+}
+
+.rf-diagram-scroll {
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  padding: 10px;
+}
+
+.rf-diagram-scroll svg {
+  display: block;
+  width: 100%;
+  min-width: 580px;
+  height: auto;
+}
+
+.rf-diagram-caption {
+  padding: 8px 14px 10px;
+  border-top: 1px solid var(--rf-border);
+  font-family: var(--rf-sans);
+  font-size: 0.8125rem;
+  line-height: 1.5;
+  color: var(--rf-ink-muted);
+  background: var(--rf-surface-muted);
+}
+
+.rf-pillars-grid {
+  display: grid;
+  gap: 12px;
+  margin: 1.25rem 0;
+  list-style: none;
+  padding: 0;
+}
+
+@media (min-width: 540px) {
+  .rf-pillars-grid {
+    grid-template-columns: repeat(2, 1fr);
+  }
+}
+
+@media (min-width: 1060px) {
+  .rf-pillars-grid {
+    grid-template-columns: repeat(3, 1fr);
+  }
+}
+
+.rf-pillar-card {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 10px;
+  background: var(--rf-surface);
+  border: 1px solid var(--rf-border);
+  border-radius: 8px;
+  padding: 14px 15px;
+}
+
+.rf-pillar-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.rf-pillar-num {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--rf-mono);
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--rf-accent);
+  background: var(--rf-accent-bg);
+  border: 1px solid var(--rf-accent-border);
+  border-radius: 999px;
+  padding: 1px 8px;
+  line-height: 1.4;
+}
+
+.rf-pillar-icon {
+  color: var(--rf-accent);
+  flex-shrink: 0;
+}
+
+.rf-pillar-card h3 {
+  font-family: var(--rf-sans);
+  font-size: 0.9375rem;
+  line-height: 1.35;
+  font-weight: 650;
+  color: var(--rf-ink);
+  margin: 0 0 5px;
+}
+
+.rf-pillar-card p {
+  font-family: var(--rf-sans);
+  font-size: 0.84375rem;
+  line-height: 1.5;
+  color: var(--rf-ink-muted);
+  margin: 0;
+}
+
+.rf-pillar-card code {
+  font-family: var(--rf-mono);
+  font-size: 0.85em;
+  background: var(--rf-surface-muted);
+  padding: 0.1em 0.3em;
+  border-radius: 3px;
+}
+
+.rf-pillar-link {
+  font-family: var(--rf-mono);
+  font-size: 0.75rem;
+  font-weight: 500;
+  color: var(--rf-accent);
+  text-decoration: none;
+  align-self: flex-start;
+}
+
+.rf-pillar-link:hover {
+  text-decoration: underline;
 }

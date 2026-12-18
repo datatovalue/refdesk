@@ -1,0 +1,130 @@
+<svg
+  xmlns="http://www.w3.org/2000/svg"
+  viewBox="0 0 920 256"
+  width="920"
+  height="256"
+  role="img"
+  aria-labelledby="rf-qs-title rf-qs-desc"
+>
+  <title id="rf-qs-title">Refdesk 4-gate query shield before BigQuery executes</title>
+  <desc id="rf-qs-desc">
+    Every SQL query passes four fail-closed gates in order: Gate 1 GoogleSQL Lexer, Gate 2 Scope AST via sqlglot,
+    Gate 3 Cedar or YAML Policies and Partition Filter, and Gate 4 Free BigQuery Dry-Run. Any failure drops to the
+    reject rail before $0.01 is billed; only queries passing all four gates run read-only on BigQuery.
+  </desc>
+  <style>
+        :root {
+          --rf-bg: #fafaf8;
+          --rf-surface: #ffffff;
+          --rf-surface-muted: #f3f3ef;
+          --rf-border: #d6d5ce;
+          --rf-ink: #141517;
+          --rf-ink-muted: #52555c;
+          --rf-accent: #1d4ed8;
+          --rf-accent-bg: #eff6ff;
+          --rf-accent-border: #93c5fd;
+          --rf-pass: #15803d;
+          --rf-pass-bg: #f0fdf4;
+          --rf-pass-border: #86efac;
+          --rf-fail: #b91c1c;
+          --rf-fail-bg: #fef2f2;
+          --rf-fail-border: #fca5a5;
+          --rf-sans: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+          --rf-mono: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, monospace;
+        }
+    .qs-card { fill: var(--rf-surface); stroke: var(--rf-border); stroke-width: 1; }
+    .qs-card-accent { fill: var(--rf-surface); stroke: var(--rf-accent); stroke-width: 1.5; }
+    .qs-card-pass { fill: var(--rf-pass-bg); stroke: var(--rf-pass-border); stroke-width: 1.25; }
+    .qs-card-muted { fill: var(--rf-surface-muted); stroke: var(--rf-border); stroke-width: 1; }
+    .qs-rail-fail { fill: var(--rf-fail-bg); stroke: var(--rf-fail-border); stroke-width: 1.25; }
+    .qs-kicker { font: 600 10px var(--rf-mono); letter-spacing: 0.06em; fill: var(--rf-accent); }
+    .qs-kicker-pass { font: 600 10px var(--rf-mono); letter-spacing: 0.06em; fill: var(--rf-pass); }
+    .qs-h { font: 650 13px var(--rf-sans); fill: var(--rf-ink); }
+    .qs-sub { font: 400 11.5px var(--rf-sans); fill: var(--rf-ink-muted); }
+    .qs-code { font: 500 10.5px var(--rf-mono); fill: var(--rf-ink); }
+    .qs-fail-h { font: 650 12.5px var(--rf-sans); fill: var(--rf-fail); }
+    .qs-arr { stroke: var(--rf-accent); stroke-width: 1.5; fill: none; }
+    .qs-arr-pass { stroke: var(--rf-pass); stroke-width: 1.75; fill: none; }
+    .qs-arr-fail { stroke: var(--rf-fail); stroke-width: 1.35; stroke-dasharray: 4 3; fill: none; }
+    .qs-head { fill: var(--rf-accent); }
+    .qs-head-pass { fill: var(--rf-pass); }
+    .qs-head-fail { fill: var(--rf-fail); }
+  </style>
+  <defs>
+    <marker id="rf-qs-arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" class="qs-head" />
+    </marker>
+    <marker id="rf-qs-arr-pass" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" class="qs-head-pass" />
+    </marker>
+    <marker id="rf-qs-arr-fail" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" class="qs-head-fail" />
+    </marker>
+  </defs>
+
+  <rect x="0.5" y="0.5" width="919" height="255" rx="8" fill="var(--rf-bg)" stroke="var(--rf-border)" stroke-width="1" />
+
+  <!-- Gate 1 -->
+  <rect x="16" y="20" width="154" height="122" rx="6" class="qs-card-accent" />
+  <text x="30" y="42" class="qs-kicker">GATE 1</text>
+  <text x="30" y="62" class="qs-h">SQL Lexer</text>
+  <text x="30" y="84" class="qs-sub">SELECT / WITH only</text>
+  <text x="30" y="102" class="qs-sub">No DDL, DML, ML.*</text>
+  <text x="30" y="126" class="qs-code">GoogleSQL rules</text>
+
+  <line x1="170" y1="81" x2="189" y2="81" class="qs-arr" marker-end="url(#rf-qs-arr)" />
+
+  <!-- Gate 2 -->
+  <rect x="194" y="20" width="154" height="122" rx="6" class="qs-card-accent" />
+  <text x="208" y="42" class="qs-kicker">GATE 2</text>
+  <text x="208" y="62" class="qs-h">Scope AST</text>
+  <text x="208" y="84" class="qs-sub">Resolves CTEs &amp; joins</text>
+  <text x="208" y="102" class="qs-sub">No shadow or TVFs</text>
+  <text x="208" y="126" class="qs-code">sqlglot BigQuery</text>
+
+  <line x1="348" y1="81" x2="367" y2="81" class="qs-arr" marker-end="url(#rf-qs-arr)" />
+
+  <!-- Gate 3 -->
+  <rect x="372" y="20" width="168" height="122" rx="6" class="qs-card-accent" />
+  <text x="386" y="42" class="qs-kicker">GATE 3</text>
+  <text x="386" y="62" class="qs-h">Policies &amp; Span</text>
+  <text x="386" y="84" class="qs-sub">Group &amp; PII rules</text>
+  <text x="386" y="102" class="qs-sub">Contract allowlists</text>
+  <text x="386" y="126" class="qs-code">Partition span cap</text>
+
+  <line x1="540" y1="81" x2="559" y2="81" class="qs-arr" marker-end="url(#rf-qs-arr)" />
+
+  <!-- Gate 4 -->
+  <rect x="564" y="20" width="156" height="122" rx="6" class="qs-card-accent" />
+  <text x="578" y="42" class="qs-kicker">GATE 4</text>
+  <text x="578" y="62" class="qs-h">Free Dry-Run</text>
+  <text x="578" y="84" class="qs-sub">Base tables behind</text>
+  <text x="578" y="102" class="qs-sub">views &amp; scan bytes</text>
+  <text x="578" y="126" class="qs-code">dry_run_bytes cap</text>
+
+  <line x1="720" y1="81" x2="743" y2="81" class="qs-arr-pass" marker-end="url(#rf-qs-arr-pass)" />
+
+  <!-- Approved BigQuery Read-Only -->
+  <rect x="748" y="20" width="156" height="122" rx="6" class="qs-card-pass" />
+  <text x="762" y="42" class="qs-kicker-pass">APPROVED</text>
+  <text x="762" y="62" class="qs-h">BigQuery</text>
+  <text x="762" y="84" class="qs-sub">Read-only SELECT</text>
+  <text x="762" y="102" class="qs-sub">Row &amp; 64 KiB cap</text>
+  <text x="762" y="126" class="qs-code">Zero write IAM</text>
+
+  <!-- Reject arrows down from Gates 1-4 -->
+  <line x1="93" y1="142" x2="93" y2="177" class="qs-arr-fail" marker-end="url(#rf-qs-arr-fail)" />
+  <line x1="271" y1="142" x2="271" y2="177" class="qs-arr-fail" marker-end="url(#rf-qs-arr-fail)" />
+  <line x1="456" y1="142" x2="456" y2="177" class="qs-arr-fail" marker-end="url(#rf-qs-arr-fail)" />
+  <line x1="642" y1="142" x2="642" y2="177" class="qs-arr-fail" marker-end="url(#rf-qs-arr-fail)" />
+
+  <!-- Red Reject Rail -->
+  <rect x="16" y="182" width="704" height="56" rx="6" class="qs-rail-fail" />
+  <text x="34" y="206" class="qs-fail-h">✕  Blocked before $0.01 is billed</text>
+  <text x="34" y="225" class="qs-sub">Fails closed → returns bounded recovery message to client &amp; logs refusal to mcp_telemetry</text>
+
+  <!-- Right outcome summary -->
+  <rect x="748" y="182" width="156" height="56" rx="6" class="qs-card-muted" />
+  <text x="762" y="205" class="qs-code">cache + singleflight</text>
+  <text x="762" y="224" class="qs-sub">Daily Cloud Quotas</text>
+</svg>
