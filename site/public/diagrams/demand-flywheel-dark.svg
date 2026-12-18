@@ -1,0 +1,114 @@
+<svg
+  xmlns="http://www.w3.org/2000/svg"
+  viewBox="0 0 920 242"
+  width="920"
+  height="242"
+  role="img"
+  aria-labelledby="rf-df-title rf-df-desc"
+>
+  <title id="rf-df-title">Refdesk 5-step demand and unlock flywheel</title>
+  <desc id="rf-df-desc">
+    Step 1: A user gets stuck on a missing column or metric. Step 2: They approve a user-confirmed report_feedback card
+    that blocks PII and row dumps. Step 3: refdesk demand ranks 28-day demand clusters across users. Step 4: refdesk spec
+    files an identifier-only Tier A or Tier B issue and spec-check guards the diff. Step 5: Shipped changes record in
+    shipped.yaml and announce via What's New and Slack, looping back to fuel data-hungry users safely.
+  </desc>
+  <style>
+        :root {
+          --rf-bg: #111214;
+          --rf-surface: #181a1d;
+          --rf-surface-muted: #1f2227;
+          --rf-border: #2e323a;
+          --rf-ink: #eceef2;
+          --rf-ink-muted: #9ca3af;
+          --rf-accent: #60a5fa;
+          --rf-accent-bg: #151e32;
+          --rf-accent-border: #2b457d;
+          --rf-pass: #4ade80;
+          --rf-pass-bg: #14241b;
+          --rf-pass-border: #234d34;
+          --rf-fail: #f87171;
+          --rf-fail-bg: #241618;
+          --rf-fail-border: #5c2629;
+          --rf-sans: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+          --rf-mono: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, monospace;
+        }
+    .df-card { fill: var(--rf-surface); stroke: var(--rf-border); stroke-width: 1; }
+    .df-card-accent { fill: var(--rf-surface); stroke: var(--rf-accent); stroke-width: 1.5; }
+    .df-card-pass { fill: var(--rf-pass-bg); stroke: var(--rf-pass-border); stroke-width: 1.25; }
+    .df-loop-pill { fill: var(--rf-pass-bg); stroke: var(--rf-pass-border); stroke-width: 1.25; }
+    .df-kicker { font: 600 10px var(--rf-mono); letter-spacing: 0.06em; fill: var(--rf-accent); }
+    .df-kicker-pass { font: 600 10px var(--rf-mono); letter-spacing: 0.06em; fill: var(--rf-pass); }
+    .df-h { font: 650 12.5px var(--rf-sans); fill: var(--rf-ink); }
+    .df-sub { font: 400 11px var(--rf-sans); fill: var(--rf-ink-muted); }
+    .df-code { font: 500 10px var(--rf-mono); fill: var(--rf-ink); }
+    .df-loop-t { font: 600 11.5px var(--rf-sans); fill: var(--rf-ink); }
+    .df-arr { stroke: var(--rf-accent); stroke-width: 1.5; fill: none; }
+    .df-arr-pass { stroke: var(--rf-pass); stroke-width: 1.65; fill: none; }
+    .df-head { fill: var(--rf-accent); }
+    .df-head-pass { fill: var(--rf-pass); }
+  </style>
+  <defs>
+    <marker id="rf-df-arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" class="df-head" />
+    </marker>
+    <marker id="rf-df-arr-pass" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" class="df-head-pass" />
+    </marker>
+  </defs>
+
+  <rect x="0.5" y="0.5" width="919" height="241" rx="8" fill="var(--rf-bg)" stroke="var(--rf-border)" stroke-width="1" />
+
+  <!-- Step 1 -->
+  <rect x="16" y="20" width="160" height="126" rx="6" class="df-card" />
+  <text x="29" y="42" class="df-kicker">STEP 1</text>
+  <text x="29" y="62" class="df-h">User gets stuck</text>
+  <text x="29" y="83" class="df-sub">Missing column or</text>
+  <text x="29" y="100" class="df-sub">metric blocks chat</text>
+  <text x="29" y="128" class="df-code">policy / gap signal</text>
+
+  <line x1="176" y1="83" x2="193" y2="83" class="df-arr" marker-end="url(#rf-df-arr)" />
+
+  <!-- Step 2 -->
+  <rect x="198" y="20" width="160" height="126" rx="6" class="df-card" />
+  <text x="211" y="42" class="df-kicker">STEP 2</text>
+  <text x="211" y="62" class="df-h">Confirmed card</text>
+  <text x="211" y="83" class="df-sub">User approves card;</text>
+  <text x="211" y="100" class="df-sub">blocks PII &amp; dumps</text>
+  <text x="211" y="128" class="df-code">report_feedback</text>
+
+  <line x1="358" y1="83" x2="375" y2="83" class="df-arr" marker-end="url(#rf-df-arr)" />
+
+  <!-- Step 3 -->
+  <rect x="380" y="20" width="160" height="126" rx="6" class="df-card" />
+  <text x="393" y="42" class="df-kicker">STEP 3</text>
+  <text x="393" y="62" class="df-h">28d clusters ranked</text>
+  <text x="393" y="83" class="df-sub">Groups feedback,</text>
+  <text x="393" y="100" class="df-sub">denials &amp; queries</text>
+  <text x="393" y="128" class="df-code">refdesk demand</text>
+
+  <line x1="540" y1="83" x2="557" y2="83" class="df-arr" marker-end="url(#rf-df-arr)" />
+
+  <!-- Step 4 -->
+  <rect x="562" y="20" width="160" height="126" rx="6" class="df-card-accent" />
+  <text x="575" y="42" class="df-kicker">STEP 4</text>
+  <text x="575" y="62" class="df-h">Spec &amp; tree check</text>
+  <text x="575" y="83" class="df-sub">Tier A/B issue &amp; PR</text>
+  <text x="575" y="100" class="df-sub">fail-closed diff guard</text>
+  <text x="575" y="128" class="df-code">spec · spec-check</text>
+
+  <line x1="722" y1="83" x2="739" y2="83" class="df-arr-pass" marker-end="url(#rf-df-arr-pass)" />
+
+  <!-- Step 5 -->
+  <rect x="744" y="20" width="160" height="126" rx="6" class="df-card-pass" />
+  <text x="757" y="42" class="df-kicker-pass">STEP 5</text>
+  <text x="757" y="62" class="df-h">Ship &amp; announce</text>
+  <text x="757" y="83" class="df-sub">Updates What's New</text>
+  <text x="757" y="100" class="df-sub">&amp; notifies Slack</text>
+  <text x="757" y="128" class="df-code">shipped.yaml</text>
+
+  <!-- Return flywheel rail back to Step 1 -->
+  <path d="M 824 146 L 824 198 L 96 198 L 96 151" class="df-arr-pass" marker-end="url(#rf-df-arr-pass)" />
+  <rect x="260" y="179" width="400" height="38" rx="19" class="df-loop-pill" />
+  <text x="460" y="203" text-anchor="middle" class="df-loop-t">↻  Back to happy, data-hungry users with safe answers</text>
+</svg>

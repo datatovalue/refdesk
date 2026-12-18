@@ -3,7 +3,11 @@ title: Security & Cost Limits
 description: Four-gate SQL query guard, Cedar and YAML policies, contract allowlists, cost ceilings, caching, and the demand-to-change invariants.
 ---
 
+import QueryShieldDiagram from "../../../components/diagrams/QueryShieldDiagram.astro";
+
 Every `run_query` call, and `refdesk check-query`, passes four gates in order before a BigQuery job starts. An unrecognized SQL construct or a policy mismatch fails closed.
+
+<QueryShieldDiagram />
 
 ## The four query gates
 

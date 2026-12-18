@@ -1,0 +1,122 @@
+---
+interface Props {
+  compact?: boolean;
+}
+
+const { compact = false } = Astro.props;
+
+const pillars = [
+  {
+    num: "1",
+    title: "Control & Safety",
+    full: "Read-only gateway with group and column policies, PII blocks, and zero BigQuery write IAM. Assistants only read the datasets and columns each team is approved to see.",
+    short: "Read-only gateway, group and column policies, PII blocks, and zero BigQuery write IAM.",
+    href: "/docs/security-and-limits/",
+    linkLabel: "Security & policies →",
+    icon: "shield",
+  },
+  {
+    num: "2",
+    title: "Shared Definitions & Business Logic",
+    full: "One source of truth for metrics, concepts, and contracts in Stringline or standalone YAML so every chat calculates revenue, margin, and churn the exact same way.",
+    short: "One source of truth for metrics, concepts, and contracts (Stringline or YAML) so every chat calculates the same number.",
+    href: "/docs/semantic-layer/",
+    linkLabel: "Semantic layer →",
+    icon: "layers",
+  },
+  {
+    num: "3",
+    title: "Cost Minimization",
+    full: "Free BigQuery dry-run byte caps, partition-span rules, row and 64 KiB wire caps, and daily per-user or project quotas stop runaway scans before a query runs.",
+    short: "Free dry-run byte caps, partition-span rules, row and size caps, and daily quotas enforced before a query runs.",
+    href: "/docs/security-and-limits/#cost-caps",
+    linkLabel: "Cost caps →",
+    icon: "gauge",
+  },
+  {
+    num: "4",
+    title: "Usage Telemetry",
+    full: "Structured JSON logs stream through Cloud Logging sinks into your own BigQuery project, showing who queries what, what fails, and what costs money.",
+    short: "Structured logs inside your own BigQuery project showing who queries what, what fails, and what costs money.",
+    href: "/docs/architecture/#zero-write-iam",
+    linkLabel: "Zero-write sinks →",
+    icon: "activity",
+  },
+  {
+    num: "5",
+    title: "Frictionless Feedback",
+    full: "One user-confirmed report_feedback card right where someone gets stuck. Refdesk blocks PII, tokens, and pasted row dumps, with zero external relay.",
+    short: "One user-confirmed report_feedback card right where someone gets stuck—blocking PII and row dumps with zero external relay.",
+    href: "/docs/feedback-and-triage/",
+    linkLabel: "Feedback & triage →",
+    icon: "feedback",
+  },
+  {
+    num: "6",
+    title: "Prioritized Triage & Unlock Loop",
+    full: "Rank repeated demand across users (refdesk demand, triage, triage-mcp), turn top gaps into specs and checked changes, and announce What's New to keep fueling data hunger safely.",
+    short: "Rank repeated demand across users, turn top gaps into specs and checked changes, and announce What's New.",
+    href: "/docs/demand-and-factory/",
+    linkLabel: "Demand & factory →",
+    icon: "loop",
+  },
+];
+---
+
+<ol class="rf-pillars-grid not-content">
+  {
+    pillars.map((p) => (
+      <li class="rf-pillar-card">
+        <div>
+          <div class="rf-pillar-top">
+            <span class="rf-pillar-num">Pillar {p.num}</span>
+            {p.icon === "shield" && (
+              <svg class="rf-pillar-icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 3l7 3v6c0 4.8-3 8.3-7 9.8-4-1.5-7-5-7-9.8V6l7-3z" />
+                <path d="M9 12l2 2 4-4" />
+              </svg>
+            )}
+            {p.icon === "layers" && (
+              <svg class="rf-pillar-icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 3l9 4.5-9 4.5-9-4.5L12 3z" />
+                <path d="M3 12l9 4.5 9-4.5" />
+                <path d="M3 16.5L12 21l9-4.5" />
+              </svg>
+            )}
+            {p.icon === "gauge" && (
+              <svg class="rf-pillar-icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M4.5 16.5a8 8 0 1 1 15 0" />
+                <path d="M12 13l3.5-3.5" />
+                <circle cx="12" cy="13" r="1.5" />
+                <path d="M6 19h12" />
+              </svg>
+            )}
+            {p.icon === "activity" && (
+              <svg class="rf-pillar-icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="3" y="4" width="18" height="16" rx="2" />
+                <path d="M7 14l2.5-3 2.5 2.5L15 9l2 3" />
+              </svg>
+            )}
+            {p.icon === "feedback" && (
+              <svg class="rf-pillar-icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 14a2 2 0 0 1-2 2H8l-5 4V6a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v8z" />
+                <path d="M9.5 10l1.8 1.8 3.7-3.6" />
+              </svg>
+            )}
+            {p.icon === "loop" && (
+              <svg class="rf-pillar-icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M3 11a8 8 0 0 1 14.3-4.8L20 9" />
+                <path d="M20 4v5h-5" />
+                <path d="M21 13a8 8 0 0 1-14.3 4.8L4 15" />
+                <path d="M4 20v-5h5" />
+              </svg>
+            )}
+          </div>
+          <h3>{p.num}. {p.title}</h3>
+          <p>{compact ? p.short : p.full}</p>
+        </div>
+        <a class="rf-pillar-link" href={p.href}>{p.linkLabel}</a>
+      </li>
+    ))
+  }
+</ol>

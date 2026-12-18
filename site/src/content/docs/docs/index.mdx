@@ -3,12 +3,26 @@ title: Refdesk Overview
 description: Read-only BigQuery MCP gateway with column policies, cost caps, shared metrics, feedback triage and a demand loop.
 ---
 
-Refdesk (`v0.1`) is an MIT-licensed, self-hosted MCP server for Google BigQuery on Cloud Run. It sits in your own GCP project between approved datasets and MCP clients such as Claude and Cursor.
+import BeforeAfterDiagram from "../../../components/diagrams/BeforeAfterDiagram.astro";
+import SixPillarsGrid from "../../../components/diagrams/SixPillarsGrid.astro";
 
-It handles two problems that appear when agents query a warehouse directly:
+Refdesk (`v0.1`) is an MIT-licensed, self-hosted MCP gateway for Google BigQuery on Cloud Run. It sits inside your own GCP project between approved datasets and AI assistants such as Claude, Cursor, ChatGPT, and IDE agents.
 
-1. **Unsafe or unbounded queries.** Every query is checked before BigQuery runs it: SQL shape, column policies, partition filters and scan cost. See [Security & Cost Limits](/docs/security-and-limits/).
-2. **Lost demand.** A missing column or metric usually dies in a chat window. Refdesk logs query failures and user-confirmed feedback to BigQuery, ranks repeated demand, and turns it into tickets, spec issues and checked changes. See [Feedback & Triage](/docs/feedback-and-triage/) and [Demand & Factory](/docs/demand-and-factory/).
+## The problem
+
+Business users are mega data-hungry. Once you give them Claude (or any AI assistant) connected straight to your warehouse, they go wild—and five things break fast:
+
+1. **Runaway cloud bills** — unguarded full-table scans wreck BigQuery costs.
+2. **Accidental PII & sensitive data leaks** — raw customer fields and staging data slip into answers.
+3. **Different numbers every chat** — the AI invents slightly different formulas for revenue, margin, or churn each time.
+4. **Zero visibility into who queries what** — no audit trail of usage, popular questions, or spend.
+5. **Silent dead ends** — no idea where people get stuck, what is missing, or why they gave up.
+
+<BeforeAfterDiagram />
+
+## How Refdesk solves it
+
+<SixPillarsGrid compact={true} />
 
 ## What ships in v0.1
 

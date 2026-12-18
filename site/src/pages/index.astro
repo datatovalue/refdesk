@@ -1,5 +1,9 @@
 ---
 import "../styles/global.css";
+import BeforeAfterDiagram from "../components/diagrams/BeforeAfterDiagram.astro";
+import SixPillarsGrid from "../components/diagrams/SixPillarsGrid.astro";
+import ArchitectureLoopDiagram from "../components/diagrams/ArchitectureLoopDiagram.astro";
+import DemandFlywheelDiagram from "../components/diagrams/DemandFlywheelDiagram.astro";
 
 const version = "0.1.0";
 const tag = `v${version}`;
@@ -175,8 +179,9 @@ const schemas = [
         <nav aria-label="Sections">
           <ul>
             <li><a href="/docs/">Docs</a></li>
-            <li><a href="#capabilities">Capabilities</a></li>
+            <li><a href="#pillars">6 Pillars</a></li>
             <li><a href="#loop">Loop</a></li>
+            <li><a href="#capabilities">Capabilities</a></li>
             <li><a href="#schemas">Schemas</a></li>
             <li><a href="#quickstart">Quickstart</a></li>
             <li><a href="#limits">Limits</a></li>
@@ -189,165 +194,53 @@ const schemas = [
     <main id="main">
       <section class="hero" aria-labelledby="title">
         <div class="wrap">
-          <p class="status">v0.1 · MIT</p>
-          <h1 id="title">Read-only BigQuery access for AI agents. Missing data becomes a reviewed change.</h1>
+          <p class="status">v0.1 · MIT · BigQuery + Cloud Run + Terraform</p>
+          <h1 id="title">Give data-hungry teams AI on BigQuery—without runaway bills, PII leaks, or invented numbers.</h1>
           <p class="lead prose">
-            Refdesk is a self-hosted MCP server on Cloud Run. It checks table and column policies, scan caps, and
-            shared SQL metrics before any query runs. Failed queries and confirmed feedback land in your own BigQuery
-            project, where Refdesk ranks repeated demand, files it as issues, and checks a change against its spec before it ships.
+            Business users are mega data-hungry. Connect Claude, Cursor, ChatGPT, or an IDE agent straight to your
+            warehouse and five things break fast: runaway cloud bills, accidental PII leaks, different formulas every
+            chat, zero audit visibility, and silent dead ends. Refdesk puts a self-hosted, read-only MCP gateway in
+            front of BigQuery that enforces shared logic and hard cost caps—and turns repeated data gaps into reviewed changes.
           </p>
           <div class="actions">
             <a class="button" href="/docs/">Read the docs</a>
             <a href="https://github.com/datatovalue/refdesk">GitHub</a>
-            <a href="#schemas">Schemas</a>
+            <a href="#pillars">How it works</a>
+            <a href="#quickstart">Quickstart</a>
           </div>
-          <p class="caption">
-            <code>gateway.yaml</code> — runs on a <a href="https://stringline.org">Stringline</a> estate or standalone YAML
-          </p>
-          <pre tabindex="0"><code>{gatewayYaml}</code></pre>
-          <p class="caption prose">
-            The Cloud Run service account holds zero BigQuery write roles. Query logs and feedback flow through stdout
-            JSON into Cloud Logging sinks in your GCP project.
-          </p>
+          <BeforeAfterDiagram caption="Left: five things that break when AI assistants query a warehouse directly. Right: Refdesk's governed read-only path and demand loop inside your own GCP project." />
         </div>
       </section>
 
-      <section aria-labelledby="why">
+      <section id="pillars" aria-labelledby="pillars-h">
         <div class="wrap">
-          <p class="kicker">Why</p>
-          <h2 id="why">Warehouse access for agents fails in two ways: unbounded queries and silent dead ends.</h2>
-          <ul class="pillars">
-            <li>
-              <h3>Checked before BigQuery runs</h3>
-              <p>
-                Every query passes a GoogleSQL lexer, scope-aware AST column check, Cedar or YAML group policies,
-                partition-span rules, and a BigQuery dry-run byte cap. Agents cannot scan full history, read restricted{" "}
-                <code>personalData</code> columns, or call external and ML functions.
-              </p>
-            </li>
-            <li>
-              <h3>Zero write IAM, zero external relay</h3>
-              <p>
-                The gateway service account holds <code>bigquery.dataViewer</code> on approved datasets only. Query
-                logs and user feedback land in your own BigQuery datasets via Cloud Logging sinks, and optional alert
-                emails carry only <code>kind</code>, <code>urgency</code>, and the project ID.
-              </p>
-            </li>
-            <li>
-              <h3>Demand becomes a checked change</h3>
-              <p>
-                <code>report_feedback</code> records a confirmed gap in <code>mcp_feedback</code>.
-                <code>refdesk demand</code> ranks repeated requests, <code>refdesk spec</code> files them as issues, and{" "}
-                <code>spec-check</code> refuses any change beyond the spec. Shipped changes appear in What's New.
-              </p>
-            </li>
-          </ul>
+          <p class="kicker">How Refdesk solves it</p>
+          <h2 id="pillars-h">Six pillars that keep warehouse answers safe, consistent, and improving.</h2>
+          <p class="prose">
+            Refdesk runs on Cloud Run with zero BigQuery write IAM. Query policies, shared metrics, and scan ceilings
+            protect the warehouse before any SQL runs; structured logs and user-confirmed feedback turn dead ends into
+            ranked engineering specs.
+          </p>
+          <SixPillarsGrid />
+          <p class="label">
+            Configured in one <code>gateway.yaml</code> — runs on a <a href="https://stringline.org">Stringline</a>{" "}
+            estate or standalone YAML
+          </p>
+          <pre tabindex="0"><code>{gatewayYaml}</code></pre>
         </div>
       </section>
 
       <section id="loop" aria-labelledby="loop-h">
         <div class="wrap">
-          <p class="kicker">Two-way loop</p>
+          <p class="kicker">Two-way architecture</p>
           <h2 id="loop-h">Block unsafe SQL at the door. Triage missing data from warehouse metadata.</h2>
-          <figure class="diagram">
-            <div class="diagram-scroll" role="region" tabindex="0" aria-label="Refdesk two-way architecture">
-              <svg
-                xmlns="http://www.w3.org/2000/svg"
-                viewBox="0 0 920 316"
-                width="920"
-                height="316"
-                role="img"
-                aria-labelledby="arch-title arch-desc"
-              >
-                <title id="arch-title">Refdesk two-way architecture: read-only query path and zero-write feedback loop</title>
-                <desc id="arch-desc">
-                  Outbound: MCP clients send POST /mcp requests with a Bearer key or OAuth 2.1 JWT to Refdesk on Cloud Run,
-                  which runs lexer, AST, Cedar or YAML policy, and dry-run checks before querying approved BigQuery datasets
-                  read-only. Inbound: Refdesk writes structured JSON to stdout; Cloud Logging sinks route events to
-                  mcp_telemetry and mcp_feedback in BigQuery; maintainers run refdesk triage, synth-ticket, or triage-mcp
-                  against those sinks and INFORMATION_SCHEMA.COLUMNS to generate engineering tickets.
-                </desc>
-                <style>
-                  .rf-card { fill: var(--surface); stroke: var(--border); stroke-width: 1; }
-                  .rf-card-accent { fill: var(--surface); stroke: var(--accent); stroke-width: 1.5; }
-                  .rf-muted-box { fill: var(--surface-muted); stroke: var(--border); stroke-width: 1; }
-                  .rf-arrow { stroke: var(--accent); stroke-width: 1.5; fill: none; }
-                  .rf-arrow-muted { stroke: var(--ink-muted); stroke-width: 1.25; stroke-dasharray: 4 3; fill: none; }
-                  .rf-head { fill: var(--accent); }
-                  .rf-head-muted { fill: var(--ink-muted); }
-                  .rf-kicker { font: 600 10px var(--mono); letter-spacing: 0.06em; fill: var(--accent); text-transform: uppercase; }
-                  .rf-h { font: 600 13px var(--sans); fill: var(--ink); }
-                  .rf-sub { font: 400 11.5px var(--sans); fill: var(--ink-muted); }
-                  .rf-code { font: 400 11px var(--mono); fill: var(--ink); }
-                </style>
-                <defs>
-                  <marker id="rf-arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-                    <path d="M 0 1 L 10 5 L 0 9 z" class="rf-head" />
-                  </marker>
-                  <marker id="rf-arr-m" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-                    <path d="M 0 1 L 10 5 L 0 9 z" class="rf-head-muted" />
-                  </marker>
-                </defs>
-
-                <!-- Lane 1: Read-only Query Path -->
-                <text x="20" y="22" class="rf-kicker">1 · Read-only query path</text>
-
-                <rect x="20" y="36" width="214" height="92" rx="6" class="rf-card" />
-                <text x="36" y="62" class="rf-h">MCP Client</text>
-                <text x="36" y="82" class="rf-sub">Claude · Cursor · IDE agents</text>
-                <text x="36" y="106" class="rf-code">Bearer key or OAuth 2.1 JWT</text>
-
-                <line x1="234" y1="82" x2="298" y2="82" class="rf-arrow" marker-end="url(#rf-arr)" />
-                <text x="266" y="73" text-anchor="middle" class="rf-code">POST /mcp</text>
-
-                <rect x="304" y="36" width="260" height="92" rx="6" class="rf-card-accent" />
-                <text x="320" y="62" class="rf-h">Refdesk (Cloud Run)</text>
-                <text x="320" y="82" class="rf-sub">Lexer · AST · Cedar/YAML · Dry-run caps</text>
-                <text x="320" y="106" class="rf-code">Zero BigQuery write IAM</text>
-
-                <line x1="564" y1="82" x2="630" y2="82" class="rf-arrow" marker-end="url(#rf-arr)" />
-                <text x="597" y="73" text-anchor="middle" class="rf-code">SELECT</text>
-
-                <rect x="636" y="36" width="264" height="92" rx="6" class="rf-card" />
-                <text x="652" y="62" class="rf-h">BigQuery Data Project</text>
-                <text x="652" y="82" class="rf-sub">Approved datasets &amp; views only</text>
-                <text x="652" y="106" class="rf-code">curated_mart.orders_daily</text>
-
-                <!-- Lane 2: Zero-Write Feedback & Triage Loop -->
-                <text x="20" y="160" class="rf-kicker">2 · Zero-write log sinks &amp; ticket synthesis</text>
-
-                <path d="M 434 128 L 434 180 L 180 180 L 180 202" class="rf-arrow" marker-end="url(#rf-arr)" />
-                <text x="307" y="172" text-anchor="middle" class="rf-code">stdout JSON lines</text>
-
-                <rect x="20" y="208" width="214" height="92" rx="6" class="rf-muted-box" />
-                <text x="36" y="234" class="rf-h">Cloud Logging Sinks</text>
-                <text x="36" y="254" class="rf-sub">Dedicated sink writer identities</text>
-                <text x="36" y="278" class="rf-code">telemetry.v1 · feedback.v1</text>
-
-                <line x1="234" y1="254" x2="298" y2="254" class="rf-arrow" marker-end="url(#rf-arr)" />
-
-                <rect x="304" y="208" width="260" height="92" rx="6" class="rf-card" />
-                <text x="320" y="234" class="rf-h">BigQuery Billing Project</text>
-                <text x="320" y="254" class="rf-sub">Partitioned log tables &amp; gap views</text>
-                <text x="320" y="278" class="rf-code">mcp_telemetry · mcp_feedback</text>
-
-                <line x1="564" y1="254" x2="630" y2="254" class="rf-arrow" marker-end="url(#rf-arr)" />
-
-                <rect x="636" y="208" width="264" height="92" rx="6" class="rf-card-accent" />
-                <text x="652" y="234" class="rf-h">Maintainer Triage</text>
-                <text x="652" y="254" class="rf-sub">Diffs, acceptance SQL, GitHub Issue</text>
-                <text x="652" y="278" class="rf-code">triage · synth-ticket · triage-mcp</text>
-
-                <path d="M 884 128 L 884 202" class="rf-arrow-muted" marker-end="url(#rf-arr-m)" />
-                <text x="874" y="172" text-anchor="end" class="rf-code">INFORMATION_SCHEMA.COLUMNS</text>
-              </svg>
-            </div>
-          </figure>
+          <ArchitectureLoopDiagram />
           <p class="label">Blocked before BigQuery runs</p>
           <pre tabindex="0"><code>{guardOutput.map(([line, tone], i) => <span class={tone}>{i ? "\n" : ""}{line}</span>)}</code></pre>
           <p class="label">Synthesized from live metadata (summary)</p>
           <pre tabindex="0"><code>{ticketOutput.map(([line, tone], i) => <span class={tone}>{i ? "\n" : ""}{line}</span>)}</code></pre>
           <p class="label">From demand to a shipped change</p>
+          <DemandFlywheelDiagram />
           <pre tabindex="0"><code>{demandFlow}</code></pre>
           <p class="prose">
             Only Tier A specs reach the <a href="/docs/demand-and-factory/">factory recipe</a>, and only after a
@@ -457,7 +350,7 @@ uv pip install --python .venv/bin/python -e ".[dev]"
             </li>
             <li>
               <strong>Read-only SELECT subset.</strong> Refdesk rejects DDL, DML, multi-statement scripts, routines,
-              table-valued functions, <code>INFORMATION_SCHEMA</code>, and <code>ML.*</code> / <code>AI.*</code> /
+              table-valued functions, <code>INFORMATION_SCHEMA</code>, and <code>ML.*</code> / <code>AI.*</code> /{" "}
               <code>EXTERNAL_QUERY</code> calls.
             </li>
             <li>
