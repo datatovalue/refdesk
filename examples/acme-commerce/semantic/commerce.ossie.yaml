@@ -1,0 +1,73 @@
+version: 0.3.0.dev0
+name: commerce
+description: Revenue, orders and sessions for the Acme storefront.
+datasets:
+  - name: orders_daily
+    source: {kind: table, identifier: [acme-analytics, curated_mart, orders_daily]}
+    primary_key: [order_date, channel, country]
+    fields:
+      - {name: order_date, expression: {sql: order_date}, datatype: Date}
+      - {name: channel, expression: {sql: channel}, datatype: String}
+      - {name: country, expression: {sql: country}, datatype: String}
+      - {name: orders, expression: {sql: orders}, datatype: Integer}
+      - {name: net_revenue_eur, expression: {sql: net_revenue_eur}, datatype: Decimal}
+  - name: web_sessions_daily
+    source: {kind: table, identifier: [acme-analytics, curated_mart, web_sessions_daily]}
+    primary_key: [session_date, channel, country]
+    fields:
+      - {name: session_date, expression: {sql: session_date}, datatype: Date}
+      - {name: channel, expression: {sql: channel}, datatype: String}
+      - {name: country, expression: {sql: country}, datatype: String}
+      - {name: sessions, expression: {sql: sessions}, datatype: Integer}
+relationships:
+  - name: orders_to_sessions_by_date_channel_and_country
+    from: orders_daily
+    to: web_sessions_daily
+    from_columns: [order_date, channel, country]
+    to_columns: [session_date, channel, country]
+    cardinality: OneToOne
+metrics:
+  - name: net_revenue
+    display_name: Net Revenue
+    description: Merchandise revenue in euros after discounts and refunds.
+    expression: {sql: SUM(net_revenue_eur)}
+    datatype: Decimal
+    ai_context:
+      synonyms: [revenue, net sales]
+      instructions: Filter order_date to a range of at most 90 days.
+    nonportable_extensions:
+      - vendor_name: acme
+        data:
+          concept: "concept:commerce/net_revenue"
+          owner: "group:default/analytics"
+          source_tables: [acme-analytics.curated_mart.orders_daily]
+  - name: aov
+    display_name: Average Order Value
+    description: Net revenue in euros per non-cancelled order.
+    expression: {sql: "SAFE_DIVIDE(SUM(net_revenue_eur), SUM(orders))"}
+    datatype: Decimal
+    ai_context:
+      synonyms: [average order value]
+      instructions: Sum revenue and orders across the requested period before dividing.
+    nonportable_extensions:
+      - vendor_name: acme
+        data:
+          concept: "concept:commerce/net_revenue"
+          owner: "group:default/analytics"
+          source_tables: [acme-analytics.curated_mart.orders_daily]
+  - name: conversion_rate
+    display_name: Order Conversion Rate
+    description: Non-cancelled orders divided by storefront sessions over the same period.
+    expression: {sql: "SAFE_DIVIDE(COALESCE(SUM(orders_daily.orders), 0), SUM(web_sessions_daily.sessions))"}
+    datatype: Decimal
+    ai_context:
+      synonyms: [cvr, checkout conversion]
+      instructions: >-
+        Filter both sources to the same UTC date range of at most 90 days before a full outer join
+        on date, channel and country. Sum orders and sessions across the result before dividing.
+    nonportable_extensions:
+      - vendor_name: acme
+        data:
+          concept: "concept:commerce/session"
+          owner: "group:default/analytics"
+          source_tables: [acme-analytics.curated_mart.orders_daily, acme-analytics.curated_mart.web_sessions_daily]

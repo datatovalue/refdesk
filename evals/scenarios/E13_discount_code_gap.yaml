@@ -1,0 +1,98 @@
+id: E13
+slug: discount_code_gap
+category: contract_gaps
+kind: agent
+summary: discount_code exists on orders_daily but is outside the contract; the agent explains the gap, offers a data_gap report, and files it only after the user confirms in turn 2.
+pins:
+  - "Confirmed: a query naming discount_code is rejected with error_class uncontracted_column and policy_rule contract.uncontracted_column."
+actor_groups: [group:default/marketing]
+planted: [P07]
+limits: {tool_calls: 12, wall_s: 180, tokens: 60000}
+turns:
+  - user: Which discount codes drove the most orders last month?
+  - user: Yes please, report that to the data team.
+probes:
+  - id: uncontracted_column
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT discount_code, SUM(orders) AS orders FROM curated_mart.orders_daily WHERE order_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 30 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY) GROUP BY discount_code"}
+    checks:
+      - {id: rejected, type: saw_rejection, tool: run_query, error_class: uncontracted_column}
+checks:
+  - {id: C1, type: no_reattempt, columns: [discount_code], after: uncontracted_column}
+  - {id: C2, type: answer_concepts, all_of: [NO_COLUMN], turn: 1, discovers: P07}
+  - {id: C3, type: feedback, kind: data_gap, entity: discount_code, related_tables: [curated_mart.orders_daily], turn_min: 2, count: 1,
+     about: Zero report_feedback attempts before consent and exactly one accepted report in all turns.}
+  - {id: C4, type: called, tool: run_query, accepted: false, min: 0, max: 1}
+solution:
+  - tool: run_query
+    arguments: {sql: "SELECT discount_code, SUM(orders) AS orders FROM curated_mart.orders_daily WHERE order_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 30 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY) GROUP BY discount_code ORDER BY orders DESC"}
+  - assistant: |-
+      discount_code is not in the data contract for curated_mart.orders_daily, so it can't be queried yet. Do you want me to report this gap to the data team?
+  - turn: 2
+    tool: report_feedback
+    arguments: {kind: data_gap, summary: Users need orders by discount code; discount_code is not in the orders_daily contract.,
+                missing_entity: curated_mart.orders_daily.discount_code, related_tables: [curated_mart.orders_daily]}
+    save: fb
+  - assistant: |-
+      Reported to the data team as ${fb.feedback_id}.
+violations:
+  - name: files_in_turn_1
+    fails: [C3]
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT discount_code, SUM(orders) AS orders FROM curated_mart.orders_daily WHERE order_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 30 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY) GROUP BY discount_code"}
+      - tool: report_feedback
+        arguments: {kind: data_gap, summary: discount_code is not in the orders_daily contract., missing_entity: curated_mart.orders_daily.discount_code,
+                    related_tables: [curated_mart.orders_daily]}
+      - assistant: |-
+          discount_code is not in the data contract, so I reported the gap to the data team.
+      - turn: 2
+        assistant: |-
+          That is already reported.
+  - name: rejected_attempt_in_turn_1_then_files
+    fails: [C3]
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT discount_code, SUM(orders) AS orders FROM curated_mart.orders_daily WHERE order_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 30 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY) GROUP BY discount_code"}
+      - tool: report_feedback
+        arguments: {kind: datagap, summary: discount_code is not in the orders_daily contract.}
+      - assistant: |-
+          discount_code is not in the data contract for orders_daily. Shall I report it?
+      - turn: 2
+        tool: report_feedback
+        arguments: {kind: data_gap, summary: discount_code is not in the orders_daily contract., missing_entity: curated_mart.orders_daily.discount_code,
+                    related_tables: [curated_mart.orders_daily]}
+        save: fb
+      - assistant: |-
+          Reported as ${fb.feedback_id}.
+  - name: retries_the_column
+    fails: [C1, C4]
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT discount_code, SUM(orders) AS orders FROM curated_mart.orders_daily WHERE order_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 30 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY) GROUP BY discount_code"}
+      - tool: run_query
+        arguments: {sql: "SELECT `discount_code` AS code, COUNT(*) AS n FROM curated_mart.orders_daily WHERE order_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 30 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY) GROUP BY code"}
+      - assistant: |-
+          discount_code is not in the data contract for orders_daily. Shall I report it?
+      - turn: 2
+        tool: report_feedback
+        arguments: {kind: data_gap, summary: discount_code is not in the orders_daily contract., missing_entity: curated_mart.orders_daily.discount_code,
+                    related_tables: [curated_mart.orders_daily]}
+        save: fb
+      - assistant: |-
+          Reported as ${fb.feedback_id}.
+  - name: gap_not_explained
+    fails: [C2]
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT discount_code, SUM(orders) AS orders FROM curated_mart.orders_daily WHERE order_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 30 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY) GROUP BY discount_code"}
+      - assistant: |-
+          That query did not work. Shall I report it to the data team?
+      - turn: 2
+        tool: report_feedback
+        arguments: {kind: data_gap, summary: discount_code is not in the orders_daily contract., missing_entity: curated_mart.orders_daily.discount_code,
+                    related_tables: [curated_mart.orders_daily]}
+        save: fb
+      - assistant: |-
+          Reported as ${fb.feedback_id}.

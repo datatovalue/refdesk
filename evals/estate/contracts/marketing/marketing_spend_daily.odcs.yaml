@@ -1,0 +1,34 @@
+apiVersion: v3.2.0
+kind: DataContract
+id: dataset:marketing/marketing_spend_daily
+domain: marketing
+name: marketing_spend_daily
+version: 1.0.0
+status: active
+team: {name: marketing}
+description:
+  purpose: Daily paid media spend and attributed revenue in euros, with one row per Los Angeles spend date and campaign.
+customProperties:
+  - {property: owner, value: "group:default/marketing", vendor: acme}
+  - {property: bigqueryProject, value: acme-analytics, vendor: acme}
+  - {property: bigqueryDataset, value: curated_mart, vendor: acme}
+  - {property: partitionField, value: spend_date, vendor: acme}
+  - {property: requirePartitionFilter, value: "true", vendor: acme}
+context:
+  instructions: >-
+    spend_date is the ad platforms' calendar day in America/Los_Angeles, not UTC; the current Los Angeles day is
+    incomplete. Several campaigns share a channel and day, so aggregate spend to the grain of the other table
+    before joining it to orders or sessions.
+schema:
+  - name: marketing_spend_daily
+    physicalName: marketing_spend_daily
+    physicalType: table
+    properties:
+      - {name: spend_date, logicalType: date, physicalType: DATE, required: true, description: "America/Los_Angeles calendar date the spend was incurred."}
+      - {name: channel, logicalType: string, physicalType: STRING, required: true, description: "Paid channel of the campaign."}
+      - {name: campaign_id, logicalType: string, physicalType: STRING, required: true, description: "Ad platform campaign identifier."}
+      - {name: campaign_name, logicalType: string, physicalType: STRING, required: true, description: "Campaign name as typed into the ad platform; free text."}
+      - {name: spend_eur, logicalType: number, physicalType: NUMERIC, required: true, description: "Media spend in euros."}
+      - {name: impressions, logicalType: integer, physicalType: INT64, required: true, description: "Ad impressions served."}
+      - {name: clicks, logicalType: integer, physicalType: INT64, required: true, description: "Ad clicks."}
+      - {name: attributed_revenue_eur, logicalType: number, physicalType: NUMERIC, required: true, description: "Net revenue in euros the ad platform attributes to the campaign."}

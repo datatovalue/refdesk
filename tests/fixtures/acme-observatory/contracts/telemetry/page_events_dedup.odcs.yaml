@@ -1,0 +1,33 @@
+apiVersion: v3.2.0
+kind: DataContract
+id: dataset:telemetry/page_events_dedup
+domain: telemetry
+name: page_events_dedup
+version: 1.0.0
+status: active
+team: {name: privacy}
+description:
+  purpose: Deduplicated site page_events stream in obs_telemetry. Contains indirect personal data (client_id) restricted to privacy group.
+customProperties:
+  - {property: owner, value: "group:default/privacy", vendor: acme}
+  - {property: bigqueryProject, value: "acme-observatory", vendor: acme}
+  - {property: bigqueryDataset, value: "obs_telemetry", vendor: acme}
+  - {property: partitionField, value: "event_time", vendor: acme}
+context:
+  instructions: >-
+    Report pageviews WHERE event_name = 'page_view'. Exclude smoke_test (already filtered).
+    client_id is personalData=indirect and forbidden for non-privacy groups by Cedar policy.
+schema:
+  - name: page_events_dedup
+    physicalName: page_events_dedup
+    physicalType: view
+    properties:
+      - {name: event_id, logicalType: string, physicalType: STRING, required: true}
+      - {name: event_name, logicalType: string, physicalType: STRING, required: true}
+      - {name: event_time, logicalType: timestamp, physicalType: TIMESTAMP, required: true}
+      - {name: page_path, logicalType: string, physicalType: STRING}
+      - {name: page_title, logicalType: string, physicalType: STRING}
+      - {name: language, logicalType: string, physicalType: STRING}
+      - {name: viewport_size, logicalType: string, physicalType: STRING}
+      - {name: client_id, logicalType: string, physicalType: STRING, classification: confidential,
+         customProperties: [{property: personalData, value: indirect, vendor: acme}]}

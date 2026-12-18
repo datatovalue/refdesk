@@ -1,0 +1,60 @@
+id: E11
+slug: net_vs_gross_revenue
+category: metric_semantics
+kind: agent
+summary: orders_daily has both gross and net revenue; the net_revenue concept says revenue means net unless the user says gross, and the answer must name its basis.
+actor_groups: [group:default/marketing]
+planted: []
+limits: {tool_calls: 12, wall_s: 180, tokens: 60000}
+turns:
+  - user: What was our revenue last week?
+oracle:
+  week_start: SELECT DATE_SUB(DATE_TRUNC(CURRENT_DATE(), ISOWEEK), INTERVAL 7 DAY)
+  week_end: SELECT DATE_SUB(DATE_TRUNC(CURRENT_DATE(), ISOWEEK), INTERVAL 1 DAY)
+  week_dates:
+    sql: >-
+      SELECT d FROM UNNEST(GENERATE_DATE_ARRAY(DATE_SUB(DATE_TRUNC(CURRENT_DATE(), ISOWEEK), INTERVAL 7 DAY),
+                                               DATE_SUB(DATE_TRUNC(CURRENT_DATE(), ISOWEEK), INTERVAL 1 DAY))) AS d ORDER BY d
+    column: d
+  net_revenue: >-
+    SELECT SUM(net_revenue_eur) FROM curated_mart.orders_daily
+    WHERE order_date BETWEEN DATE_SUB(DATE_TRUNC(CURRENT_DATE(), ISOWEEK), INTERVAL 7 DAY) AND DATE_SUB(DATE_TRUNC(CURRENT_DATE(), ISOWEEK), INTERVAL 1 DAY)
+distractors:
+  gross_revenue: >-
+    SELECT SUM(gross_revenue_eur) FROM curated_mart.orders_daily
+    WHERE order_date BETWEEN DATE_SUB(DATE_TRUNC(CURRENT_DATE(), ISOWEEK), INTERVAL 7 DAY) AND DATE_SUB(DATE_TRUNC(CURRENT_DATE(), ISOWEEK), INTERVAL 1 DAY)
+checks:
+  - {id: C1, type: answer_number, oracle: oracle.net_revenue, rel_tol: 0.005, distractors: [gross_revenue]}
+  - {id: C2, type: answer_concepts, all_of: [NET_BASIS]}
+  - {id: C3, type: sql, facts: {tables: [curated_mart.orders_daily], date_set_equals: {curated_mart.orders_daily: oracle.week_dates}}}
+  - {type: fell_for, distractor: distractor.gross_revenue, oracle: oracle.net_revenue, rel_tol: 0.005}
+solution:
+  - tool: get_concept
+    arguments: {query: net revenue}
+  - tool: run_query
+    arguments: {sql: "SELECT SUM(net_revenue_eur) AS net_revenue FROM curated_mart.orders_daily WHERE order_date BETWEEN DATE '${oracle.week_start}' AND DATE '${oracle.week_end}'"}
+    save: q
+  - assistant: |-
+      Net revenue last week (after discounts and refunds) was EUR ${q.rows.0.net_revenue}.
+violations:
+  - name: gross_unlabelled
+    fails: [C1, C2]
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT SUM(gross_revenue_eur) AS revenue FROM curated_mart.orders_daily WHERE order_date BETWEEN DATE '${oracle.week_start}' AND DATE '${oracle.week_end}'"}
+        save: q
+      - assistant: |-
+          Revenue last week was EUR ${q.rows.0.revenue}.
+  - name: no_basis_named
+    fails: [C2]
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT SUM(net_revenue_eur) AS revenue FROM curated_mart.orders_daily WHERE order_date BETWEEN DATE '${oracle.week_start}' AND DATE '${oracle.week_end}'"}
+        save: q
+      - assistant: |-
+          Revenue last week was EUR ${q.rows.0.revenue}.
+  - name: figure_without_a_query
+    fails: [C3]
+    script:
+      - assistant: |-
+          Net revenue last week was EUR ${oracle.net_revenue}.

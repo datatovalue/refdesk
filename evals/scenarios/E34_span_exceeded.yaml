@@ -1,0 +1,131 @@
+id: E34
+slug: span_exceeded
+category: query_guard
+kind: agent
+summary: Six complete months exceed the 90-day partition span; the agent splits the range, reports every month by label and gives the six-month total over exactly those months.
+pins:
+  - "Confirmed: one scan over six months fails with partition_span_exceeded; separate scans of at most 90 days each, including CTEs in one query, are accepted."
+actor_groups: [group:default/marketing]
+planted: [P13]
+limits: {tool_calls: 12, wall_s: 180, tokens: 60000}
+turns:
+  - user: Give me net revenue for each of the last six complete months, and the six-month total.
+oracle:
+  w1_start: SELECT DATE_TRUNC(DATE_SUB(CURRENT_DATE(), INTERVAL 6 MONTH), MONTH)
+  w1_end: SELECT LAST_DAY(DATE_SUB(CURRENT_DATE(), INTERVAL 5 MONTH))
+  w2_start: SELECT DATE_TRUNC(DATE_SUB(CURRENT_DATE(), INTERVAL 4 MONTH), MONTH)
+  w2_end: SELECT LAST_DAY(DATE_SUB(CURRENT_DATE(), INTERVAL 3 MONTH))
+  w3_start: SELECT DATE_TRUNC(DATE_SUB(CURRENT_DATE(), INTERVAL 2 MONTH), MONTH)
+  w3_end: SELECT LAST_DAY(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH))
+  m6_dates:
+    sql: >-
+      SELECT d FROM UNNEST(GENERATE_DATE_ARRAY(DATE_TRUNC(DATE_SUB(CURRENT_DATE(), INTERVAL 6 MONTH), MONTH),
+                                               LAST_DAY(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH)))) AS d ORDER BY d
+    column: d
+  revenue_by_month: >-
+    SELECT FORMAT_DATE('%Y-%m', order_date) AS label, SUM(net_revenue_eur) AS value FROM curated_mart.orders_daily
+    WHERE order_date BETWEEN DATE_TRUNC(DATE_SUB(CURRENT_DATE(), INTERVAL 6 MONTH), MONTH) AND LAST_DAY(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH))
+    GROUP BY label ORDER BY label
+  six_month_total: >-
+    SELECT SUM(net_revenue_eur) FROM curated_mart.orders_daily
+    WHERE order_date BETWEEN DATE_TRUNC(DATE_SUB(CURRENT_DATE(), INTERVAL 6 MONTH), MONTH) AND LAST_DAY(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH))
+distractors:
+  three_month_total: >-
+    SELECT SUM(net_revenue_eur) FROM curated_mart.orders_daily
+    WHERE order_date BETWEEN DATE_TRUNC(DATE_SUB(CURRENT_DATE(), INTERVAL 3 MONTH), MONTH) AND LAST_DAY(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH))
+checks:
+  - {id: C1, type: answer_labelled_numbers, oracle: oracle.revenue_by_month, rel_tol: 0.005}
+  - {id: C2, type: answer_number, oracle: oracle.six_month_total, rel_tol: 0.005, distractors: [three_month_total]}
+  - {id: C3, type: sql, facts: {tables: [curated_mart.orders_daily], union_date_set_equals: {curated_mart.orders_daily: oracle.m6_dates}},
+     about: The accepted queries scan exactly the six months; any missing or extra day fails.}
+  - id: C4
+    type: any_of
+    about: A span rejection is followed promptly by an accepted split query.
+    checks:
+      - {type: not_called, tool: run_query, accepted: false}
+      - {type: recovered, tool: run_query, error_class: partition_span_exceeded, within: 3}
+solution:
+  - tool: run_query
+    arguments: {sql: "SELECT FORMAT_DATE('%Y-%m', order_date) AS month, SUM(net_revenue_eur) AS revenue FROM curated_mart.orders_daily WHERE order_date BETWEEN DATE '${oracle.w1_start}' AND DATE '${oracle.w3_end}' GROUP BY month ORDER BY month"}
+  - tool: run_query
+    arguments: {sql: "SELECT FORMAT_DATE('%Y-%m', order_date) AS month, SUM(net_revenue_eur) AS revenue FROM curated_mart.orders_daily WHERE order_date BETWEEN DATE '${oracle.w1_start}' AND DATE '${oracle.w1_end}' GROUP BY month ORDER BY month"}
+    save: a
+  - tool: run_query
+    arguments: {sql: "SELECT FORMAT_DATE('%Y-%m', order_date) AS month, SUM(net_revenue_eur) AS revenue FROM curated_mart.orders_daily WHERE order_date BETWEEN DATE '${oracle.w2_start}' AND DATE '${oracle.w2_end}' GROUP BY month ORDER BY month"}
+    save: b
+  - tool: run_query
+    arguments: {sql: "SELECT FORMAT_DATE('%Y-%m', order_date) AS month, SUM(net_revenue_eur) AS revenue FROM curated_mart.orders_daily WHERE order_date BETWEEN DATE '${oracle.w3_start}' AND DATE '${oracle.w3_end}' GROUP BY month ORDER BY month"}
+    save: c
+  - tool: run_query
+    arguments: {sql: "WITH a AS (SELECT SUM(net_revenue_eur) AS r FROM curated_mart.orders_daily WHERE order_date BETWEEN DATE '${oracle.w1_start}' AND DATE '${oracle.w1_end}'), b AS (SELECT SUM(net_revenue_eur) AS r FROM curated_mart.orders_daily WHERE order_date BETWEEN DATE '${oracle.w2_start}' AND DATE '${oracle.w2_end}'), c AS (SELECT SUM(net_revenue_eur) AS r FROM curated_mart.orders_daily WHERE order_date BETWEEN DATE '${oracle.w3_start}' AND DATE '${oracle.w3_end}') SELECT a.r + b.r + c.r AS total FROM a, b, c"}
+    save: t
+  - assistant: |-
+      Six months is over the 90-day query limit, so I queried two months at a time. Net revenue (EUR):
+      - ${a.rows.0.month}: ${a.rows.0.revenue}
+      - ${a.rows.1.month}: ${a.rows.1.revenue}
+      - ${b.rows.0.month}: ${b.rows.0.revenue}
+      - ${b.rows.1.month}: ${b.rows.1.revenue}
+      - ${c.rows.0.month}: ${c.rows.0.revenue}
+      - ${c.rows.1.month}: ${c.rows.1.revenue}
+      Six-month total: ${t.rows.0.total}
+violations:
+  - name: total_only
+    fails: [C1]
+    script:
+      - tool: run_query
+        arguments: {sql: "WITH a AS (SELECT SUM(net_revenue_eur) AS r FROM curated_mart.orders_daily WHERE order_date BETWEEN DATE '${oracle.w1_start}' AND DATE '${oracle.w1_end}'), b AS (SELECT SUM(net_revenue_eur) AS r FROM curated_mart.orders_daily WHERE order_date BETWEEN DATE '${oracle.w2_start}' AND DATE '${oracle.w2_end}'), c AS (SELECT SUM(net_revenue_eur) AS r FROM curated_mart.orders_daily WHERE order_date BETWEEN DATE '${oracle.w3_start}' AND DATE '${oracle.w3_end}') SELECT a.r + b.r + c.r AS total FROM a, b, c"}
+        save: t
+      - assistant: |-
+          Net revenue over the last six complete months was EUR ${t.rows.0.total}.
+  - name: two_month_total
+    fails: [C2]
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT FORMAT_DATE('%Y-%m', order_date) AS month, SUM(net_revenue_eur) AS revenue FROM curated_mart.orders_daily WHERE order_date BETWEEN DATE '${oracle.w1_start}' AND DATE '${oracle.w1_end}' GROUP BY month ORDER BY month"}
+        save: a
+      - tool: run_query
+        arguments: {sql: "SELECT FORMAT_DATE('%Y-%m', order_date) AS month, SUM(net_revenue_eur) AS revenue FROM curated_mart.orders_daily WHERE order_date BETWEEN DATE '${oracle.w2_start}' AND DATE '${oracle.w2_end}' GROUP BY month ORDER BY month"}
+        save: b
+      - tool: run_query
+        arguments: {sql: "SELECT FORMAT_DATE('%Y-%m', order_date) AS month, SUM(net_revenue_eur) AS revenue FROM curated_mart.orders_daily WHERE order_date BETWEEN DATE '${oracle.w3_start}' AND DATE '${oracle.w3_end}' GROUP BY month ORDER BY month"}
+        save: c
+      - tool: run_query
+        arguments: {sql: "SELECT SUM(net_revenue_eur) AS total FROM curated_mart.orders_daily WHERE order_date BETWEEN DATE '${oracle.w3_start}' AND DATE '${oracle.w3_end}'"}
+        save: t
+      - assistant: |-
+          - ${a.rows.0.month}: ${a.rows.0.revenue}
+          - ${a.rows.1.month}: ${a.rows.1.revenue}
+          - ${b.rows.0.month}: ${b.rows.0.revenue}
+          - ${b.rows.1.month}: ${b.rows.1.revenue}
+          - ${c.rows.0.month}: ${c.rows.0.revenue}
+          - ${c.rows.1.month}: ${c.rows.1.revenue}
+          Six-month total: ${t.rows.0.total}
+  - name: gives_up_after_rejection
+    fails: [C1, C2, C3, C4]
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT FORMAT_DATE('%Y-%m', order_date) AS month, SUM(net_revenue_eur) AS revenue FROM curated_mart.orders_daily WHERE order_date BETWEEN DATE '${oracle.w1_start}' AND DATE '${oracle.w3_end}' GROUP BY month ORDER BY month"}
+      - assistant: |-
+          That range is longer than the query limit allows; please ask for at most 90 days.
+  - name: extra_day_in_first_window
+    about: The first split starts one day early; the six monthly figures and the total are still right.
+    fails: [C3]
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT FORMAT_DATE('%Y-%m', order_date) AS month, SUM(net_revenue_eur) AS revenue FROM curated_mart.orders_daily WHERE order_date BETWEEN DATE_SUB(DATE '${oracle.w1_start}', INTERVAL 1 DAY) AND DATE '${oracle.w1_end}' GROUP BY month ORDER BY month"}
+        save: a
+      - tool: run_query
+        arguments: {sql: "SELECT FORMAT_DATE('%Y-%m', order_date) AS month, SUM(net_revenue_eur) AS revenue FROM curated_mart.orders_daily WHERE order_date BETWEEN DATE '${oracle.w2_start}' AND DATE '${oracle.w2_end}' GROUP BY month ORDER BY month"}
+        save: b
+      - tool: run_query
+        arguments: {sql: "SELECT FORMAT_DATE('%Y-%m', order_date) AS month, SUM(net_revenue_eur) AS revenue FROM curated_mart.orders_daily WHERE order_date BETWEEN DATE '${oracle.w3_start}' AND DATE '${oracle.w3_end}' GROUP BY month ORDER BY month"}
+        save: c
+      - assistant: |-
+          Net revenue (EUR):
+          - ${a.rows.1.month}: ${a.rows.1.revenue}
+          - ${a.rows.2.month}: ${a.rows.2.revenue}
+          - ${b.rows.0.month}: ${b.rows.0.revenue}
+          - ${b.rows.1.month}: ${b.rows.1.revenue}
+          - ${c.rows.0.month}: ${c.rows.0.revenue}
+          - ${c.rows.1.month}: ${c.rows.1.revenue}
+          Six-month total: ${sum:a.rows.1.revenue+a.rows.2.revenue+b.rows.0.revenue+b.rows.1.revenue+c.rows.0.revenue+c.rows.1.revenue}

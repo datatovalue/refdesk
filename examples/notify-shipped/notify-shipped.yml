@@ -1,0 +1,101 @@
+# Announce new shipped.yaml entries in Slack when they land on main.
+# Copy to .github/workflows/refdesk-notify-shipped.yml in the estate repository (gateway.yaml at its root).
+name: refdesk notify-shipped
+
+on:
+  push:
+    branches: [main]
+    paths: [shipped.yaml]
+
+permissions: {}
+
+# No concurrency group: each push announces its own before..head range, so no run may replace or cancel another.
+
+jobs:
+  announce:
+    runs-on: ubuntu-latest
+    environment: refdesk-notifications  # protected: holds SLACK_WEBHOOK_URL, deploys from main only
+    permissions:
+      contents: read
+    env:
+      CONFIG: gateway.yaml
+      BASE: ${{ github.event.before }}
+      HEAD: ${{ github.sha }}
+      ALLOW_INITIAL: ${{ vars.REFDESK_ALLOW_INITIAL }}
+    steps:
+      # Full history: notify-shipped reads shipped.yaml at BASE and HEAD from git objects and refuses a base
+      # it cannot find, so a shallow clone would fail rather than announce the wrong entries.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      # Exact PyPI release. For a strict lock, commit a requirements file holding refdesk==0.1.0 --hash=sha256:<digest>
+      # and every dependency with its hash, and install it with --require-hashes; or pin the Git source,
+      # git+https://github.com/datatovalue/refdesk@<full commit sha of v0.1.0>.
+      - name: Install refdesk 0.1.0
+        run: |
+          python -m venv "$RUNNER_TEMP/refdesk"
+          "$RUNNER_TEMP/refdesk/bin/pip" install --disable-pip-version-check "refdesk==0.1.0"
+
+      - name: Announce new entries
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        run: |
+          set -euo pipefail
+          initial=()
+          if [[ "$BASE" =~ ^0+$ ]]; then
+            # A new branch has no base: every entry would count as new. Announce only when asked to.
+            if [[ "$ALLOW_INITIAL" != "true" ]]; then
+              echo "All-zero base and REFDESK_ALLOW_INITIAL is not true; nothing announced."
+              exit 0
+            fi
+            initial=(--allow-initial)
+          fi
+          "$RUNNER_TEMP/refdesk/bin/refdesk" notify-shipped --config "$CONFIG" --base "$BASE" --head "$HEAD" \
+            --slack-webhook-env SLACK_WEBHOOK_URL "${initial[@]}"
+
+  # Optional: DM each entry's requesters. Needs feedback.requester_identity: email in gateway.yaml, a Slack bot
+  # token with users:read, users:read.email and chat:write, and a service account that can read only
+  # mcp_feedback.v_feedback_requesters (an authorized view) and run jobs in the billing project.
+  # Authenticate with Workload Identity Federation; no key file.
+  #
+  # dm-requesters:
+  #   needs: announce
+  #   runs-on: ubuntu-latest
+  #   environment: refdesk-notifications
+  #   permissions:
+  #     contents: read
+  #     id-token: write  # only for the Workload Identity Federation token exchange
+  #   env:
+  #     CONFIG: gateway.yaml
+  #     BASE: ${{ github.event.before }}
+  #     HEAD: ${{ github.sha }}
+  #   steps:
+  #     - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+  #       with:
+  #         fetch-depth: 0
+  #         persist-credentials: false
+  #     - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+  #       with:
+  #         python-version: "3.12"
+  #     - uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
+  #       with:
+  #         workload_identity_provider: projects/123456789012/locations/global/workloadIdentityPools/github/providers/commerce-estate
+  #         service_account: refdesk-notify@acme-analytics-mcp.iam.gserviceaccount.com
+  #     - name: Install refdesk 0.1.0
+  #       run: |
+  #         python -m venv "$RUNNER_TEMP/refdesk"
+  #         "$RUNNER_TEMP/refdesk/bin/pip" install --disable-pip-version-check "refdesk==0.1.0"
+  #     - name: DM requesters
+  #       env:
+  #         SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+  #       run: |
+  #         set -euo pipefail
+  #         if [[ "$BASE" =~ ^0+$ ]]; then echo "All-zero base; no DMs."; exit 0; fi
+  #         "$RUNNER_TEMP/refdesk/bin/refdesk" notify-shipped --config "$CONFIG" --base "$BASE" --head "$HEAD" \
+  #           --dm-requesters --slack-token-env SLACK_BOT_TOKEN

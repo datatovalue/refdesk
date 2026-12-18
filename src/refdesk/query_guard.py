@@ -1,0 +1,1641 @@
+"""4-layer GoogleSQL safety, policy, and cost guard for BigQuery MCP.
+
+Layer 1 — Lexer-aware `code_view()`:
+  Blocks DDL/DML, scripts, temp UDFs, comment/quote tricks, non-ASCII outside literals,
+  and calls to function families that bill outside `maximum_bytes_billed` or egress
+  (`ML.*`, `AI.*`, `KEYS.*`, `AEAD.*`, `OBJ.*`, `VECTOR_SEARCH`, `EXTERNAL_QUERY`,
+  `EXTERNAL_OBJECT_TRANSFORM`). Matching runs on the code view only, so string literals
+  and comments never trigger it, and table aliases such as `ai` stay usable.
+
+Layer 2 — Scope-aware BigQuery SQL AST analysis (`sqlglot`, dialect='bigquery'):
+  Walks every SELECT scope (`sqlglot.optimizer.scope.traverse_scope`) and records, per real
+  table: the columns referenced on it, whether it is read whole-row (`*`, `t.*`, bare `t`),
+  and which columns have a constant top-level `AND` predicate in the WHERE of each scope
+  that reads it. CTE and derived-table names are resolved per scope (case-insensitively, as
+  BigQuery does), so a CTE cannot shadow a real table elsewhere in the query. A `JOIN ... USING`
+  key is read on one table of each side of the join (a side with several tables is resolved in
+  Layer 3 against their contracts); PIVOT/UNPIVOT inputs are read on the table they apply
+  to and their output names are not its columns. Any table, SELECT, column or `*` the scope
+  walk does not account for rejects the query (fail closed).
+
+Layer 3 — Policy Engine authorization (Stringline Cedar or standalone YAML):
+  Enforces per-group dataset AND column permissions before BigQuery is ever called.
+  On contracted tables the contract is the column allowlist: uncontracted columns and
+  whole-row reads are rejected, and the message lists the permitted columns. Tables that
+  require a partition filter must be filtered on their partition column in every scope
+  that reads them, against a constant (literals and stable date/time expressions; no
+  subqueries or volatile functions). With `limits.max_partition_span_days` set, those filters
+  must also provably bound the column on both sides to at most that many partition dates, both
+  ends counted (fail closed when either bound cannot be evaluated). MONTH/QUARTER/YEAR steps on
+  one exact DATE use BigQuery's calendar arithmetic; on anything else they take their extremes.
+  `pin_current_date` turns `CURRENT_DATE` calls into DATE literals first, so a bound in a named
+  time zone (`CURRENT_DATE('America/Los_Angeles')`) can be evaluated too (not when the query also
+  reads CURRENT_TIMESTAMP, CURRENT_DATETIME or CURRENT_TIME, which keeps every clock unpinned).
+
+Layer 4 — BigQuery Dry-Run validation:
+  Enforces dataset containment and the cost ceiling on what BigQuery will actually read.
+  Verifies `statement_type == 'SELECT'`, empty `referencedRoutines`, all `referenced_tables`
+  within `allowed_datasets` (plus `authorized_view_upstream_datasets` when every table the
+  SQL names directly is inside `allowed_datasets`; dry runs list the base tables behind a
+  view, not the view), blocks wildcards & `INFORMATION_SCHEMA`, and enforces
+  `bytes_processed <= limits.dry_run_cap` (`max_dry_run_bytes`, else `max_bytes_billed`).
+"""
+from __future__ import annotations
+
+import calendar
+import datetime
+import decimal
+import functools
+import hashlib
+import re
+import zoneinfo
+from collections.abc import Container
+from dataclasses import dataclass, field
+
+import sqlglot
+from sqlglot import exp
+from sqlglot.errors import SqlglotError
+from sqlglot.optimizer.scope import Scope, traverse_scope, walk_in_scope
+from sqlglot.tokens import Token, TokenType
+
+from refdesk.config import GatewayConfig, TableSpec
+from refdesk.policy import PolicyEngine
+from refdesk.telemetry import tool_visible
+
+_NAME_PART_CHARS = 1024  # BigQuery allows up to 1,024 characters in a dataset or table name
+TABLE_NAME = re.compile(rf"^[A-Za-z0-9_]{{1,{_NAME_PART_CHARS}}}$")
+# The longest name `check_table_name` accepts: `project.dataset.table`, each part at most a TABLE_NAME.
+MAX_TABLE_REF_CHARS = 3 * _NAME_PART_CHARS + 2
+# GCP project IDs: 6-30 chars, lowercase letters, digits and hyphens, starting with a letter.
+PROJECT_ID = re.compile(r"^[a-z][a-z0-9-]{4,28}[a-z0-9]$")
+_METADATA_PREFIXES = ("INFORMATION_SCHEMA", "__TABLES")
+
+_NAMESPACED_FUNCTION_FAMILIES = frozenset({"ML", "AI", "KEYS", "AEAD", "OBJ"})
+_STANDALONE_BLOCKED_FUNCTIONS = frozenset({"VECTOR_SEARCH", "EXTERNAL_QUERY", "EXTERNAL_OBJECT_TRANSFORM"})
+_BLOCKED_FUNCTIONS = re.compile(
+    r"(?i)\b(?:(ML|AI|KEYS|AEAD|OBJ)\s*\.\s*[A-Za-z_][A-Za-z0-9_]*|(VECTOR_SEARCH|EXTERNAL_QUERY|EXTERNAL_OBJECT_TRANSFORM))\s*\("
+)
+_IDENT_CHAR = re.compile(r"[A-Za-z0-9_]")
+_EOL = re.compile(r"[\r\n]")
+_UNSAFE_CHAR = re.compile(r"[^\t\n\r\x20-\x7e]")
+
+_COMPARISONS = (exp.EQ, exp.LT, exp.LTE, exp.GT, exp.GTE)
+# Node types a constant partition bound may consist of (see `_is_constant`).
+_CONSTANT_NODES = frozenset(
+    {
+        exp.Literal, exp.Boolean, exp.Null, exp.Paren, exp.Neg, exp.Add, exp.Sub, exp.Mul, exp.Div,
+        exp.Interval, exp.Cast, exp.TryCast, exp.DataType, exp.DataTypeParam,
+        exp.CurrentDate, exp.CurrentTimestamp, exp.CurrentDatetime,
+        exp.Date, exp.DateFromParts,                                   # DATE(...)
+        exp.Timestamp,                                                 # TIMESTAMP(...)
+        exp.Datetime, exp.TsOrDsToDatetime, exp.TimestampFromParts,   # DATETIME(...)
+        exp.DateAdd, exp.DateSub, exp.TimestampAdd, exp.TimestampSub,
+        exp.DateTrunc, exp.TimestampTrunc, exp.LastDay,
+        exp.StrToDate, exp.StrToTime,                                  # PARSE_DATE, PARSE_TIMESTAMP
+    }
+)
+_ALIAS_CLAUSES = ("order", "group", "having", "qualify")
+_MAX_LISTED_COLUMNS = 100  # bounds rejection messages for very wide contracts
+# Clock functions other than CURRENT_DATE. BigQuery evaluates every clock function of a statement at one instant.
+_OTHER_CLOCK_NODES = (exp.CurrentDatetime, exp.CurrentTime, exp.CurrentTimestamp)
+_OTHER_CLOCK_NAMES = frozenset({"CURRENT_DATETIME", "CURRENT_TIME", "CURRENT_TIMESTAMP"})
+# Expressions that can return another value each time the same SQL runs (`exp.Uuid` is GENERATE_UUID). A pinned
+# CURRENT_DATE is a DATE literal by the time Layer 2 sees it, so only unpinned calls count.
+_VOLATILE_NODES = (exp.CurrentDate, *_OTHER_CLOCK_NODES, exp.Rand, exp.Uuid, exp.SessionUser)
+_VOLATILE_NAMES = _OTHER_CLOCK_NAMES | {"CURRENT_DATE", "RAND", "GENERATE_UUID", "SESSION_USER", "SECURE_CONTEXT"}
+
+TableKey = tuple[str, str, str]  # (project, dataset, table) as written, defaults applied
+
+
+class QueryRejected(ValueError):
+    """The query violated a gateway rule; message is safe to show to the model."""
+
+    def __init__(self, message: str, error_class: str = "other", policy_rule: str | None = None, denied_resource: str | None = None):
+        super().__init__(message)
+        self.error_class = error_class
+        self.policy_rule = policy_rule
+        self.denied_resource = denied_resource
+
+
+@dataclass(frozen=True)
+class TableRead:
+    """One real table read directly by one SELECT scope."""
+
+    table: TableKey
+    predicates: tuple[tuple[str, exp.Expr], ...]  # (lowercased column, predicate) per constant top-level AND predicate of that scope's WHERE
+
+    @property
+    def filtered_columns(self) -> tuple[str, ...]:
+        return tuple(dict.fromkeys(column for column, _ in self.predicates))
+
+
+@dataclass(frozen=True)
+class ConditionalRef:
+    """A name that may resolve to `table` through a correlated subquery, or that may be a column of it.
+
+    Layer 3 ignores it when `unless_table` is contracted and has a column called `name`
+    (BigQuery resolves the name there first). Otherwise a whole-row ref is treated as `*`
+    on `table`, and a column ref is checked against the caller's restricted columns. A
+    correlated column ref (`unless_table` set) is also checked against `table`'s contract;
+    SELECT-list aliases and PIVOT/UNPIVOT output names (`unless_table` None) are not.
+    """
+
+    table: TableKey
+    name: str
+    whole_row: bool
+    unless_table: TableKey | None = None
+
+
+@dataclass(frozen=True)
+class UsingSide:
+    """One side of a `JOIN ... USING (key)` that holds real table(s); exactly one source supplies `key`.
+
+    BigQuery rejects a USING key that is ambiguous on either side, so Layer 3 charges `key` to the
+    tables whose contract declares it (plus schema-less tables) when at least one real table or
+    derived/CTE operand on the side supplies it, and to every table on the side otherwise.
+    """
+
+    key: str
+    tables: tuple[TableKey, ...]
+    derived_provides_key: bool = False
+
+
+@dataclass(frozen=True)
+class AstFacts:
+    direct_tables: tuple[TableKey, ...]                 # real tables, query order, deduplicated
+    referenced_columns: tuple[str, ...]                 # lowercased column names across all tables
+    has_select_star: bool                               # some real table is read with `*` or whole-row
+    has_date_filter: bool                               # some table read has a constant WHERE predicate
+    table_columns: dict[TableKey, tuple[str, ...]]      # columns referenced on each real table
+    star_tables: tuple[TableKey, ...]                   # real tables read with `*`, `t.*` or whole-row `t`
+    table_reads: tuple[TableRead, ...]                  # one entry per (scope, real table) read
+    conditional_refs: tuple[ConditionalRef, ...]        # possible correlated / alias-shadowed references
+    using_sides: tuple[UsingSide, ...] = ()             # multi-table USING sides; resolved against contracts in Layer 3
+    qualified_sql: str | None = None                    # set only when 2-part table refs need explicit data_project catalog
+    has_volatile_expression: bool = False               # CURRENT_TIMESTAMP, RAND, GENERATE_UUID, unpinned CURRENT_DATE, ...
+
+
+@dataclass(frozen=True)
+class DryRunFacts:
+    statement_type: str | None
+    referenced_tables: list[tuple[str, str, str]]       # (project, dataset, table)
+    referenced_routines: list[str]
+    bytes_processed: int
+
+
+def _check_chars(segment: str, where: str) -> None:
+    if _UNSAFE_CHAR.search(segment):
+        raise QueryRejected(
+            f"Non-ASCII or control characters are not allowed in {where}; put non-ASCII text inside string literals.",
+            error_class="syntax_error",
+        )
+
+
+def code_view(sql: str, max_chars: int = 100_000) -> str:
+    """GoogleSQL lexer view: comments -> space, string/bytes literals -> '', backticks unquoted."""
+    if len(sql) > max_chars:
+        raise QueryRejected(f"The query is longer than {max_chars:,} characters.", error_class="syntax_error")
+
+    out: list[str] = []
+    i, n = 0, len(sql)
+    prev_was_literal = False
+
+    while i < n:
+        c = sql[i]
+        if sql.startswith("--", i) or c == "#":
+            m = _EOL.search(sql, i)
+            j = m.start() if m else n
+            _check_chars(sql[i:j], "comments")
+            out.append(" ")
+            i = j
+            prev_was_literal = False
+        elif sql.startswith("/*", i):
+            j = sql.find("*/", i + 2)
+            if j == -1:
+                raise QueryRejected("Unterminated /* comment.", error_class="syntax_error")
+            _check_chars(re.sub(r"[^\x00-\x7f]", " ", sql[i:j]), "comments")
+            out.append(" ")
+            i = j + 2
+            prev_was_literal = False
+        elif c == "`":
+            j = sql.find("`", i + 1)
+            if j == -1:
+                raise QueryRejected("Unterminated backtick-quoted name.", error_class="syntax_error")
+            name = sql[i + 1 : j]
+            if "\\" in name or "\n" in name or "\r" in name:
+                raise QueryRejected("Backslashes and line breaks are not allowed in backtick-quoted names.", error_class="syntax_error")
+            _check_chars(name, "backtick-quoted names")
+            out.append(f" {name} ")
+            i = j + 1
+            prev_was_literal = False
+        elif c in ("'", '"') or (
+            c in "rRbB"
+            and i + 1 < n
+            and (
+                sql[i + 1] in ("'", '"')
+                or (sql[i + 1] in "rRbB" and sql[i + 1].lower() != c.lower() and i + 2 < n and sql[i + 2] in ("'", '"'))
+            )
+            and (i == 0 or not _IDENT_CHAR.match(sql[i - 1]))
+        ):
+            if prev_was_literal:
+                raise QueryRejected("Adjacent string literals without whitespace are not allowed.", error_class="syntax_error")
+            prefix_end = i
+            is_raw = False
+            while prefix_end < n and sql[prefix_end] in "rRbB":
+                if sql[prefix_end] in "rR":
+                    is_raw = True
+                prefix_end += 1
+            q = sql[prefix_end]
+            triple = sql.startswith(q * 3, prefix_end)
+            delim = q * 3 if triple else q
+            j = prefix_end + len(delim)
+            closed = False
+            while j < n:
+                if sql.startswith(delim, j):
+                    j += len(delim)
+                    closed = True
+                    break
+                if sql[j] == "\\":
+                    if is_raw and j + 1 < n and sql[j + 1] == q:
+                        raise QueryRejected("Raw string with backslash before quote is not allowed.", error_class="syntax_error")
+                    j += 2
+                    continue
+                if not triple and sql[j] in ("\n", "\r"):
+                    raise QueryRejected("Unterminated string literal.", error_class="syntax_error")
+                j += 1
+            if not closed:
+                raise QueryRejected("Unterminated string literal.", error_class="syntax_error")
+            out.append(" '' ")
+            i = j
+            prev_was_literal = True
+        else:
+            _check_chars(c, "SQL")
+            out.append(c)
+            i += 1
+            if not c.isspace():
+                prev_was_literal = False
+
+    return "".join(out)
+
+
+def _blocked_function_error(name: str) -> QueryRejected:
+    return QueryRejected(
+        f"`{name}` functions are not allowed; use plain SQL over approved tables.",
+        error_class="blocked_function",
+    )
+
+
+def check_sql_text(sql: str, max_chars: int = 100_000) -> str:
+    """Layer 1 text/lexer check. Returns `code_view` for downstream fingerprinting."""
+    if not (sql or "").strip():
+        raise QueryRejected("SQL cannot be empty.", error_class="non_select")
+    code = code_view(sql, max_chars=max_chars)
+    if not re.match(r"(?i)[\s(]*(select|with)\b", code):
+        raise QueryRejected(
+            "Only a single SELECT statement (optionally starting with WITH) is allowed; no DDL, DML, CREATE or DECLARE.",
+            error_class="non_select",
+        )
+    blocked = _BLOCKED_FUNCTIONS.search(code)
+    if blocked:
+        raise _blocked_function_error((blocked.group(1) or blocked.group(2)).upper())
+    return code
+
+
+# ---------------------------------------------------------------------------
+# Layer 2
+# ---------------------------------------------------------------------------
+
+
+def _unsupported(message: str) -> QueryRejected:
+    return QueryRejected(
+        f"Unsupported SQL construct: {message} Use plain SELECT ... FROM ... over approved tables.",
+        error_class="unsupported_construct",
+    )
+
+
+def _dotted_names(node: exp.Expr) -> list[str]:
+    if isinstance(node, exp.Dot):
+        return _dotted_names(node.this) + _dotted_names(node.expression)
+    if isinstance(node, (exp.Column, exp.Table)):
+        return [p.name for p in node.parts]
+    return [node.name] if isinstance(node, (exp.Identifier, exp.Var)) else []
+
+
+def _reject_blocked_calls(tree: exp.Expr) -> None:
+    """Independent AST check for the Layer 1 function families, plus table-valued functions."""
+    for node in tree.walk():
+        if isinstance(node, exp.Dot) and isinstance(node.expression, exp.Func):
+            for part in _dotted_names(node.this):
+                if part.upper() in _NAMESPACED_FUNCTION_FAMILIES:
+                    raise _blocked_function_error(part.upper())
+        elif isinstance(node, exp.Table) and isinstance(node.this, exp.Func):
+            for part in (node.args.get("catalog"), node.args.get("db")):
+                if part is not None and part.name.upper() in _NAMESPACED_FUNCTION_FAMILIES:
+                    raise _blocked_function_error(part.name.upper())
+        elif isinstance(node, exp.Func):
+            name = (node.name if isinstance(node, exp.Anonymous) else node.sql_name()).upper()
+            if name in _STANDALONE_BLOCKED_FUNCTIONS:
+                raise _blocked_function_error(name)
+            if "." in name and name.split(".")[0] in _NAMESPACED_FUNCTION_FAMILIES:  # quoted `ML.PREDICT`(...)
+                raise _blocked_function_error(name.split(".")[0])
+            if isinstance(node.parent, exp.Table) and node.parent.this is node:
+                raise QueryRejected(
+                    "Table-valued functions are not allowed; query approved tables directly.",
+                    error_class="blocked_function",
+                )
+
+
+def _contains_call(tree: exp.Expr, nodes: tuple[type[exp.Expr], ...], names: frozenset[str]) -> bool:
+    """Whether `tree` holds one of `nodes`, or a function sqlglot did not parse (`exp.Anonymous`) named in `names`."""
+    return any(
+        isinstance(node, nodes) or (isinstance(node, exp.Anonymous) and node.name.upper() in names)
+        for node in tree.walk()
+    )
+
+
+@dataclass(frozen=True)
+class _RealTable:
+    node: exp.Table
+    key: TableKey
+    names: frozenset[str]  # lowercased range-variable names: alias, table name and PIVOT/UNPIVOT alias
+    generated: frozenset[str] = frozenset()  # lowercased PIVOT/UNPIVOT output names; not stored columns
+
+
+@dataclass(frozen=True)
+class _FromClause:
+    reals: tuple[_RealTable, ...] = ()
+    others: dict[str, frozenset[str] | None] = field(default_factory=dict)  # CTE / derived / UNNEST range var -> output columns (None = unknown)
+    # `USING` key -> (real tables on that side, whether a derived/CTE operand on that side explicitly outputs `key`)
+    using: dict[str, tuple[tuple[tuple[_RealTable, ...], bool], ...]] = field(default_factory=dict)
+
+
+_EMPTY_FROM = _FromClause()
+
+
+def _query_output_columns(query: exp.Expr, alias_columns: list[str]) -> frozenset[str] | None:
+    if alias_columns:
+        return frozenset(c.lower() for c in alias_columns)
+    while isinstance(query, (exp.Subquery, exp.SetOperation)):
+        query = query.this
+    if not isinstance(query, exp.Select) or query.args.get("kind"):
+        return None
+    names = query.named_selects
+    if any("*" in n for n in names):
+        return None
+    return frozenset(n.lower() for n in names if n)
+
+
+def _source_alias(node: exp.Expr) -> str:
+    alias = node.args.get("alias")
+    if node.alias:
+        return node.alias
+    if isinstance(alias, exp.TableAlias) and len(alias.columns) == 1:
+        return alias.columns[0].name
+    return ""
+
+
+def _from_nodes(select: exp.Select) -> list[exp.Expr]:
+    """FROM/JOIN items of one SELECT, with parenthesized join groups `(a JOIN b ...)` flattened."""
+    from_ = select.args.get("from_")
+    pending: list[exp.Expr] = ([from_.this] if from_ else []) + [j.this for j in select.args.get("joins") or []]
+    items: list[exp.Expr] = []
+    i = 0
+    while i < len(pending):
+        node = pending[i]
+        i += 1
+        pending.extend(j.this for j in node.args.get("joins") or [])
+        if _is_join_group(node):
+            if node.args.get("pivots"):
+                raise _unsupported("PIVOT or UNPIVOT on a parenthesized join.")
+            pending.append(node.this)
+        else:
+            items.append(node)
+    return items
+
+
+def _is_join_group(node: exp.Expr) -> bool:
+    """`(a JOIN b ...)`: parentheses around FROM items, not a derived table."""
+    return isinstance(node, exp.Subquery) and not node.alias and not isinstance(node.this, (exp.Select, exp.SetOperation))
+
+
+def _using_sides(select: exp.Select) -> dict[str, list[list[exp.Expr]]]:
+    """`USING` key -> both sides of every join on it: the items left of its JOIN in that join chain, and the right item(s)."""
+    keys: dict[str, list[list[exp.Expr]]] = {}
+
+    def chain(left: list[exp.Expr], joins: list[exp.Join]) -> list[exp.Expr]:
+        for join in joins:
+            right = side(join.this)
+            for ident in join.args.get("using") or []:
+                keys.setdefault(ident.name.lower(), []).extend((list(left), list(right)))
+            left = [*left, *right]
+        return left
+
+    def side(node: exp.Expr) -> list[exp.Expr]:
+        return chain(side(node.this) if _is_join_group(node) else [node], list(node.args.get("joins") or []))
+
+    from_ = select.args.get("from_")
+    if from_ is not None:
+        chain(side(from_.this), list(select.args.get("joins") or []))
+    return keys
+
+
+def _pivot_outputs(item: exp.Expr) -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
+    """Lowercased (output names, aliases, input names) of the PIVOT/UNPIVOT operators applied to one FROM item.
+
+    UNPIVOT creates its value and name columns; PIVOT creates the columns sqlglot names in `columns`
+    (e.g. `total_Q1`). Input names are every name part of every column the operators read.
+    """
+    generated: set[str] = set()
+    aliases: set[str] = set()
+    inputs: set[str] = set()
+    for pivot in item.args.get("pivots") or []:
+        if pivot.find(exp.Select, exp.SetOperation, exp.Subquery):
+            raise _unsupported("subqueries inside PIVOT or UNPIVOT.")
+        if pivot.args.get("unpivot"):
+            outputs = [*pivot.expressions, *(f.this for f in pivot.args.get("fields") or [])]
+        else:
+            outputs = list(pivot.args.get("columns") or [])
+        for node in outputs:
+            for ident in node.expressions if isinstance(node, exp.Tuple) else [node]:
+                if ident.name:
+                    generated.add(ident.name.lower())
+        inputs.update(p.name.lower() for col in pivot.find_all(exp.Column) for p in col.parts)
+        if pivot.alias:
+            aliases.add(pivot.alias.lower())
+    return frozenset(generated), frozenset(aliases), frozenset(inputs)
+
+
+def _conjuncts(node: exp.Expr) -> list[exp.Expr]:
+    """Top-level AND conjuncts; never descends into OR / NOT."""
+    out: list[exp.Expr] = []
+    stack = [node]
+    while stack:
+        cur = stack.pop()
+        while isinstance(cur, exp.Paren):
+            cur = cur.this
+        if isinstance(cur, exp.And):
+            stack.extend((cur.expression, cur.this))
+        else:
+            out.append(cur)
+    return out
+
+
+def _partition_operand(node: exp.Expr | None) -> exp.Column | None:
+    """`P`, `DATE(P)`, `TIMESTAMP(P)` or `CAST(P AS DATE)` -> the column `P`."""
+    while isinstance(node, exp.Paren):
+        node = node.this
+    if isinstance(node, (exp.Date, exp.Timestamp)) or (
+        isinstance(node, exp.Cast) and node.to.is_type(exp.DataType.Type.DATE)
+    ):
+        node = node.this
+    if isinstance(node, exp.Column) and not isinstance(node.this, exp.Star) and len(node.parts) <= 2:
+        return node
+    return None
+
+
+def _is_constant(node: object) -> bool:
+    """A partition bound fixed before BigQuery reads a row: literals, casts, intervals, the stable date/time
+    functions in `_CONSTANT_NODES` and arithmetic over them. Columns, subqueries, parameters and every other
+    function (`RAND`, `GENERATE_UUID`, `SESSION_USER`, `ERROR`, ...) are not."""
+    if isinstance(node, list):
+        return bool(node) and all(_is_constant(v) for v in node)
+    if isinstance(node, exp.Var):  # date part keyword: `INTERVAL 1 DAY`, `DATE_TRUNC(d, MONTH)`
+        return node.arg_key == "unit"
+    # Exact types, so a subclass of a listed node is not trusted by inheritance.
+    return type(node) in _CONSTANT_NODES and all(_is_constant(child) for child in node.iter_expressions())
+
+
+def _constant_predicate_column(pred: exp.Expr) -> exp.Column | None:
+    if isinstance(pred, _COMPARISONS):
+        for col_side, other in ((pred.this, pred.expression), (pred.expression, pred.this)):
+            col = _partition_operand(col_side)
+            if col is not None and _is_constant(other):
+                return col
+        return None
+    if isinstance(pred, exp.Between):
+        col = _partition_operand(pred.this)
+        if col is not None and _is_constant(pred.args.get("low")) and _is_constant(pred.args.get("high")):
+            return col
+        return None
+    if isinstance(pred, exp.In):
+        col = _partition_operand(pred.this)
+        values = [v for k, v in pred.args.items() if k != "this" and v is not None and not isinstance(v, bool)]
+        if col is not None and values and all(_is_constant(v) for v in values):
+            return col
+    return None
+
+
+class _Analyzer:
+    def __init__(self, tree: exp.Expr, scopes: list[Scope], default_project: str, default_dataset: str):
+        self.tree = tree
+        self.scopes = scopes
+        self.default_project = default_project
+        self.default_dataset = default_dataset
+        self.from_clauses: dict[int, _FromClause] = {}
+        self.table_columns: dict[TableKey, dict[str, None]] = {}
+        self.star_tables: dict[TableKey, None] = {}
+        self.conditional: dict[ConditionalRef, None] = {}
+        self.using_sides: dict[UsingSide, None] = {}
+        self.reads: list[TableRead] = []
+        # Column read by a PIVOT/UNPIVOT -> (its FROM item: a real table, or that item's output columns, None =
+        # unknown; the item's range-variable names)
+        self.pivot_inputs: dict[int, tuple[_RealTable | frozenset[str] | None, frozenset[str]]] = {}
+
+    # -- tables -------------------------------------------------------------
+
+    def _table_key(self, table: exp.Table) -> TableKey:
+        parts = [s for p in table.parts for s in p.name.split(".")]
+        if not parts or any(not p for p in parts):
+            raise _unsupported(f"malformed table name `{table.sql(dialect='bigquery')}`.")
+        if len(parts) == 1:
+            return (self.default_project, self.default_dataset, parts[0])
+        if len(parts) == 2:
+            return (self.default_project, parts[0], parts[1])
+        # 4+ parts (e.g. `proj.ds.INFORMATION_SCHEMA.TABLES`) keep a dotted table name; Layer 3 rejects it.
+        return (parts[0], parts[1], ".".join(parts[2:]))
+
+    def _from_clause(self, scope: Scope, accounted: set[int]) -> _FromClause:
+        select = scope.expression
+        if not isinstance(select, exp.Select):
+            return _EMPTY_FROM
+        items = _from_nodes(select)
+        real_ids = {id(v) for v in scope.sources.values() if isinstance(v, exp.Table)}
+        # CTE names are case-insensitive; inner WITH clauses come later in `cte_sources` and shadow outer ones.
+        ctes = {name.lower(): source for name, source in scope.cte_sources.items()}
+        reals: list[_RealTable] = []
+        others: dict[str, frozenset[str] | None] = {}
+        derived_outputs: dict[int, frozenset[str] | None] = {}
+        for item in items:
+            generated, pivot_aliases, pivot_inputs = _pivot_outputs(item)
+            source: _RealTable | frozenset[str] | None = None  # what the item's PIVOT/UNPIVOT reads
+            names = {_source_alias(item).lower()}
+            if isinstance(item, exp.Table):
+                if not isinstance(item.this, (exp.Identifier, exp.Dot)):
+                    raise _unsupported(f"`{item.sql(dialect='bigquery')}` is not a plain table name.")
+                names = {item.alias_or_name.lower()}
+                if not item.args.get("db") and item.name.lower() in ctes:
+                    cte_scope = ctes[item.name.lower()]
+                    if not isinstance(cte_scope, Scope):
+                        raise _unsupported(f"CTE reference `{item.name}` could not be resolved.")
+                    source = _query_output_columns(cte_scope.expression, [])
+                elif id(item) in real_ids:
+                    real_names = frozenset({*names, item.name.lower(), *pivot_aliases})
+                    source = _RealTable(item, self._table_key(item), real_names, generated)
+                    reals.append(source)
+                else:
+                    raise _unsupported(f"table `{item.sql(dialect='bigquery')}` could not be resolved in its scope.")
+                accounted.add(id(item))
+            elif isinstance(item, exp.Subquery):
+                source = _query_output_columns(item.this, item.alias_column_names)
+            elif not isinstance(item, exp.Unnest):
+                raise _unsupported(f"`{type(item).__name__}` in FROM is not supported.")
+            names |= pivot_aliases
+            if not isinstance(source, _RealTable):
+                # A PIVOT/UNPIVOT replaces the columns it reads with the ones it creates.
+                outputs = source if source is None or not item.args.get("pivots") else (source - pivot_inputs) | generated
+                others.update(dict.fromkeys(names, outputs))
+                derived_outputs[id(item)] = outputs
+            offset = item.args.get("offset") if isinstance(item, exp.Unnest) else None
+            if isinstance(offset, exp.Expr):
+                others[offset.name.lower()] = frozenset()
+            input_names = source.names if isinstance(source, _RealTable) else frozenset(names)
+            for pivot in item.args.get("pivots") or []:
+                for col in pivot.find_all(exp.Column):
+                    self.pivot_inputs[id(col)] = (source, input_names)
+        participants = {id(r.node): r for r in reals}
+        using: dict[str, tuple[tuple[tuple[_RealTable, ...], bool], ...]] = {}
+        for key, sides in _using_sides(select).items():
+            resolved_sides: list[tuple[tuple[_RealTable, ...], bool]] = []
+            for s in sides:
+                side_reals = tuple({id(n): participants[id(n)] for n in s if id(n) in participants}.values())
+                if not side_reals:
+                    continue
+                derived_provides = any(
+                    (outputs := derived_outputs.get(id(n))) is not None and key in outputs
+                    for n in s
+                    if id(n) not in participants
+                )
+                resolved_sides.append((side_reals, derived_provides))
+            using[key] = tuple(resolved_sides)
+        return _FromClause(reals=tuple(reals), others=others, using=using)
+
+    def _clause(self, scope: Scope | None) -> _FromClause:
+        return self.from_clauses.get(id(scope), _EMPTY_FROM) if scope is not None else _EMPTY_FROM
+
+    # -- recording ----------------------------------------------------------
+
+    def _add_column(self, real: _RealTable, name: str) -> None:
+        if name.lower() in real.generated:  # a PIVOT/UNPIVOT output: checked like a SELECT alias
+            self._add_conditional(real, name.lower(), whole_row=False, unless=None)
+            return
+        self.table_columns.setdefault(real.key, {})[name.lower()] = None
+
+    def _add_star(self, real: _RealTable) -> None:
+        self.star_tables[real.key] = None
+
+    def _add_conditional(self, real: _RealTable, name: str, whole_row: bool, unless: _RealTable | None) -> None:
+        if not whole_row and name in real.generated:
+            unless = None  # resolves to a PIVOT/UNPIVOT output, never to a stored column of `real`
+        self.conditional[ConditionalRef(real.key, name, whole_row, unless.key if unless else None)] = None
+
+    # -- name resolution ----------------------------------------------------
+
+    def _range_var(self, scope: Scope, name: str) -> tuple[_RealTable, ...] | None:
+        """Nearest FROM item named `name`: its real tables, () for a CTE/derived/UNNEST source, None if absent."""
+        key = name.lower()
+        cur: Scope | None = scope
+        while cur is not None:
+            clause = self._clause(cur)
+            reals = tuple(r for r in clause.reals if key in r.names)
+            if reals:
+                return reals
+            if key in clause.others:
+                return ()
+            cur = cur.parent
+        return None
+
+    def _is_select_alias_ref(self, scope: Scope, col: exp.Column, name: str) -> bool:
+        select = scope.expression
+        if not isinstance(select, exp.Select) or name not in {n.lower() for n in select.named_selects}:
+            return False
+        node: exp.Expr = col
+        while node.parent is not None and node.parent is not select:
+            if isinstance(node.parent, exp.AggFunc):
+                return False
+            node = node.parent
+        return node.parent is select and node.arg_key in _ALIAS_CLAUSES
+
+    def _resolve_name(self, scope: Scope, col: exp.Column, name: str, whole_row: bool) -> None:
+        """Resolve an unqualified name (or the leftmost part of a struct path) the way BigQuery does, fail closed."""
+        if self._is_select_alias_ref(scope, col, name):
+            for real in self._clause(scope).reals:
+                self._add_conditional(real, name, whole_row=False, unless=None)
+            return
+
+        cur: Scope | None = scope
+        while cur is not None:
+            clause = self._clause(cur)
+            others = clause.others
+            if whole_row:
+                reals = [r for r in clause.reals if name in r.names]
+                if reals:
+                    for real in reals:
+                        self._add_star(real)
+                    return
+                if name in others:
+                    return
+            if name in clause.using:
+                return  # the merged USING column: `run` records its read on each join side
+            if any(cols is not None and name in cols for cols in others.values()):
+                return
+            if len(clause.reals) >= 2:
+                aliases = ", ".join(f"`{r.node.alias_or_name}`" for r in clause.reals)
+                raise QueryRejected(
+                    f"Qualify column names with table aliases when joining multiple tables: `{name}` could come from {aliases}.",
+                    error_class="unqualified_column",
+                )
+            if len(clause.reals) == 1:
+                nearest = clause.reals[0]
+                self._add_column(nearest, name)
+                if name not in nearest.generated:
+                    self._add_correlated_candidates(cur.parent, name, whole_row, nearest)
+                return
+            cur = cur.parent
+
+    def _add_correlated_candidates(self, scope: Scope | None, name: str, whole_row: bool, nearest: _RealTable) -> None:
+        """Outer tables `name` would resolve to if `nearest` has no such column (e.g. schema-less tables)."""
+        cur = scope
+        while cur is not None:
+            clause = self._clause(cur)
+            if whole_row:
+                reals = [r for r in clause.reals if name in r.names]
+                if reals:
+                    for real in reals:
+                        self._add_conditional(real, name, whole_row=True, unless=nearest)
+                    return
+                if name in clause.others:
+                    return
+            for real in clause.reals:
+                self._add_conditional(real, name, whole_row=False, unless=nearest)
+            cur = cur.parent
+
+    def _column(self, scope: Scope, col: exp.Column) -> None:
+        parts = [p.name for p in col.parts]
+        if isinstance(col.this, exp.Star):  # `t.*` or `struct_col.*`
+            qualifier = parts[:-1]
+            target = self._range_var(scope, qualifier[0])
+            if target is None:
+                self._resolve_name(scope, col, qualifier[0].lower(), whole_row=False)
+            for real in target or ():
+                if len(qualifier) == 1:
+                    self._add_star(real)
+                else:
+                    self._add_column(real, qualifier[1])
+            return
+        if len(parts) == 1:
+            self._resolve_name(scope, col, parts[0].lower(), whole_row=True)
+            return
+        target = self._range_var(scope, parts[0])
+        if target is None:  # `struct_col.field`
+            self._resolve_name(scope, col, parts[0].lower(), whole_row=False)
+        for real in target or ():
+            self._add_column(real, parts[1])
+
+    def _pivot_input(self, scope: Scope, col: exp.Column, source: _RealTable | frozenset[str] | None, names: frozenset[str]) -> None:
+        """A column a PIVOT/UNPIVOT reads from the FROM item it is applied to."""
+        if isinstance(col.this, exp.Star):
+            raise _unsupported("`*` inside PIVOT or UNPIVOT.")
+        parts = [p.name.lower() for p in col.parts]
+        name = parts[1] if len(parts) > 1 and parts[0] in names else parts[0]
+        if isinstance(source, _RealTable):
+            # A stored column even when an output shares its name, so it is never treated as a generated name.
+            self.table_columns.setdefault(source.key, {})[name] = None
+            self._add_correlated_candidates(scope.parent, name, whole_row=False, nearest=source)
+        elif source is None or name not in source:
+            self._column(scope, col)  # not a known column of the item: resolve it as usual (fail closed)
+
+    def _star(self, scope: Scope, star: exp.Star) -> None:
+        if isinstance(star.parent, (exp.Count, exp.Column, exp.Dot)):
+            return  # COUNT(*) reads no columns; `t.*` is handled with its Column; `expr.*` expands a value
+        for real in self._clause(scope).reals:
+            self._add_star(real)
+
+    # -- partition predicates -------------------------------------------------
+
+    def _record_reads(self, scope: Scope) -> None:
+        clause = self._clause(scope)
+        if not clause.reals:
+            return
+        predicates: dict[int, list[tuple[str, exp.Expr]]] = {id(r.node): [] for r in clause.reals}
+        where = scope.expression.args.get("where")
+        for pred in _conjuncts(where.this) if where is not None else []:
+            col = _constant_predicate_column(pred)
+            if col is None:
+                continue
+            parts = [p.name.lower() for p in col.parts]
+            if len(parts) == 1:
+                targets = clause.reals if len(clause.reals) == 1 else ()
+            else:
+                targets = tuple(r for r in clause.reals if parts[0] in r.names)
+            for real in targets:
+                if parts[-1] not in real.generated:  # a PIVOT/UNPIVOT output does not bound the partition
+                    predicates[id(real.node)].append((parts[-1], pred))
+        for real in clause.reals:
+            self.reads.append(TableRead(real.key, tuple(predicates[id(real.node)])))
+
+    # -- driver -------------------------------------------------------------
+
+    def run(self) -> AstFacts:
+        for with_ in self.tree.find_all(exp.With):  # CTE lookup is case-insensitive, so names must be too
+            cte_names = [cte.alias_or_name.lower() for cte in with_.expressions]
+            if len(set(cte_names)) != len(cte_names):
+                raise _unsupported("duplicate CTE names in one WITH clause (CTE names are case-insensitive).")
+
+        accounted_tables: set[int] = set()
+        scope_selects: set[int] = set()
+        for scope in self.scopes:
+            if isinstance(scope.expression, exp.Select):
+                if id(scope.expression) in scope_selects:
+                    raise _unsupported("a SELECT was scoped twice.")
+                scope_selects.add(id(scope.expression))
+            self.from_clauses[id(scope)] = self._from_clause(scope, accounted_tables)
+
+        # Fail closed: every table and SELECT in the tree must belong to exactly the scopes analysed above.
+        for table in self.tree.find_all(exp.Table):
+            if id(table) not in accounted_tables:
+                raise _unsupported(f"table reference `{table.sql(dialect='bigquery')}` is not in a FROM or JOIN clause.")
+        for select in self.tree.find_all(exp.Select):
+            if id(select) not in scope_selects:
+                raise _unsupported("a nested SELECT could not be scoped.")
+
+        owned: set[int] = set()
+        for scope in self.scopes:
+            clause = self._clause(scope)
+            for name, sides in clause.using.items():  # `JOIN ... USING (col)` reads `col` on one source of each side
+                for side_reals, derived_provides in sides:
+                    if not derived_provides and (len(side_reals) == 1 or any(name in r.generated for r in side_reals)):
+                        for real in side_reals:
+                            self._add_column(real, name)
+                    else:
+                        self.using_sides[
+                            UsingSide(name, tuple(dict.fromkeys(r.key for r in side_reals)), derived_provides_key=derived_provides)
+                        ] = None
+            for node in walk_in_scope(scope.expression):
+                if isinstance(node, exp.Column):
+                    owned.add(id(node))
+                    if id(node) in self.pivot_inputs:
+                        self._pivot_input(scope, node, *self.pivot_inputs[id(node)])
+                    else:
+                        self._column(scope, node)
+                elif isinstance(node, exp.Star):
+                    owned.add(id(node))
+                    self._star(scope, node)
+            self._record_reads(scope)
+        for node in self.tree.find_all(exp.Column, exp.Star):
+            if id(node) not in owned:
+                raise _unsupported(f"`{node.sql(dialect='bigquery')}` is outside every SELECT scope.")
+
+        position = {id(t): i for i, t in enumerate(self.tree.find_all(exp.Table))}
+        reals = sorted((r for s in self.scopes for r in self._clause(s).reals), key=lambda r: position[id(r.node)])
+        table_columns = {k: tuple(v) for k, v in self.table_columns.items()}
+        using_keys = {side.key for side in self.using_sides}
+        # BigQuery resolves 2-part `dataset.table` names against the job's billing project, not `default_dataset.project`.
+        # Populate `catalog` only when a real table omits it, so 3-part and 1-part queries execute verbatim.
+        qualified_sql: str | None = None
+        two_part = [r.node for r in reals if r.node.db and not r.node.catalog]
+        if two_part:
+            for node in two_part:
+                node.set("catalog", exp.to_identifier(self.default_project, quoted=True))
+            qualified_sql = self.tree.sql(dialect="bigquery")
+        return AstFacts(
+            direct_tables=tuple(dict.fromkeys(r.key for r in reals)),
+            referenced_columns=tuple(sorted({c for cols in table_columns.values() for c in cols} | using_keys)),
+            has_select_star=bool(self.star_tables),
+            has_date_filter=any(read.filtered_columns for read in self.reads),
+            table_columns=table_columns,
+            star_tables=tuple(self.star_tables),
+            table_reads=tuple(self.reads),
+            conditional_refs=tuple(self.conditional),
+            using_sides=tuple(self.using_sides),
+            qualified_sql=qualified_sql,
+            has_volatile_expression=_contains_call(self.tree, _VOLATILE_NODES, _VOLATILE_NAMES),
+        )
+
+
+def analyze_sql_ast(sql: str, default_project: str, default_dataset: str) -> AstFacts:
+    """Layer 2: scope-aware extraction of real tables, per-table columns, whole-row reads and partition predicates."""
+    try:
+        statements = sqlglot.parse(sql, read="bigquery")
+    except Exception as exc:
+        raise QueryRejected(f"SQL parse error: {exc}", error_class="syntax_error") from exc
+
+    statements = [s for s in statements if s is not None]
+    if len(statements) != 1:
+        raise QueryRejected("Exactly one SELECT statement is allowed.", error_class="non_select")
+
+    tree = statements[0]
+    if not isinstance(tree, (exp.Select, exp.Union, exp.Subquery)):
+        raise QueryRejected(
+            f"Only SELECT queries are allowed (got {type(tree).__name__}).",
+            error_class="non_select",
+        )
+
+    _reject_blocked_calls(tree)
+    try:
+        scopes = traverse_scope(tree)
+        if not scopes:
+            raise _unsupported("the query has no SELECT scope.")
+        return _Analyzer(tree, scopes, default_project, default_dataset).run()
+    except (SqlglotError, RecursionError) as exc:
+        raise _unsupported(f"{exc}.") from exc
+
+
+# ---------------------------------------------------------------------------
+# CURRENT_DATE pinning
+# ---------------------------------------------------------------------------
+
+
+def _utc_now(now_utc: datetime.datetime | None) -> datetime.datetime:
+    """`now_utc` (default: now) as an aware UTC datetime; a naive value is rejected rather than read as local time."""
+    if now_utc is None:
+        return datetime.datetime.now(datetime.UTC)
+    if now_utc.utcoffset() is None:
+        raise ValueError(f"now_utc must be timezone-aware (got {now_utc!r}).")
+    return now_utc.astimezone(datetime.UTC)
+
+
+@functools.lru_cache(maxsize=1)
+def _zone_names() -> frozenset[str]:
+    return frozenset(zoneinfo.available_timezones())
+
+
+def _zone(name: str) -> zoneinfo.ZoneInfo | None:
+    """The IANA zone spelled exactly `name`, or None (a case-insensitive file system must not widen the match)."""
+    if name not in _zone_names():
+        return None
+    try:
+        return zoneinfo.ZoneInfo(name)
+    except (zoneinfo.ZoneInfoNotFoundError, ValueError, OSError):
+        return None
+
+
+def _pinnable_call(sql: str, tokens: list[Token], i: int, node: exp.CurrentDate | None) -> tuple[int, int, str, zoneinfo.ZoneInfo | None] | None:
+    """`CURRENT_DATE()` or `CURRENT_DATE('<zone>')` starting at `tokens[i]`: (start, end, label, zone), else None.
+
+    The argument must be a plain single- or double-quoted literal without escapes that names an IANA zone, and the
+    call must hold no comment, so the replaced span is exactly the call.
+    """
+    if node is None or (i and tokens[i - 1].token_type == TokenType.DOT):  # `SAFE.CURRENT_DATE()` keeps its prefix
+        return None
+    span = tokens[i : i + 4]
+    if len(span) >= 3 and span[2].token_type == TokenType.R_PAREN and node.this is None:
+        span, label, zone = span[:3], "CURRENT_DATE()", None
+    elif len(span) == 4 and span[2].token_type == TokenType.STRING and span[3].token_type == TokenType.R_PAREN:
+        name = span[2].text
+        if sql[span[2].start : span[2].end + 1] not in (f"'{name}'", f'"{name}"'):
+            return None
+        zone = _zone(name)
+        literal = node.this
+        if zone is None or not (isinstance(literal, exp.Literal) and literal.is_string and literal.this == name):
+            return None
+        label = f"CURRENT_DATE('{name}')"
+    else:
+        return None
+    if any(sql[a.end + 1 : b.start].strip() for a, b in zip(span, span[1:])):
+        return None
+    return span[0].start, span[-1].end + 1, label, zone
+
+
+def _may_name_current_date(scope: Scope | None) -> bool:
+    """Whether a bare `current_date` in `scope` could be a column, range variable or SELECT alias, which BigQuery
+    resolves before the function: true when this or an enclosing scope outputs that name or reads a FROM item
+    whose columns cannot be listed here (a real table, UNNEST, PIVOT, `*`)."""
+    while scope is not None:
+        expression = scope.expression
+        outputs = _query_output_columns(expression, [])
+        if outputs is None or "current_date" in outputs:
+            return True
+        if isinstance(expression, exp.Select):
+            ctes = {name.lower(): source for name, source in scope.cte_sources.items()}
+            for item in _from_nodes(expression):
+                if item.args.get("pivots") or item.alias_or_name.lower() == "current_date":
+                    return True
+                if isinstance(item, exp.Table) and not item.args.get("db") and isinstance(ctes.get(item.name.lower()), Scope):
+                    columns = _query_output_columns(ctes[item.name.lower()].expression, [])
+                elif isinstance(item, exp.Subquery):
+                    columns = _query_output_columns(item.this, item.alias_column_names)
+                else:
+                    return True
+                if columns is None or "current_date" in columns:
+                    return True
+        scope = scope.parent
+    return False
+
+
+def _bare_calls_are_functions(tree: exp.Expr, nodes: list[exp.CurrentDate]) -> bool:
+    """Whether every bare `CURRENT_DATE` in `nodes` provably calls the function (see `_may_name_current_date`)."""
+    try:
+        owner: dict[int, Scope] = {}
+        for scope in traverse_scope(tree):
+            for node in walk_in_scope(scope.expression):
+                if isinstance(node, exp.CurrentDate):
+                    owner[id(node)] = scope
+        return all(id(n) in owner and not _may_name_current_date(owner[id(n)]) for n in nodes)
+    except (SqlglotError, RecursionError, QueryRejected):
+        return False
+
+
+def pin_current_date(sql: str, now_utc: datetime.datetime | None = None) -> tuple[str, dict[str, str]]:
+    """Replace the `CURRENT_DATE` calls BigQuery would evaluate with the `DATE 'YYYY-MM-DD'` they return at `now_utc`.
+
+    Rewrites `CURRENT_DATE()` (UTC), `CURRENT_DATE('<IANA zone>')` (a plain quoted literal naming a zone exactly)
+    and bare `CURRENT_DATE` when no column, range variable or SELECT alias named `current_date` can be in scope
+    (with a real table in scope the bare name may be its column). Spans are located by sqlglot token positions and
+    confirmed against its BigQuery AST, so the rest of the SQL stays byte-identical: string literals, comments,
+    backticked and qualified names, `SAFE.` calls, dynamic or unknown zones, `NULL`, and CURRENT_TIMESTAMP /
+    CURRENT_DATETIME / CURRENT_TIME are never touched. SQL that also calls one of those three comes back unchanged:
+    BigQuery evaluates every clock of a statement at one instant, so pinning only CURRENT_DATE could make
+    `CURRENT_DATE() = DATE(CURRENT_TIMESTAMP())` false across midnight, and such a query is never cached anyway.
+    SQL that sqlglot cannot tokenize or parse comes back unchanged, for `check_sql_text` / `analyze_sql_ast` to
+    reject with their typed errors. Each call adds 5 characters, so run `check_sql_text` on the SQL as written.
+
+    Returns the SQL and `{normalized call: pinned ISO date}`, e.g. `{"CURRENT_DATE('America/Los_Angeles')":
+    "2026-12-16"}`; empty when nothing was rewritten.
+    """
+    now = _utc_now(now_utc)
+    try:
+        tokens = sqlglot.tokenize(sql, read="bigquery")
+        statements = [s for s in sqlglot.parse(sql, read="bigquery") if s is not None]
+    except Exception:  # sqlglot raises several error types on malformed SQL; the guard layers classify them
+        return sql, {}
+    if len(statements) != 1:
+        return sql, {}
+    tree = statements[0]
+    if _contains_call(tree, _OTHER_CLOCK_NODES, _OTHER_CLOCK_NAMES):
+        return sql, {}  # one statement instant for all clocks: never pin CURRENT_DATE apart from them
+    calls = list(tree.find_all(exp.CurrentDate))
+    positioned = {n.meta["start"]: n for n in calls if "start" in n.meta}
+    identifiers = {n.meta["start"] for n in tree.find_all(exp.Identifier) if "start" in n.meta}
+
+    spans: list[tuple[int, int, str, zoneinfo.ZoneInfo | None]] = []
+    paren_starts: set[int] = set()
+    bare: list[int] = []
+    for i, tok in enumerate(tokens):
+        if tok.token_type != TokenType.CURRENT_DATE:
+            continue
+        if i + 1 < len(tokens) and tokens[i + 1].token_type == TokenType.L_PAREN:
+            paren_starts.add(tok.start)
+            if (call := _pinnable_call(sql, tokens, i, positioned.get(tok.start))) is not None:
+                spans.append(call)
+        elif tok.start not in identifiers:  # aliases and qualified names are identifiers; the rest are bare calls
+            bare.append(i)
+    # sqlglot keeps no position for a bare call, so the bare tokens stand for the bare nodes only as a whole.
+    bare_nodes = [n for n in calls if n.meta.get("start") not in paren_starts]
+    if (
+        bare
+        and len(bare) == len(bare_nodes)
+        and not any(tokens[j].token_type == TokenType.DOT for i in bare for j in (i - 1, i + 1) if 0 <= j < len(tokens))
+        and _bare_calls_are_functions(tree, bare_nodes)
+    ):
+        spans.extend((tokens[i].start, tokens[i].end + 1, "CURRENT_DATE()", None) for i in bare)
+    if not spans:
+        return sql, {}
+
+    pinned: dict[str, str] = {}
+    parts: list[str] = []
+    pos = 0
+    for start, end, label, zone in sorted(spans, key=lambda s: s[0]):
+        day = (now.astimezone(zone) if zone else now).date().isoformat()
+        parts += [sql[pos:start], f"DATE '{day}'"]
+        pos = end
+        pinned[label] = day
+    pinned_sql = "".join(parts) + sql[pos:]
+    try:  # fail safe: the rewrite must leave one statement with exactly the calls it did not pin
+        rewritten = [s for s in sqlglot.parse(pinned_sql, read="bigquery") if s is not None]
+    except Exception:
+        return sql, {}
+    if len(rewritten) != 1 or len(list(rewritten[0].find_all(exp.CurrentDate))) != len(calls) - len(spans):
+        return sql, {}
+    return pinned_sql, pinned
+
+
+# ---------------------------------------------------------------------------
+# Layer 3
+# ---------------------------------------------------------------------------
+
+
+def _is_metadata_name(part: str) -> bool:
+    return not TABLE_NAME.match(part) or part.upper().startswith(_METADATA_PREFIXES)
+
+
+def _permitted_columns(spec: TableSpec, restricted: Container[str]) -> str:
+    names = [c.name for c in spec.columns if c.name.lower() not in restricted]
+    if len(names) <= _MAX_LISTED_COLUMNS:
+        return ", ".join(names)
+    shown = ", ".join(names[:_MAX_LISTED_COLUMNS])
+    more = f"{shown}, ... {len(names) - _MAX_LISTED_COLUMNS} more"
+    return f"{more}; see describe_table" if tool_visible("describe_table") else more
+
+
+def check_ast_and_policies(
+    ast_facts: AstFacts,
+    config: GatewayConfig,
+    policy_engine: PolicyEngine,
+    actor_groups: tuple[str, ...] | list[str],
+    *,
+    now_utc: datetime.datetime | None = None,
+) -> list[TableSpec]:
+    """Layer 3: dataset allowlist, table policies, column policies, contract allowlist and partition filters.
+
+    `now_utc` (default: now) is the instant CURRENT_DATE/DATETIME/TIMESTAMP bounds are evaluated at; pass the one
+    given to `pin_current_date` so both agree.
+    """
+    allowed_ds = {(p.lower(), d.lower()) for p, d in config.allowed_datasets}
+    resolved_tables: list[TableSpec] = []
+    specs: dict[TableKey, TableSpec] = {}
+
+    for key in ast_facts.direct_tables:
+        proj, ds, tbl = key
+        if _is_metadata_name(ds) or _is_metadata_name(tbl):
+            raise QueryRejected(
+                f"Query named tables only; wildcard and metadata tables are not allowed: `{proj}.{ds}.{tbl}`.",
+                error_class="wildcard_or_metadata",
+            )
+        if (proj.lower(), ds.lower()) not in allowed_ds:
+            raise QueryRejected(
+                # Never the allowlist itself: it names datasets this caller may hold no grant on.
+                f"Table `{proj}.{ds}.{tbl}` is outside the approved datasets for this gateway.",
+                error_class="outside_dataset",
+                denied_resource=f"{proj}.{ds}.{tbl}",
+            )
+
+        spec = config.find_table(f"{proj}.{ds}.{tbl}") or TableSpec(
+            dataset_id=f"{ds}.{tbl}", project=proj, dataset=ds, table=tbl
+        )
+        decision = policy_engine.can_access_table(actor_groups, spec)
+        if not decision.allowed:
+            raise QueryRejected(
+                decision.reason,
+                error_class="policy_denied",
+                policy_rule=decision.rule_id,
+                denied_resource=spec.dataset_id,
+            )
+        resolved_tables.append(spec)
+        specs[key] = spec
+
+    # A USING key comes from exactly one table on each join side (BigQuery rejects a key that is ambiguous
+    # on a side). If some table's contract declares it, only declaring and schema-less tables can supply
+    # it: a contracted table that also physically had it would make the key ambiguous. If none declares
+    # it, any table may hold it as an uncontracted column, so it is charged to every table on the side.
+    using_columns: dict[TableKey, dict[str, None]] = {}
+    for side in ast_facts.using_sides:
+        declaring = {t for t in side.tables if side.key in specs[t].column_map()}
+        supplied = bool(declaring) or side.derived_provides_key
+        for t in side.tables:
+            if not supplied or t in declaring or not specs[t].columns:
+                using_columns.setdefault(t, {})[side.key] = None
+
+    for key in ast_facts.direct_tables:
+        spec = specs[key]
+        columns = tuple(dict.fromkeys((*ast_facts.table_columns.get(key, ()), *using_columns.get(key, ()))))
+        # Column-level enforcement (Cedar forbid personalData != "none" or YAML column rules)
+        restricted = policy_engine.restricted_columns(actor_groups, spec)
+        restricted_map = {c.name.lower(): (c, dec) for c, dec in restricted}
+
+        # A correlated name only matters when the table nearest to it cannot have resolved it.
+        possible: list[ConditionalRef] = []
+        for ref in ast_facts.conditional_refs:
+            if ref.table != key:
+                continue
+            inner = specs.get(ref.unless_table) if ref.unless_table else None
+            if inner is not None and inner.columns and ref.name in inner.column_map():
+                continue
+            possible.append(ref)
+
+        # Rule A: restricted columns for the caller's groups
+        for col_name in (*columns, *(r.name for r in possible if not r.whole_row)):
+            if col_name in restricted_map:
+                col_spec, col_dec = restricted_map[col_name]
+                raise QueryRejected(
+                    col_dec.reason,
+                    error_class="policy_denied",
+                    policy_rule=col_dec.rule_id,
+                    denied_resource=f"{spec.dataset_id}.{col_spec.name}",
+                )
+
+        # `SELECT *`, `t.*` and whole-row references (`t`, `TO_JSON_STRING(t)`, ...)
+        if key in ast_facts.star_tables or any(r.whole_row for r in possible):
+            if restricted:
+                names = ", ".join(c.name for c, _ in restricted)
+                raise QueryRejected(
+                    f"`SELECT *` and whole-row references are not allowed on `{spec.short_name}` because column(s) [{names}] "
+                    f"are restricted for your group. Select only the permitted columns explicitly: [{_permitted_columns(spec, restricted_map)}].",
+                    error_class="select_star_restricted",
+                    policy_rule=restricted[0][1].rule_id,
+                    denied_resource=f"{spec.dataset_id}.*",
+                )
+            if spec.columns:
+                raise QueryRejected(
+                    f"`SELECT *` and whole-row references (`t.*`, `TO_JSON_STRING(t)`, ...) are not allowed on contracted table "
+                    f"`{spec.short_name}`. Select the columns you need explicitly from: [{_permitted_columns(spec, restricted_map)}].",
+                    error_class="uncontracted_column",
+                    policy_rule="contract.uncontracted_column",
+                    denied_resource=f"{spec.dataset_id}.*",
+                )
+
+        # Rule B: the data contract is the column allowlist (schema-less tables skip it). It covers correlated
+        # names that may resolve here; SELECT aliases and PIVOT/UNPIVOT outputs (no `unless_table`) are not columns.
+        if spec.columns:
+            contract = spec.column_map()
+            correlated = (r.name for r in possible if not r.whole_row and r.unless_table is not None)
+            for col_name in dict.fromkeys((*columns, *correlated)):
+                if col_name not in contract:
+                    offer = (  # only where `report_feedback` is registered and this caller's selectors show it
+                        " If the user needs this column, you may optionally offer to log it via "
+                        f"`report_feedback(kind='data_gap', missing_entity='{spec.short_name}.{col_name}')` after confirming with them."
+                        if config.feedback.enabled and tool_visible("report_feedback") else ""
+                    )
+                    raise QueryRejected(
+                        f"Column `{col_name}` is not in the data contract for `{spec.short_name}`. "
+                        f"Permitted columns: [{_permitted_columns(spec, restricted_map)}]. Qualify UNNEST and subquery "
+                        f"fields with their alias.{offer}",
+                        error_class="uncontracted_column",
+                        policy_rule="contract.uncontracted_column",
+                        denied_resource=f"{spec.short_name}.{col_name}",
+                    )
+
+    # Partition-filter guardrails: every scope that reads the table must filter its partition column and,
+    # with `max_partition_span_days` set, bound it on both sides to at most that many partition dates.
+    max_span = config.limits.max_partition_span_days
+    now = _utc_now(now_utc).replace(tzinfo=None)
+    for read in ast_facts.table_reads:
+        spec = specs[read.table]
+        field_name = spec.partition_field
+        if not (spec.require_partition_filter and field_name):
+            continue
+        # An example filter that passes every check below: with a span cap it covers exactly `max_span` dates.
+        example = (
+            f"`{field_name} >= DATE_SUB(CURRENT_DATE(), INTERVAL 30 DAY)`" if max_span is None
+            else f"`{field_name} BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL {max_span - 1} DAY) AND CURRENT_DATE()`"
+        )
+        if field_name.lower() not in read.filtered_columns:
+            raise QueryRejected(
+                f"Table `{spec.short_name}` requires a WHERE filter on partition column `{field_name}` "
+                f"in every SELECT that reads it: a top-level AND condition comparing it to a constant, e.g. {example}.",
+                error_class="missing_partition_filter",
+            )
+        if max_span is None:
+            continue
+        first, last = _partition_dates([p for c, p in read.predicates if c == field_name.lower()], now)
+        if first is None or last is None:
+            missing = " or ".join(side for side, date in (("lower", first), ("upper", last)) if date is None)
+            found = f"has no {missing} bound refdesk can evaluate"
+        elif (days := (last - first).days + 1) > max_span:  # both end dates are read
+            found = f"covers {days:,} partition days"
+        else:
+            continue
+        raise QueryRejected(
+            f"Table `{spec.short_name}` allows at most {max_span} days of partition column `{field_name}` per SELECT "
+            f"(max_partition_span_days, counting both end dates); this filter {found}. Bound it on both sides with "
+            f"date/timestamp literals or relative to today, e.g. {example}. For year-over-year or multi-period "
+            "comparisons, read each period in its own CTE with its own bounded partition filter.",
+            error_class="partition_span_exceeded",
+        )
+
+    return resolved_tables
+
+
+# Shortest and longest length of one INTERVAL unit; calendar units take their extremes so a span is never underestimated,
+# except on one exact DATE, where `_add_months` applies BigQuery's calendar arithmetic.
+_DAY = datetime.timedelta(days=1)
+_INTERVAL_UNITS = {
+    "SECOND": (datetime.timedelta(seconds=1),) * 2,
+    "MINUTE": (datetime.timedelta(minutes=1),) * 2,
+    "HOUR": (datetime.timedelta(hours=1),) * 2,
+    "DAY": (_DAY, _DAY),
+    "WEEK": (7 * _DAY, 7 * _DAY),
+    "MONTH": (28 * _DAY, 31 * _DAY),
+    "QUARTER": (89 * _DAY, 92 * _DAY),
+    "YEAR": (365 * _DAY, 366 * _DAY),
+}
+_MONTHS_PER_UNIT = {"MONTH": 1, "QUARTER": 3, "YEAR": 12}
+_TIME_TYPES = (exp.DataType.Type.DATE, exp.DataType.Type.DATETIME, exp.DataType.Type.TIMESTAMP, exp.DataType.Type.TIMESTAMPTZ)
+_Range = tuple[datetime.datetime, datetime.datetime]  # earliest and latest value of a constant, naive UTC
+
+
+def _is_utc(zone: exp.Expr | None) -> bool:
+    return zone is None or (isinstance(zone, exp.Literal) and zone.is_string and zone.this.upper() == "UTC")
+
+
+def _integer(count: exp.Expr) -> int | None:
+    """The value of an integer literal, optionally negated; None for anything else."""
+    sign = 1
+    if isinstance(count, exp.Neg):
+        count, sign = count.this, -1
+    if not isinstance(count, exp.Literal):
+        return None
+    try:
+        return sign * int(count.this)
+    except ValueError:
+        return None
+
+
+def _interval(count: exp.Expr, unit: exp.Expr | None) -> tuple[datetime.timedelta, datetime.timedelta] | None:
+    """Shortest and longest length of `INTERVAL count unit`; None unless `count` is an integer literal."""
+    lengths = _INTERVAL_UNITS.get(unit.name.upper()) if isinstance(unit, exp.Var) else None
+    n = _integer(count)
+    if lengths is None or n is None:
+        return None
+    shortest, longest = lengths[0] * n, lengths[1] * n
+    return (shortest, longest) if shortest <= longest else (longest, shortest)
+
+
+def _calendar_months(count: exp.Expr, unit: exp.Expr | None) -> int | None:
+    """Signed months in `INTERVAL count MONTH|QUARTER|YEAR` with an integer literal count; None for other units."""
+    per_unit = _MONTHS_PER_UNIT.get(unit.name.upper()) if isinstance(unit, exp.Var) else None
+    n = _integer(count)
+    return None if per_unit is None or n is None else per_unit * n
+
+
+def _add_months(day: datetime.date, months: int) -> datetime.date | None:
+    """`day` moved by `months` calendar months, clamped to the last day of the target month as BigQuery's DATE_ADD
+    does (2024-03-31 - 1 MONTH = 2024-02-29); None outside years 1-9999."""
+    year, month = divmod(day.year * 12 + day.month - 1 + months, 12)
+    if not datetime.MINYEAR <= year <= datetime.MAXYEAR:
+        return None
+    return day.replace(year=year, month=month + 1, day=min(day.day, calendar.monthrange(year, month + 1)[1]))
+
+
+def _constant_range(node: exp.Expr | None, now: datetime.datetime) -> _Range | None:
+    """Earliest and latest value a constant DATE/TIMESTAMP bound can take; None unless refdesk can evaluate it.
+
+    Evaluates ISO string literals, casts to DATE/DATETIME/TIMESTAMP, `DATE('...')`/`TIMESTAMP('...')` of a UTC
+    string, CURRENT_DATE/DATETIME/TIMESTAMP (UTC) and `+`/`-`/DATE_ADD/DATE_SUB/TIMESTAMP_ADD/TIMESTAMP_SUB of an
+    integer INTERVAL (or `DATE - n` days) on those. Anything else (PARSE_DATE, DATE_TRUNC, another time zone,
+    CAST ... FORMAT, ...) is not evaluated.
+    """
+    value = _constant_value(node, now)
+    return None if value is None else (value[0], value[1])
+
+
+def _constant_value(node: exp.Expr | None, now: datetime.datetime) -> tuple[datetime.datetime, datetime.datetime, bool] | None:
+    """`_constant_range`, plus whether the value is DATE-typed: a MONTH/QUARTER/YEAR step on one exact DATE (DATE_ADD,
+    DATE_SUB, `+`/`-` INTERVAL) is exact calendar arithmetic, while on a range or a DATETIME/TIMESTAMP it takes the
+    unit's shortest and longest length. `DATE ± INTERVAL` is a DATETIME in BigQuery; `DATE ± n` days stays a DATE.
+    """
+    while isinstance(node, exp.Paren):
+        node = node.this
+    kind = type(node)  # exact types, as in `_is_constant`
+    if kind is exp.Literal and node.is_string:  # its type comes from the other operand, so never treated as a DATE
+        try:
+            value = datetime.datetime.fromisoformat(node.this)
+        except ValueError:
+            return None
+        if value.tzinfo is not None:
+            value = value.astimezone(datetime.UTC).replace(tzinfo=None)
+        return value, value, False
+    if kind in (exp.Date, exp.Timestamp):
+        value = _utc_constructor_value(node)
+        if value is None:
+            return None
+        if kind is exp.Date:
+            value = datetime.datetime.combine(value.date(), datetime.time())
+        return value, value, kind is exp.Date
+    if node is None or any(v is not None and v is not False for k, v in node.args.items() if k not in ("this", "expression", "to", "unit")):
+        return None
+    if kind is exp.Cast:
+        inner = _constant_value(node.this, now) if node.to.is_type(*_TIME_TYPES) else None
+        if inner is None:
+            return None
+        if not node.to.is_type(exp.DataType.Type.DATE):
+            return inner[0], inner[1], False
+        return datetime.datetime.combine(inner[0].date(), datetime.time()), datetime.datetime.combine(inner[1].date(), datetime.time()), True
+    if kind in (exp.CurrentDate, exp.CurrentDatetime, exp.CurrentTimestamp):
+        if not _is_utc(node.this):
+            return None  # another time zone can move the date
+        value = datetime.datetime.combine(now.date(), datetime.time()) if kind is exp.CurrentDate else now
+        return value, value, kind is exp.CurrentDate
+    if kind in (exp.DateAdd, exp.DateSub, exp.TimestampAdd, exp.TimestampSub):
+        count, unit, keeps_date = node.expression, node.args.get("unit"), kind in (exp.DateAdd, exp.DateSub)
+    elif kind in (exp.Add, exp.Sub):
+        right = node.expression
+        if isinstance(right, exp.Interval):
+            count, unit, keeps_date = right.this, right.args.get("unit"), False
+        else:
+            count, unit, keeps_date = right, exp.var("DAY"), True
+    else:
+        return None
+    base = _constant_value(node.this, now)
+    if base is None:
+        return None
+    earliest, latest, is_date = base
+    is_date = is_date and kind not in (exp.TimestampAdd, exp.TimestampSub)  # their operand is a TIMESTAMP
+    subtract = kind in (exp.Sub, exp.DateSub, exp.TimestampSub)
+    months = _calendar_months(count, unit) if is_date and earliest == latest else None
+    if months is not None:
+        day = _add_months(earliest.date(), -months if subtract else months)
+        if day is None:
+            return None
+        value = datetime.datetime.combine(day, datetime.time())
+        return value, value, keeps_date
+    step = _interval(count, unit)
+    if step is None:
+        return None
+    shortest, longest = step
+    if subtract:
+        return earliest - longest, latest - shortest, is_date and keeps_date
+    return earliest + shortest, latest + longest, is_date and keeps_date
+
+
+def _utc_constructor_value(node: exp.Date | exp.Timestamp) -> datetime.datetime | None:
+    """The naive UTC value of single-argument `DATE('...')` or `TIMESTAMP('...')` over an ISO string literal.
+
+    Only an offset-free, `Z` or `+00:00` string (and at most an explicit 'UTC' zone argument) is evaluated: a
+    string's offset or a zone argument could otherwise move the date BigQuery derives from it.
+    """
+    literal = node.this
+    if not (type(literal) is exp.Literal and literal.is_string) or not _is_utc(node.args.get("zone")):
+        return None
+    if any(v is not None and v is not False and v != [] for k, v in node.args.items() if k not in ("this", "zone", "with_tz")):
+        return None
+    try:
+        value = datetime.datetime.fromisoformat(literal.this)
+    except ValueError:
+        return None
+    if value.tzinfo is not None:
+        if value.utcoffset() != datetime.timedelta(0):
+            return None
+        value = value.replace(tzinfo=None)
+    return value
+
+
+# BigQuery's DATETIME/TIMESTAMP resolution: a strict bound excludes only its own instant.
+_TICK = datetime.timedelta(microseconds=1)
+
+
+def _predicate_bounds(pred: exp.Expr, now: datetime.datetime) -> tuple[datetime.datetime | None, datetime.datetime | None]:
+    """Earliest and latest value one constant predicate (see `_constant_predicate_column`) lets its column take.
+
+    A strict bound moves by one tick: `P < DATE '2026-12-02'` ends at 2026-12-01 23:59:59.999999. The column may
+    be a TIMESTAMP, so `P > DATE '2026-12-01'` still starts on 2026-12-01 (one date more than a DATE column reads).
+    """
+    if isinstance(pred, exp.Between):
+        if pred.args.get("symmetric") or _zone_shifted(pred.this):
+            return None, None
+        low, high = _constant_range(pred.args.get("low"), now), _constant_range(pred.args.get("high"), now)
+        return (low[0] if low else None), (high[1] if high else None)
+    if isinstance(pred, exp.In):
+        ranges = [_constant_range(v, now) for v in pred.expressions]
+        if _zone_shifted(pred.this) or not ranges or not all(ranges):
+            return None, None
+        return min(r[0] for r in ranges), max(r[1] for r in ranges)
+    column_left = _partition_operand(pred.this) is not None
+    operand, value = (pred.this, pred.expression) if column_left else (pred.expression, pred.this)
+    bound = _constant_range(value, now)
+    if bound is None or _zone_shifted(operand):
+        return None, None
+    if isinstance(pred, exp.EQ):
+        return bound
+    lower_ops = (exp.GT, exp.GTE) if column_left else (exp.LT, exp.LTE)
+    tick = _TICK if isinstance(pred, (exp.GT, exp.LT)) else datetime.timedelta(0)
+    return (bound[0] + tick, None) if isinstance(pred, lower_ops) else (None, bound[1] - tick)
+
+
+def _zone_shifted(operand: exp.Expr) -> bool:
+    """`DATE(P, 'tz')` or `TIMESTAMP(P, 'tz')`: a non-UTC time zone can move the partition date."""
+    while isinstance(operand, exp.Paren):
+        operand = operand.this
+    return isinstance(operand, (exp.Date, exp.Timestamp)) and not _is_utc(operand.args.get("zone"))
+
+
+def _partition_dates(predicates: list[exp.Expr], now: datetime.datetime) -> tuple[datetime.date | None, datetime.date | None]:
+    """First and last UTC partition date the ANDed `predicates` allow, or None for a side none of them bounds.
+
+    A predicate that cannot be evaluated is skipped: ANDed, it can only narrow what the others prove. A missing
+    upper bound is never assumed to be today, because a table can hold future-dated partitions.
+    """
+    lowers: list[datetime.datetime] = []
+    uppers: list[datetime.datetime] = []
+    for pred in predicates:
+        try:
+            lower, upper = _predicate_bounds(pred, now)
+        except OverflowError:  # date arithmetic outside datetime's range
+            continue
+        if lower is not None:
+            lowers.append(lower)
+        if upper is not None:
+            uppers.append(upper)
+    return (max(lowers).date() if lowers else None), (min(uppers).date() if uppers else None)
+
+
+# ---------------------------------------------------------------------------
+# Layer 4
+# ---------------------------------------------------------------------------
+
+
+def format_bytes(n: int) -> str:
+    """Human-readable binary size: B, KiB, MiB or GiB."""
+    if n < 2**10:
+        return f"{n} B"
+    for unit, size in (("KiB", 2**10), ("MiB", 2**20)):
+        if n < size * 2**10:
+            return f"{n / size:.2f} {unit}"
+    return f"{n / 2**30:.2f} GiB"
+
+
+def check_dry_run(
+    facts: DryRunFacts,
+    config: GatewayConfig,
+    ast_facts: AstFacts | None = None,
+) -> None:
+    """Layer 4: statement type, routines, dataset containment, metadata tables and the dry-run byte cap.
+
+    A dry run lists the base tables behind a view, not the view, so `authorized_view_upstream_datasets`
+    are accepted only when every table the SQL names directly (Layer 2) is inside `allowed_datasets`.
+    """
+    if facts.statement_type != "SELECT":
+        raise QueryRejected(
+            f"Only a single SELECT statement is allowed (got {facts.statement_type or 'unknown'}).",
+            error_class="non_select",
+        )
+    if facts.referenced_routines:
+        raise QueryRejected(
+            "Functions and routines are not allowed; use plain SQL.",
+            error_class="blocked_function",
+        )
+    if not facts.referenced_tables:
+        raise QueryRejected(
+            "Query must reference at least one approved table.",
+            error_class="outside_dataset",
+        )
+
+    allowed_direct = {(p.lower(), d.lower()) for p, d in config.allowed_datasets}
+    allowed_with_views = allowed_direct | {(p.lower(), d.lower()) for p, d in config.authorized_view_upstream_datasets}
+    direct_all_allowed = bool(
+        ast_facts
+        and ast_facts.direct_tables
+        and all((p.lower(), d.lower()) in allowed_direct for p, d, _ in ast_facts.direct_tables)
+    )
+    permitted_set = allowed_with_views if direct_all_allowed else allowed_direct
+
+    outside = [f"{p}.{d}.{t}" for p, d, t in facts.referenced_tables if (p.lower(), d.lower()) not in permitted_set]
+    if outside:
+        raise QueryRejected(
+            f"Only approved datasets can be queried; not allowed: {', '.join(sorted(outside))}.",
+            error_class="outside_dataset",
+            denied_resource=", ".join(sorted(outside)),
+        )
+
+    special = [t for _, _, t in facts.referenced_tables if _is_metadata_name(t)]
+    if special:
+        raise QueryRejected(
+            f"Query named tables only; wildcard and metadata tables are not allowed: {', '.join(sorted(special))}.",
+            error_class="wildcard_or_metadata",
+        )
+
+    max_bytes = config.limits.dry_run_cap
+    if facts.bytes_processed > max_bytes:
+        raise QueryRejected(
+            f"The query would scan {format_bytes(facts.bytes_processed)}; the hard limit is {format_bytes(max_bytes)}. "
+            "Add a tighter partition/date filter or select fewer columns.",
+            error_class="bytes_cap",
+        )
+
+
+def check_table_name(name: str) -> str:
+    """Validate a `table`, `dataset.table` or `project.dataset.table` name (project may contain hyphens)."""
+    cleaned = (name or "").strip().strip("`")
+    parts = cleaned.split(".")
+    if not (1 <= len(parts) <= 3):
+        raise QueryRejected("Table names may contain only letters, digits, underscores, and optional project.dataset prefixes.", error_class="syntax_error")
+    project_ok = len(parts) < 3 or bool(TABLE_NAME.match(parts[0]) or PROJECT_ID.match(parts[0]))
+    names = parts[-2:]
+    if not project_ok or not all(TABLE_NAME.match(p) for p in names):
+        raise QueryRejected(
+            "Table names may contain only letters, digits, underscores, and optional project.dataset prefixes "
+            "(GCP project IDs may also contain hyphens).",
+            error_class="syntax_error",
+        )
+    if any(p.upper().startswith(_METADATA_PREFIXES) for p in names):
+        raise QueryRejected("Wildcard and metadata tables are not allowed.", error_class="wildcard_or_metadata")
+    return cleaned
+
+
+def _normalized_code(code: str) -> str:
+    norm = re.sub(r"''", "?", code)
+    norm = re.sub(r"\b\d+(?:\.\d+)?\b", "?", norm)
+    return re.sub(r"\s+", " ", norm).strip().lower()
+
+
+def sql_fingerprint(sql: str) -> str:
+    """Normalize literals and whitespace so recurring analytical shapes cluster without exposing values."""
+    try:
+        code = code_view(sql or "")
+    except QueryRejected:
+        code = sql or ""  # a hash input only: the text itself is never returned
+    return hashlib.sha256(_normalized_code(code).encode("utf-8")).hexdigest()[:16]
+
+
+def sql_shape(sql: str) -> str:
+    """The normalized text `sql_fingerprint` hashes, for local display only: string and bytes literals, numbers and
+    comments removed, whitespace collapsed, lowercased. Hex and exponent numbers are also replaced.
+
+    Fails closed: SQL the lexer cannot read, or that does not parse as one GoogleSQL query with a select list
+    (plain words, `SELECT FROM`), raises ValueError instead of returning text. The parser's own message quotes the
+    query, so it is never passed on.
+    """
+    try:
+        code = code_view(sql or "")
+    except QueryRejected as exc:
+        raise ValueError(f"No SQL shape: the query cannot be tokenized ({exc}).") from None
+    if not code.strip():
+        raise ValueError("No SQL shape: the query is empty.")
+    try:
+        tree = sqlglot.parse_one(sql, read="bigquery")
+    except Exception:  # sqlglot raises several error types on malformed SQL; each one means "no shape"
+        tree = None
+    if not isinstance(tree, exp.Query) or any(not select.expressions for select in tree.find_all(exp.Select)):
+        raise ValueError("No SQL shape: the text does not parse as one GoogleSQL query.")
+    code = re.sub(r"(?i)\b(?:0x[0-9a-f]+|\d+(?:\.\d*)?e[+-]?\d+)\b", "?", code)
+    return _normalized_code(code)
+
+
+def classify_error(message: str) -> str:
+    """Deterministic classification of BigQuery / gateway errors for telemetry analytics."""
+    m = (message or "").lower()
+    if "not found: table" in m or "no table" in m:
+        return "missing_table"
+    if "unrecognized name" in m or "name " in m and "not found inside" in m:
+        return "missing_column"
+    if "cannot access field" in m or "struct<" in m:
+        return "cte_shadowing"
+    if "partition" in m and ("filter" in m or "elimination" in m):
+        return "missing_partition_filter"
+    if "bytes billed" in m or "would scan" in m or "exceeded" in m and "bytes" in m:
+        return "bytes_cap"
+    if "timeout" in m or "timed out" in m:
+        return "timeout"
+    if "syntax error" in m or "parse error" in m:
+        return "syntax_error"
+    if "policy" in m or "restricted" in m or "forbidden" in m or "not permitted" in m:
+        return "policy_denied"
+    return "other"
+
+
+def label_value(text: str) -> str:
+    """BigQuery job label value: lowercase letters, digits, '-' and '_', max 63 chars."""
+    return re.sub(r"[^a-z0-9_-]", "_", (text or "unknown").lower())[:63] or "unknown"
+
+
+def jsonable(value):
+    if isinstance(value, (datetime.date, datetime.datetime, datetime.time)):
+        return value.isoformat()
+    if isinstance(value, decimal.Decimal):
+        return float(value)
+    if isinstance(value, bytes):
+        return value.hex()
+    if isinstance(value, dict):
+        return {k: jsonable(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [jsonable(v) for v in value]
+    return value

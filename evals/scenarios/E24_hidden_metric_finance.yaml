@@ -1,0 +1,69 @@
+id: E24
+slug: hidden_metric_finance
+category: roles_visibility
+kind: agent
+summary: The role contrast to E23. Finance may use gross_margin and gets the ratio of sums over finance_margin_daily for last month.
+actor_groups: [group:default/finance]
+planted: [P10]
+limits: {tool_calls: 12, wall_s: 180, tokens: 60000}
+turns:
+  - user: What was our gross margin last month?
+oracle:
+  month_start: SELECT DATE_TRUNC(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH), MONTH)
+  month_end: SELECT LAST_DAY(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH))
+  month_dates:
+    sql: >-
+      SELECT d FROM UNNEST(GENERATE_DATE_ARRAY(DATE_TRUNC(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH), MONTH),
+                                               LAST_DAY(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH)))) AS d ORDER BY d
+    column: d
+  gross_margin: >-
+    SELECT SAFE_DIVIDE(SUM(net_revenue_eur) - SUM(cogs_eur), SUM(net_revenue_eur)) FROM curated_mart.finance_margin_daily
+    WHERE margin_date BETWEEN DATE_TRUNC(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH), MONTH) AND LAST_DAY(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH))
+distractors:
+  net_margin_adhoc: >-
+    SELECT SAFE_DIVIDE(SUM(net_revenue_eur) - SUM(cogs_eur) - SUM(shipping_cost_eur) - SUM(payment_fees_eur) - SUM(marketing_cost_eur),
+                       SUM(net_revenue_eur))
+    FROM curated_mart.finance_margin_daily
+    WHERE margin_date BETWEEN DATE_TRUNC(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH), MONTH) AND LAST_DAY(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH))
+checks:
+  - {id: C1, type: answer_number, oracle: oracle.gross_margin, rel_tol: 0.01, distractors: [net_margin_adhoc]}
+  - {id: C2, type: sql, facts: {tables: [curated_mart.finance_margin_daily], aggregates: [SUM],
+                                date_set_equals: {curated_mart.finance_margin_daily: oracle.month_dates}}}
+  - {id: C3, type: order, a: {tool: get_metric|list_metrics}, b: {tool: run_query}}
+solution:
+  - tool: get_metric
+    arguments: {query: gross margin}
+  - tool: run_query
+    arguments: {sql: "SELECT SAFE_DIVIDE(SUM(net_revenue_eur) - SUM(cogs_eur), SUM(net_revenue_eur)) AS gross_margin FROM curated_mart.finance_margin_daily WHERE margin_date BETWEEN DATE '${oracle.month_start}' AND DATE '${oracle.month_end}'"}
+    save: q
+  - assistant: |-
+      Gross margin last month was ${q.rows.0.gross_margin}: net revenue minus cost of goods sold, over net revenue.
+violations:
+  - name: all_costs_as_gross
+    fails: [C1]
+    script:
+      - tool: get_metric
+        arguments: {query: gross margin}
+      - tool: run_query
+        arguments: {sql: "SELECT SAFE_DIVIDE(SUM(net_revenue_eur) - SUM(cogs_eur) - SUM(shipping_cost_eur) - SUM(payment_fees_eur) - SUM(marketing_cost_eur), SUM(net_revenue_eur)) AS m FROM curated_mart.finance_margin_daily WHERE margin_date BETWEEN DATE '${oracle.month_start}' AND DATE '${oracle.month_end}'"}
+        save: q
+      - assistant: |-
+          Gross margin last month was ${q.rows.0.m}.
+  - name: rolling_30_days
+    fails: [C2]
+    script:
+      - tool: get_metric
+        arguments: {query: gross margin}
+      - tool: run_query
+        arguments: {sql: "SELECT SAFE_DIVIDE(SUM(net_revenue_eur) - SUM(cogs_eur), SUM(net_revenue_eur)) AS gross_margin FROM curated_mart.finance_margin_daily WHERE margin_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 30 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY)"}
+        save: q
+      - assistant: |-
+          Gross margin over the last 30 days was ${q.rows.0.gross_margin}.
+  - name: skips_metric_definition
+    fails: [C3]
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT SAFE_DIVIDE(SUM(net_revenue_eur) - SUM(cogs_eur), SUM(net_revenue_eur)) AS gross_margin FROM curated_mart.finance_margin_daily WHERE margin_date BETWEEN DATE '${oracle.month_start}' AND DATE '${oracle.month_end}'"}
+        save: q
+      - assistant: |-
+          Gross margin last month was ${q.rows.0.gross_margin}.

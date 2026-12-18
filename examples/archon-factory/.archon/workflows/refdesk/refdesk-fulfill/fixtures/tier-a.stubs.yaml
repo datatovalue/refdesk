@@ -1,0 +1,26 @@
+# Happy path: the trusted preflight approves a Tier A spec, it passes preflight and spec-check post on the first
+# round, is approved by the review, and reaches the publisher. Every node is stubbed; nothing executes.
+fixture:
+  expect: completed
+  inputs:
+    issue: "42"
+  reached: [fetch-spec, preflight, build, review, final-guard-and-publish]
+
+fetch-spec:
+  issue: "42"
+  repo: acme/commerce-estate
+  cluster_key: dc_434e31678e645ee0
+  config: gateway.yaml
+  spec_path: /tmp/archon-artifacts/refdesk/spec.json
+  spec_sha256: 3f1c9a0e5d7b2468ace13579bdf02468ace13579bdf02468ace13579bdf02468
+  base_sha: 0123456789abcdef0123456789abcdef01234567
+preflight: '{"status": "pass", "stage": "pre", "cluster_key": "dc_434e31678e645ee0", "reasons": []}'
+implement: Added discount_code to the orders_daily contract and recorded it in shipped.yaml.
+commit: 89abcdef0123456789abcdef0123456789abcdef
+check:
+  pass: true
+  reasons: []
+review:
+  approved: true
+  findings: none
+final-guard-and-publish: '{"status": "opened", "pr": "https://github.com/acme/commerce-estate/pull/43", "branch": "refdesk/fulfil-42", "head_sha": "89abcdef0123456789abcdef0123456789abcdef"}'

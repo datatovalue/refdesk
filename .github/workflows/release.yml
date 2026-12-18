@@ -1,0 +1,82 @@
+name: Release
+
+# Publishing a GitHub Release uploads that tag's sdist and wheel to PyPI through Trusted Publishing (OIDC): no API
+# token is stored anywhere. The build job never holds the OIDC permission, and the publish job never runs repository
+# code; it only uploads the files the build job checked.
+on:
+  release:
+    types: [published]
+
+permissions: {}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@61cb8a9741eeb8a550a1b8544337180c0fc8476b # v7.2.0
+        with:
+          enable-cache: false  # a release build never restores a cache another workflow could have written
+      - name: Check the release tag matches the package version
+        # The tag and the prerelease flag reach Python only as environment variables, never as ${{ }} in the script.
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          PRERELEASE: ${{ github.event.release.prerelease }}
+        run: |
+          python3 -I - <<'PY'
+          import ast
+          import os
+          import re
+          import sys
+          import tomllib
+          from pathlib import Path
+
+          tag, prerelease = os.environ["RELEASE_TAG"], os.environ["PRERELEASE"]
+          project = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]
+          init = ast.parse(Path("src/refdesk/__init__.py").read_text(encoding="utf-8"))
+          versions = [node.value.value for node in init.body if isinstance(node, ast.Assign)
+                      and [getattr(target, "id", None) for target in node.targets] == ["__version__"]]
+          errors = []
+          if len(versions) != 1 or not isinstance(versions[0], str):
+              sys.exit("src/refdesk/__init__.py must assign __version__ exactly once, as a string.")
+          version = versions[0]
+          if project.get("version", version) != version:
+              errors.append(f"pyproject.toml version {project['version']} != __version__ {version}")
+          if "version" not in project and "version" not in project.get("dynamic", []):
+              errors.append("pyproject.toml declares no version")
+          if prerelease != "false":
+              errors.append(f"the release is marked as a prerelease (prerelease={prerelease!r})")
+          if not re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", version):
+              errors.append(f"__version__ {version} is not a final X.Y.Z release")
+          if tag != f"v{version}":
+              errors.append(f"tag {tag!r} != 'v{version}'")
+          if errors:
+              sys.exit("Refusing to publish: " + "; ".join(errors) + ".")
+          print(f"Release {tag} matches refdesk {version}.")
+          PY
+      - run: uv build --out-dir dist
+      - run: uvx twine check --strict dist/*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: python-package-distributions
+          path: dist/
+
+  pypi-publish:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/refdesk
+    permissions:
+      id-token: write  # the OIDC token PyPI exchanges for a short-lived upload token; nothing else
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: python-package-distributions
+          path: dist/
+      # Trusted Publishing; also signs and uploads PEP 740 attestations for each file.
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3

@@ -1,0 +1,56 @@
+# Synthetic test fixture: the Acme Observatory estate (data project `acme-observatory`, EU).
+# Runs hand-in-glove with the Stringline estate in this same folder.
+server:
+  name: "Acme Observatory (Governed BigQuery MCP)"
+  instructions: |
+    All numbers come from `acme-observatory` BigQuery (EU).
+    Always state the source table, timezone (UTC for observatory/telemetry, Pacific Time for GSC),
+    and indexability caveats: check `indexability_context` and the view's contract instructions
+    (e.g. `granted_page_views_daily`) instead of assuming a fixed date range.
+
+bigquery:
+  # A dedicated billing project keeps daily Cloud Quotas away from Dataform and ingestion jobs.
+  billing_project: "acme-observatory-mcp"
+  data_project: "acme-observatory"
+  location: "EU"
+  default_dataset: "obs_curated"
+  allowed_datasets:
+    - "acme-observatory.obs_curated"
+    - "acme-observatory.obs_telemetry"
+  # Upstream datasets reachable ONLY indirectly through approved views in obs_curated
+  authorized_view_upstream_datasets:
+    - "acme-observatory.obs_searchconsole"
+  limits:
+    max_bytes_billed_gib: 5
+    max_rows: 1000
+    default_rows: 200
+    query_timeout_s: 60
+
+stringline:
+  estate_dir: "."
+  dataset_map:
+    observatory: "obs_curated"
+    telemetry: "obs_telemetry"
+
+auth:
+  default_groups:
+    - "group:default/analytics"
+
+telemetry:
+  enabled: true
+  actor_id_mode: "hashed"
+  log_refused_sql: true
+  log_sql_fingerprint: true
+
+feedback:
+  enabled: true
+  max_summary_chars: 500
+  rate_limit_per_hour: 10
+  sovereignty_mode: "pointer_alert"
+  requester_identity: "email"
+
+triage:
+  max_bytes_billed_gib: 1.0
+  dataset_layers:
+    obs_telemetry: staging
+    obs_searchconsole: staging

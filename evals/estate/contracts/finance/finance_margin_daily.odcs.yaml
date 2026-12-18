@@ -1,0 +1,31 @@
+apiVersion: v3.2.0
+kind: DataContract
+id: dataset:finance/finance_margin_daily
+domain: finance
+name: finance_margin_daily
+version: 1.0.0
+status: active
+team: {name: finance}
+description:
+  purpose: Daily net revenue and cost components in euros, with one row per UTC date and channel. Finance only.
+customProperties:
+  - {property: owner, value: "group:default/finance", vendor: acme}
+  - {property: bigqueryProject, value: acme-analytics, vendor: acme}
+  - {property: bigqueryDataset, value: curated_mart, vendor: acme}
+  - {property: partitionField, value: margin_date, vendor: acme}
+  - {property: requirePartitionFilter, value: "true", vendor: acme}
+context:
+  instructions: >-
+    Costs are allocated to channels by finance once a day. Use metric gross_margin for margin after cost of goods.
+schema:
+  - name: finance_margin_daily
+    physicalName: finance_margin_daily
+    physicalType: table
+    properties:
+      - {name: margin_date, logicalType: date, physicalType: DATE, required: true, description: "UTC date of the orders the costs belong to."}
+      - {name: channel, logicalType: string, physicalType: STRING, required: true, description: "Channel of the orders."}
+      - {name: net_revenue_eur, logicalType: number, physicalType: NUMERIC, required: true, description: "Net revenue in euros as booked by finance."}
+      - {name: cogs_eur, logicalType: number, physicalType: NUMERIC, required: true, description: "Cost of goods sold in euros."}
+      - {name: shipping_cost_eur, logicalType: number, physicalType: NUMERIC, required: true, description: "Outbound shipping cost in euros."}
+      - {name: payment_fees_eur, logicalType: number, physicalType: NUMERIC, required: true, description: "Payment provider fees in euros."}
+      - {name: marketing_cost_eur, logicalType: number, physicalType: NUMERIC, required: true, description: "Media spend allocated to the channel, in euros."}

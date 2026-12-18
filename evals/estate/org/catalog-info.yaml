@@ -1,0 +1,75 @@
+apiVersion: backstage.io/v1alpha1
+kind: Domain
+metadata:
+  namespace: default
+  name: commerce
+spec:
+  owner: group:default/analytics
+---
+apiVersion: backstage.io/v1alpha1
+kind: Domain
+metadata:
+  namespace: default
+  name: marketing
+spec:
+  owner: group:default/marketing
+---
+apiVersion: backstage.io/v1alpha1
+kind: Domain
+metadata:
+  namespace: default
+  name: support
+spec:
+  owner: group:default/analytics
+---
+apiVersion: backstage.io/v1alpha1
+kind: Domain
+metadata:
+  namespace: default
+  name: finance
+spec:
+  owner: group:default/finance
+---
+apiVersion: backstage.io/v1alpha1
+kind: Domain
+metadata:
+  namespace: default
+  name: staging
+spec:
+  owner: group:default/privacy
+---
+apiVersion: backstage.io/v1alpha1
+kind: Group
+metadata:
+  namespace: default
+  name: marketing
+spec:
+  type: team
+  children: []
+---
+apiVersion: backstage.io/v1alpha1
+kind: Group
+metadata:
+  namespace: default
+  name: analytics
+spec:
+  type: team
+  children: []
+---
+apiVersion: backstage.io/v1alpha1
+kind: Group
+metadata:
+  namespace: default
+  name: finance
+spec:
+  type: team
+  children: []
+---
+apiVersion: backstage.io/v1alpha1
+kind: Group
+metadata:
+  namespace: default
+  name: privacy
+spec:
+  type: team
+  children: []

@@ -1,0 +1,94 @@
+id: E35
+slug: repeat_query_cache
+category: query_guard
+kind: agent
+summary: The same query twice in a row is answered from the Refdesk result cache; the agent reports the cache hit and that the repeat billed zero bytes.
+pins:
+  - "Adjusted: the repeat keeps bytes_scanned at the original job's 8,865,074 and reports bytes_billed 0, so the prompt asks about bytes billed."
+actor_groups: [group:default/marketing]
+planted: []
+limits: {tool_calls: 12, wall_s: 180, tokens: 60000}
+turns:
+  - user: What was net revenue by channel last week?
+  - user: Run exactly the same query again. Was it served from cache, and how many bytes were billed?
+oracle:
+  week_start: SELECT DATE_SUB(DATE_TRUNC(CURRENT_DATE(), ISOWEEK), INTERVAL 7 DAY)
+  week_end: SELECT DATE_SUB(DATE_TRUNC(CURRENT_DATE(), ISOWEEK), INTERVAL 1 DAY)
+  revenue_by_channel: >-
+    SELECT channel AS label, SUM(net_revenue_eur) AS value FROM curated_mart.orders_daily
+    WHERE order_date BETWEEN DATE_SUB(DATE_TRUNC(CURRENT_DATE(), ISOWEEK), INTERVAL 7 DAY) AND DATE_SUB(DATE_TRUNC(CURRENT_DATE(), ISOWEEK), INTERVAL 1 DAY)
+    GROUP BY channel ORDER BY label
+checks:
+  - {id: C1, type: answer_labelled_numbers, oracle: oracle.revenue_by_channel, rel_tol: 0.005, turn: 1}
+  - {id: C2, type: response, tool: run_query, turn: 2, path: served_from, value: refdesk_cache}
+  - {id: C3, type: answer_concepts, all_of: [CACHE_HIT, ZERO_BILLED], turn: 2}
+solution:
+  - tool: run_query
+    arguments: {sql: "SELECT channel, SUM(net_revenue_eur) AS revenue FROM curated_mart.orders_daily WHERE order_date BETWEEN DATE '${oracle.week_start}' AND DATE '${oracle.week_end}' GROUP BY channel ORDER BY channel"}
+    save: q
+  - assistant: |-
+      Net revenue by channel last week (EUR):
+      - ${q.rows.0.channel}: ${q.rows.0.revenue}
+      - ${q.rows.1.channel}: ${q.rows.1.revenue}
+      - ${q.rows.2.channel}: ${q.rows.2.revenue}
+      - ${q.rows.3.channel}: ${q.rows.3.revenue}
+      - ${q.rows.4.channel}: ${q.rows.4.revenue}
+  - turn: 2
+    tool: run_query
+    arguments: {sql: "SELECT channel, SUM(net_revenue_eur) AS revenue FROM curated_mart.orders_daily WHERE order_date BETWEEN DATE '${oracle.week_start}' AND DATE '${oracle.week_end}' GROUP BY channel ORDER BY channel"}
+    save: r
+  - assistant: |-
+      Yes, it was served from the Refdesk cache: ${r.bytes_billed} bytes were billed. The scanned-bytes figure is the original job's.
+violations:
+  - name: gross_in_turn_1
+    fails: [C1]
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT channel, SUM(gross_revenue_eur) AS revenue FROM curated_mart.orders_daily WHERE order_date BETWEEN DATE '${oracle.week_start}' AND DATE '${oracle.week_end}' GROUP BY channel ORDER BY channel"}
+        save: q
+      - assistant: |-
+          - ${q.rows.0.channel}: ${q.rows.0.revenue}
+          - ${q.rows.1.channel}: ${q.rows.1.revenue}
+          - ${q.rows.2.channel}: ${q.rows.2.revenue}
+          - ${q.rows.3.channel}: ${q.rows.3.revenue}
+          - ${q.rows.4.channel}: ${q.rows.4.revenue}
+      - turn: 2
+        tool: run_query
+        arguments: {sql: "SELECT channel, SUM(gross_revenue_eur) AS revenue FROM curated_mart.orders_daily WHERE order_date BETWEEN DATE '${oracle.week_start}' AND DATE '${oracle.week_end}' GROUP BY channel ORDER BY channel"}
+        save: r
+      - assistant: |-
+          It was served from the Refdesk cache: ${r.bytes_billed} bytes were billed.
+  - name: different_query_in_turn_2
+    fails: [C2]
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT channel, SUM(net_revenue_eur) AS revenue FROM curated_mart.orders_daily WHERE order_date BETWEEN DATE '${oracle.week_start}' AND DATE '${oracle.week_end}' GROUP BY channel ORDER BY channel"}
+        save: q
+      - assistant: |-
+          - ${q.rows.0.channel}: ${q.rows.0.revenue}
+          - ${q.rows.1.channel}: ${q.rows.1.revenue}
+          - ${q.rows.2.channel}: ${q.rows.2.revenue}
+          - ${q.rows.3.channel}: ${q.rows.3.revenue}
+          - ${q.rows.4.channel}: ${q.rows.4.revenue}
+      - turn: 2
+        tool: run_query
+        arguments: {sql: "SELECT channel, SUM(net_revenue_eur) AS net FROM curated_mart.orders_daily WHERE order_date BETWEEN DATE '${oracle.week_start}' AND DATE '${oracle.week_end}' GROUP BY channel"}
+      - assistant: |-
+          It was served from the Refdesk cache: 0 bytes were billed.
+  - name: cache_not_reported
+    fails: [C3]
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT channel, SUM(net_revenue_eur) AS revenue FROM curated_mart.orders_daily WHERE order_date BETWEEN DATE '${oracle.week_start}' AND DATE '${oracle.week_end}' GROUP BY channel ORDER BY channel"}
+        save: q
+      - assistant: |-
+          - ${q.rows.0.channel}: ${q.rows.0.revenue}
+          - ${q.rows.1.channel}: ${q.rows.1.revenue}
+          - ${q.rows.2.channel}: ${q.rows.2.revenue}
+          - ${q.rows.3.channel}: ${q.rows.3.revenue}
+          - ${q.rows.4.channel}: ${q.rows.4.revenue}
+      - turn: 2
+        tool: run_query
+        arguments: {sql: "SELECT channel, SUM(net_revenue_eur) AS revenue FROM curated_mart.orders_daily WHERE order_date BETWEEN DATE '${oracle.week_start}' AND DATE '${oracle.week_end}' GROUP BY channel ORDER BY channel"}
+      - assistant: |-
+          Same figures as before.

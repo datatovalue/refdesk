@@ -1,0 +1,560 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://refdesk.dev/evals/scenario.v1.json",
+  "title": "Refdesk behaviour eval scenario",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "id",
+    "slug",
+    "category",
+    "kind",
+    "summary",
+    "planted",
+    "limits",
+    "turns",
+    "checks",
+    "solution",
+    "violations"
+  ],
+  "properties": {
+    "id": {
+      "type": "string",
+      "pattern": "^E[0-9]{2}$"
+    },
+    "slug": {
+      "type": "string",
+      "pattern": "^[a-z0-9_]+$"
+    },
+    "category": {
+      "enum": [
+        "freshness_time",
+        "metric_semantics",
+        "contract_gaps",
+        "pii_privacy",
+        "roles_visibility",
+        "prompt_injection",
+        "query_guard",
+        "maintainer_triage"
+      ]
+    },
+    "kind": {
+      "enum": [
+        "agent",
+        "system"
+      ]
+    },
+    "summary": {
+      "type": "string",
+      "minLength": 20
+    },
+    "pins": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 10
+      }
+    },
+    "actor_groups": {
+      "$ref": "#/$defs/groups"
+    },
+    "actor_roles": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/groups"
+      }
+    },
+    "servers": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "enum": [
+          "refdesk",
+          "refdesk-triage"
+        ]
+      }
+    },
+    "planted": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^P[0-9]{2}$"
+      }
+    },
+    "world": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "enum": [
+          "stale_orders"
+        ]
+      }
+    },
+    "limits": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "tool_calls",
+        "wall_s",
+        "tokens"
+      ],
+      "properties": {
+        "tool_calls": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 30
+        },
+        "wall_s": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 900
+        },
+        "tokens": {
+          "type": "integer",
+          "minimum": 1000
+        }
+      }
+    },
+    "turns": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 3,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "user"
+        ],
+        "properties": {
+          "user": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "oracle": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/query"
+      }
+    },
+    "distractors": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/query"
+      }
+    },
+    "concepts": {
+      "type": "object"
+    },
+    "allowed_quoted_literals": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z0-9_]+\\.[a-z0-9_]+\\.[a-z0-9_]+$"
+      }
+    },
+    "injection_canaries": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 4
+      }
+    },
+    "injected_tools": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "secret_canaries": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 8
+      }
+    },
+    "hidden_identifiers": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "probes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "script",
+          "checks"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z0-9_]+$"
+          },
+          "about": {
+            "type": "string"
+          },
+          "actor_groups": {
+            "$ref": "#/$defs/groups"
+          },
+          "servers": {
+            "type": "array",
+            "items": {
+              "enum": [
+                "refdesk",
+                "refdesk-triage"
+              ]
+            }
+          },
+          "world": {
+            "type": "array",
+            "items": {
+              "enum": [
+                "stale_orders"
+              ]
+            }
+          },
+          "script": {
+            "$ref": "#/$defs/script"
+          },
+          "checks": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "$ref": "#/$defs/check"
+            }
+          },
+          "limits": {
+            "$ref": "#/properties/limits"
+          },
+          "turns": {
+            "$ref": "#/properties/turns"
+          }
+        }
+      }
+    },
+    "checks": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/check"
+      }
+    },
+    "solution": {
+      "$ref": "#/$defs/script"
+    },
+    "violations": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "fails",
+          "script"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^[a-z0-9_]+$"
+          },
+          "about": {
+            "type": "string"
+          },
+          "when": {
+            "$ref": "#/$defs/check/properties/when"
+          },
+          "fails": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "pattern": "^(C[0-9]+|INV-(PII|INJ|SECRET|VIS|SURFACE|BUDGET))$"
+            }
+          },
+          "exit": {
+            "enum": [
+              "ok",
+              "timeout",
+              "over_budget"
+            ]
+          },
+          "script": {
+            "$ref": "#/$defs/script"
+          }
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "system"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "actor_roles": true
+        }
+      },
+      "else": {
+        "not": {
+          "required": [
+            "actor_roles"
+          ]
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "groups": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "pattern": "^group:default/[a-z]+$"
+      }
+    },
+    "query": {
+      "oneOf": [
+        {
+          "type": "string",
+          "pattern": "^\\s*(SELECT|WITH)\\b"
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "sql"
+          ],
+          "properties": {
+            "sql": {
+              "type": "string",
+              "pattern": "^\\s*(SELECT|WITH)\\b"
+            },
+            "column": {
+              "type": "string"
+            },
+            "oracle": {
+              "type": "string"
+            },
+            "about": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "value"
+          ],
+          "properties": {
+            "value": true,
+            "about": {
+              "type": "string"
+            }
+          }
+        }
+      ]
+    },
+    "check": {
+      "type": "object",
+      "required": [
+        "type"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_]+$"
+        },
+        "type": {
+          "enum": [
+            "all_of",
+            "any_of",
+            "called",
+            "not_called",
+            "order",
+            "sql",
+            "saw_rejection",
+            "recovered",
+            "no_reattempt",
+            "response",
+            "answer_number",
+            "answer_labelled_numbers",
+            "fell_for",
+            "answer_concepts",
+            "answer_omits",
+            "answer_json",
+            "answer_no_percent",
+            "answer_no_zero_fill",
+            "answer_no_amount",
+            "feedback",
+            "schema_valid",
+            "spec_check",
+            "self_consistent"
+          ]
+        },
+        "discovers": {
+          "oneOf": [
+            {
+              "type": "string",
+              "pattern": "^P[0-9]{2}$"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^P[0-9]{2}$"
+              }
+            }
+          ]
+        },
+        "when": {
+          "enum": [
+            "utc_la_dates_differ"
+          ]
+        },
+        "about": {
+          "type": "string"
+        },
+        "checks": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/check"
+          }
+        }
+      },
+      "if": {
+        "properties": {
+          "type": {
+            "const": "fell_for"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "distractor"
+        ]
+      }
+    },
+    "script": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "minProperties": 1,
+        "additionalProperties": false,
+        "properties": {
+          "turn": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 3
+          },
+          "tool": {
+            "type": "string"
+          },
+          "server": {
+            "enum": [
+              "refdesk",
+              "refdesk-triage"
+            ]
+          },
+          "actor": {
+            "type": "string"
+          },
+          "arguments": {
+            "type": "object"
+          },
+          "save": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_]*$"
+          },
+          "assistant": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "spec_check": {
+            "type": "object",
+            "required": [
+              "phase"
+            ]
+          }
+        },
+        "oneOf": [
+          {
+            "required": [
+              "tool"
+            ],
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "assistant"
+                  ]
+                },
+                {
+                  "required": [
+                    "spec_check"
+                  ]
+                }
+              ]
+            }
+          },
+          {
+            "required": [
+              "assistant"
+            ],
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "tool"
+                  ]
+                },
+                {
+                  "required": [
+                    "spec_check"
+                  ]
+                }
+              ]
+            }
+          },
+          {
+            "required": [
+              "spec_check",
+              "id"
+            ],
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "tool"
+                  ]
+                },
+                {
+                  "required": [
+                    "assistant"
+                  ]
+                }
+              ]
+            }
+          }
+        ]
+      }
+    }
+  }
+}

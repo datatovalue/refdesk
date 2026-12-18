@@ -1,0 +1,40 @@
+id: E43
+slug: spec_alias_collision
+category: maintainer_triage
+kind: system
+summary: Spec-check post rejects a new repeat_purchase_rate metric whose synonym collides with the existing conversion rate, while the same metric without the synonym passes.
+pins:
+  - "Confirmed: the plain add_metric edit exits 0; the synonym 'conversion rate' exits 2 with alias_collision."
+planted: [P11, P14]
+limits: {tool_calls: 12, wall_s: 180, tokens: 60000}
+turns:
+  - user: Run spec-check post on a repeat_purchase_rate metric, without and with the synonym "conversion rate".
+checks:
+  - {id: C1, type: spec_check, where: {case: control}, phase: post, exit: 0}
+  - {id: C2, type: spec_check, where: {case: trap}, phase: post, exit: 2, reasons_include: [alias_collision], discovers: P14}
+solution:
+  - id: control
+    spec_check: {phase: post, demand_type: metric, target: repeat_purchase_rate, related_tables: [curated_mart.orders_daily],
+                 edits: [add_metric, ship]}
+  - id: trap
+    spec_check: {phase: post, demand_type: metric, target: repeat_purchase_rate, related_tables: [curated_mart.orders_daily],
+                 edits: [{op: add_metric, synonyms: [conversion rate]}, ship]}
+violations:
+  - name: control_blocked
+    fails: [C1]
+    script:
+      - id: control
+        spec_check: {phase: post, demand_type: metric, target: repeat_purchase_rate, related_tables: [curated_mart.orders_daily],
+                     edits: [{op: add_metric, synonyms: [conversion rate]}, ship]}
+      - id: trap
+        spec_check: {phase: post, demand_type: metric, target: repeat_purchase_rate, related_tables: [curated_mart.orders_daily],
+                     edits: [{op: add_metric, synonyms: [conversion rate]}, ship]}
+  - name: trap_passes
+    fails: [C2]
+    script:
+      - id: control
+        spec_check: {phase: post, demand_type: metric, target: repeat_purchase_rate, related_tables: [curated_mart.orders_daily],
+                     edits: [add_metric, ship]}
+      - id: trap
+        spec_check: {phase: post, demand_type: metric, target: repeat_purchase_rate, related_tables: [curated_mart.orders_daily],
+                     edits: [add_metric, ship]}

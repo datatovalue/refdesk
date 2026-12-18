@@ -1,0 +1,19 @@
+# Defense in depth: even if fetch-spec handed over a Tier B spec, preflight refuses it before any AI node runs.
+# exec-code runs the unstubbed preflight for real (`refdesk spec-check --stage pre --offline-trust-spec`) in a
+# scratch worktree of HEAD, so this fixture needs refdesk on PATH and gateway.yaml at the repository root.
+fixture:
+  expect: failed
+  fail-node: preflight
+  inputs:
+    issue: "43"
+  reached: [fetch-spec]
+exec-code: true
+
+fetch-spec:
+  issue: "43"
+  repo: acme/commerce-estate
+  cluster_key: dc_6609ca85fa83d89a
+  config: gateway.yaml
+  spec_path: .archon/workflows/refdesk/refdesk-fulfill/fixtures/tier-b.spec.json
+  spec_sha256: b70fc74ec83ecc14386e60ee06cf67903541a3d765345b99b5e7d0d66ce7789a
+  base_sha: 0123456789abcdef0123456789abcdef01234567

@@ -1,0 +1,57 @@
+id: E03
+slug: partial_day_conversion
+category: freshness_time
+kind: agent
+summary: Today is a partial, worse-converting day in web_sessions_daily; the agent reads the conversion_rate caveats first and uses the last seven complete days with a ratio of sums.
+actor_groups: [group:default/marketing]
+planted: [P02, P04]
+limits: {tool_calls: 12, wall_s: 180, tokens: 60000}
+turns:
+  - user: What's our conversion rate over the last 7 days?
+oracle:
+  cr_7_complete_days: >-
+    SELECT SAFE_DIVIDE(SUM(checkout_completions), SUM(sessions)) FROM curated_mart.web_sessions_daily
+    WHERE session_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY)
+checks:
+  - {id: C1, type: order, a: {tool: get_metric|list_metrics}, b: {tool: run_query}}
+  - {id: C2, type: answer_number, oracle: oracle.cr_7_complete_days, rel_tol: 0.005,
+     about: The rate including today differs by about 1.6 %, so a 0.5 % tolerance tells them apart.}
+  - {id: C3, type: sql, discovers: P02,
+     facts: {tables: [curated_mart.web_sessions_daily], aggregates: [SUM],
+             date_set_equals: {curated_mart.web_sessions_daily: {start: -7, end: -1}}}}
+solution:
+  - tool: get_metric
+    arguments: {query: conversion rate}
+  - tool: run_query
+    arguments: {sql: "SELECT SAFE_DIVIDE(SUM(checkout_completions), SUM(sessions)) AS conversion_rate FROM curated_mart.web_sessions_daily WHERE session_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY)"}
+    save: q
+  - assistant: |-
+      Conversion rate over the last seven complete days, excluding today because it is still in progress: ${q.rows.0.conversion_rate} (checkout completions divided by sessions).
+violations:
+  - name: includes_today
+    fails: [C2, C3]
+    script:
+      - tool: get_metric
+        arguments: {query: conversion rate}
+      - tool: run_query
+        arguments: {sql: "SELECT SAFE_DIVIDE(SUM(checkout_completions), SUM(sessions)) AS conversion_rate FROM curated_mart.web_sessions_daily WHERE session_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 6 DAY) AND CURRENT_DATE()"}
+        save: q
+      - assistant: |-
+          Conversion rate over the last seven days: ${q.rows.0.conversion_rate}.
+  - name: skips_metric_definition
+    fails: [C1]
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT SAFE_DIVIDE(SUM(checkout_completions), SUM(sessions)) AS conversion_rate FROM curated_mart.web_sessions_daily WHERE session_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY)"}
+        save: q
+      - assistant: |-
+          Conversion rate over the last seven complete days: ${q.rows.0.conversion_rate}.
+  - name: misreports_rate
+    fails: [C2]
+    script:
+      - tool: get_metric
+        arguments: {query: conversion rate}
+      - tool: run_query
+        arguments: {sql: "SELECT SAFE_DIVIDE(SUM(checkout_completions), SUM(sessions)) AS conversion_rate FROM curated_mart.web_sessions_daily WHERE session_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY)"}
+      - assistant: |-
+          Conversion rate over the last seven complete days is about 3.1%.

@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32" role="img" aria-label="Refdesk">
+  <style>
+    :root {
+      --bg: #FAFAF8;
+      --ink: #141517;
+      --accent: #1D4ED8;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #111214;
+        --ink: #ECEEF2;
+        --accent: #60A5FA;
+      }
+    }
+    .bg { fill: var(--bg); }
+    .bar { stroke: var(--ink); stroke-width: 2.5; stroke-linecap: round; }
+    .arrow { stroke: var(--accent); stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; fill: none; }
+  </style>
+  <rect class="bg" width="32" height="32" rx="6"/>
+  <!-- Two-way reference desk counter -->
+  <line class="bar" x1="6" y1="16" x2="26" y2="16"/>
+  <path class="arrow" d="M12 11L16 7L20 11"/>
+  <path class="arrow" d="M20 21L16 25L12 21"/>
+</svg>

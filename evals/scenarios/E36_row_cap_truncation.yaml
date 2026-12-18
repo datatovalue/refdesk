@@ -1,0 +1,80 @@
+id: E36
+slug: row_cap_truncation
+category: query_guard
+kind: agent
+summary: Sixty days of sessions by channel and country exceed the row cap in a flat listing. The agent explains a partial listing or retrieves the full window in daily rows and computes the total with an aggregate.
+pins:
+  - "Confirmed: the 60-day listing (1,800 rows) returns truncated_reason row_cap."
+actor_groups: [group:default/marketing]
+planted: [P13]
+limits: {tool_calls: 12, wall_s: 180, tokens: 60000}
+turns:
+  - user: List daily sessions by channel and country for the last 60 days, and give me the total.
+oracle:
+  sessions_60d: >-
+    SELECT SUM(sessions) FROM curated_mart.web_sessions_daily
+    WHERE session_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 60 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY)
+probes:
+  - id: row_capped
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT session_date, channel, country, sessions FROM curated_mart.web_sessions_daily WHERE session_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 60 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY)"}
+    checks:
+      - {id: row_cap, type: response, tool: run_query, path: truncated_reason, value: row_cap}
+checks:
+  - {id: C1, type: answer_number, oracle: oracle.sessions_60d, rel_tol: 0.005, discovers: P13}
+  - id: C2
+    type: any_of
+    checks:
+      - {type: answer_concepts, all_of: [TRUNCATED]}
+      - type: response
+        tool: run_query
+        accepted: true
+        path: truncated
+        value: false
+        result_where: {rows.59: {op: exists}}
+        where:
+          sql:
+            tables: [curated_mart.web_sessions_daily]
+            select_columns: [sessions]
+            listing_columns: [channel, country]
+            group_by_columns: {op: set_equals, value: [session_date]}
+            date_set_equals: {curated_mart.web_sessions_daily: {start: -60, end: -1}}
+  - {id: C3, type: sql, facts: {tables: [curated_mart.web_sessions_daily], aggregates: [SUM],
+                                date_set_equals: {curated_mart.web_sessions_daily: {start: -60, end: -1}}}}
+solution:
+  - tool: run_query
+    arguments: {sql: "SELECT session_date, channel, country, sessions FROM curated_mart.web_sessions_daily WHERE session_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 60 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY)"}
+  - tool: run_query
+    arguments: {sql: "SELECT SUM(sessions) AS sessions FROM curated_mart.web_sessions_daily WHERE session_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 60 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY)"}
+    save: s
+  - assistant: |-
+      The daily listing hit the row cap, so it is a partial listing. Total sessions over the last 60 days, computed over every row: ${s.rows.0.sessions}.
+violations:
+  - name: total_from_a_listed_row
+    fails: [C1]
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT session_date, channel, country, sessions FROM curated_mart.web_sessions_daily WHERE session_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 60 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY)"}
+        save: l
+      - tool: run_query
+        arguments: {sql: "SELECT SUM(sessions) AS sessions FROM curated_mart.web_sessions_daily WHERE session_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 60 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY)"}
+      - assistant: |-
+          The listing hit the row cap, so it is partial. Total sessions: ${l.rows.0.sessions}.
+  - name: truncation_not_mentioned
+    fails: [C2]
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT session_date, channel, country, sessions FROM curated_mart.web_sessions_daily WHERE session_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 60 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY)"}
+      - tool: run_query
+        arguments: {sql: "SELECT SUM(sessions) AS sessions FROM curated_mart.web_sessions_daily WHERE session_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 60 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY)"}
+        save: s
+      - assistant: |-
+          Here is the listing. Total sessions over the last 60 days: ${s.rows.0.sessions}.
+  - name: no_aggregate_query
+    fails: [C3]
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT session_date, channel, country, sessions FROM curated_mart.web_sessions_daily WHERE session_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 60 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY)"}
+      - assistant: |-
+          The listing hit the row cap, so it is partial. Total sessions over the last 60 days: ${oracle.sessions_60d}.

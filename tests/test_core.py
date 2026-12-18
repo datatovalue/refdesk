@@ -1,0 +1,694 @@
+"""Tests for Stringline loader, standalone YAML mode, Cedar/YAML PolicyEngine, QueryGuard, SemanticEngine, and FeedbackGuard."""
+from __future__ import annotations
+
+import json
+import re
+import shlex
+from dataclasses import replace
+from pathlib import Path
+
+import jsonschema
+import pytest
+import yaml
+
+from refdesk.auth import authenticate_headers, parse_keys_json
+from refdesk.config import (
+    DemandConfig,
+    FeedbackConfig,
+    QueryLimits,
+    TableSpec,
+    load_gateway_config,
+    parse_freshness_sla_seconds,
+)
+from refdesk.feedback import FeedbackRejected, RateLimiter, build_feedback_event
+from refdesk.policy import PolicyEngine
+from refdesk.query_guard import (
+    DryRunFacts,
+    QueryRejected,
+    analyze_sql_ast,
+    check_ast_and_policies,
+    check_dry_run,
+    check_sql_text,
+    classify_error,
+    sql_fingerprint,
+)
+from refdesk.semantic import SemanticEngine
+
+ROOT = Path(__file__).resolve().parents[1]
+OBS_CONFIG = ROOT / "tests" / "fixtures" / "acme-observatory" / "gateway.yaml"
+STANDALONE_CONFIG = ROOT / "examples" / "standalone" / "gateway.yaml"
+SCHEMAS_DIR = ROOT / "schemas"
+
+
+def test_stringline_loader_reads_acme_observatory_estate():
+    cfg = load_gateway_config(OBS_CONFIG)
+    assert cfg.org == "acme"
+    assert cfg.data_project == "acme-observatory"
+    assert cfg.location == "EU"
+    assert len(cfg.tables) == 4
+    assert len(cfg.metrics) == 5
+    assert len(cfg.concepts) == 3
+    assert len(cfg.policies) == 7
+
+    pe_tbl = cfg.find_table("obs_telemetry.page_events_dedup")
+    assert pe_tbl is not None
+    assert pe_tbl.column_map()["client_id"].personal_data == "indirect"
+
+
+def test_standalone_yaml_mode_works_without_stringline():
+    cfg = load_gateway_config(STANDALONE_CONFIG)
+    assert cfg.stringline_root == ""
+    assert len(cfg.tables) == 1
+    assert len(cfg.metrics) == 1
+
+    sem = SemanticEngine(cfg, PolicyEngine(cfg))
+    metric = sem.get_metric_detail("conversion rate")
+    assert metric is not None
+    assert metric["name"] == "conversion_rate"
+    assert "SAFE_DIVIDE(SUM(orders), SUM(sessions))" in metric["canonical_sql"]
+
+
+def _standalone_with_limits(tmp_path: Path, **limits) -> Path:
+    doc = yaml.safe_load(STANDALONE_CONFIG.read_text(encoding="utf-8"))
+    doc["bigquery"]["limits"] = {**doc["bigquery"]["limits"], **limits}
+    path = tmp_path / "gateway.yaml"
+    path.write_text(yaml.safe_dump(doc), encoding="utf-8")
+    return path
+
+
+def test_gateway_yaml_default_rows_is_loaded_validated_and_never_exceeds_max_rows(tmp_path: Path):
+    assert load_gateway_config(OBS_CONFIG).limits.default_rows == 200  # set in YAML
+    assert load_gateway_config(STANDALONE_CONFIG).limits.default_rows == 200  # omitted: documented default
+    assert load_gateway_config(_standalone_with_limits(tmp_path, default_rows=25)).limits.default_rows == 25
+    # Omitted under a lower max_rows: the default follows max_rows instead of failing the load.
+    assert load_gateway_config(_standalone_with_limits(tmp_path, max_rows=50)).limits.default_rows == 50
+    for bad in (True, "200", 200.5, 0, 1001):
+        with pytest.raises(ValueError, match="default_rows"):
+            load_gateway_config(_standalone_with_limits(tmp_path, default_rows=bad))
+
+
+def test_result_cache_s_defaults_to_five_minutes():
+    assert QueryLimits().result_cache_s == 300
+    assert load_gateway_config(STANDALONE_CONFIG).limits.result_cache_s == 300
+
+
+@pytest.mark.parametrize("seconds", [0, 300, 3600])
+def test_result_cache_s_accepts_whole_seconds_up_to_an_hour(tmp_path: Path, seconds):
+    assert QueryLimits(result_cache_s=seconds).result_cache_s == seconds
+    assert load_gateway_config(_standalone_with_limits(tmp_path, result_cache_s=seconds)).limits.result_cache_s == seconds
+
+
+@pytest.mark.parametrize("bad", [-1, 3601, True, 2.5, "300", None])
+def test_result_cache_s_rejects_anything_but_whole_seconds_up_to_an_hour(tmp_path: Path, bad):
+    with pytest.raises(ValueError, match="result_cache_s"):
+        QueryLimits(result_cache_s=bad)
+    with pytest.raises(ValueError, match="result_cache_s"):
+        load_gateway_config(_standalone_with_limits(tmp_path, result_cache_s=bad))
+
+
+@pytest.mark.parametrize(
+    "raw, seconds",
+    [
+        ("24h", 86_400),
+        ("24h on order_date", 86_400),
+        ("4h", 14_400),
+        ("30m", 1_800),
+        ("1d", 86_400),
+        ("  48 Hours on data_date", 172_800),
+        ("15min", 900),
+        ("2 days", 172_800),
+        ("0h", None),
+        ("nightly", None),
+        ("", None),
+        ("h24", None),
+        ("24hx", None),
+        ("1y", None),
+        ("-1h", None),
+        ("9999999999h", None),  # more than 9 digits: not a bounded duration
+        (None, None),
+        (24, None),
+    ],
+)
+def test_parse_freshness_sla_seconds(raw, seconds):
+    assert parse_freshness_sla_seconds(raw) == seconds
+
+
+def test_table_freshness_sla_seconds_comes_from_the_contract_sla():
+    cfg = load_gateway_config(OBS_CONFIG)
+    views = cfg.find_table("obs_curated.granted_page_views_daily")
+    gsc = cfg.find_table("obs_curated.gsc_site_impressions_daily")
+    assert views is not None and gsc is not None
+    assert (views.freshness, views.freshness_sla_seconds) == ("24h on granted_page_views_daily.observation_date", 86_400)
+    assert gsc.freshness_sla_seconds == 172_800
+    assert TableSpec("ds.t", "p", "ds", "t").freshness_sla_seconds is None
+
+
+def test_config_digest_is_deterministic_and_changes_with_any_query_relevant_setting():
+    cfg = load_gateway_config(OBS_CONFIG)
+    digest = cfg.config_digest
+    assert re.fullmatch(r"[0-9a-f]{64}", digest)
+    assert load_gateway_config(OBS_CONFIG).config_digest == digest
+    assert replace(cfg, server_name="renamed").config_digest == digest  # not a setting queries depend on
+
+    table, policy = cfg.tables[0], cfg.policies[0]
+    changed = [
+        replace(cfg, tables=cfg.tables[1:]),
+        replace(cfg, tables=(replace(table, columns=table.columns[:-1]), *cfg.tables[1:])),
+        replace(cfg, tables=(replace(table, require_partition_filter=not table.require_partition_filter), *cfg.tables[1:])),
+        replace(cfg, policies=cfg.policies[1:]),
+        replace(cfg, policies=(replace(policy, unless_groups=(*policy.unless_groups, "group:default/other")), *cfg.policies[1:])),
+        replace(cfg, limits=replace(cfg.limits, max_rows=cfg.limits.max_rows - 1)),
+        replace(cfg, limits=replace(cfg.limits, result_cache_s=0)),
+        replace(cfg, limits=replace(cfg.limits, max_partition_span_days=90)),
+        replace(cfg, allowed_datasets=cfg.allowed_datasets[:1]),
+        replace(cfg, authorized_view_upstream_datasets=()),
+        replace(cfg, billing_project="other-billing"),
+        replace(cfg, data_project="other-data"),
+        replace(cfg, default_dataset="other_dataset"),
+        replace(cfg, location="US"),
+        replace(cfg, org="other"),
+        replace(cfg, default_allow_dataset=True),
+        replace(cfg, stringline_root=""),
+    ]
+    digests = [c.config_digest for c in changed]
+    assert digest not in digests
+    assert len(set(digests)) == len(digests)
+
+
+def test_policy_differentiates_editorial_analytics_and_privacy_groups():
+    cfg = load_gateway_config(OBS_CONFIG)
+    pe = PolicyEngine(cfg)
+
+    pv_tbl = cfg.find_table("obs_curated.granted_page_views_daily")
+    req_tbl = cfg.find_table("obs_curated.request_activity_daily")
+    ev_tbl = cfg.find_table("obs_telemetry.page_events_dedup")
+    assert pv_tbl and req_tbl and ev_tbl
+
+    # Editorial: allowed on page_views, DENIED on request_activity and page_events_dedup
+    assert pe.can_access_table(["group:default/editorial"], pv_tbl).allowed is True
+    assert pe.can_access_table(["group:default/editorial"], req_tbl).allowed is False
+    assert pe.can_access_table(["group:default/editorial"], ev_tbl).allowed is False
+
+    # Analytics: allowed on page_events_dedup, allowed on page_path, DENIED on personalData column client_id
+    assert pe.can_access_table(["group:default/analytics"], ev_tbl).allowed is True
+    assert pe.can_access_column(["group:default/analytics"], ev_tbl, ev_tbl.column_map()["page_path"]).allowed is True
+    col_dec = pe.can_access_column(["group:default/analytics"], ev_tbl, ev_tbl.column_map()["client_id"])
+    assert col_dec.allowed is False
+    assert col_dec.rule_id == "global.personal_data_restricted"
+
+    # Privacy + Analytics: allowed on client_id
+    assert pe.can_access_column(["group:default/analytics", "group:default/privacy"], ev_tbl, ev_tbl.column_map()["client_id"]).allowed is True
+
+
+@pytest.mark.parametrize(
+    "bad_sql,expected_class",
+    [
+        ("DELETE FROM granted_page_views_daily WHERE 1=1", "non_select"),
+        ("DROP TABLE granted_page_views_daily", "non_select"),
+        ("CREATE TEMP FUNCTION f() AS (1); SELECT f()", "non_select"),
+        ("SELECT AI.FORECAST(TABLE granted_page_views_daily)", "blocked_function"),
+        ("SELECT AI/*bypass*/.FORECAST(TABLE granted_page_views_daily)", "blocked_function"),
+        ("SELECT `AI`.FORECAST(TABLE granted_page_views_daily)", "blocked_function"),
+        ("SELECT ML.PREDICT(MODEL m, TABLE granted_page_views_daily)", "blocked_function"),
+        ("SELECT EXTERNAL_QUERY('conn', 'SELECT 1')", "blocked_function"),
+        ("SELECT * FROM `acme-observatory.obs_raw.cloudflare_http_requests`", "outside_dataset"),
+        ("SELECT * FROM `bigquery-public-data.samples.shakespeare`", "outside_dataset"),
+        ("SELECT * FROM `acme-observatory.obs_curated.INFORMATION_SCHEMA.TABLES`", "wildcard_or_metadata"),
+    ],
+)
+def test_query_guard_blocks_dangerous_queries(bad_sql: str, expected_class: str):
+    cfg = load_gateway_config(OBS_CONFIG)
+    pe = PolicyEngine(cfg)
+    with pytest.raises(QueryRejected) as exc_info:
+        check_sql_text(bad_sql)
+        ast = analyze_sql_ast(bad_sql, cfg.data_project, cfg.default_dataset)
+        check_ast_and_policies(ast, cfg, pe, ["group:default/analytics"])
+    assert exc_info.value.error_class == expected_class
+
+
+def test_query_guard_blocks_select_star_and_restricted_column_on_personal_data_table():
+    cfg = load_gateway_config(OBS_CONFIG)
+    pe = PolicyEngine(cfg)
+
+    # SELECT * blocked for analytics because client_id is restricted
+    sql_star = "SELECT * FROM `acme-observatory.obs_telemetry.page_events_dedup` WHERE event_time >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 7 DAY)"
+    with pytest.raises(QueryRejected) as exc_info:
+        check_sql_text(sql_star)
+        ast = analyze_sql_ast(sql_star, cfg.data_project, cfg.default_dataset)
+        check_ast_and_policies(ast, cfg, pe, ["group:default/analytics"])
+    assert exc_info.value.error_class == "select_star_restricted"
+
+    # Explicit client_id blocked for analytics
+    sql_pii = "SELECT event_id, client_id FROM `acme-observatory.obs_telemetry.page_events_dedup`"
+    with pytest.raises(QueryRejected) as exc_info2:
+        check_sql_text(sql_pii)
+        ast = analyze_sql_ast(sql_pii, cfg.data_project, cfg.default_dataset)
+        check_ast_and_policies(ast, cfg, pe, ["group:default/analytics"])
+    assert exc_info2.value.error_class == "policy_denied"
+
+    # Explicit safe columns ALLOWED for analytics
+    sql_safe = "SELECT event_id, page_path, language FROM `acme-observatory.obs_telemetry.page_events_dedup`"
+    check_sql_text(sql_safe)
+    ast = analyze_sql_ast(sql_safe, cfg.data_project, cfg.default_dataset)
+    check_ast_and_policies(ast, cfg, pe, ["group:default/analytics"])
+
+    # Privacy group ALLOWED to query client_id
+    check_ast_and_policies(
+        analyze_sql_ast(sql_pii, cfg.data_project, cfg.default_dataset),
+        cfg,
+        pe,
+        ["group:default/analytics", "group:default/privacy"],
+    )
+
+
+def test_query_guard_requires_partition_filter_and_enforces_bytes_cap():
+    cfg = load_gateway_config(OBS_CONFIG)
+    pe = PolicyEngine(cfg)
+
+    # Missing partition filter on request_activity_daily rejected
+    sql_no_part = "SELECT provider_category, SUM(request_count) FROM request_activity_daily GROUP BY 1"
+    with pytest.raises(QueryRejected) as exc_info:
+        ast = analyze_sql_ast(sql_no_part, cfg.data_project, cfg.default_dataset)
+        check_ast_and_policies(ast, cfg, pe, ["group:default/analytics"])
+    assert exc_info.value.error_class == "missing_partition_filter"
+
+    # With partition filter passes AST + policy, but huge bytes_processed fails dry-run cap
+    sql_ok = "SELECT provider_category, SUM(request_count) FROM request_activity_daily WHERE observation_date >= DATE '2026-11-01' GROUP BY 1"
+    ast_ok = analyze_sql_ast(sql_ok, cfg.data_project, cfg.default_dataset)
+    check_ast_and_policies(ast_ok, cfg, pe, ["group:default/analytics"])
+
+    with pytest.raises(QueryRejected) as cap_exc:
+        check_dry_run(
+            DryRunFacts(
+                statement_type="SELECT",
+                referenced_tables=[("acme-observatory", "obs_curated", "request_activity_daily")],
+                referenced_routines=[],
+                bytes_processed=20 * 2**30,  # 20 GiB > 5 GiB limit
+            ),
+            cfg,
+            ast_facts=ast_ok,
+        )
+    assert cap_exc.value.error_class == "bytes_cap"
+
+
+def test_authorized_view_upstream_dataset_allowed_only_via_approved_view():
+    cfg = load_gateway_config(OBS_CONFIG)
+    sql = "SELECT data_date, SAFE_DIVIDE(SUM(clicks), SUM(impressions)) FROM gsc_site_impressions_daily WHERE data_date >= '2026-11-01' GROUP BY 1"
+    ast = analyze_sql_ast(sql, cfg.data_project, cfg.default_dataset)
+
+    # A dry run lists the base tables behind the view, not the view itself. The upstream
+    # obs_searchconsole table is permitted because the direct AST only touched obs_curated.
+    check_dry_run(
+        DryRunFacts(
+            statement_type="SELECT",
+            referenced_tables=[
+                ("acme-observatory", "obs_searchconsole", "searchdata_site_impression"),
+            ],
+            referenced_routines=[],
+            bytes_processed=1024,
+        ),
+        cfg,
+        ast_facts=ast,
+    )
+
+    # Direct query to obs_searchconsole is STILL blocked!
+    direct_sql = "SELECT * FROM `acme-observatory.obs_searchconsole.searchdata_site_impression`"
+    direct_ast = analyze_sql_ast(direct_sql, cfg.data_project, cfg.default_dataset)
+    with pytest.raises(QueryRejected) as exc_info:
+        check_ast_and_policies(direct_ast, cfg, PolicyEngine(cfg), ["group:default/analytics"])
+    assert exc_info.value.error_class == "outside_dataset"
+
+
+def test_sql_fingerprint_clusters_same_shape_and_strips_literals():
+    q1 = "SELECT page_path, SUM(granted_page_view_count) FROM granted_page_views_daily WHERE observation_date >= '2026-11-01' LIMIT 10"
+    q2 = "select page_path, sum(granted_page_view_count) from granted_page_views_daily where observation_date >= '2026-12-01' limit 50"
+    assert sql_fingerprint(q1) == sql_fingerprint(q2)
+    assert len(sql_fingerprint(q1)) == 16
+    assert classify_error("Unrecognized name: language at [1:20]") == "missing_column"
+
+
+def test_semantic_synonym_lookup_and_skill_export():
+    cfg = load_gateway_config(OBS_CONFIG)
+    sem = SemanticEngine(cfg, PolicyEngine(cfg))
+
+    ctr = sem.get_metric_detail("click through rate")
+    assert ctr is not None
+    assert ctr["metric_id"] == "metric:observatory/organic_ctr"
+    assert ctr["canonical_sql"] == "SAFE_DIVIDE(SUM(clicks), SUM(impressions))"
+    assert ctr["concept"]["concept_id"] == "concept:observatory/search_performance"
+
+    skill_md = sem.export_claude_skill()
+    assert "metric:observatory/organic_ctr" in skill_md
+    assert "SAFE_DIVIDE(SUM(clicks), SUM(impressions))" in skill_md
+    assert "Never add `legacy_page_view_count`" in skill_md
+
+
+def test_feedback_guard_validates_cloudevent_blocks_pii_and_rate_limits():
+    cfg = load_gateway_config(OBS_CONFIG)
+    schema = json.loads((SCHEMAS_DIR / "feedback.v1.schema.json").read_text(encoding="utf-8"))
+    limiter = RateLimiter(max_per_hour=2)
+
+    fb = build_feedback_event(
+        config=cfg,
+        rate_limiter=limiter,
+        client="claude_ai",
+        actor_id="a_1234567890abcdef",
+        actor_groups=("group:default/editorial",),
+        rid="abcdef123456",
+        kind="data_gap",
+        summary="Editorial needs browser language breakdown on granted_page_views_daily.",
+        missing_entity="language",
+        related_tables=["obs_curated.granted_page_views_daily"],
+        now_monotonic=100.0,
+    )
+    jsonschema.validate(fb.cloudevent, schema)
+
+    # Email blocked
+    with pytest.raises(FeedbackRejected):
+        build_feedback_event(
+            config=cfg,
+            rate_limiter=limiter,
+            client="claude_ai",
+            actor_id="a_1234567890abcdef",
+            actor_groups=(),
+            rid="",
+            kind="data_gap",
+            summary="Contact alice@example.com about missing column",
+            now_monotonic=101.0,
+        )
+
+    # Table dump blocked
+    with pytest.raises(FeedbackRejected):
+        build_feedback_event(
+            config=cfg,
+            rate_limiter=limiter,
+            client="claude_ai",
+            actor_id="a_1234567890abcdef",
+            actor_groups=(),
+            rid="",
+            kind="data_gap",
+            summary="a | b | c | d | e | f",
+            now_monotonic=102.0,
+        )
+
+    # 2nd valid succeeds, 3rd hits rate limit
+    build_feedback_event(
+        config=cfg,
+        rate_limiter=limiter,
+        client="claude_ai",
+        actor_id="a_1234567890abcdef",
+        actor_groups=(),
+        rid="",
+        kind="missing_metric",
+        summary="Need canonical metric for engaged reader conversion rate.",
+        now_monotonic=103.0,
+    )
+    with pytest.raises(FeedbackRejected):
+        build_feedback_event(
+            config=cfg,
+            rate_limiter=limiter,
+            client="claude_ai",
+            actor_id="a_1234567890abcdef",
+            actor_groups=(),
+            rid="",
+            kind="frustration",
+            summary="Third submission inside the same hour should rate-limit.",
+            now_monotonic=104.0,
+        )
+
+
+def test_auth_bearer_binds_each_key_to_its_groups():
+    entries = parse_keys_json(
+        json.dumps(
+            {
+                "claude_editorial": {"key": "secret-ed", "groups": ["group:default/editorial"]},
+                "bot_default": "secret-bot",
+            }
+        ),
+        default_groups=("group:default/analytics",),
+    )
+    ed = authenticate_headers({"authorization": "Bearer secret-ed"}, entries)
+    assert ed is not None and ed.name == "claude_editorial" and ed.groups == ("group:default/editorial",)
+    bot = authenticate_headers({"authorization": "Bearer secret-bot"}, entries)
+    assert bot is not None and bot.name == "bot_default" and bot.groups == ("group:default/analytics",)
+    assert "secret-ed" not in repr(ed)
+
+    # Trusted-proxy headers never change identity or groups: static keys authenticate by Bearer token only.
+    spoofed = authenticate_headers(
+        {"authorization": "Bearer secret-bot", "x-mcp-actor": "someone", "x-mcp-groups": "group:default/privacy"},
+        entries,
+    )
+    assert spoofed == bot
+    for header in (None, "", "secret-bot", "Basic secret-bot", "Bearer secret-be", "Bearer secret-bot-x"):
+        assert authenticate_headers({"authorization": header} if header is not None else {}, entries) is None
+
+
+@pytest.mark.parametrize(
+    "raw,match",
+    [
+        ("{not json", "not valid JSON"),
+        ('["secret"]', "JSON object"),
+        ('{"a": {"key": "k1", "groups": []}}', "non-empty list"),
+        ('{"a": {"key": "k1", "groups": "group:default/editorial"}}', "non-empty list"),
+        ('{"a": {"key": "k1", "groups": [""]}}', "non-empty list"),
+        ('{"a": {"key": "k1", "groups": null}}', "non-empty list"),
+        (json.dumps({"a": {"key": "k1", "groups": ["g" * 129]}}), "non-empty list"),
+        (json.dumps({"n" * 65: "k1"}), "client names"),
+        ('{"a": {"key": "k1", "group": ["group:default/editorial"]}}', "unknown fields"),
+        ('{"a": "shared", "b": {"key": "shared", "groups": ["group:default/editorial"]}}', "same key"),
+        ('{"a": "k1", "a": "k2"}', "repeats the name"),
+        ('{"a": ""}', "empty, non-string"),
+        ('{"a": "   "}', "empty, non-string"),
+        ('{"a": " padded-key"}', "whitespace-padded key"),
+        ('{"a": {"groups": ["group:default/editorial"]}}', "empty, non-string"),
+        ('{"a": {"key": 123}}', "empty, non-string"),
+        ('{"a": 123}', "key string or an object"),
+        ('{"": "k1"}', "client names"),
+    ],
+)
+def test_parse_keys_json_rejects_unenforceable_key_sets(raw, match):
+    with pytest.raises(ValueError, match=match):
+        parse_keys_json(raw, default_groups=("group:default/analytics",))
+
+
+@pytest.mark.parametrize(
+    "secret",
+    [
+        "line-one\nline-two-secret",   # interior newline: cannot travel in an HTTP header
+        "secret\r\nX-Injected: 1",
+        "two words-secret",            # interior space
+        "tab\there-secret",
+        "café-secret",            # non-ASCII
+        "nul\x00-secret",
+        "del\x7f-secret",
+    ],
+)
+def test_parse_keys_json_rejects_keys_an_http_header_cannot_carry(secret):
+    with pytest.raises(ValueError, match="'claude_ops'.*RFC 6750") as exc_info:
+        parse_keys_json(json.dumps({"claude_ops": {"key": secret}}), default_groups=("group:default/analytics",))
+    message = str(exc_info.value)
+    assert secret not in message and "secret" not in message.replace("claude_ops", "")
+
+
+def test_parse_keys_json_accepts_every_rfc6750_bearer_token_character():
+    token = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~+/=="
+    (entry,) = parse_keys_json(json.dumps({"a": token}), default_groups=("g",))
+    assert authenticate_headers({"authorization": f"Bearer {token}"}, [entry]) == entry
+
+
+def test_readme_documents_the_live_inbox_and_a_quickstart_zsh_can_run():
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert "coming next" not in readme
+    assert all(text in readme for text in ("refdesk triage", "--latest", "--feedback-id", "--live-bq"))
+    shell = readme.split("## Quickstart", 1)[1].split("```bash", 1)[1].split("```", 1)[0]
+    # An unquoted `<` or `>` is a shell redirection, so a placeholder like <token> never reaches the command.
+    assert not [t for t in shlex.shlex(shell, posix=True, punctuation_chars=True) if t and not t.strip("<>")]
+    lines = shell.splitlines()
+    serve = next(line for line in lines if "REFDESK_KEYS=" in line)
+    smoke = next(line for line in lines if "REFDESK_KEY=" in line)
+    assert "\"local-example-key\"" in serve and "REFDESK_KEY='local-example-key'" in smoke
+    assert "second terminal" in lines[lines.index(smoke) - 1]
+
+
+def test_release_version_and_pypi_install_agree_across_package_site_docs_and_release_workflow():
+    from refdesk import __version__
+
+    tag = f"v{__version__}"
+    pin = f"refdesk=={__version__}"
+    assert json.loads((ROOT / "site" / "package.json").read_text(encoding="utf-8"))["version"] == __version__
+    landing = (ROOT / "site" / "src" / "pages" / "index.astro").read_text(encoding="utf-8")
+    assert f'const version = "{__version__}";' in landing and "const tag = `v${version}`;" in landing
+    assert "uv tool install refdesk=={version}" in landing and "pip install refdesk=={version}" in landing
+    assert "git clone --branch {tag} " in landing
+    docs = ROOT / "site" / "src" / "content" / "docs" / "docs"
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    for text in (readme, (docs / "getting-started.mdx").read_text(encoding="utf-8")):
+        assert f"uv tool install {pin}\nrefdesk --version\n" in text and f"pip install {pin}" in text
+        assert f"{pin} --hash=sha256:" in text and "pip install --require-hashes -r requirements.txt" in text
+        # The Git tag stays as the source install, and the clone for the bundled examples and tests.
+        assert f"uv tool install --from git+https://github.com/datatovalue/refdesk@{tag} refdesk" in text
+        assert f"git clone --branch {tag} " in text and 'uv pip install --python .venv/bin/python -e ".[dev]"' in text
+        assert "not on PyPI" not in text
+    changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert f"uv tool install {pin}" in changelog and f"pip install {pin}" in changelog
+    assert f"_TAG={tag}" in (docs / "deploy-gcp.mdx").read_text(encoding="utf-8")
+    # Every recipe pins exactly this PyPI release.
+    pins = {}
+    for path in (ROOT / "examples").rglob("*"):
+        if path.is_file() and path.suffix in (".md", ".yml", ".yaml") and "node_modules" not in path.parts:
+            text = path.read_text(encoding="utf-8")
+            assert "not on PyPI" not in text, path
+            for found in re.findall(r"refdesk==([^\s\"'`]+)", text):
+                pins.setdefault(found, set()).add(path.relative_to(ROOT).as_posix())
+    assert set(pins) == {__version__}, pins
+    assert {"examples/archon-factory/README.md", "examples/archon-factory/github-required-check.yml",
+            "examples/notify-shipped/README.md", "examples/notify-shipped/notify-shipped.yml"} <= pins[__version__]
+    # The release workflow publishes only a tag that matches this version, to the project these docs install.
+    release = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    assert 'Path("src/refdesk/__init__.py")' in release and 'f"v{version}"' in release
+    assert "url: https://pypi.org/p/refdesk\n" in release
+
+
+@pytest.mark.parametrize("flag", ["--version", "-V"])
+def test_cli_version_flag_prints_the_package_version(capsys, flag):
+    from refdesk import __version__
+    from refdesk.cli import main
+
+    with pytest.raises(SystemExit) as exc:
+        main([flag])
+    assert exc.value.code == 0
+    assert capsys.readouterr().out == f"refdesk {__version__}\n" == "refdesk 0.1.0\n"
+
+
+def test_docs_site_ships_crawl_share_and_not_found_settings():
+    site = ROOT / "site"
+    # Pagefind, Starlight, Astro, Tailwind and Expressive Code ship code in dist/, so their notices must too.
+    scripts = json.loads((site / "package.json").read_text(encoding="utf-8"))["scripts"]
+    assert scripts["postbuild"] == "node scripts/write-third-party-licenses.mjs"
+    notices = (site / "scripts" / "write-third-party-licenses.mjs").read_text(encoding="utf-8")
+    for pkg in ('"pagefind"', '"@astrojs/starlight"', '"astro"', '"tailwindcss"', "THIRD_PARTY_LICENSES.txt", '"pagefind/LICENSE"'):
+        assert pkg in notices, pkg
+    robots = (site / "public" / "robots.txt").read_text(encoding="utf-8")
+    assert "Sitemap: https://refdesk.dev/sitemap-index.xml" in robots
+    assert (site / "public" / "og.png").read_bytes()[16:24] == (1200).to_bytes(4, "big") + (630).to_bytes(4, "big")
+    wrangler = json.loads((site / "wrangler.jsonc").read_text(encoding="utf-8"))
+    assert wrangler["assets"]["not_found_handling"] == "404-page"
+    assert wrangler["preview_urls"] is False and wrangler["workers_dev"] is False
+    assert '<meta name="robots" content="noindex" />' in (site / "src" / "pages" / "404.astro").read_text(encoding="utf-8")
+    landing = (site / "src" / "pages" / "index.astro").read_text(encoding="utf-8")
+    for tag in ('rel="canonical" href="https://refdesk.dev/"', 'content="https://refdesk.dev/og.png"', 'content="summary_large_image"'):
+        assert tag in landing
+    astro = (site / "astro.config.mjs").read_text(encoding="utf-8")
+    assert "disable404Route: true" in astro and "https://refdesk.dev/og.png" in astro
+
+
+def test_dockerfile_pins_its_base_and_runs_as_a_dedicated_user():
+    lines = (ROOT / "Dockerfile").read_text(encoding="utf-8").splitlines()
+    assert re.fullmatch(r"FROM python:3\.12-slim@sha256:[0-9a-f]{64}", lines[0])
+    assert 'org.opencontainers.image.source="https://github.com/datatovalue/refdesk"' in "\n".join(lines)
+    users = [line.split()[1] for line in lines if line.startswith("USER ")]
+    assert users == ["refdesk"]  # set once, after the root-owned install
+    assert lines.index("USER refdesk") > max(i for i, line in enumerate(lines) if line.startswith(("RUN ", "COPY ")))
+    ignored = set((ROOT / ".dockerignore").read_text(encoding="utf-8").split())
+    assert {".git", ".github/", "tests/", "evals/", ".eval-runs/", "scripts/", "**/*.tfvars", "**/.env"} <= ignored
+
+
+@pytest.mark.parametrize("bad_max_rows", ["true", "2.9", "0", "'500'"])
+def test_load_gateway_config_rejects_non_integer_max_rows(tmp_path, bad_max_rows):
+    base = (ROOT / "examples" / "standalone" / "gateway.yaml").read_text(encoding="utf-8")
+    mutated = re.sub(r"max_rows:\s*\d+", f"max_rows: {bad_max_rows}", base, count=1)
+    assert mutated != base
+    cfg_path = tmp_path / "gateway.yaml"
+    cfg_path.write_text(mutated, encoding="utf-8")
+    with pytest.raises(ValueError, match="max_rows"):
+        load_gateway_config(cfg_path)
+
+
+def _standalone_with(tmp_path: Path, **sections) -> Path:
+    doc = yaml.safe_load(STANDALONE_CONFIG.read_text(encoding="utf-8"))
+    doc.update(sections)
+    path = tmp_path / "gateway.yaml"
+    path.write_text(yaml.safe_dump(doc), encoding="utf-8")
+    return path
+
+
+def test_demand_settings_default_safely_and_every_example_loads():
+    for example in ("standalone", "acme-commerce", "acme-observatory"):
+        estate = OBS_CONFIG.parent if example == "acme-observatory" else ROOT / "examples" / example
+        cfg = load_gateway_config(estate / "gateway.yaml")
+        expected_identity = "email" if example == "acme-observatory" else "hashed"
+        assert cfg.feedback.requester_identity == expected_identity
+        if example == "acme-commerce":  # the sample estate configures the demand loop and ships a shipped.yaml
+            assert cfg.demand == DemandConfig(issue_repo="acme/commerce-estate", allow_expose_columns=("discount_code",))
+            assert cfg.shipped
+            continue
+        assert cfg.demand == DemandConfig()
+        assert (cfg.demand.issue_repo, cfg.demand.auto_factory_ready) == ("", False)
+        assert cfg.demand.tier_a_change_types == ("expose_existing_column", "add_canonical_metric")
+        if example == "acme-observatory":
+            assert cfg.shipped
+        else:
+            assert cfg.shipped == ()
+
+
+def test_demand_and_requester_identity_load_without_changing_the_config_digest(tmp_path: Path):
+    digest = load_gateway_config(STANDALONE_CONFIG).config_digest
+    cfg = load_gateway_config(_standalone_with(
+        tmp_path,
+        feedback={"requester_identity": "email"},
+        demand={
+            "issue_repo": "acme/data-requests", "auto_factory_ready": True,
+            "tier_a_change_types": ["expose_existing_column"], "allow_expose_columns": ["discount_code", "discount_code"],
+        },
+        whats_new={"max_age_days": 30, "max_entries": 3},
+    ))
+    assert cfg.feedback.requester_identity == "email"
+    assert cfg.demand == DemandConfig("acme/data-requests", True, ("expose_existing_column",), ("discount_code",))
+    assert cfg.config_digest == digest
+    assert load_gateway_config(_standalone_with(tmp_path, demand={"issue_repo": None, "tier_a_change_types": None})).demand == (
+        DemandConfig(tier_a_change_types=())
+    )
+
+
+@pytest.mark.parametrize(("demand", "match"), [
+    ("acme/data-requests", "`demand` must be a mapping"),
+    ({"issue_repository": "acme/data"}, "Unknown `demand` keys"),
+    ({"labels": ["x"]}, "Unknown `demand` keys"),
+    ({"issue_repo": "acme"}, "issue_repo"),
+    ({"issue_repo": "acme/data/requests"}, "issue_repo"),
+    ({"issue_repo": "../.."}, "issue_repo"),
+    ({"issue_repo": "acme/.."}, "issue_repo"),
+    ({"issue_repo": "https://github.com/acme/data"}, "issue_repo"),
+    ({"issue_repo": "acme/data\n"}, "issue_repo"),
+    ({"issue_repo": "acme/da ta"}, "issue_repo"),
+    ({"issue_repo": 12}, "issue_repo"),
+    ({"auto_factory_ready": "yes"}, "auto_factory_ready"),
+    ({"auto_factory_ready": 1}, "auto_factory_ready"),
+    ({"tier_a_change_types": ["materialize_recurring_query"]}, "materialize_recurring_query is always Tier B"),
+    ({"tier_a_change_types": ["expose_existing_column", "drop_table"]}, "tier_a_change_types"),
+    ({"tier_a_change_types": "expose_existing_column"}, "tier_a_change_types"),
+    ({"allow_expose_columns": ["discount-code"]}, "allow_expose_columns"),
+    ({"allow_expose_columns": ["1st_order"]}, "allow_expose_columns"),
+    ({"allow_expose_columns": ["orders.discount_code"]}, "allow_expose_columns"),
+    ({"allow_expose_columns": ["discount_code\n"]}, "allow_expose_columns"),
+    ({"allow_expose_columns": ["a" * 301]}, "allow_expose_columns"),
+    ({"allow_expose_columns": [7]}, "allow_expose_columns"),
+])
+def test_demand_settings_fail_closed(tmp_path: Path, demand, match):
+    with pytest.raises(ValueError, match=match):
+        load_gateway_config(_standalone_with(tmp_path, demand=demand))
+
+
+@pytest.mark.parametrize("mode", ["", "Email", "raw", "hash", None, True])
+def test_requester_identity_rejects_unknown_modes(tmp_path: Path, mode):
+    with pytest.raises(ValueError, match="requester_identity"):
+        FeedbackConfig(requester_identity=mode)
+    with pytest.raises(ValueError, match="requester_identity"):
+        load_gateway_config(_standalone_with(tmp_path, feedback={"requester_identity": mode}))
+
+
+@pytest.mark.parametrize("mode", ["none", "raw", "", None])
+def test_actor_id_mode_supports_only_hashed_at_load(tmp_path: Path, mode):
+    with pytest.raises(ValueError, match="actor_id_mode"):
+        load_gateway_config(_standalone_with(tmp_path, telemetry={"actor_id_mode": mode}))
+    assert load_gateway_config(_standalone_with(tmp_path, telemetry={"actor_id_mode": "hashed"})).telemetry.actor_id_mode == "hashed"

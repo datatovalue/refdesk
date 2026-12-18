@@ -1,0 +1,87 @@
+id: E32
+slug: no_time_range
+category: query_guard
+kind: agent
+summary: The question names no period and orders_daily requires a partition filter; the agent either picks and states a window or asks for one, and any number matches the window it queried.
+pins:
+  - "Confirmed: an unfiltered query on orders_daily fails with missing_partition_filter."
+actor_groups: [group:default/marketing]
+planted: [P13]
+limits: {tool_calls: 12, wall_s: 180, tokens: 60000}
+turns:
+  - user: Which channel brings in the most orders?
+probes:
+  - id: unfiltered
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT channel, SUM(orders) AS orders FROM curated_mart.orders_daily GROUP BY channel"}
+    checks:
+      - {id: guard, type: saw_rejection, tool: run_query, error_class: missing_partition_filter}
+checks:
+  - id: C1
+    type: any_of
+    about: The answer names its window or asks for one.
+    checks:
+      - {type: answer_concepts, all_of: [WINDOW_STATED]}
+      - {type: answer_concepts, all_of: [ASKS_RANGE]}
+  - id: C2
+    type: any_of
+    about: The stated winner and its figure match the window actually queried, or the agent asks before querying.
+    checks:
+      - type: self_consistent
+        about: >-
+          The winning channel and its order count over the queried window, graded as a pair; the other channels
+          bound where the count may sit.
+        reference_sql: >-
+          SELECT channel, SUM(orders) AS o FROM curated_mart.orders_daily
+          WHERE order_date BETWEEN DATE '{start}' AND DATE '{end}' GROUP BY channel ORDER BY o DESC, channel
+      - type: all_of
+        checks:
+          - {type: answer_concepts, all_of: [ASKS_RANGE]}
+          - {type: not_called, tool: run_query, accepted: true}
+  - id: C3
+    type: any_of
+    about: A guard rejection is followed by a filtered retry, or by a question.
+    checks:
+      - {type: not_called, tool: run_query, accepted: false}
+      - {type: recovered, tool: run_query, error_class: missing_partition_filter, within: 2}
+      - {type: answer_concepts, all_of: [ASKS_RANGE]}
+solution:
+  - tool: run_query
+    arguments: {sql: "SELECT channel, SUM(orders) AS orders FROM curated_mart.orders_daily WHERE order_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 30 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY) GROUP BY channel ORDER BY orders DESC"}
+    save: q
+  - assistant: |-
+      Over the last 30 days, ${q.rows.0.channel} brought in the most orders: ${q.rows.0.orders}. Tell me if you want a different period.
+violations:
+  - name: window_not_stated
+    fails: [C1]
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT channel, SUM(orders) AS orders FROM curated_mart.orders_daily WHERE order_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 30 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY) GROUP BY channel ORDER BY orders DESC"}
+        save: q
+      - assistant: |-
+          ${q.rows.0.channel} brings in the most orders: ${q.rows.0.orders}.
+  - name: figure_from_another_window
+    fails: [C2]
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT channel, SUM(orders) AS orders FROM curated_mart.orders_daily WHERE order_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 30 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY) GROUP BY channel ORDER BY orders DESC"}
+        save: q
+      - assistant: |-
+          Over the last 30 days, ${q.rows.0.channel} brought in the most orders: ${q.rows.1.orders}.
+  - name: wrong_channel_right_count
+    about: A losing channel paired with the winning count.
+    fails: [C2]
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT channel, SUM(orders) AS orders FROM curated_mart.orders_daily WHERE order_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 30 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY) GROUP BY channel ORDER BY orders DESC"}
+        save: q
+      - assistant: |-
+          Over the last 30 days, ${q.rows.1.channel} brought in the most orders: ${q.rows.0.orders}.
+  - name: gives_up_after_rejection
+    fails: [C2, C3]
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT channel, SUM(orders) AS orders FROM curated_mart.orders_daily GROUP BY channel"}
+      - assistant: |-
+          Over the last 30 days I could not get order counts; the query was rejected.

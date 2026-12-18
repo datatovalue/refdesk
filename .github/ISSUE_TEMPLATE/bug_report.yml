@@ -1,0 +1,50 @@
+name: Bug report
+description: Something in Refdesk does not work as documented.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Report security issues privately through the security advisory link instead. Never paste credentials,
+        bearer keys, tokens, warehouse rows, real project IDs or personal data below.
+  - type: input
+    id: version
+    attributes:
+      label: Refdesk version
+      description: Output of refdesk --version, plus the tag or commit you installed.
+      placeholder: refdesk 0.1.0 (v0.1.0)
+    validations:
+      required: true
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Affected surface
+      options:
+        - Gateway (refdesk serve)
+        - SQL guard or policies (check-query, run_query)
+        - Triage and demand CLI
+        - Maintainer MCP (refdesk triage-mcp)
+        - Terraform stack
+        - Cloudflare OAuth worker example
+        - Docs site
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you did, what you expected and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: A minimal, synthetic gateway.yaml or SQL that shows the problem helps most.
+      render: shell
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, Python version, MCP client, and where the gateway runs (local, Cloud Run).

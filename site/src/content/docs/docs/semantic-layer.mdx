@@ -1,0 +1,79 @@
+---
+title: Semantic Layer
+description: Serve canonical SQL metrics, table contracts, and business concepts from Stringline or standalone YAML.
+---
+
+Refdesk loads table schemas, metric formulas, business concepts and ownership from a **[Stringline](https://stringline.org) estate**, from **standalone `gateway.yaml`**, or from both merged.
+
+## Option A: Stringline estate
+
+Point `gateway.yaml` at a Stringline v0.1 directory:
+
+```yaml
+stringline:
+  estate_dir: "./estate"
+  dataset_map:
+    commerce: "curated_mart"
+```
+
+Refdesk reads five layers directly, with no build step:
+
+| Stringline path | Standard | How Refdesk uses it |
+|---|---|---|
+| `contracts/**/*.odcs.yaml` | ODCS v3.2 | Table descriptions, queryable column allowlists, `personalData` flags, `partitionField`, `requirePartitionFilter`, `context.instructions` and freshness SLAs. |
+| `semantic/**/*.ossie.yaml` | Apache Ossie | Metric SQL (`canonical_sql`), synonyms, caveats, source tables and linked concepts. |
+| `context/**/*.md` | OKF v0.3 Markdown | Business definitions, `# Rules for agents` and `# Not to be confused with` warnings. |
+| `policies/*.cedar` | Cedar | Dataset `permit` / `forbid` rules and column `personalData` `forbid` rules. |
+| `CODEOWNERS` | GitHub CODEOWNERS | Fallback ticket owner in `refdesk synth-ticket`. |
+
+## Option B: Standalone `gateway.yaml`
+
+Without Stringline, declare `tables`, `metrics`, `concepts` and `policies` in `gateway.yaml` (policies: see [Cedar or YAML policies](/docs/security-and-limits/#cedar-or-yaml-policies)):
+
+```yaml
+tables:
+  - id: "curated_mart.orders_daily"
+    table: "orders_daily"
+    description: "Daily non-cancelled orders and net revenue."
+    instructions: "Always filter order_date (UTC)."
+    owner: "@acme/analytics"
+    partition_field: "order_date"
+    require_partition_filter: true
+    columns:
+      - {name: order_date, type: DATE, description: "UTC order date"}
+      - {name: orders, type: INT64, description: "Non-cancelled order count"}
+      - {name: sessions, type: INT64, description: "Site sessions"}
+      - {name: customer_email, type: STRING, personal_data: "direct", description: "Restricted PII"}
+
+metrics:
+  - name: "conversion_rate"
+    display_name: "Order Conversion Rate"
+    description: "Non-cancelled orders divided by sessions."
+    sql: "SAFE_DIVIDE(SUM(orders), SUM(sessions))"
+    synonyms: ["cvr", "order cvr"]
+    source_tables: ["acme-analytics.curated_mart.orders_daily"]
+    caveats: "Sum numerator and denominator before dividing; never average daily rates."
+```
+
+## Group-filtered metrics
+
+Before a metric appears in `list_metrics`, `get_metric`, MCP resources or `export-skill --groups`, Refdesk parses its SQL with `sqlglot` against its `source_tables`:
+
+- A metric is hidden from callers denied any of its source tables, or whose SQL reads a restricted or uncontracted column for them.
+- Asking `get_metric` or `get_concept` for a hidden metric or concept logs a `policy_denied` event and returns an access-denied message that reveals neither formula nor source tables.
+- When several visible metrics tie on a synonym, `get_metric` returns `ambiguous: true` and tells the agent to ask the user which one they mean.
+
+## Delivering context to clients
+
+Some clients, including `claude.ai` custom connectors, ignore `server.instructions`, so Refdesk delivers rules through four channels:
+
+1. **Tool results:** `list_tables` returns `estate_notes` (`server.instructions` or `instructions_file`) with the approved tables; `describe_table` returns contract columns and `uncontracted_column_count` when physical columns sit outside the contract.
+2. **Semantic tools:** `list_metrics` (names, synonyms and source tables only: it returns no SQL), `get_metric(query)` (the canonical SQL to use exactly) and `get_concept(query)`.
+3. **Resources and prompts:** `guide://agent-skill`, `metric://{name}`, `concept://{name}` and the `analyze_metric` prompt.
+4. **Claude skill:** `export-skill` builds a group-scoped `SKILL.md` or `.zip` for Claude Projects and Claude for Teams:
+
+```bash
+refdesk export-skill --config gateway.yaml \
+  --groups group:default/analytics \
+  --zip acme-analytics-skill.zip
+```

@@ -1,0 +1,33 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+dist/
+build/
+uv.lock
+
+# Evals
+.eval-runs/
+
+# Terraform: .terraform.lock.hcl and terraform.tfvars.example stay tracked
+.terraform/
+*.tfvars
+!terraform/terraform.tfvars.example
+backend_override.tf
+*.tfstate
+*.tfstate.*
+crash.log
+
+# Node, Astro and Wrangler
+node_modules/
+.astro/
+.wrangler/
+
+# Local
+.env
+.env.*
+.DS_Store

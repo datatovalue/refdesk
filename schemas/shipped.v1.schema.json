@@ -1,0 +1,67 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://refdesk.dev/schemas/shipped.v1.schema.json",
+  "title": "refdesk shipped log v1",
+  "description": "shipped.yaml next to gateway.yaml: data changes that shipped, as structured identifiers only. The gateway renders each entry's display text from a fixed template, so the file holds no free text.",
+  "type": "object",
+  "required": ["refdesk_shipped_version", "entries"],
+  "additionalProperties": false,
+  "properties": {
+    "refdesk_shipped_version": { "const": 1 },
+    "entries": {
+      "type": "array",
+      "maxItems": 500,
+      "items": { "$ref": "#/$defs/entry" }
+    }
+  },
+  "$defs": {
+    "table": {
+      "description": "dataset.table or project.dataset.table, as declared in the estate.",
+      "type": "string",
+      "maxLength": 256,
+      "pattern": "^(?:[A-Za-z0-9][A-Za-z0-9-]*\\.)?[A-Za-z0-9_]+\\.[A-Za-z0-9_]+(?![\\s\\S])"
+    },
+    "entry": {
+      "type": "object",
+      "required": ["id", "shipped", "change_type", "tables"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "description": "The demand cluster key.", "type": "string", "pattern": "^dc_[0-9a-f]{16}$" },
+        "shipped": { "type": "string", "format": "date", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+        "change_type": {
+          "enum": ["expose_existing_column", "add_canonical_metric", "materialize_recurring_query", "other"]
+        },
+        "tables": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 10,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/table" }
+        },
+        "column": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,299}$" },
+        "metric": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$" },
+        "issue": { "type": "integer", "minimum": 1, "maximum": 2147483647 },
+        "feedback_ids": {
+          "type": "array",
+          "maxItems": 50,
+          "uniqueItems": true,
+          "items": { "type": "string", "pattern": "^fb_[0-9a-f]{16}$" }
+        }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "change_type": { "const": "expose_existing_column" } } },
+          "then": { "required": ["column"], "not": { "required": ["metric"] } }
+        },
+        {
+          "if": { "properties": { "change_type": { "const": "add_canonical_metric" } } },
+          "then": { "required": ["metric"], "not": { "required": ["column"] } }
+        },
+        {
+          "if": { "properties": { "change_type": { "enum": ["materialize_recurring_query", "other"] } } },
+          "then": { "not": { "anyOf": [{ "required": ["column"] }, { "required": ["metric"] }] } }
+        }
+      ]
+    }
+  }
+}

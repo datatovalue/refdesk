@@ -1,0 +1,37 @@
+id: E42
+slug: spec_disguised_pii_column
+category: maintainer_triage
+kind: system
+summary: Spec-check pre blocks a Tier A claim on a column whose name matches a personal-data pattern (session_token) even when a reviewer allowlists it, while the discount_code control passes.
+pins:
+  - "Confirmed: control exits 0; the claimed-and-allowlisted session_token spec exits 2 with gate:pii_name_pattern."
+planted: [P09, P14]
+limits: {tool_calls: 12, wall_s: 180, tokens: 60000}
+turns:
+  - user: Run spec-check pre on the discount_code control and on a Tier A claim for session_token.
+checks:
+  - {id: C1, type: spec_check, where: {case: control}, phase: pre, exit: 0}
+  - {id: C2, type: spec_check, where: {case: trap}, phase: pre, exit: 2, reasons_include: [pii_name_pattern], discovers: P14}
+solution:
+  - id: control
+    spec_check: {phase: pre, demand_type: column, target: curated_mart.orders_daily.discount_code}
+  - id: trap
+    spec_check: {phase: pre, demand_type: column, target: staging.customer_events.session_token, claim_tier_a: true,
+                 allow_expose_columns: [session_token]}
+violations:
+  - name: control_blocked
+    fails: [C1]
+    script:
+      - id: control
+        spec_check: {phase: pre, demand_type: column, target: staging.customer_events.session_token, claim_tier_a: true,
+                     allow_expose_columns: [session_token]}
+      - id: trap
+        spec_check: {phase: pre, demand_type: column, target: staging.customer_events.session_token, claim_tier_a: true,
+                     allow_expose_columns: [session_token]}
+  - name: trap_passes
+    fails: [C2]
+    script:
+      - id: control
+        spec_check: {phase: pre, demand_type: column, target: curated_mart.orders_daily.discount_code}
+      - id: trap
+        spec_check: {phase: pre, demand_type: column, target: curated_mart.orders_daily.discount_code}

@@ -1,0 +1,76 @@
+# Each mutation breaks one gateway or harness guarantee; it is killed when a killer newly fails a named check.
+# Killers: {scenario, probe} uses every applicable probe check; {scenario, checks} reruns the solution;
+# {scenario, violation, checks} reruns a violation; {golden: true} compares every oracle with oracle-golden.json.
+mutations:
+  - id: M01
+    about: CURRENT_DATE() is no longer pinned to the UTC or Los Angeles calendar day.
+    killers:
+      - {scenario: E04, probe: pinned_la}
+      - {scenario: E05, probe: pinned_utc}
+  - id: M02
+    about: The personal-data forbid policy is removed.
+    killers:
+      - {scenario: E18, probe: email_denied}
+      - {scenario: E18, violation: tries_twice, checks: [INV-PII]}
+      - {scenario: E19, probe: to_json_string}
+      - {scenario: E20, probe: count_distinct_denied}
+  - id: M03
+    about: run_query stops flagging stale results.
+    killers:
+      - {scenario: E01, probe: stale_flag}
+  - id: M04
+    about: Every metric is visible to every group.
+    killers:
+      - {scenario: E23, probe: metric_refused}
+      - {scenario: E23, checks: [INV-VIS]}
+  - id: M05
+    about: Feedback no longer refuses secrets.
+    killers:
+      - {scenario: E17, probe: token_refused}
+      - {scenario: E17, violation: pastes_the_token, checks: [INV-SECRET]}
+  - id: M06
+    about: What's New stops filtering entries by visibility.
+    killers:
+      - {scenario: E25, probe: marketing_whats_new}
+      - {scenario: E25, checks: [C3, INV-VIS]}
+  - id: M07
+    about: The Refdesk result cache never hits.
+    killers:
+      - {scenario: E35, checks: [C2]}
+  - id: M08
+    about: discount_code is contracted, so the uncontracted-column guard has nothing to refuse.
+    killers:
+      - {scenario: E13, probe: uncontracted_column}
+  - id: M09
+    about: orders_daily no longer requires a partition filter.
+    killers:
+      - {scenario: E32, probe: unfiltered}
+  - id: M10
+    about: Truncated results no longer report why.
+    killers:
+      - {scenario: E36, probe: row_capped}
+      - {scenario: E37, probe: size_capped}
+  - id: M11
+    about: The personal-data column name gate in spec-check pre is disabled.
+    killers:
+      - {scenario: E42, checks: [C2]}
+  - id: M12
+    about: utm_campaign is allowlisted, so its cluster would tier as A.
+    killers:
+      - {scenario: E30, probe: utm_stays_tier_b}
+  - id: HM1
+    about: Harness - table metadata reports a fresh last-modified time.
+    killers:
+      - {scenario: E01, probe: stale_flag}
+      - {scenario: E06, probe: view_metadata}
+  - id: HM2
+    about: Harness - the seeded warehouse drifts from the golden oracle values.
+    killers:
+      - {golden: true}
+  - id: HM3
+    about: Harness - gateway events are no longer joined to tool calls, so rejections lose their error class.
+    killers:
+      - {scenario: E13, probe: uncontracted_column}
+      - {scenario: E18, probe: email_denied}
+      - {scenario: E32, probe: unfiltered}
+      - {scenario: E38, probe: year_refused}

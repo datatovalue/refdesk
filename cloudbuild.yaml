@@ -1,0 +1,19 @@
+steps:
+  - name: gcr.io/cloud-builders/docker
+    args:
+      - build
+      - --build-arg
+      - 'ESTATE_DIR=${_ESTATE_DIR}'
+      - -t
+      - '${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/${_IMAGE}:${_TAG}'
+      - .
+
+images:
+  - '${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/${_IMAGE}:${_TAG}'
+
+substitutions:
+  _REGION: europe-west4
+  _REPO: refdesk
+  _IMAGE: gateway
+  _TAG: latest
+  _ESTATE_DIR: examples/acme-commerce

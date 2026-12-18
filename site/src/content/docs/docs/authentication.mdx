@@ -1,0 +1,110 @@
+---
+title: Authentication
+description: Static Bearer keys for shared connectors, OAuth 2.1 / OIDC JWTs for per-user identity, the Cloudflare Worker front door, and requester email.
+---
+
+Refdesk accepts two kinds of credential on `POST /mcp`. Static Bearer keys are the default; OAuth 2.1 / OIDC JWT verification runs alongside them or on its own.
+
+| | Static Bearer keys (`REFDESK_KEYS`) | OAuth 2.1 / OIDC JWT (`REFDESK_OAUTH_*`) |
+|---|---|---|
+| **Best for** | Shared Claude for Teams connectors, CI smoke tests, local dev | Per-user groups and per-user demand attribution |
+| **Groups** | Bound per key | Mapped from the verified JWT `groups_claim` |
+| **Telemetry `actor_id`** | Empty (`actor_provenance: "shared_connector"`) | `a_<32hex>`: salted HMAC-SHA256 of case-preserving `issuer\|sub`, never a raw email or `sub` |
+| **`/.well-known/oauth-protected-resource`** | `404`, so clients never start OAuth discovery | `200` with RFC 9728 metadata |
+| **`401` responses** | No `WWW-Authenticate` header | `WWW-Authenticate: Bearer resource_metadata="..."` |
+
+Set `feedback.enabled: false` in `gateway.yaml` to unregister `report_feedback`, so every advertised tool has `readOnlyHint: true`.
+
+## Static Bearer keys
+
+Set `REFDESK_KEYS` (from Secret Manager in production) to a JSON object of connector names and RFC 6750 tokens:
+
+```json
+{
+  "claude_editorial": {
+    "key": "<random-token-1>",
+    "groups": ["group:default/editorial"]
+  },
+  "claude_analytics": {
+    "key": "<random-token-2>",
+    "groups": ["group:default/analytics"]
+  },
+  "claude_privacy": {
+    "key": "<random-token-3>",
+    "groups": ["group:default/analytics", "group:default/privacy"]
+  }
+}
+```
+
+- A bare string value (`{"claude_analytics": "<token>"}`) gets `auth.default_groups` from `gateway.yaml`.
+- Keys are compared in constant time over SHA-256 digests.
+- Refdesk refuses to start on duplicate client names, a token shared by two clients, empty `groups`, whitespace-padded tokens or unknown fields.
+
+## OAuth 2.1 / OIDC JWT
+
+Set the `REFDESK_OAUTH_*` variables and a non-empty `REFDESK_ACTOR_HASH_SALT`:
+
+```bash
+REFDESK_OAUTH_ISSUER="https://auth.acme.example"
+REFDESK_OAUTH_AUDIENCE="https://mcp.acme.example/mcp"
+REFDESK_OAUTH_JWKS_URI="https://auth.acme.example/.well-known/jwks.json"
+REFDESK_OAUTH_RESOURCE="https://mcp.acme.example/mcp"
+REFDESK_OAUTH_GROUPS_CLAIM="groups"
+REFDESK_OAUTH_GROUP_MAP='{"acme-data-analysts": "group:default/analytics", "acme-dpo": "group:default/privacy"}'
+REFDESK_OAUTH_ALGORITHMS="RS256,ES256"
+REFDESK_OAUTH_SCOPES="mcp"
+REFDESK_ACTOR_HASH_SALT="<random-secret-from-secret-manager>"
+```
+
+Every check fails closed:
+
+- **Asymmetric algorithms only:** `RS256`, `RS384`, `RS512`, `ES256`, `ES384`, `ES512`, `EdDSA`. `none` and `HS*` are refused at startup.
+- **Claims and keys:** every token needs valid `iss`, `aud`, `exp` (30-second leeway) and a non-empty `sub`, verified against the `https://` `jwks_uri` (10-second fetch timeout, cached). An unreachable JWKS returns `503` without a `WWW-Authenticate` loop.
+- **Configuration:** an unknown `REFDESK_OAUTH_*` variable stops startup, so a typo such as `REFDESK_OAUTH_GROUPS_MAP` cannot silently drop the group map. RFC 9728 metadata lists `scopes_supported` only when `REFDESK_OAUTH_SCOPES` is set.
+- **Actor hashing:** OAuth mode refuses to start without `REFDESK_ACTOR_HASH_SALT`.
+- **Groups:** with `REFDESK_OAUTH_GROUP_MAP` set, only mapped groups count. Without it, claim values must already match `^group:[a-z0-9_-]+/[a-z0-9_.-]+$`. A valid token with zero groups gets `403`.
+- **Both modes:** with `REFDESK_KEYS` and `REFDESK_OAUTH_*` both set, static keys are checked first, then the JWT.
+
+## Cloudflare Worker front door
+
+When your MCP client expects an OAuth 2.1 authorization server, put `examples/cloudflare-oauth-worker/` in front of Refdesk. People sign in with Google Workspace or a single Microsoft Entra ID tenant. For each `POST /mcp`, the Worker re-checks the user's tenant and groups, signs a 60-second ES256 JWT, and forwards only the MCP headers. Google and Entra tokens never reach Refdesk. The Worker's README covers identity provider setup, settings, key generation, deployment and revocation.
+
+Set `REFRESH_TOKEN_TTL_SECONDS` on the Worker to configure the refresh window from code exchange. It defaults to seven days when unset or empty. Use a quoted string in `wrangler.jsonc`. Use `"0"` to disable refresh or a whole number of seconds from `"3660"` to `"2592000"` (30 days). Changes to the Worker's group mappings apply on every MCP request and refresh.
+
+Point Refdesk at the Worker:
+
+```bash
+REFDESK_OAUTH_ISSUER="https://mcp.acme.example"
+REFDESK_OAUTH_JWKS_URI="https://mcp.acme.example/.well-known/jwks.json"
+REFDESK_OAUTH_AUDIENCE="https://mcp.acme.example/mcp"
+REFDESK_OAUTH_RESOURCE="https://mcp.acme.example/mcp"
+REFDESK_OAUTH_ALGORITHMS="ES256"
+REFDESK_OAUTH_SCOPES="mcp"
+REFDESK_ACTOR_HASH_SALT="<random-secret-from-secret-manager>"
+```
+
+Set `REFDESK_OAUTH_GROUP_MAP` only when Entra group IDs pass through. With a map set, Refdesk drops every group the map does not list.
+
+**Offboard users.** Refresh re-checks the stored grant against current Worker group settings and never contacts Google or Entra. Suspending or deleting an account at the identity provider alone can leave it with access for the full refresh window, especially with `DEFAULT_DOMAIN_GROUPS` or Entra pass-through groups captured at sign-in. Allow up to 10 minutes for an outstanding authorization code to be exchanged and account for any access token still within its lifetime.
+
+To cut access sooner, remove the user from `USER_GROUPS_JSON` if no default or Entra pass-through groups cover them. Otherwise, delete all their `grant:<user>:*` and matching `token:<user>:*` keys in `OAUTH_KV`, using `google%3A<sub>` or `entra%3A<oid>` for `<user>`. KV deletions usually propagate within 60 seconds. Setting `REFRESH_TOKEN_TTL_SECONDS` to `"0"` blocks refreshes for everyone once the new settings are live. Active access tokens can still last up to an hour.
+
+> **Claude connectors and Data Artifacts.** Give the connector a display name of letters, numbers and spaces only; punctuation can stop live Artifacts from matching its tool namespace. An Artifact that declares only read-only tools such as `run_query` shows a **Read only** permission prompt, even when `report_feedback` is available in chat. Dashboard editors can share results of fixed queries with viewers who lack source access; admins control this under **Organization settings → Artifacts → Templates → Data** ([Claude Data sharing settings](https://support.claude.com/en/articles/17454700-get-started-with-claude-data)).
+
+## Requester email
+
+Off by default: a feedback record names only the pseudonymous `actor_id`. To follow up by email, or to DM requesters when their request ships, turn on both settings. With only one, no email is recorded.
+
+1. **Worker:** `FORWARD_REQUESTER_EMAIL: "true"`. Google sessions forward the verified, lowercased `email` and `email_verified: true`. Entra forwards nothing, because its email claims are not verified. Any value other than `"true"`, `"false"` or unset fails closed. The consent page says the email is sent.
+2. **Refdesk `gateway.yaml`:**
+
+   ```yaml
+   feedback:
+     requester_identity: email   # none | hashed (default) | email
+   ```
+
+   Refdesk reads the email only from a JWT that passed every check and carries a Boolean `email_verified: true`, and writes it only into `report_feedback` records, never into telemetry, job labels or tool results. Static Bearer keys never carry one.
+
+`requester_identity: none` goes the other way: feedback records omit direct request and actor identifiers (`actor_id`, `rid`, `trace_id`, `mcp_session_id` and `related_job_id`) so they cannot be joined by key to query telemetry, though contextual correlation on `client`, timestamp and `related_tables` remains possible.
+
+The Terraform view `mcp_feedback.v_feedback_requesters` exposes `feedback_id`, `requester_email`, `missing_entity`, `stuck_metric` and `timestamp` for the last 180 days. In Refdesk, only `refdesk notify-shipped --dm-requesters` reads it ([Tell requesters](/docs/demand-and-factory/#tell-requesters)). Anyone who can read `mcp_feedback`, including `triage_viewers`, or the project's `_Default` log bucket can also read the email. The Worker README lists how to narrow and erase it.

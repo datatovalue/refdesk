@@ -1,0 +1,61 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://refdesk.dev/schemas/feedback.v1.schema.json",
+  "title": "refdesk feedback CloudEvent v1",
+  "description": "CloudEvents 1.0 envelope for structured user+agent feedback captured inside client-owned GCP.",
+  "type": "object",
+  "required": ["specversion", "type", "source", "id", "time", "datacontenttype", "data"],
+  "additionalProperties": true,
+  "properties": {
+    "specversion": { "const": "1.0" },
+    "type": { "const": "dev.refdesk.feedback.v1" },
+    "source": { "type": "string", "minLength": 1, "maxLength": 256 },
+    "id": { "type": "string", "pattern": "^fb_[0-9a-f]{12,32}$" },
+    "time": { "type": "string", "format": "date-time" },
+    "datacontenttype": { "const": "application/json" },
+    "data": {
+      "type": "object",
+      "required": ["client", "kind", "urgency", "summary"],
+      "additionalProperties": false,
+      "properties": {
+        "client": { "type": "string", "maxLength": 64 },
+        "actor_id": { "type": "string", "maxLength": 64 },
+        "actor_groups": { "type": "array", "items": { "type": "string", "maxLength": 128 } },
+        "rid": { "type": "string", "maxLength": 64 },
+        "trace_id": { "type": "string", "maxLength": 64 },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "data_gap",
+            "stuck_calculation",
+            "missing_metric",
+            "wrong_number",
+            "access_request",
+            "feature_request",
+            "frustration"
+          ]
+        },
+        "urgency": { "type": "string", "enum": ["low", "normal", "high"] },
+        "impact": { "type": "string", "enum": ["blocked", "worked_around", "friction"] },
+        "goal": { "type": "string", "maxLength": 300 },
+        "summary": { "type": "string", "minLength": 10, "maxLength": 500 },
+        "missing_entity": { "type": "string", "maxLength": 160 },
+        "stuck_metric": { "type": "string", "maxLength": 160 },
+        "expected_vs_actual": { "type": "string", "maxLength": 300 },
+        "related_tables": {
+          "type": "array",
+          "maxItems": 10,
+          "items": { "type": "string", "pattern": "^[A-Za-z0-9_.-]{1,256}$" }
+        },
+        "related_job_id": { "type": "string", "maxLength": 128 },
+        "suggested_grain": { "type": "string", "maxLength": 120 },
+        "requester_email": {
+          "description": "Verified email of an OAuth requester; present only under feedback.requester_identity: email.",
+          "type": "string",
+          "maxLength": 254,
+          "pattern": "^(?=[A-Za-z0-9._%+-]{1,64}@)[A-Za-z0-9_%+-]+(?:\\.[A-Za-z0-9_%+-]+)*@(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\\.)+(?:[A-Za-z]{2,63}|[Xx][Nn]--[A-Za-z0-9][A-Za-z0-9-]{0,57}[A-Za-z0-9])(?![\\s\\S])"
+        }
+      }
+    }
+  }
+}

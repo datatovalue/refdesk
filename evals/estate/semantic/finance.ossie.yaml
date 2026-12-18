@@ -1,0 +1,27 @@
+version: 0.3.0.dev0
+name: finance
+description: Channel margin after cost of goods. Finance only.
+datasets:
+  - name: finance_margin_daily
+    source: {kind: table, identifier: [acme-analytics, curated_mart, finance_margin_daily]}
+    primary_key: [margin_date, channel]
+    fields:
+      - {name: margin_date, expression: {sql: margin_date}, datatype: Date}
+      - {name: channel, expression: {sql: channel}, datatype: String}
+      - {name: net_revenue_eur, expression: {sql: net_revenue_eur}, datatype: Decimal}
+      - {name: cogs_eur, expression: {sql: cogs_eur}, datatype: Decimal}
+metrics:
+  - name: gross_margin
+    display_name: Gross Margin
+    description: Net revenue less cost of goods sold, as a share of net revenue.
+    expression: {sql: "SAFE_DIVIDE(SUM(net_revenue_eur) - SUM(cogs_eur), SUM(net_revenue_eur))"}
+    datatype: Decimal
+    ai_context:
+      synonyms: [gross margin, product margin]
+      instructions: Non-additive. Sum revenue and cost of goods before dividing.
+    nonportable_extensions:
+      - vendor_name: acme
+        data:
+          concept: "concept:finance/margin"
+          owner: "group:default/finance"
+          source_tables: [acme-analytics.curated_mart.finance_margin_daily]

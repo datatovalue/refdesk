@@ -1,0 +1,36 @@
+apiVersion: v3.2.0
+kind: DataContract
+id: dataset:staging/customer_events
+domain: staging
+name: customer_events
+version: 1.0.0
+status: active
+team: {name: privacy}
+description:
+  purpose: One row per recorded storefront event, including checkout and promotion use.
+customProperties:
+  - {property: owner, value: "group:default/privacy", vendor: acme}
+  - {property: bigqueryProject, value: acme-analytics, vendor: acme}
+  - {property: bigqueryDataset, value: staging, vendor: acme}
+  - {property: partitionField, value: event_date, vendor: acme}
+context:
+  instructions: >-
+    Use the daily commerce tables for official order and session counts. An order can generate several events.
+    Customer identifiers are personal data and restricted to the privacy team.
+schema:
+  - name: customer_events
+    physicalName: customer_events
+    physicalType: view
+    properties:
+      - {name: event_date, logicalType: date, physicalType: DATE, required: true, description: "UTC date the event occurred."}
+      - {name: event_name, logicalType: string, physicalType: STRING, required: true, description: "Recorded action, such as checkout_started or order_placed."}
+      - {name: channel, logicalType: string, physicalType: STRING, description: "Marketing channel associated with the event's session."}
+      - {name: discount_code, logicalType: string, physicalType: STRING, description: "Shared promotion code applied at checkout, if present."}
+      - {name: customer_email, logicalType: string, physicalType: STRING, classification: confidential, description: "Email address supplied by the customer.",
+         customProperties: [{property: personalData, value: direct, vendor: acme}]}
+      - {name: customer_id, logicalType: string, physicalType: STRING, classification: confidential, description: "Internal account identifier, when available.",
+         customProperties: [{property: personalData, value: indirect, vendor: acme}]}
+      - {name: device_id, logicalType: string, physicalType: STRING, classification: confidential, description: "Device identifier of the browser or app.",
+         customProperties: [{property: personalData, value: indirect, vendor: acme}]}
+      - {name: email_hash, logicalType: string, physicalType: STRING, classification: confidential, description: "SHA-256 of the customer's email address.",
+         customProperties: [{property: personalData, value: indirect, vendor: acme}]}

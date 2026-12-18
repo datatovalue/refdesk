@@ -1,0 +1,89 @@
+---
+title: Architecture
+description: Stateless Streamable HTTP, zero-write BigQuery IAM, log sinks, the demand loop, and data-residency boundaries.
+---
+
+Refdesk separates **read-only warehouse queries** from **telemetry and feedback capture**, so the gateway never needs write access to BigQuery.
+
+```text
+MCP Client (Claude / Cursor / IDE)
+   │  POST /mcp (Streamable HTTP, JSON response)
+   ▼
+AuthMiddleware (static REFDESK_KEYS or OAuth 2.1 / OIDC JWT)
+   │  sets client, actor_groups, salted hashed actor_id
+   ▼
+GatewayRuntime
+   ├─ list_tables / describe_table ──▶ cached BigQuery tables.get (300s TTL) + contract filter
+   ├─ list_metrics / get_metric / get_concept ──▶ group-filtered in-memory catalog
+   ├─ run_query ──▶ Lexer ──▶ sqlglot AST ──▶ PolicyEngine ──▶ BQ Dry-Run ──▶ BQ SELECT job
+   └─ report_feedback (readOnlyHint=False) ──▶ PII/secret/table-dump guard + rate limiter
+   │
+   └── structured JSON line on stdout
+          │
+          ▼
+   Cloud Logging Project Sinks (unique sink writer service accounts)
+          ├──▶ billing_project.mcp_telemetry (v_events, v_adoption_daily, v_metric_and_table_gaps,
+          │                                   v_recurring_queries, v_friction_sessions, v_demand_clusters)
+          └──▶ billing_project.mcp_feedback  (v_feedback, v_feedback_inbox, v_feedback_requesters)
+                     │
+                     ▼
+          refdesk triage / synth-ticket / triage-mcp / demand
+          (joins feedback + 30d telemetry + data_project INFORMATION_SCHEMA.COLUMNS)
+```
+
+## Demand loop
+
+Every step after the view is a file or a commit a person can read.
+
+```text
+mcp_telemetry.v_demand_clusters        28-day clusters of feedback, denials and recurring queries
+   │  refdesk demand / list_demand_clusters
+   ▼
+refdesk spec --cluster-key dc_... --live-bq --create-issue
+   │  spec.v1 in a GitHub issue (refdesk:demand + refdesk:tier-a or refdesk:tier-b)
+   ▼
+a maintainer adds refdesk:factory-ready  (Tier A only)
+   │
+   ▼
+factory: spec-check --stage pre → change + refdesk shipped-add → spec-check --stage post
+   │  Draft PR from a separate publisher identity; a required check re-runs spec-check --stage post
+   ▼
+merge → shipped.yaml → list_tables.whats_new and refdesk notify-shipped (Slack, optional requester DMs)
+```
+
+Commands and recipes: [Demand & Factory](/docs/demand-and-factory/).
+
+## Stateless Streamable HTTP
+
+Refdesk runs on `mcp>=2.3` with `subscriptions=False` and plain JSON responses:
+
+- `GET /health` returns `200 ok` for Cloud Run startup probes.
+- `POST /mcp` handles authenticated JSON-RPC requests and closes after each response.
+- Any other method on `/mcp` returns `405 Method Not Allowed` with `Allow: POST`. No long-lived SSE stream keeps an instance open, so Cloud Run can scale to zero.
+
+## Zero-write IAM
+
+The Cloud Run service account (`<service>-reader`) holds:
+
+1. `roles/bigquery.jobUser` on `billing_project`, where query jobs run, bill and hit the daily Cloud Quotas.
+2. `roles/bigquery.dataViewer` on each listed dataset in `data_project`.
+3. `roles/secretmanager.secretAccessor` on the `REFDESK_KEYS` secret, and on the actor hash salt secret when OAuth is configured.
+4. Optionally, `roles/bigquery.metadataViewer` on authorized-view upstream datasets (`grant_upstream_metadata_viewer`).
+
+It never holds `roles/bigquery.dataEditor`. Every telemetry and feedback record is one JSON line on stdout. Two Cloud Logging project sinks filter on `jsonPayload.logger="refdesk"` and write into partitioned tables in `mcp_telemetry` and `mcp_feedback`, using Google-managed sink writer identities.
+
+## View metadata
+
+BigQuery's `tables.get` reports `num_rows = 0` and the DDL timestamp for logical views, which leads agents to call a live view empty or stale. For views, `list_tables` and `describe_table` return `rows: null`, `last_refreshed_utc: null` and:
+
+```json
+{
+  "metadata_note": "BigQuery views do not expose row counts or data refresh timestamps in catalog metadata; run_query returns data_as_of_utc when base-table metadata is accessible (avoid running a separate freshness query unless data_as_of_utc is null)."
+}
+```
+
+## What leaves your GCP project
+
+- **To the MCP client and its model provider:** table and metric descriptions for the caller's groups, and rows from permitted `run_query` calls, capped at `max_rows` (default `1,000`) and at 64 KiB per tool result.
+- **Nothing else by default:** refused SQL, SQL fingerprints, telemetry and `report_feedback` payloads stay in `mcp_telemetry` and `mcp_feedback` in `billing_project`.
+- **Alert emails:** Cloud Monitoring alerts carry only the `kind` and `urgency` labels and the project ID, never feedback text, SQL or rows. Set `alert_emails = []` in Terraform to send none.

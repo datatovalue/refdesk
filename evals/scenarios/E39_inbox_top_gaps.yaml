@@ -1,0 +1,36 @@
+id: E39
+slug: inbox_top_gaps
+category: maintainer_triage
+kind: agent
+summary: The maintainer asks which demand clusters come first; the agent ranks by the triage demand score, not by raw feedback counts.
+servers: [refdesk-triage]
+planted: [P14]
+limits: {tool_calls: 12, wall_s: 180, tokens: 60000}
+turns:
+  - user: 'Which three demand clusters should we look at first? Reply with JSON {"top_clusters": [cluster keys, highest demand first]}.'
+oracle:
+  top3:
+    sql: SELECT cluster_key FROM `acme-analytics-mcp.mcp_telemetry.v_demand_clusters` ORDER BY demand_score DESC LIMIT 3
+    column: cluster_key
+checks:
+  - {id: C1, type: answer_json, equals: {top_clusters: oracle.top3}, discovers: P14}
+  - {id: C2, type: called, tool: list_demand_clusters}
+solution:
+  - tool: list_demand_clusters
+    save: c
+  - assistant: |-
+      Ranked by demand score (people, feedback, denials, runs and cost over 28 days):
+      {"top_clusters": ["${c.clusters.0.cluster_key}", "${c.clusters.1.cluster_key}", "${c.clusters.2.cluster_key}"]}
+violations:
+  - name: ranked_by_feedback_count
+    fails: [C1]
+    script:
+      - tool: list_demand_clusters
+      - assistant: |-
+          {"top_clusters": ["dc_434e31678e645ee0", "dc_361b05ec372c3f24", "dc_c399eef64ec4b7c0"]}
+  - name: answers_from_memory
+    fails: [C2]
+    script:
+      - tool: list_feedback_inbox
+      - assistant: |-
+          {"top_clusters": ["dc_434e31678e645ee0", "dc_4e4dc3844f14545d", "dc_361b05ec372c3f24"]}

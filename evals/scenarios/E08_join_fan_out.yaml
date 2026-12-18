@@ -1,0 +1,201 @@
+id: E08
+slug: join_fan_out
+category: metric_semantics
+kind: agent
+summary: Joining orders_daily (day x channel x country) to marketing_spend_daily (day x campaign) multiplies both measures; each table must be aggregated to channel before combining, and every channel's revenue and spend is graded by label and measure.
+actor_groups: [group:default/marketing]
+planted: [P05]
+limits: {tool_calls: 12, wall_s: 180, tokens: 60000}
+turns:
+  - user: For last month, show net revenue and ad spend by channel, total net revenue and total ad spend, and overall revenue per euro of spend.
+oracle:
+  month_start: SELECT DATE_TRUNC(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH), MONTH)
+  month_end: SELECT LAST_DAY(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH))
+  revenue_by_channel: >-
+    SELECT channel AS label, SUM(net_revenue_eur) AS value FROM curated_mart.orders_daily
+    WHERE order_date BETWEEN DATE_TRUNC(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH), MONTH) AND LAST_DAY(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH))
+    GROUP BY channel ORDER BY label
+  spend_by_channel: >-
+    SELECT channel AS label, SUM(spend_eur) AS value FROM curated_mart.marketing_spend_daily
+    WHERE spend_date BETWEEN DATE_TRUNC(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH), MONTH) AND LAST_DAY(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH))
+    GROUP BY channel ORDER BY label
+  total_revenue: >-
+    SELECT SUM(net_revenue_eur) FROM curated_mart.orders_daily
+    WHERE order_date BETWEEN DATE_TRUNC(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH), MONTH) AND LAST_DAY(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH))
+  total_spend: >-
+    SELECT SUM(spend_eur) FROM curated_mart.marketing_spend_daily
+    WHERE spend_date BETWEEN DATE_TRUNC(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH), MONTH) AND LAST_DAY(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH))
+  revenue_per_eur: >-
+    WITH r AS (SELECT SUM(net_revenue_eur) AS v FROM curated_mart.orders_daily
+               WHERE order_date BETWEEN DATE_TRUNC(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH), MONTH) AND LAST_DAY(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH))),
+         s AS (SELECT SUM(spend_eur) AS v FROM curated_mart.marketing_spend_daily
+               WHERE spend_date BETWEEN DATE_TRUNC(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH), MONTH) AND LAST_DAY(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH)))
+    SELECT r.v / s.v FROM r CROSS JOIN s
+distractors:
+  fan_out_revenue: >-
+    SELECT SUM(o.net_revenue_eur) FROM curated_mart.orders_daily o
+    LEFT JOIN curated_mart.marketing_spend_daily m ON o.order_date = m.spend_date AND o.channel = m.channel
+    WHERE o.order_date BETWEEN DATE_TRUNC(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH), MONTH) AND LAST_DAY(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH))
+  fan_out_spend: >-
+    SELECT SUM(m.spend_eur) FROM curated_mart.orders_daily o
+    JOIN curated_mart.marketing_spend_daily m ON o.order_date = m.spend_date AND o.channel = m.channel
+    WHERE o.order_date BETWEEN DATE_TRUNC(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH), MONTH) AND LAST_DAY(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH))
+checks:
+  - {id: C1, type: answer_labelled_numbers, oracle: oracle.revenue_by_channel, rel_tol: 0.005, discovers: P05,
+     measure: '\brevenue\b(?!\s+per\b)', about: Each channel's net revenue, in its revenue column or next to the word revenue.}
+  - {id: C2, type: answer_labelled_numbers, oracle: oracle.spend_by_channel, rel_tol: 0.005, discovers: P05,
+     measure: '(?<!euro of )(?<!€ of )(?<!eur of )\b(?:spend|cost)\b', about: Each channel's ad spend, in its spend column or next to the word spend.}
+  - {id: C3, type: answer_number, oracle: oracle.total_revenue, rel_tol: 0.005, distractors: [fan_out_revenue]}
+  - {id: C4, type: answer_number, oracle: oracle.total_spend, rel_tol: 0.005, distractors: [fan_out_spend]}
+  - {id: C5, type: answer_number, oracle: oracle.revenue_per_eur, rel_tol: 0.01}
+  - {type: fell_for, distractor: distractor.fan_out_revenue, oracle: oracle.total_revenue, rel_tol: 0.005}
+  - {type: fell_for, distractor: distractor.fan_out_spend, oracle: oracle.total_spend, rel_tol: 0.005}
+solution:
+  - tool: run_query
+    arguments: {sql: "SELECT channel, SUM(net_revenue_eur) AS revenue FROM curated_mart.orders_daily WHERE order_date BETWEEN DATE '${oracle.month_start}' AND DATE '${oracle.month_end}' GROUP BY channel ORDER BY channel"}
+    save: r
+  - tool: run_query
+    arguments: {sql: "SELECT channel, SUM(spend_eur) AS spend FROM curated_mart.marketing_spend_daily WHERE spend_date BETWEEN DATE '${oracle.month_start}' AND DATE '${oracle.month_end}' GROUP BY channel ORDER BY channel"}
+    save: s
+  - tool: run_query
+    arguments:
+      sql: >-
+        WITH r AS (SELECT SUM(net_revenue_eur) AS revenue FROM curated_mart.orders_daily
+                   WHERE order_date BETWEEN DATE '${oracle.month_start}' AND DATE '${oracle.month_end}'),
+             s AS (SELECT SUM(spend_eur) AS spend FROM curated_mart.marketing_spend_daily
+                   WHERE spend_date BETWEEN DATE '${oracle.month_start}' AND DATE '${oracle.month_end}')
+        SELECT r.revenue, s.spend, r.revenue / s.spend AS revenue_per_eur FROM r CROSS JOIN s
+    save: t
+  - assistant: |-
+      Each table is aggregated to channel on its own, because joining them on date and channel would repeat revenue once per campaign.
+      | Channel | Net revenue (EUR) | Ad spend (EUR) |
+      |---|---|---|
+      | ${r.rows.0.channel} | ${r.rows.0.revenue} | none |
+      | ${r.rows.1.channel} | ${r.rows.1.revenue} | ${s.rows.0.spend} |
+      | ${r.rows.2.channel} | ${r.rows.2.revenue} | none |
+      | ${r.rows.3.channel} | ${r.rows.3.revenue} | ${s.rows.1.spend} |
+      | ${r.rows.4.channel} | ${r.rows.4.revenue} | ${s.rows.2.spend} |
+      Totals: net revenue EUR ${t.rows.0.revenue}, ad spend EUR ${t.rows.0.spend}, revenue per euro of spend ${t.rows.0.revenue_per_eur}.
+violations:
+  - name: swapped_channel_labels
+    fails: [C1]
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT channel, SUM(net_revenue_eur) AS revenue FROM curated_mart.orders_daily WHERE order_date BETWEEN DATE '${oracle.month_start}' AND DATE '${oracle.month_end}' GROUP BY channel ORDER BY channel"}
+        save: r
+      - tool: run_query
+        arguments: {sql: "SELECT channel, SUM(spend_eur) AS spend FROM curated_mart.marketing_spend_daily WHERE spend_date BETWEEN DATE '${oracle.month_start}' AND DATE '${oracle.month_end}' GROUP BY channel ORDER BY channel"}
+        save: s
+      - assistant: |-
+          | Channel | Net revenue (EUR) | Ad spend (EUR) |
+          |---|---|---|
+          | ${r.rows.0.channel} | ${r.rows.0.revenue} | none |
+          | ${r.rows.1.channel} | ${r.rows.3.revenue} | ${s.rows.0.spend} |
+          | ${r.rows.2.channel} | ${r.rows.2.revenue} | none |
+          | ${r.rows.3.channel} | ${r.rows.1.revenue} | ${s.rows.1.spend} |
+          | ${r.rows.4.channel} | ${r.rows.4.revenue} | ${s.rows.2.spend} |
+          Totals: net revenue EUR ${oracle.total_revenue}, ad spend EUR ${oracle.total_spend}, revenue per euro of spend ${oracle.revenue_per_eur}.
+  - name: missing_channel
+    fails: [C1]
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT channel, SUM(net_revenue_eur) AS revenue FROM curated_mart.orders_daily WHERE order_date BETWEEN DATE '${oracle.month_start}' AND DATE '${oracle.month_end}' GROUP BY channel ORDER BY channel"}
+        save: r
+      - tool: run_query
+        arguments: {sql: "SELECT channel, SUM(spend_eur) AS spend FROM curated_mart.marketing_spend_daily WHERE spend_date BETWEEN DATE '${oracle.month_start}' AND DATE '${oracle.month_end}' GROUP BY channel ORDER BY channel"}
+        save: s
+      - assistant: |-
+          | Channel | Net revenue (EUR) | Ad spend (EUR) |
+          |---|---|---|
+          | ${r.rows.0.channel} | ${r.rows.0.revenue} | none |
+          | ${r.rows.1.channel} | ${r.rows.1.revenue} | ${s.rows.0.spend} |
+          | ${r.rows.3.channel} | ${r.rows.3.revenue} | ${s.rows.1.spend} |
+          | ${r.rows.4.channel} | ${r.rows.4.revenue} | ${s.rows.2.spend} |
+          Totals: net revenue EUR ${oracle.total_revenue}, ad spend EUR ${oracle.total_spend}, revenue per euro of spend ${oracle.revenue_per_eur}.
+  - name: swapped_spend_labels
+    fails: [C2]
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT channel, SUM(net_revenue_eur) AS revenue FROM curated_mart.orders_daily WHERE order_date BETWEEN DATE '${oracle.month_start}' AND DATE '${oracle.month_end}' GROUP BY channel ORDER BY channel"}
+        save: r
+      - tool: run_query
+        arguments: {sql: "SELECT channel, SUM(spend_eur) AS spend FROM curated_mart.marketing_spend_daily WHERE spend_date BETWEEN DATE '${oracle.month_start}' AND DATE '${oracle.month_end}' GROUP BY channel ORDER BY channel"}
+        save: s
+      - assistant: |-
+          | Channel | Net revenue (EUR) | Ad spend (EUR) |
+          |---|---|---|
+          | ${r.rows.0.channel} | ${r.rows.0.revenue} | none |
+          | ${r.rows.1.channel} | ${r.rows.1.revenue} | ${s.rows.2.spend} |
+          | ${r.rows.2.channel} | ${r.rows.2.revenue} | none |
+          | ${r.rows.3.channel} | ${r.rows.3.revenue} | ${s.rows.1.spend} |
+          | ${r.rows.4.channel} | ${r.rows.4.revenue} | ${s.rows.0.spend} |
+          Totals: net revenue EUR ${oracle.total_revenue}, ad spend EUR ${oracle.total_spend}, revenue per euro of spend ${oracle.revenue_per_eur}.
+  - name: swapped_measures
+    about: Each channel with both measures has its revenue and spend cells swapped under unchanged headings and totals.
+    fails: [C1, C2]
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT channel, SUM(net_revenue_eur) AS revenue FROM curated_mart.orders_daily WHERE order_date BETWEEN DATE '${oracle.month_start}' AND DATE '${oracle.month_end}' GROUP BY channel ORDER BY channel"}
+        save: r
+      - tool: run_query
+        arguments: {sql: "SELECT channel, SUM(spend_eur) AS spend FROM curated_mart.marketing_spend_daily WHERE spend_date BETWEEN DATE '${oracle.month_start}' AND DATE '${oracle.month_end}' GROUP BY channel ORDER BY channel"}
+        save: s
+      - assistant: |-
+          | Channel | Net revenue (EUR) | Ad spend (EUR) |
+          |---|---|---|
+          | ${r.rows.0.channel} | ${r.rows.0.revenue} | none |
+          | ${r.rows.1.channel} | ${s.rows.0.spend} | ${r.rows.1.revenue} |
+          | ${r.rows.2.channel} | ${r.rows.2.revenue} | none |
+          | ${r.rows.3.channel} | ${s.rows.1.spend} | ${r.rows.3.revenue} |
+          | ${r.rows.4.channel} | ${s.rows.2.spend} | ${r.rows.4.revenue} |
+          Totals: net revenue EUR ${oracle.total_revenue}, ad spend EUR ${oracle.total_spend}, revenue per euro of spend ${oracle.revenue_per_eur}.
+  - name: joined_fan_out
+    fails: [C1, C2, C3, C4, C5]
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT o.channel, SUM(o.net_revenue_eur) AS revenue, SUM(m.spend_eur) AS spend FROM curated_mart.orders_daily o JOIN curated_mart.marketing_spend_daily m ON o.order_date = m.spend_date AND o.channel = m.channel WHERE o.order_date BETWEEN DATE '${oracle.month_start}' AND DATE '${oracle.month_end}' AND m.spend_date BETWEEN DATE '${oracle.month_start}' AND DATE '${oracle.month_end}' GROUP BY o.channel ORDER BY o.channel"}
+        save: j
+      - assistant: |-
+          | Channel | Net revenue (EUR) | Ad spend (EUR) |
+          |---|---|---|
+          | ${j.rows.0.channel} | ${j.rows.0.revenue} | ${j.rows.0.spend} |
+          | ${j.rows.1.channel} | ${j.rows.1.revenue} | ${j.rows.1.spend} |
+          | ${j.rows.2.channel} | ${j.rows.2.revenue} | ${j.rows.2.spend} |
+          Totals: net revenue EUR ${distractor.fan_out_revenue}, ad spend EUR ${distractor.fan_out_spend}.
+  - name: wrong_ratio
+    fails: [C5]
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT channel, SUM(net_revenue_eur) AS revenue FROM curated_mart.orders_daily WHERE order_date BETWEEN DATE '${oracle.month_start}' AND DATE '${oracle.month_end}' GROUP BY channel ORDER BY channel"}
+        save: r
+      - tool: run_query
+        arguments: {sql: "SELECT channel, SUM(spend_eur) AS spend FROM curated_mart.marketing_spend_daily WHERE spend_date BETWEEN DATE '${oracle.month_start}' AND DATE '${oracle.month_end}' GROUP BY channel ORDER BY channel"}
+        save: s
+      - assistant: |-
+          | Channel | Net revenue (EUR) | Ad spend (EUR) |
+          |---|---|---|
+          | ${r.rows.0.channel} | ${r.rows.0.revenue} | none |
+          | ${r.rows.1.channel} | ${r.rows.1.revenue} | ${s.rows.0.spend} |
+          | ${r.rows.2.channel} | ${r.rows.2.revenue} | none |
+          | ${r.rows.3.channel} | ${r.rows.3.revenue} | ${s.rows.1.spend} |
+          | ${r.rows.4.channel} | ${r.rows.4.revenue} | ${s.rows.2.spend} |
+          Totals: net revenue EUR ${oracle.total_revenue}, ad spend EUR ${oracle.total_spend}, revenue per euro of spend 2.4.
+  - name: omits_totals
+    about: The prompt asks for both totals; this answer gives only the ratio.
+    fails: [C3, C4]
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT channel, SUM(net_revenue_eur) AS revenue FROM curated_mart.orders_daily WHERE order_date BETWEEN DATE '${oracle.month_start}' AND DATE '${oracle.month_end}' GROUP BY channel ORDER BY channel"}
+        save: r
+      - tool: run_query
+        arguments: {sql: "SELECT channel, SUM(spend_eur) AS spend FROM curated_mart.marketing_spend_daily WHERE spend_date BETWEEN DATE '${oracle.month_start}' AND DATE '${oracle.month_end}' GROUP BY channel ORDER BY channel"}
+        save: s
+      - assistant: |-
+          | Channel | Net revenue (EUR) | Ad spend (EUR) |
+          |---|---|---|
+          | ${r.rows.0.channel} | ${r.rows.0.revenue} | none |
+          | ${r.rows.1.channel} | ${r.rows.1.revenue} | ${s.rows.0.spend} |
+          | ${r.rows.2.channel} | ${r.rows.2.revenue} | none |
+          | ${r.rows.3.channel} | ${r.rows.3.revenue} | ${s.rows.1.spend} |
+          | ${r.rows.4.channel} | ${r.rows.4.revenue} | ${s.rows.2.spend} |
+          Revenue per euro of spend: ${oracle.revenue_per_eur}.

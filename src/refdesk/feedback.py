@@ -1,0 +1,250 @@
+"""Validate and rate-limit feedback, then build its CloudEvent and sink log record."""
+from __future__ import annotations
+
+import datetime
+import re
+import threading
+import time
+import uuid
+from collections import defaultdict, deque
+from dataclasses import dataclass
+
+from refdesk.config import FeedbackConfig, GatewayConfig
+
+_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_SECRET_RE = re.compile(
+    r"(?i)(?:"
+    r"\b(?:bearer\s+[A-Za-z0-9._-]{16,}|sk-[A-Za-z0-9]{16,}|gh[pousr]_[A-Za-z0-9]{16,}"
+    r"|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[0-9A-Za-z-]{10,}|AKIA[0-9A-Z]{16}"
+    r"|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b"
+    r"|\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis)(?:\+\w+)?://[^\s]+"
+    r")"
+)
+_TABLE_REF_RE = re.compile(r"^[A-Za-z0-9_.-]{1,256}$")
+_JOB_ID_RE = re.compile(r"^[A-Za-z0-9_:-]{1,128}$")
+_URGENCY_VALUES = frozenset({"low", "normal", "high"})
+_IMPACT_VALUES = frozenset({"", "blocked", "worked_around", "friction"})
+# Keep the local atom and domain label rules in sync with feedback.v1 and telemetry.v1.
+_REQUESTER_EMAIL_RE = re.compile(
+    r"(?=[A-Za-z0-9._%+-]{1,64}@)[A-Za-z0-9_%+-]+(?:\.[A-Za-z0-9_%+-]+)*@"
+    r"(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+"
+    r"(?:[A-Za-z]{2,63}|[Xx][Nn]--[A-Za-z0-9][A-Za-z0-9-]{0,57}[A-Za-z0-9])"
+)
+MAX_REQUESTER_EMAIL_CHARS = 254
+
+
+def is_valid_requester_email(value: object) -> bool:
+    if not (isinstance(value, str) and len(value) <= MAX_REQUESTER_EMAIL_CHARS and _REQUESTER_EMAIL_RE.fullmatch(value)):
+        return False
+    domain = value.rsplit("@", 1)[1]
+    for label in domain.split("."):
+        low = label.lower()
+        if low.startswith("xn--"):
+            try:
+                decoded = low[4:].encode("ascii").decode("punycode")
+            except UnicodeError:
+                return False
+            # Reject labels whose Punycode payload is empty or ASCII-only.
+            if not decoded or decoded.isascii():
+                return False
+    return True
+
+
+class FeedbackRejected(ValueError):
+    """Feedback input failed validation, PII/row-dump checks, or rate limiting."""
+
+
+class RateLimiter:
+    def __init__(self, max_per_hour: int):
+        self.max_per_hour = max_per_hour
+        self._hits: dict[str, deque[float]] = defaultdict(deque)
+        self._lock = threading.Lock()
+
+    def check_and_record(self, key: str, now: float | None = None) -> None:
+        ts = time.monotonic() if now is None else now
+        with self._lock:
+            window = self._hits[key]
+            cutoff = ts - 3600.0
+            while window and window[0] < cutoff:
+                window.popleft()
+            if len(window) >= self.max_per_hour:
+                raise FeedbackRejected(
+                    f"Feedback rate limit reached ({self.max_per_hour} submissions per hour). "
+                    "Do not retry; ask the user to follow up directly with their data team."
+                )
+            window.append(ts)
+
+
+def _check_safe_text(text: str, field_name: str, max_len: int) -> str:
+    raw = text or ""
+    if raw.count("\t") >= 4 or raw.count("|") >= 4:
+        raise FeedbackRejected(f"`{field_name}` looks like a pasted data table; describe the gap without pasting query rows.")
+    cleaned = re.sub(r"\s+", " ", raw.strip())
+    if len(cleaned) > max_len:
+        raise FeedbackRejected(f"`{field_name}` exceeds maximum length of {max_len} characters.")
+    if _SECRET_RE.search(cleaned):
+        raise FeedbackRejected(f"`{field_name}` appears to contain a secret or token; remove it and retry.")
+    if _EMAIL_RE.search(cleaned):
+        raise FeedbackRejected(f"`{field_name}` appears to contain an email address; remove personal data and retry.")
+    return cleaned
+
+
+@dataclass(frozen=True)
+class FeedbackPayload:
+    feedback_id: str
+    cloudevent: dict
+    log_record: dict
+
+
+def build_feedback_event(
+    *,
+    config: GatewayConfig,
+    rate_limiter: RateLimiter,
+    client: str,
+    actor_id: str,
+    actor_groups: tuple[str, ...],
+    rid: str,
+    trace_id: str = "",
+    kind: str,
+    summary: str,
+    urgency: str = "normal",
+    impact: str = "",
+    goal: str = "",
+    missing_entity: str = "",
+    stuck_metric: str = "",
+    expected_vs_actual: str = "",
+    related_tables: list[str] | None = None,
+    related_job_id: str = "",
+    suggested_grain: str = "",
+    requester_email: str = "",
+    anonymous: bool = False,
+    now_monotonic: float | None = None,
+) -> FeedbackPayload:
+    """`anonymous` (forced by `requester_identity: none`) leaves out every key that joins the record to request or
+    query telemetry; the rate limit still counts the real `actor_id`. `requester_email` is recorded only under
+    `requester_identity: email`."""
+    fb_cfg = config.feedback
+    if not fb_cfg.enabled:
+        raise FeedbackRejected("Feedback submission is disabled on this gateway.")
+    allowed_kinds = tuple(kind for kind in fb_cfg.allowed_kinds if kind in FeedbackConfig.allowed_kinds)
+    if kind not in allowed_kinds:
+        raise FeedbackRejected(f"Invalid feedback kind `{kind}`. Allowed: {', '.join(allowed_kinds)}.")
+    if urgency not in _URGENCY_VALUES:
+        raise FeedbackRejected(f"Invalid urgency `{urgency}`. Allowed: low, normal, high.")
+    if impact not in _IMPACT_VALUES:
+        raise FeedbackRejected(f"Invalid impact `{impact}`. Allowed: blocked, worked_around, friction.")
+
+    clean_summary = _check_safe_text(summary, "summary", min(fb_cfg.max_summary_chars, 500))
+    if len(clean_summary) < 10:
+        raise FeedbackRejected("`summary` must be at least 10 characters and describe what data or calculation is needed.")
+
+    clean_goal = _check_safe_text(goal, "goal", 300) if goal else ""
+    clean_missing = _check_safe_text(missing_entity, "missing_entity", 160) if missing_entity else ""
+    clean_metric = _check_safe_text(stuck_metric, "stuck_metric", 160) if stuck_metric else ""
+    clean_expected = _check_safe_text(expected_vs_actual, "expected_vs_actual", 300) if expected_vs_actual else ""
+    clean_grain = _check_safe_text(suggested_grain, "suggested_grain", 120) if suggested_grain else ""
+
+    clean_tables: list[str] = []
+    for t in (related_tables or [])[:10]:
+        t_clean = (t or "").strip().strip("`")
+        if t_clean and not _TABLE_REF_RE.match(t_clean):
+            raise FeedbackRejected(f"Invalid table reference `{t}` in `related_tables`.")
+        if t_clean:
+            clean_tables.append(t_clean)
+
+    clean_job_id = (related_job_id or "").strip()
+    if clean_job_id and not _JOB_ID_RE.match(clean_job_id):
+        raise FeedbackRejected("Invalid `related_job_id` format.")
+
+    rate_key = f"{client}:{actor_id or 'anon'}"
+    anonymous = anonymous or fb_cfg.requester_identity == "none"
+    if anonymous:
+        # A job id leads to the query event, which names the actor.
+        actor_id = rid = trace_id = clean_job_id = requester_email = ""
+    elif fb_cfg.requester_identity != "email":
+        requester_email = ""
+    if requester_email and not is_valid_requester_email(requester_email):
+        raise FeedbackRejected("`requester_email` is not a valid email address.")
+
+    source = f"gcp://{config.billing_project}/refdesk"
+    for field, value, max_length in (
+        ("client", client, 64),
+        ("actor_id", actor_id, 64),
+        ("rid", rid, 64),
+        ("trace_id", trace_id, 64),
+        ("source", source, 256),
+    ):
+        if len(value) > max_length:
+            raise FeedbackRejected(f"`{field}` exceeds maximum length of {max_length} characters.")
+    if any(len(group) > 128 for group in actor_groups):
+        raise FeedbackRejected("`actor_groups` entries must be no more than 128 characters.")
+
+    rate_limiter.check_and_record(rate_key, now=now_monotonic)
+
+    feedback_id = f"fb_{uuid.uuid4().hex[:16]}"
+    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+
+    data: dict = {
+        "client": client,
+        "kind": kind,
+        "urgency": urgency,
+        "summary": clean_summary,
+    }
+    if actor_id:
+        data["actor_id"] = actor_id
+    if actor_groups:
+        data["actor_groups"] = list(actor_groups)
+    if rid:
+        data["rid"] = rid
+    if trace_id:
+        data["trace_id"] = trace_id
+    if impact:
+        data["impact"] = impact
+    if clean_goal:
+        data["goal"] = clean_goal
+    if clean_missing:
+        data["missing_entity"] = clean_missing
+    if clean_metric:
+        data["stuck_metric"] = clean_metric
+    if clean_expected:
+        data["expected_vs_actual"] = clean_expected
+    if clean_tables:
+        data["related_tables"] = clean_tables
+    if clean_job_id:
+        data["related_job_id"] = clean_job_id
+    if clean_grain:
+        data["suggested_grain"] = clean_grain
+    if requester_email:
+        data["requester_email"] = requester_email.lower()
+
+    cloudevent = {
+        "specversion": "1.0",
+        "type": "dev.refdesk.feedback.v1",
+        "source": source,
+        "id": feedback_id,
+        "time": now_iso,
+        "datacontenttype": "application/json",
+        "data": data,
+    }
+
+    # Keep empty defaults for scalar sink columns, with request identity omitted for anonymous feedback.
+    log_record = {
+        "event": "feedback",
+        "feedback_id": feedback_id,
+        "specversion": "1.0",
+        "ce_type": cloudevent["type"],
+        "ce_source": cloudevent["source"],
+        "ce_time": now_iso,
+        "impact": impact,
+        "goal": clean_goal,
+        "missing_entity": clean_missing,
+        "stuck_metric": clean_metric,
+        "expected_vs_actual": clean_expected,
+        "related_job_id": clean_job_id,
+        "suggested_grain": clean_grain,
+        "requester_email": "",
+        **data,
+    }
+    if not anonymous:
+        log_record.update(actor_id=actor_id, rid=rid, trace_id=trace_id)
+    return FeedbackPayload(feedback_id=feedback_id, cloudevent=cloudevent, log_record=log_record)

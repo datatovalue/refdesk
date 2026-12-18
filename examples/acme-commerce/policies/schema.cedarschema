@@ -1,0 +1,14 @@
+namespace Acme {
+  entity Group;
+  entity User in Group;
+  entity Dataset;
+  entity Column in Dataset {
+    personalData: String,
+  };
+
+  action "query" appliesTo {
+    principal: [User],
+    resource: [Dataset, Column],
+    context: {},
+  };
+}

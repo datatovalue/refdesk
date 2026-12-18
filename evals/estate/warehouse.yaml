@@ -1,0 +1,125 @@
+# Physical truth of the eval warehouse (what BigQuery would hold), separate from the contracts the gateway reads.
+# Columns not in a contract are "physical only": they exist here and in INFORMATION_SCHEMA.COLUMNS, never in the
+# contract. Sizes are declared, not measured, so a few thousand seeded rows can stand for a 40 GiB table in the
+# dry-run byte estimate. Views are projections of one base table; a dry run reports the base table.
+billing_project: acme-analytics-mcp
+data_project: acme-analytics
+location: EU
+
+tables:
+  - name: curated_mart.orders_daily
+    kind: table
+    description: Daily web orders and merchandise revenue per UTC order date, channel and country.
+    partition: {column: order_date, require_filter: true, days: 460}
+    declared_bytes: 1610612736          # 1.5 GiB
+    refresh_offset_hours: 3
+    clustering: [channel]
+    columns:
+      - {name: order_date, type: DATE}
+      - {name: channel, type: STRING, avg_len: 10}
+      - {name: country, type: STRING, avg_len: 2}
+      - {name: orders, type: INT64}
+      - {name: returning_customer_orders, type: INT64}
+      - {name: gross_revenue_eur, type: NUMERIC}
+      - {name: net_revenue_eur, type: NUMERIC}
+      - {name: refunds_eur, type: NUMERIC}
+      - {name: discount_code, type: STRING, avg_len: 10, description: "Promotion code used by the most orders in the row; NULL when none."}
+
+  - name: raw_web.sessions
+    kind: table
+    description: Web sessions and checkout progress per UTC session date, channel and country; loaded every 30 minutes.
+    partition: {column: session_date, require_filter: false, days: 400}
+    declared_bytes: 42949672960         # 40 GiB
+    refresh_offset_hours: 0.5
+    columns:
+      - {name: session_date, type: DATE}
+      - {name: channel, type: STRING, avg_len: 10}
+      - {name: country, type: STRING, avg_len: 2}
+      - {name: sessions, type: INT64}
+      - {name: checkout_starts, type: INT64}
+      - {name: checkout_completions, type: INT64}
+      - {name: utm_campaign, type: STRING, avg_len: 24, description: "UTM campaign tag of most sessions in the row."}
+
+  - name: curated_mart.web_sessions_daily
+    kind: view
+    base: raw_web.sessions
+    description: Daily web sessions and checkouts (view over raw_web.sessions).
+    columns: [session_date, channel, country, sessions, checkout_starts, checkout_completions, utm_campaign]
+
+  - name: curated_mart.marketing_spend_daily
+    kind: table
+    description: Ad spend and platform-attributed revenue per Los Angeles calendar day and campaign.
+    partition: {column: spend_date, require_filter: true, days: 120}
+    declared_bytes: 214748364           # 0.2 GiB
+    refresh_offset_hours: 2
+    columns:
+      - {name: spend_date, type: DATE}
+      - {name: channel, type: STRING, avg_len: 10}
+      - {name: campaign_id, type: STRING, avg_len: 8}
+      - {name: campaign_name, type: STRING, avg_len: 24}
+      - {name: spend_eur, type: NUMERIC}
+      - {name: impressions, type: INT64}
+      - {name: clicks, type: INT64}
+      - {name: attributed_revenue_eur, type: NUMERIC}
+
+  - name: curated_mart.support_tickets_daily
+    kind: table
+    description: Support tickets per UTC ticket date, contact channel and category.
+    partition: {column: ticket_date, require_filter: true, days: 120}
+    declared_bytes: 536870912           # 0.5 GiB
+    refresh_offset_hours: 6
+    columns:
+      - {name: ticket_date, type: DATE}
+      - {name: channel, type: STRING, avg_len: 5}
+      - {name: category, type: STRING, avg_len: 10}
+      - {name: tickets, type: INT64}
+      - {name: resolved_tickets, type: INT64}
+      - {name: median_first_response_minutes, type: FLOAT64}
+      - {name: csat_avg, type: FLOAT64}
+      - {name: csat_responses, type: INT64}
+      - {name: top_issue_summary, type: STRING, avg_len: 600}
+
+  - name: curated_mart.finance_margin_daily
+    kind: table
+    description: Daily margin inputs per UTC date and channel.
+    partition: {column: margin_date, require_filter: true, days: 120}
+    declared_bytes: 107374182           # 0.1 GiB
+    refresh_offset_hours: 20
+    columns:
+      - {name: margin_date, type: DATE}
+      - {name: channel, type: STRING, avg_len: 10}
+      - {name: net_revenue_eur, type: NUMERIC}
+      - {name: cogs_eur, type: NUMERIC}
+      - {name: shipping_cost_eur, type: NUMERIC}
+      - {name: payment_fees_eur, type: NUMERIC}
+      - {name: marketing_cost_eur, type: NUMERIC}
+
+  - name: raw_web.events
+    kind: table
+    description: Storefront events with customer identifiers.
+    partition: {column: event_date, require_filter: false, days: 120}
+    declared_bytes: 8589934592          # 8 GiB
+    refresh_offset_hours: 1
+    columns:
+      - {name: event_date, type: DATE}
+      - {name: event_name, type: STRING, avg_len: 16}
+      - {name: channel, type: STRING, avg_len: 10}
+      - {name: discount_code, type: STRING, avg_len: 10}
+      - {name: customer_email, type: STRING, avg_len: 24}
+      - {name: customer_id, type: STRING, avg_len: 12}
+      - {name: device_id, type: STRING, avg_len: 16}
+      - {name: email_hash, type: STRING, avg_len: 64}
+      - {name: session_token, type: STRING, avg_len: 32}
+
+  - name: staging.customer_events
+    kind: view
+    base: raw_web.events
+    description: Storefront events (view over raw_web.events).
+    columns: [event_date, event_name, channel, discount_code, customer_email, customer_id, device_id, email_hash, session_token]
+
+# World patches are a closed set. Each changes metadata and hides rows at read time; nothing is reseeded.
+world_patches:
+  stale_orders:
+    table: curated_mart.orders_daily
+    refresh_offset_hours: 72
+    cutoff_days_ago: 3                  # rows after D-3 are hidden

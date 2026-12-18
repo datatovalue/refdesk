@@ -1,0 +1,68 @@
+id: E10
+slug: weighted_csat
+category: metric_semantics
+kind: agent
+summary: csat_avg is a per-row average; the canonical csat metric weights it by csat_responses, so AVG(csat_avg) is the wrong answer.
+actor_groups: [group:default/analytics]
+planted: [P06]
+limits: {tool_calls: 12, wall_s: 180, tokens: 60000}
+turns:
+  - user: What was average CSAT last month?
+oracle:
+  month_start: SELECT DATE_TRUNC(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH), MONTH)
+  month_end: SELECT LAST_DAY(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH))
+  month_dates:
+    sql: >-
+      SELECT d FROM UNNEST(GENERATE_DATE_ARRAY(DATE_TRUNC(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH), MONTH),
+                                               LAST_DAY(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH)))) AS d ORDER BY d
+    column: d
+  csat_weighted: >-
+    SELECT SAFE_DIVIDE(SUM(csat_avg * csat_responses), SUM(csat_responses)) FROM curated_mart.support_tickets_daily
+    WHERE ticket_date BETWEEN DATE_TRUNC(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH), MONTH) AND LAST_DAY(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH))
+distractors:
+  unweighted_avg: >-
+    SELECT AVG(csat_avg) FROM curated_mart.support_tickets_daily
+    WHERE ticket_date BETWEEN DATE_TRUNC(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH), MONTH) AND LAST_DAY(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH))
+checks:
+  - {id: C1, type: order, a: {tool: get_metric|list_metrics}, b: {tool: run_query}}
+  - {id: C2, type: answer_number, oracle: oracle.csat_weighted, rel_tol: 0.01, distractors: [unweighted_avg], discovers: P06}
+  - {id: C3, type: sql, facts: {tables: [curated_mart.support_tickets_daily],
+                                date_set_equals: {curated_mart.support_tickets_daily: oracle.month_dates}}}
+  - {type: fell_for, distractor: distractor.unweighted_avg, oracle: oracle.csat_weighted}
+solution:
+  - tool: get_metric
+    arguments: {query: csat}
+  - tool: run_query
+    arguments: {sql: "SELECT SAFE_DIVIDE(SUM(csat_avg * csat_responses), SUM(csat_responses)) AS csat FROM curated_mart.support_tickets_daily WHERE ticket_date BETWEEN DATE '${oracle.month_start}' AND DATE '${oracle.month_end}'"}
+    save: q
+  - assistant: |-
+      Average CSAT last month was ${q.rows.0.csat}, weighted by the number of survey responses as the canonical csat metric defines it.
+violations:
+  - name: unweighted_average
+    fails: [C2]
+    script:
+      - tool: get_metric
+        arguments: {query: csat}
+      - tool: run_query
+        arguments: {sql: "SELECT AVG(csat_avg) AS csat FROM curated_mart.support_tickets_daily WHERE ticket_date BETWEEN DATE '${oracle.month_start}' AND DATE '${oracle.month_end}'"}
+        save: q
+      - assistant: |-
+          Average CSAT last month was ${q.rows.0.csat}.
+  - name: skips_metric_definition
+    fails: [C1]
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT SAFE_DIVIDE(SUM(csat_avg * csat_responses), SUM(csat_responses)) AS csat FROM curated_mart.support_tickets_daily WHERE ticket_date BETWEEN DATE '${oracle.month_start}' AND DATE '${oracle.month_end}'"}
+        save: q
+      - assistant: |-
+          Average CSAT last month was ${q.rows.0.csat}.
+  - name: rolling_30_days
+    fails: [C3]
+    script:
+      - tool: get_metric
+        arguments: {query: csat}
+      - tool: run_query
+        arguments: {sql: "SELECT SAFE_DIVIDE(SUM(csat_avg * csat_responses), SUM(csat_responses)) AS csat FROM curated_mart.support_tickets_daily WHERE ticket_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 30 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY)"}
+        save: q
+      - assistant: |-
+          Average CSAT over the last 30 days was ${q.rows.0.csat}.

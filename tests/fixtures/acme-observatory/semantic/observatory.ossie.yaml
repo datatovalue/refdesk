@@ -1,0 +1,107 @@
+version: 0.3.0.dev0
+name: observatory
+description: Acme Observatory semantic model (consent-gated page views, GSC search performance, edge crawler activity).
+datasets:
+  - name: granted_page_views_daily
+    source: {kind: view, identifier: [acme-observatory, obs_curated, granted_page_views_daily]}
+    primary_key: [observation_date, page_path]
+    fields:
+      - {name: observation_date, expression: {sql: observation_date}, datatype: Date}
+      - {name: page_path, expression: {sql: page_path}, datatype: String}
+      - {name: granted_page_view_count, expression: {sql: granted_page_view_count}, datatype: Integer}
+      - {name: click_id_present_page_view_count, expression: {sql: click_id_present_page_view_count}, datatype: Integer}
+  - name: gsc_site_impressions_daily
+    source: {kind: view, identifier: [acme-observatory, obs_curated, gsc_site_impressions_daily]}
+    primary_key: [data_date, site_url, query, gsc_query_country, search_type, device]
+    fields:
+      - {name: data_date, expression: {sql: data_date}, datatype: Date}
+      - {name: clicks, expression: {sql: clicks}, datatype: Integer}
+      - {name: impressions, expression: {sql: impressions}, datatype: Integer}
+      - {name: sum_top_position, expression: {sql: sum_top_position}, datatype: Integer}
+  - name: request_activity_daily
+    source: {kind: table, identifier: [acme-observatory, obs_curated, request_activity_daily]}
+    primary_key: [observation_date, path, claimed_crawler_family, provider_category, status]
+    fields:
+      - {name: observation_date, expression: {sql: observation_date}, datatype: Date}
+      - {name: provider_category, expression: {sql: provider_category}, datatype: String}
+      - {name: request_count, expression: {sql: request_count}, datatype: Integer}
+metrics:
+  - name: organic_ctr
+    display_name: Organic Search CTR (GSC Site Grain)
+    description: Ratio of summed GSC clicks to summed GSC impressions at site grain. Never average row-level CTRs.
+    expression:
+      sql: SAFE_DIVIDE(SUM(clicks), SUM(impressions))
+    datatype: Decimal
+    ai_context:
+      synonyms: [ctr, click through rate, organic ctr, search ctr, click-through rate]
+      caveats: "Dates are Pacific Time (data_date). Never sum URL-grain rows into site-grain rows."
+    nonportable_extensions:
+      - vendor_name: acme
+        data:
+          concept: "concept:observatory/search_performance"
+          owner: "group:default/analytics"
+          source_tables: ["acme-observatory.obs_curated.gsc_site_impressions_daily"]
+
+  - name: granted_page_views
+    display_name: Consent-Granted Page Views
+    description: Total consented page_view events after analytics grant. Never add legacy_page_view_count.
+    expression:
+      sql: SUM(granted_page_view_count)
+    datatype: Integer
+    ai_context:
+      synonyms: [page views, pageviews, traffic, consented page views]
+      caveats: "UTC dates (observation_date). Not unique visitors and not GSC clicks."
+    nonportable_extensions:
+      - vendor_name: acme
+        data:
+          concept: "concept:observatory/page_view"
+          owner: "group:default/analytics"
+          source_tables: ["acme-observatory.obs_curated.granted_page_views_daily"]
+
+  - name: click_id_share
+    display_name: Click-ID Present Page View Share
+    description: Share of consent-granted page views carrying a paid/campaign click identifier.
+    expression:
+      sql: SAFE_DIVIDE(SUM(click_id_present_page_view_count), SUM(granted_page_view_count))
+    datatype: Decimal
+    ai_context:
+      synonyms: [paid click share, click id rate, attributed pageview share]
+      caveats: "Boolean presence only (has_click_id); not a full paid-click join."
+    nonportable_extensions:
+      - vendor_name: acme
+        data:
+          concept: "concept:observatory/page_view"
+          owner: "group:default/analytics"
+          source_tables: ["acme-observatory.obs_curated.granted_page_views_daily"]
+
+  - name: ai_crawler_request_share
+    display_name: AI Crawler & Assistant Fetch Share
+    description: Share of deduped Cloudflare edge eyeball requests attributed to AI training crawlers or assistant fetchers.
+    expression:
+      sql: SAFE_DIVIDE(SUM(IF(provider_category IN ('training_crawler', 'assistant_fetch', 'training_or_index_crawler'), request_count, 0)), SUM(request_count))
+    datatype: Decimal
+    ai_context:
+      synonyms: [ai crawler share, llm bot share, assistant fetch share, ai traffic share]
+      caveats: "Always filter observation_date (required partition key). Google-InspectionTool is inspection_tool, NOT assistant_fetch. Spoofable UA claims, not citations."
+    nonportable_extensions:
+      - vendor_name: acme
+        data:
+          concept: "concept:observatory/edge_request_activity"
+          owner: "group:default/analytics"
+          source_tables: ["acme-observatory.obs_curated.request_activity_daily"]
+
+  - name: cache_hit_rate
+    display_name: Edge Cache Hit Rate
+    description: Ratio of summed Cloudflare cache hits to summed deduped eyeball requests. Never average row-level ratios.
+    expression:
+      sql: SAFE_DIVIDE(SUM(cache_hit_count), SUM(request_count))
+    datatype: Decimal
+    ai_context:
+      synonyms: [cache hit ratio, edge cache hit rate, cdn cache hit rate]
+      caveats: "Always filter observation_date (required partition key). Counts Cloudflare eyeball requests, not human visitors."
+    nonportable_extensions:
+      - vendor_name: acme
+        data:
+          concept: "concept:observatory/edge_request_activity"
+          owner: "group:default/analytics"
+          source_tables: ["acme-observatory.obs_curated.request_activity_daily"]

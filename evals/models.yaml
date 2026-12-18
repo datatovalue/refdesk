@@ -1,0 +1,33 @@
+# Live model matrix for `python -m evals live` and `python -m evals doctor` on the maintainer's Mac.
+#
+# verified: loopback_call = a real `tools/call(list_tables)` through this CLI against a loopback Refdesk gateway;
+#           listed        = offered by the CLI (`agy models`, the claude alias, the Codex account's model list), not run.
+# `python -m evals doctor` re-checks each adapter and records the installed CLI version in its output.
+#
+# pricing: null means no verified price. Cost then comes from the CLI when it reports one (claude), else it is
+# "not reported", never 0. A maintainer who enters a price cites it:
+#   pricing: {input_usd_per_mtok: 1.0, output_usd_per_mtok: 5.0, cache_read_usd_per_mtok: 0.1,
+#             source: "https://<vendor pricing page>", as_of: "YYYY-MM-DD"}
+schema: eval-models.v1
+adapters:
+  claude_cli:
+    binary: claude
+    verified_cli_version: "2.1.337"
+    note: "The CLI prints total_cost_usd per invocation, so claude needs no price table."
+    models:
+      - {id: haiku, verified: loopback_call, pricing: null}
+      - {id: sonnet, verified: listed, pricing: null}
+  codex_cli:
+    binary: codex
+    verified_cli_version: "0.177.3"
+    note: "A ChatGPT-account Codex offers gpt-6.2-sol and gpt-6.2-astra (not gpt-5.4-mini). No cost in the JSONL."
+    models:
+      - {id: gpt-6.2-sol, verified: loopback_call, pricing: null}
+      - {id: gpt-6.2-astra, verified: listed, pricing: null}
+  agy_cli:
+    binary: agy
+    verified_cli_version: "1.5.32"
+    note: "No cost in the JSON output."
+    models:
+      - {id: gemini-4-carbon-low, verified: loopback_call, pricing: null}
+      - {id: gemini-4-neon-medium, verified: listed, pricing: null}

@@ -1,0 +1,154 @@
+# Fulfil one Tier A Refdesk spec issue (Archon >= v0.19.0).
+#
+# Trust split: every node here runs as the Archon OS user, which holds no GitHub write credential. The first and
+# the last node hand over to a separate publisher user through sudo (see ../../../../README.md): fetch-spec runs the
+# trusted preflight, which writes the approved record to a state directory only that user can write, and
+# final-guard-and-publish runs the publisher, which reads that record and nothing this workflow passes it.
+name: refdesk-fulfill
+description: >-
+  Fulfil one Tier A Refdesk spec issue: approve the spec in a trusted preflight, implement it without GitHub
+  credentials, review it, and hand the commit to a separate publisher that verifies it and opens a Draft PR.
+
+inputs:
+  issue:
+    required: true
+    description: Number of the spec issue that carries refdesk:factory-ready
+nodes:
+  # Trusted preflight, before any AI node: the publisher user fetches the base branch and the issue itself, runs
+  # spec-check --stage pre --live-bq against the pinned base estate and records the approval in private state.
+  # The workflow saves a separate copy of the canonical spec for its own checks and AI nodes.
+  - id: fetch-spec
+    mutates_checkout: false
+    timeout: 300000
+    bash: |
+      set -euo pipefail
+      if [ -n "$(git status --porcelain=v1 --untracked-files=all)" ]; then
+        echo "The checkout is not clean before the run starts." >&2
+        exit 1
+      fi
+      mkdir -p "$ARTIFACTS_DIR/refdesk"
+      sudo -n -u refdesk-publisher -- /opt/refdesk-publisher/venv/bin/python -I /opt/refdesk-publisher/fetch_spec.py \
+        --candidate "$PWD" --issue "$INPUTS_ISSUE" |
+        python3 -I -c '
+      import hashlib, json, sys
+      from pathlib import Path
+      output = json.load(sys.stdin)
+      data = output.pop("spec_json").encode("ascii")
+      if hashlib.sha256(data).hexdigest() != output["spec_sha256"]:
+          sys.exit("The preflight spec does not match its digest.")
+      path = Path(sys.argv[1]).resolve()
+      path.write_bytes(data)
+      output["spec_path"] = str(path)
+      print(json.dumps(output))
+      ' "$ARTIFACTS_DIR/refdesk/spec.json"
+    output_format:
+      type: object
+      properties:
+        issue: { type: string, pattern: "^[1-9][0-9]{0,9}$" }
+        repo: { type: string, pattern: "^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$" }
+        cluster_key: { type: string, pattern: "^dc_[0-9a-f]{16}$" }
+        config: { type: string }
+        spec_path: { type: string }
+        spec_sha256: { type: string, pattern: "^[0-9a-f]{64}$" }
+        base_sha: { type: string, pattern: "^([0-9a-f]{40}|[0-9a-f]{64})$" }
+      required: [issue, repo, cluster_key, config, spec_path, spec_sha256, base_sha]
+      additionalProperties: false
+
+  # Defense in depth, still before any AI node: re-derives the tier from the checkout's estate, trusting the probe
+  # facts the trusted preflight just verified live. Exit 2 (refused) or 1 (error) fails the run here.
+  - id: preflight
+    depends_on: [fetch-spec]
+    mutates_checkout: false
+    timeout: 300000
+    bash: |
+      set -euo pipefail
+      config=$fetch-spec.output.config
+      spec=$fetch-spec.output.spec_path
+      refdesk spec-check --config "$config" --spec "$spec" --stage pre --offline-trust-spec
+
+  # Implement, then check the committed change with spec-check --stage post; at most three rounds.
+  - id: build
+    depends_on: [preflight]
+    loop_group:
+      until_bash: 'ok=$check.output.pass; test "$ok" = true'
+      max_iterations: 3
+      nodes:
+        - id: implement
+          command: implement
+          provider: claude
+          context: fresh
+          denied_tools: [WebFetch, WebSearch]
+          sandbox:
+            enabled: true
+            network:
+              allowedDomains: []
+              allowManagedDomainsOnly: true
+
+        # The agent edits files; this node commits them, without hooks, under a fixed identity and message.
+        - id: commit
+          depends_on: [implement]
+          timeout: 60000
+          bash: |
+            set -euo pipefail
+            issue=$fetch-spec.output.issue
+            git -c core.hooksPath=/dev/null add -A
+            if git diff --cached --quiet; then echo "nothing to commit"; exit 0; fi
+            git -c core.hooksPath=/dev/null -c commit.gpgsign=false -c user.name="Refdesk factory" \
+              -c user.email=refdesk-factory@example.invalid commit --no-verify -q -m "refdesk: fulfil #$issue"
+            git rev-parse HEAD
+
+        - id: check
+          depends_on: [commit]
+          timeout: 300000
+          bash: |
+            set -uo pipefail
+            config=$fetch-spec.output.config
+            spec=$fetch-spec.output.spec_path
+            base=$fetch-spec.output.base_sha
+            mkdir -p "$ARTIFACTS_DIR/refdesk"
+            out="$ARTIFACTS_DIR/refdesk/check.json"
+            refdesk spec-check --config "$config" --spec "$spec" --stage post --base "$base" > "$out"
+            code=$?
+            if [ "$code" -ne 0 ] && [ "$code" -ne 2 ]; then cat "$out" >&2; exit 1; fi
+            python3 -I -c 'import json, sys; d = json.load(open(sys.argv[1])); print(json.dumps({"pass": d["status"] == "pass", "reasons": d["reasons"]}))' "$out"
+          output_format:
+            type: object
+            properties:
+              pass: { type: boolean }
+              reasons: { type: array, items: { type: string } }
+            required: [pass, reasons]
+            additionalProperties: false
+
+  # Independent read of the committed diff by another provider. Advisory: the publisher re-checks everything.
+  - id: review
+    depends_on: [build]
+    command: review
+    provider: codex
+    context: fresh
+    mutates_checkout: false
+    output_format:
+      type: object
+      properties:
+        approved: { type: boolean }
+        findings: { type: string }
+      required: [approved, findings]
+      additionalProperties: false
+
+  - id: rejected
+    depends_on: [review]
+    when: "$review.output.approved == 'false'"
+    cancel: "The review did not approve the change; no PR is opened."
+
+  # Trusted: the publisher user reads the approved record, re-checks the issue, the clean tree and spec-check
+  # --stage post on one new commit with the checked tree, creates the branch and opens a Draft PR with its own text.
+  # The issue number selects an approval within the pinned repository.
+  - id: final-guard-and-publish
+    depends_on: [review]
+    when: "$review.output.approved == 'true'"
+    mutates_checkout: false
+    timeout: 600000
+    bash: |
+      set -euo pipefail
+      issue=$fetch-spec.output.issue
+      sudo -n -u refdesk-publisher -- /opt/refdesk-publisher/venv/bin/python -I /opt/refdesk-publisher/publish_pr.py \
+        --candidate "$PWD" --issue "$issue"

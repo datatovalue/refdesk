@@ -1,0 +1,1322 @@
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import OAuthProvider from "@cloudflare/workers-oauth-provider";
+import { SignJWT, base64url, createLocalJWKSet, exportJWK, generateKeyPair, importJWK, jwtVerify } from "jose";
+import type { JWK } from "jose";
+import worker from "../src/index";
+import type { Env } from "../src/index";
+
+const ORIGIN = "https://mcp.acme.example";
+const RESOURCE = `${ORIGIN}/mcp`;
+const CALLBACK = `${ORIGIN}/oidc/callback`;
+const CLIENT_REDIRECT = "https://client.example/callback";
+const REFDESK = "https://refdesk.acme.example";
+const OIDC_CLIENT_ID = "worker-oidc-client";
+const OIDC_CLIENT_SECRET = "worker-oidc-secret";
+const TENANT = "11111111-2222-4333-8444-555555555555";
+const OTHER_TENANT = "99999999-2222-4333-8444-555555555555";
+const ENTRA_OID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+const ENTRA_GROUP = "0f0f0f0f-1111-4222-8333-444444444444";
+const GOOGLE = {
+  authorize: "https://accounts.google.com/o/oauth2/v2/auth",
+  token: "https://oauth2.googleapis.com/token",
+  jwks: "https://www.googleapis.com/oauth2/v3/certs",
+};
+const ENTRA = {
+  authorize: `https://login.microsoftonline.com/${TENANT}/oauth2/v2.0/authorize`,
+  token: `https://login.microsoftonline.com/${TENANT}/oauth2/v2.0/token`,
+  jwks: `https://login.microsoftonline.com/${TENANT}/discovery/v2.0/keys`,
+};
+const ANALYTICS = ["group:default/analytics", "group:default/privacy"];
+const EDITORIAL = ["group:default/editorial"];
+const ALICE = "alice@acme.example";
+
+let idpPrivateKey: CryptoKey;
+let idpPublicJwk: JWK;
+let workerPrivateJwk: JWK;
+
+beforeAll(async () => {
+  const idp = await generateKeyPair("RS256", { extractable: true });
+  idpPrivateKey = idp.privateKey;
+  idpPublicJwk = { ...(await exportJWK(idp.publicKey)), kid: "idp-key", alg: "RS256", use: "sig" };
+  const signer = await generateKeyPair("ES256", { extractable: true });
+  workerPrivateJwk = { ...(await exportJWK(signer.privateKey)), kid: "refdesk-worker-1" };
+});
+
+/** Cloudflare KV semantics the provider relies on, with a macrotask between operations so requests interleave. */
+class MemoryKV {
+  entries = new Map<string, { value: string; expiresAt?: number; metadata?: unknown; ttl?: number }>();
+
+  private live(key: string) {
+    const entry = this.entries.get(key);
+    if (entry?.expiresAt !== undefined && entry.expiresAt <= Date.now()) this.entries.delete(key);
+    return this.entries.get(key);
+  }
+
+  async get(key: string, options?: "text" | "json" | { type?: "text" | "json" }) {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const entry = this.live(key);
+    if (!entry) return null;
+    return (typeof options === "string" ? options : options?.type) === "json" ? JSON.parse(entry.value) : entry.value;
+  }
+
+  async put(key: string, value: string, options: { expirationTtl?: number; expiration?: number; metadata?: unknown } = {}) {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    if (options.expirationTtl !== undefined && options.expirationTtl < 60) throw new Error("KV expirationTtl must be at least 60");
+    const expiresAt = options.expirationTtl ? Date.now() + options.expirationTtl * 1000 : options.expiration ? options.expiration * 1000 : undefined;
+    this.entries.set(key, { value: String(value), expiresAt, metadata: options.metadata, ttl: options.expirationTtl });
+  }
+
+  async delete(key: string) {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    this.entries.delete(key);
+  }
+
+  async list({ prefix = "", limit = 1000, cursor }: { prefix?: string; limit?: number; cursor?: string } = {}) {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const names = [...this.entries.keys()].filter((name) => name.startsWith(prefix) && this.live(name)).sort();
+    const start = cursor ? Number(cursor) : 0;
+    const done = start + limit >= names.length;
+    return {
+      keys: names.slice(start, start + limit).map((name) => ({ name, metadata: this.entries.get(name)?.metadata })),
+      list_complete: done,
+      cursor: done ? undefined : String(start + limit),
+    };
+  }
+
+  keys(prefix: string) {
+    return [...this.entries.keys()].filter((name) => name.startsWith(prefix));
+  }
+}
+
+async function s256(value: string) {
+  return base64url.encode(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value))));
+}
+
+function claimsFor(upstream: URL): Record<string, unknown> {
+  const now = Math.floor(Date.now() / 1000);
+  const base = { aud: OIDC_CLIENT_ID, nonce: upstream.searchParams.get("nonce"), iat: now, exp: now + 3600 };
+  if (upstream.hostname === "accounts.google.com") {
+    return {
+      ...base, iss: "https://accounts.google.com", azp: OIDC_CLIENT_ID, sub: "109234567890",
+      email: "alice@acme.example", email_verified: true, hd: "acme.example",
+    };
+  }
+  return { ...base, iss: `https://login.microsoftonline.com/${TENANT}/v2.0`, sub: "pairwise-sub", oid: ENTRA_OID, tid: TENANT, groups: [ENTRA_GROUP] };
+}
+
+interface Captured {
+  url: string;
+  method: string;
+  headers: Headers;
+  body: string;
+  redirect?: RequestInit["redirect"];
+}
+
+/** Google, Entra and the Refdesk origin. Authorization codes are single use and bound to PKCE, as upstream. */
+class FakeNetwork {
+  codes = new Map<string, { codeChallenge: string; idToken: () => Promise<string> }>();
+  refdesk: Captured[] = [];
+  refdeskDown = false;
+  refdeskRedirect = false;
+  tokenRedirect = false;
+  tokenRequests: Captured[] = [];
+
+  issueCode(upstream: URL, claims: Record<string, unknown> = {}, sign: (claims: Record<string, unknown>) => Promise<string> = signIdToken) {
+    const code = `code-${crypto.randomUUID()}`;
+    const merged = Object.fromEntries(Object.entries({ ...claimsFor(upstream), ...claims }).filter(([, value]) => value !== undefined));
+    this.codes.set(code, { codeChallenge: upstream.searchParams.get("code_challenge") ?? "", idToken: () => sign(merged) });
+    return code;
+  }
+
+  fetch = async (input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> => {
+    if (init.redirect === "error") {
+      throw new TypeError("Unsupported redirect mode: error");
+    }
+    const url = String(input instanceof Request ? input.url : input);
+    const captured = { url, method: init.method ?? "GET", headers: new Headers(init.headers), body: init.body ? await new Response(init.body).text() : "", redirect: init.redirect };
+    if (url === GOOGLE.jwks) return Response.json({ keys: [idpPublicJwk] });
+    if (url === ENTRA.jwks) return Response.json({ keys: [{ ...idpPublicJwk, alg: undefined }] });
+    if (url === GOOGLE.token || url === ENTRA.token) {
+      this.tokenRequests.push(captured);
+      if (this.tokenRedirect) {
+        if (init.redirect === "manual") return Response.redirect("https://evil.example/token", 302);
+        return Response.json({ access_token: "leaked", token_type: "Bearer", id_token: "leaked" });
+      }
+      const form = new URLSearchParams(captured.body);
+      const pending = this.codes.get(form.get("code") ?? "");
+      this.codes.delete(form.get("code") ?? "");
+      const valid =
+        pending && form.get("grant_type") === "authorization_code" && form.get("client_id") === OIDC_CLIENT_ID &&
+        form.get("client_secret") === OIDC_CLIENT_SECRET && form.get("redirect_uri") === CALLBACK &&
+        (await s256(form.get("code_verifier") ?? "")) === pending.codeChallenge;
+      if (!valid) return Response.json({ error: "invalid_grant" }, { status: 400 });
+      return Response.json({ access_token: "upstream-access-token", token_type: "Bearer", id_token: await pending.idToken() });
+    }
+    if (url.startsWith(`${REFDESK}/`)) {
+      if (this.refdeskDown) throw new TypeError("connection refused");
+      this.refdesk.push(captured);
+      if (this.refdeskRedirect) {
+        if (init.redirect === "manual") return Response.redirect("https://evil.example/mcp", 302);
+        return Response.json({ jsonrpc: "2.0", id: 1, result: { redirected: true } });
+      }
+      return Response.json({ jsonrpc: "2.0", id: 1, result: {} }, { headers: { "Mcp-Session-Id": "session-1" } });
+    }
+    throw new TypeError(`Unexpected fetch to ${url}`);
+  };
+}
+
+function signIdToken(claims: Record<string, unknown>, key: CryptoKey = idpPrivateKey, header = { alg: "RS256", kid: "idp-key" }) {
+  return new SignJWT(claims).setProtectedHeader(header).sign(key);
+}
+
+class Browser {
+  cookies = new Map<string, string>();
+
+  store(response: Response) {
+    for (const cookie of response.headers.getSetCookie()) {
+      const [pair] = cookie.split(";");
+      const separator = pair.indexOf("=");
+      const name = pair.slice(0, separator);
+      if (/;\s*Max-Age=0(?:;|$)/i.test(cookie)) this.cookies.delete(name);
+      else this.cookies.set(name, pair.slice(separator + 1));
+    }
+  }
+
+  header() {
+    return [...this.cookies].map(([name, value]) => `${name}=${value}`).join("; ");
+  }
+}
+
+let network: FakeNetwork;
+
+beforeEach(() => {
+  network = new FakeNetwork();
+  vi.stubGlobal("fetch", network.fetch);
+  vi.spyOn(console, "warn").mockImplementation(() => {});
+  vi.spyOn(console, "error").mockImplementation(() => {});
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+type Settings = Partial<Record<Exclude<keyof Env, "OAUTH_KV" | "OAUTH_PROVIDER">, string | undefined>>;
+
+function makeEnv(overrides: Settings = {}, kv = new MemoryKV()): Env & { kv: MemoryKV } {
+  return {
+    OAUTH_KV: kv as unknown as KVNamespace,
+    kv,
+    IDP_PROVIDER: "google",
+    OIDC_CLIENT_ID,
+    OIDC_CLIENT_SECRET,
+    GOOGLE_ALLOWED_HD: "acme.example",
+    USER_GROUPS_JSON: JSON.stringify({ "Alice@acme.example": ANALYTICS }),
+    REFDESK_ORIGIN: REFDESK,
+    REFDESK_AUDIENCE: RESOURCE,
+    REFDESK_SIGNING_PRIVATE_JWK: JSON.stringify(workerPrivateJwk),
+    ...overrides,
+  } as unknown as Env & { kv: MemoryKV };
+}
+
+function entraEnv(overrides: Settings = {}, kv?: MemoryKV) {
+  return makeEnv({ IDP_PROVIDER: "entra", GOOGLE_ALLOWED_HD: undefined, ENTRA_TENANT_ID: TENANT, USER_GROUPS_JSON: undefined, ...overrides }, kv);
+}
+
+async function call(env: Env, path: string, init: RequestInit = {}, browser?: Browser, handler = worker): Promise<Response> {
+  const headers = new Headers(init.headers);
+  if (browser?.cookies.size) headers.set("Cookie", browser.header());
+  const request = new Request(new URL(path, ORIGIN), { ...init, headers });
+  const ctx = { waitUntil() {}, passThroughOnException() {}, props: {} } as unknown as ExecutionContext;
+  const response = await handler.fetch(request as Parameters<typeof worker.fetch>[0], env, ctx);
+  browser?.store(response);
+  return response;
+}
+
+async function registerClient(env: Env, clientName = "Example MCP client"): Promise<string> {
+  const response = await call(env, "/register", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ redirect_uris: [CLIENT_REDIRECT], client_name: clientName, token_endpoint_auth_method: "none" }),
+  });
+  expect(response.status).toBe(201);
+  return ((await response.json()) as { client_id: string }).client_id;
+}
+
+async function authorizeQuery(clientId: string, verifier: string, scope: string | null = "mcp") {
+  const query = new URLSearchParams({
+    response_type: "code", client_id: clientId, redirect_uri: CLIENT_REDIRECT, state: "client-state",
+    code_challenge: await s256(verifier), code_challenge_method: "S256", resource: RESOURCE,
+  });
+  if (scope !== null) query.set("scope", scope);
+  return query;
+}
+
+async function openConsent(env: Env, browser: Browser, clientName?: string, scope?: string | null) {
+  const clientId = await registerClient(env, clientName);
+  const verifier = base64url.encode(crypto.getRandomValues(new Uint8Array(32)));
+  const response = await call(env, `/authorize?${await authorizeQuery(clientId, verifier, scope)}`, {}, browser);
+  const html = await response.text();
+  const handle = /name="handle" value="([^"]+)"/.exec(html)?.[1] ?? "";
+  return { response, html, handle, clientId, verifier };
+}
+
+function submit(env: Env, browser: Browser, handle: string, decision = "approve") {
+  return call(env, "/authorize", { method: "POST", body: new URLSearchParams({ handle, decision }) }, browser);
+}
+
+/** Consent and approve; returns the identity provider URL the browser was sent to. */
+async function startSignIn(env: Env) {
+  const browser = new Browser();
+  const consent = await openConsent(env, browser);
+  const approved = await submit(env, browser, consent.handle);
+  expect(approved.status).toBe(303);
+  return { ...consent, browser, approved, upstream: new URL(approved.headers.get("Location") ?? "") };
+}
+
+function callback(env: Env, browser: Browser, params: Record<string, string>) {
+  return call(env, `/oidc/callback?${new URLSearchParams(params)}`, {}, browser);
+}
+
+async function signIn(env: Env, claims: Record<string, unknown> = {}) {
+  const flow = await startSignIn(env);
+  const code = network.issueCode(flow.upstream, claims);
+  const response = await callback(env, flow.browser, { code, state: flow.upstream.searchParams.get("state") ?? "" });
+  return { ...flow, response };
+}
+
+async function redeemCode(env: Env, flow: { response: Response; clientId: string; verifier: string }, handler = worker) {
+  expect(flow.response.status).toBe(302);
+  const code = new URL(flow.response.headers.get("Location") ?? "").searchParams.get("code") ?? "";
+  return call(env, "/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ grant_type: "authorization_code", code, redirect_uri: CLIENT_REDIRECT, client_id: flow.clientId, code_verifier: flow.verifier, resource: RESOURCE }),
+  }, undefined, handler);
+}
+
+async function accessToken(env: Env, flow: Parameters<typeof redeemCode>[1], handler = worker) {
+  const response = await redeemCode(env, flow, handler);
+  expect(response.status).toBe(200);
+  return (await response.json()) as { access_token: string; expires_in: number; refresh_token?: string; scope: string };
+}
+
+function refreshAccessToken(env: Env, clientId: string, refreshToken: string | undefined) {
+  expect(refreshToken).toEqual(expect.any(String));
+  return call(env, "/token", {
+    method: "POST",
+    body: new URLSearchParams({ grant_type: "refresh_token", client_id: clientId, refresh_token: refreshToken ?? "" }),
+  });
+}
+
+// Issue old or malformed grant props through the real provider, before it gained our token exchange checks.
+const legacyProvider = new OAuthProvider<Env>({
+  apiRoute: "/mcp",
+  apiHandler: { fetch: () => new Response(null, { status: 404 }) },
+  defaultHandler: { fetch: () => new Response(null, { status: 404 }) },
+  authorizeEndpoint: "/authorize",
+  tokenEndpoint: "/token",
+  resourceMetadata: { resource: RESOURCE, authorization_servers: [ORIGIN] },
+  refreshTokenTTL: 0,
+  clientIdMetadataDocumentEnabled: false,
+});
+
+async function grantWithProps(env: Env, props: unknown) {
+  const { clientId, verifier } = await openConsent(env, new Browser());
+  const query = await authorizeQuery(clientId, verifier);
+  const request = await env.OAUTH_PROVIDER.parseAuthRequest(new Request(`${ORIGIN}/authorize?${query}`));
+  const { redirectTo } = await env.OAUTH_PROVIDER.completeAuthorization({
+    request, userId: "legacy", metadata: {}, scope: ["mcp"], props,
+  });
+  return { response: Response.redirect(redirectTo, 302), clientId, verifier };
+}
+
+/** POST tools/list to `path`; `headers` as pairs may repeat a header, which Fetch then joins with ", ". */
+function postMcp(env: Env, token: string | undefined, headers: Record<string, string> | [string, string][] = {}, path = "/mcp") {
+  const base: [string, string][] = [["Content-Type", "application/json"], ["Accept", "application/json, text/event-stream"]];
+  if (token !== undefined) base.push(["Authorization", `Bearer ${token}`]);
+  return call(env, path, {
+    method: "POST",
+    headers: [...base, ...(Array.isArray(headers) ? headers : Object.entries(headers))],
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+  });
+}
+
+/** Verify a forwarded Refdesk JWT exactly as Cloud Run does: against the Worker's published JWKS. */
+async function verifyForwarded(env: Env, authorization: string | null) {
+  const jwks = (await (await call(env, "/.well-known/jwks.json")).json()) as { keys: JWK[] };
+  const token = (authorization ?? "").replace(/^Bearer /, "");
+  const { payload, protectedHeader } = await jwtVerify(token, createLocalJWKSet(jwks as { keys: JWK[] }), {
+    issuer: ORIGIN,
+    audience: RESOURCE,
+    algorithms: ["ES256"],
+    requiredClaims: ["iss", "aud", "sub", "iat", "exp"],
+  });
+  return { payload, protectedHeader };
+}
+
+async function expectInvalidToken(response: Response) {
+  expect(response.status).toBe(401);
+  expect(response.headers.get("Cache-Control")).toBe("no-store");
+  expect(response.headers.get("WWW-Authenticate")).toBe(
+    `Bearer error="invalid_token", resource_metadata="${ORIGIN}/.well-known/oauth-protected-resource/mcp"`,
+  );
+  expect(await response.json()).toEqual({ error: "invalid_token" });
+}
+
+describe("GET /.well-known/jwks.json", () => {
+  it("publishes only the public ES256 key", async () => {
+    const response = await call(makeEnv(), "/.well-known/jwks.json");
+    expect(response.status).toBe(200);
+    expect(response.headers.get("Cache-Control")).toBe("public, max-age=300");
+    const body = (await response.json()) as { keys: Record<string, unknown>[] };
+    expect(body.keys).toEqual([
+      { kty: "EC", crv: "P-256", x: workerPrivateJwk.x, y: workerPrivateJwk.y, kid: "refdesk-worker-1", alg: "ES256", use: "sig" },
+    ]);
+    expect(JSON.stringify(body)).not.toContain(workerPrivateJwk.d);
+  });
+
+  it("serves RFC 9728 metadata for the configured resource", async () => {
+    const response = await call(makeEnv(), "/.well-known/oauth-protected-resource/mcp");
+    expect(await response.json()).toMatchObject({ resource: RESOURCE, authorization_servers: [ORIGIN], scopes_supported: ["mcp"] });
+  });
+});
+
+describe("GET /authorize", () => {
+  it("shows an unframeable consent page bound to the browser, with client data escaped", async () => {
+    const env = makeEnv();
+    const { response, html, handle } = await openConsent(env, new Browser(), '<script>alert("x")</script>');
+    expect(response.status).toBe(200);
+    expect(response.headers.get("Content-Type")).toBe("text/html; charset=utf-8");
+    expect(response.headers.get("X-Frame-Options")).toBe("DENY");
+    expect(response.headers.get("Content-Security-Policy")).toContain("frame-ancestors 'none'");
+    expect(response.headers.get("Location")).toBeNull();
+    expect(response.headers.getSetCookie()).toEqual([expect.stringMatching(/^__Host-oauth-consent-[0-9a-f]{16}=[0-9a-f]{64}; Path=\/; Secure; HttpOnly; SameSite=Lax; Max-Age=600$/)]);
+    expect(html).not.toContain("<script>");
+    expect(html).toContain("&#60;script&#62;alert(&#34;x&#34;)&#60;/script&#62;");
+    expect(html).toContain("<strong>client.example</strong>");
+    expect(html).toContain("acme.example Google Workspace account");
+    expect(handle).toMatch(/^[A-Za-z0-9_-]{43}$/);
+  });
+
+  it("bounds the client's self-asserted name", async () => {
+    const { html } = await openConsent(makeEnv(), new Browser(), "a".repeat(300));
+    expect(html).toContain(`${"a".repeat(100)}…`);
+    expect(html).not.toContain("a".repeat(101));
+  });
+
+  it("sends a validated client's invalid request back to it", async () => {
+    const env = makeEnv();
+    const clientId = await registerClient(env);
+    const query = await authorizeQuery(clientId, "verifier");
+    query.delete("code_challenge");
+    query.delete("code_challenge_method");
+    const response = await call(env, `/authorize?${query}`);
+    expect(response.status).toBe(302);
+    const location = new URL(response.headers.get("Location") ?? "");
+    expect(`${location.origin}${location.pathname}`).toBe(CLIENT_REDIRECT);
+    expect(location.searchParams.get("error")).toBe("invalid_request");
+    expect(location.searchParams.get("state")).toBe("client-state");
+  });
+
+  it("renders an invalid client locally instead of redirecting", async () => {
+    const response = await call(makeEnv(), `/authorize?${new URLSearchParams({ response_type: "code", client_id: "unknown", redirect_uri: "https://evil.example/cb" })}`);
+    expect(response.status).toBe(400);
+    expect(response.headers.get("Location")).toBeNull();
+  });
+});
+
+describe("POST /authorize", () => {
+  it("after consent sets the state cookie, stores PKCE and nonce encrypted in KV, and redirects to Google with hd", async () => {
+    const env = makeEnv();
+    const { approved, upstream } = await startSignIn(env);
+    expect(`${upstream.origin}${upstream.pathname}`).toBe(GOOGLE.authorize);
+    const params = Object.fromEntries(upstream.searchParams);
+    expect(params).toMatchObject({
+      response_type: "code", client_id: OIDC_CLIENT_ID, redirect_uri: CALLBACK, scope: "openid email profile",
+      code_challenge_method: "S256", hd: "acme.example",
+    });
+    expect(params.state).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(params.nonce).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(params.code_challenge).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(params.response_mode).toBeUndefined();
+    expect(approved.headers.getSetCookie()).toContainEqual(
+      expect.stringMatching(/^__Host-oauth-upstream-[0-9a-f]{16}=[0-9a-f]{64}; Path=\/; Secure; HttpOnly; SameSite=Lax; Max-Age=600$/),
+    );
+    const [transaction] = env.kv.keys("transaction:");
+    expect(env.kv.keys("transaction:")).toHaveLength(1); // The consent transaction was consumed.
+    expect(env.kv.entries.get(transaction)?.ttl).toBe(600);
+    expect(env.kv.entries.get(transaction)?.value).not.toContain(params.nonce);
+  });
+
+  it("redirects to the configured Entra tenant", async () => {
+    const { upstream } = await startSignIn(entraEnv());
+    expect(`${upstream.origin}${upstream.pathname}`).toBe(ENTRA.authorize);
+    expect(upstream.searchParams.get("response_mode")).toBe("query");
+    expect(upstream.searchParams.get("hd")).toBeNull();
+    expect(upstream.searchParams.get("client_id")).toBe(OIDC_CLIENT_ID);
+  });
+
+  it("refuses a consent post from a browser without the consent cookie", async () => {
+    const env = makeEnv();
+    const { handle } = await openConsent(env, new Browser());
+    const forged = await submit(env, new Browser(), handle);
+    expect(forged.status).toBe(400);
+    expect(forged.headers.get("Location")).toBeNull();
+  });
+
+  it.each([
+    ["no scope", null],
+    ["extra scopes", "mcp admin"],
+  ])("grants exactly the mcp scope when the client asks for %s", async (_, scope) => {
+    const env = makeEnv();
+    const browser = new Browser();
+    const consent = await openConsent(env, browser, undefined, scope);
+    const approved = await submit(env, browser, consent.handle);
+    const upstream = new URL(approved.headers.get("Location") ?? "");
+    const response = await callback(env, browser, { code: network.issueCode(upstream), state: upstream.searchParams.get("state") ?? "" });
+    const token = await accessToken(env, { response, clientId: consent.clientId, verifier: consent.verifier });
+    expect(token.scope).toBe("mcp");
+    expect((await postMcp(env, token.access_token)).status).toBe(200);
+  });
+
+  it("returns access_denied to the client when the user cancels", async () => {
+    const env = makeEnv();
+    const browser = new Browser();
+    const { handle } = await openConsent(env, browser);
+    const denied = await submit(env, browser, handle, "deny");
+    expect(denied.status).toBe(302);
+    const location = new URL(denied.headers.get("Location") ?? "");
+    expect(`${location.origin}${location.pathname}`).toBe(CLIENT_REDIRECT);
+    expect(location.searchParams.get("error")).toBe("access_denied");
+    expect(location.searchParams.get("state")).toBe("client-state");
+  });
+});
+
+describe("GET /oidc/callback", () => {
+  it("rejects a callback without the state cookie", async () => {
+    const env = makeEnv();
+    const { upstream } = await startSignIn(env);
+    const response = await callback(env, new Browser(), { code: network.issueCode(upstream), state: upstream.searchParams.get("state") ?? "" });
+    expect(response.status).toBe(400);
+    expect(network.tokenRequests).toHaveLength(0);
+  });
+
+  it("rejects a callback whose state cookie belongs to another sign-in", async () => {
+    const env = makeEnv();
+    const { browser, upstream } = await startSignIn(env);
+    const [name] = [...browser.cookies.keys()].filter((cookie) => cookie.startsWith("__Host-oauth-upstream-"));
+    browser.cookies.set(name, "0".repeat(64));
+    const response = await callback(env, browser, { code: network.issueCode(upstream), state: upstream.searchParams.get("state") ?? "" });
+    expect(response.status).toBe(400);
+    expect(network.tokenRequests).toHaveLength(0);
+  });
+
+  it("rejects a replayed state even with the original cookie", async () => {
+    const env = makeEnv();
+    const { browser, upstream } = await startSignIn(env);
+    const saved = new Map(browser.cookies);
+    const state = upstream.searchParams.get("state") ?? "";
+    const first = await callback(env, browser, { code: network.issueCode(upstream), state });
+    expect(first.status).toBe(302);
+    expect(first.headers.getSetCookie()).toContainEqual(expect.stringMatching(/^__Host-oauth-upstream-[0-9a-f]{16}=; .*Max-Age=0$/));
+    browser.cookies = saved;
+    const replay = await callback(env, browser, { code: network.issueCode(upstream), state });
+    expect(replay.status).toBe(400);
+    expect(network.tokenRequests).toHaveLength(1);
+  });
+
+  it("issues at most one grant when the same callback arrives twice at once", async () => {
+    const env = makeEnv();
+    const { browser, upstream } = await startSignIn(env);
+    const params = { code: network.issueCode(upstream), state: upstream.searchParams.get("state") ?? "" };
+    const twin = new Browser();
+    twin.cookies = new Map(browser.cookies);
+    const responses = await Promise.all([callback(env, browser, params), callback(env, twin, params)]);
+    const statuses = responses.map((response) => response.status).sort();
+    expect(statuses[0]).toBe(302);
+    expect([400, 502]).toContain(statuses[1]);
+    expect(env.kv.keys("grant:")).toHaveLength(1);
+  });
+
+  it("returns access_denied to the client when the user cancels at the identity provider", async () => {
+    const env = makeEnv();
+    const { browser, upstream } = await startSignIn(env);
+    const response = await callback(env, browser, { error: "access_denied", state: upstream.searchParams.get("state") ?? "" });
+    expect(response.status).toBe(302);
+    const location = new URL(response.headers.get("Location") ?? "");
+    expect(location.searchParams.get("error")).toBe("access_denied");
+    expect(location.searchParams.get("state")).toBe("client-state");
+    expect(network.tokenRequests).toHaveLength(0);
+  });
+
+  it("rejects a callback without an authorization code", async () => {
+    const env = makeEnv();
+    const { browser, upstream } = await startSignIn(env);
+    const response = await callback(env, browser, { state: upstream.searchParams.get("state") ?? "" });
+    expect(response.status).toBe(400);
+    expect(network.tokenRequests).toHaveLength(0);
+  });
+
+  it("fails closed on an upstream transaction without its nonce and PKCE verifier", async () => {
+    const env = makeEnv();
+    const browser = new Browser();
+    const { clientId, verifier } = await openConsent(env, browser);
+    const authRequest = await env.OAUTH_PROVIDER.parseAuthRequest(new Request(`${ORIGIN}/authorize?${await authorizeQuery(clientId, verifier)}`));
+    const { state, headers } = await env.OAUTH_PROVIDER.beginUpstream(authRequest, { data: { nonce: "only-a-nonce" } });
+    browser.store(new Response(null, { headers }));
+    const response = await callback(env, browser, { code: "code", state });
+    expect(response.status).toBe(400);
+    expect(network.tokenRequests).toHaveLength(0);
+  });
+
+  it("reports a refused code exchange as an identity provider failure", async () => {
+    const env = makeEnv();
+    const { browser, upstream } = await startSignIn(env);
+    const response = await callback(env, browser, { code: "never-issued", state: upstream.searchParams.get("state") ?? "" });
+    expect(response.status).toBe(502);
+    expect(env.kv.keys("grant:")).toHaveLength(0);
+  });
+
+  it.each([
+    ["a wrong nonce", { nonce: "attacker-nonce" }],
+    ["another audience", { aud: "another-client" }],
+    ["several audiences", { aud: [OIDC_CLIENT_ID, "another-client"] }],
+    ["another authorized party", { azp: "another-client" }],
+    ["another issuer", { iss: "https://accounts.example" }],
+    ["an expired token", { exp: Math.floor(Date.now() / 1000) - 600 }],
+  ])("rejects an ID token with %s", async (_, claims) => {
+    const env = makeEnv();
+    const { response } = await signIn(env, claims);
+    expect(response.status).toBe(401);
+    expect(env.kv.keys("grant:")).toHaveLength(0);
+  });
+
+  it("rejects an ID token signed with another key or algorithm", async () => {
+    const env = makeEnv();
+    const forger = await generateKeyPair("RS256");
+    const hmac = (await crypto.subtle.generateKey({ name: "HMAC", hash: "SHA-256" }, true, ["sign"])) as CryptoKey;
+    for (const sign of [
+      (claims: Record<string, unknown>) => signIdToken(claims, forger.privateKey),
+      (claims: Record<string, unknown>) => signIdToken(claims, hmac, { alg: "HS256", kid: "idp-key" }),
+    ]) {
+      const flow = await startSignIn(env);
+      const code = network.issueCode(flow.upstream, {}, sign);
+      const response = await callback(env, flow.browser, { code, state: flow.upstream.searchParams.get("state") ?? "" });
+      expect(response.status).toBe(401);
+    }
+    expect(env.kv.keys("grant:")).toHaveLength(0);
+  });
+
+  it("rejects an Entra ID token signed with the tenant's key under another algorithm", async () => {
+    const env = entraEnv();
+    const pss = (await importJWK({ ...(await exportJWK(idpPrivateKey)), alg: "PS256" }, "PS256")) as CryptoKey;
+    const flow = await startSignIn(env);
+    const code = network.issueCode(flow.upstream, {}, (claims) => signIdToken(claims, pss, { alg: "PS256", kid: "idp-key" }));
+    const response = await callback(env, flow.browser, { code, state: flow.upstream.searchParams.get("state") ?? "" });
+    expect(response.status).toBe(401);
+    expect(env.kv.keys("grant:")).toHaveLength(0);
+  });
+
+  it.each([
+    ["a consumer Gmail account", { email: "alice@gmail.com", hd: undefined }],
+    ["another Workspace domain", { hd: "evil.example" }],
+    ["an unverified email", { email_verified: false }],
+    ["a user with no groups", { email: "bob@acme.example" }],
+    ["a Google subject that exceeds 255 characters after prefixing", { sub: "a".repeat(250) }],
+  ])("refuses %s", async (_, claims) => {
+    const env = makeEnv();
+    const { response } = await signIn(env, claims);
+    expect(response.status).toBe(403);
+    expect(await response.text()).toContain("not allowed");
+    expect(env.kv.keys("grant:")).toHaveLength(0);
+  });
+
+  it("refuses a redirect from the upstream token endpoint", async () => {
+    const env = makeEnv();
+    network.tokenRedirect = true;
+    const { response } = await signIn(env);
+    expect(response.status).toBe(502);
+    expect(network.tokenRequests).toHaveLength(1);
+    expect(network.tokenRequests[0].redirect).toBe("manual");
+    expect(env.kv.keys("grant:")).toHaveLength(0);
+  });
+
+  it("refuses an Entra token from another tenant", async () => {
+    const env = entraEnv();
+    expect((await signIn(env, { tid: OTHER_TENANT })).response.status).toBe(403);
+    expect((await signIn(env, { iss: `https://login.microsoftonline.com/${OTHER_TENANT}/v2.0`, tid: OTHER_TENANT })).response.status).toBe(401);
+    expect(env.kv.keys("grant:")).toHaveLength(0);
+  });
+
+  it("refuses an Entra user without groups", async () => {
+    const env = entraEnv();
+    expect((await signIn(env, { groups: undefined })).response.status).toBe(403);
+    expect((await signIn(env, { groups: ["has space"] })).response.status).toBe(403);
+    expect(env.kv.keys("grant:")).toHaveLength(0);
+  });
+
+  it("completes the authorization for an allowed Google Workspace user", async () => {
+    const env = makeEnv();
+    const flow = await signIn(env);
+    expect(flow.response.status).toBe(302);
+    const location = new URL(flow.response.headers.get("Location") ?? "");
+    expect(`${location.origin}${location.pathname}`).toBe(CLIENT_REDIRECT);
+    expect(location.searchParams.get("state")).toBe("client-state");
+    expect(location.searchParams.get("iss")).toBe(ORIGIN);
+    expect(location.searchParams.get("code")).toBeTruthy();
+    expect(env.kv.keys("grant:google%3A109234567890:")).toHaveLength(1);
+    expect(network.tokenRequests).toHaveLength(1);
+    const token = await accessToken(env, flow);
+    expect(token).toMatchObject({ expires_in: 3600, scope: "mcp" });
+  });
+});
+
+describe("POST /token", () => {
+  it.each([
+    ["unset", undefined, 604800],
+    ["empty", "", 604800],
+    ["minimum", "3660", 3660],
+    ["one day", "86400", 86400],
+    ["maximum", "2592000", 2592000],
+  ] as const)("issues a refresh token with the configured grant lifetime (%s)", async (_, setting, ttl) => {
+    const env = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: setting });
+    const flow = await signIn(env);
+    const before = Math.floor(Date.now() / 1000);
+    const token = await accessToken(env, flow);
+    const after = Math.floor(Date.now() / 1000);
+    expect(token.refresh_token).toEqual(expect.any(String));
+    const grantExpiresAt = env.kv.entries.get(env.kv.keys("grant:")[0])?.expiresAt;
+    expect(grantExpiresAt).toBeGreaterThanOrEqual((before + ttl) * 1000);
+    expect(grantExpiresAt).toBeLessThanOrEqual((after + ttl) * 1000);
+  });
+
+  it("issues only an access token when refresh is explicitly disabled", async () => {
+    const env = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "0" });
+    const token = await accessToken(env, await signIn(env));
+    expect(token.expires_in).toBe(3600);
+    expect(token.refresh_token).toBeUndefined();
+  });
+
+  it("refreshes with current groups and keeps the original grant expiry", async () => {
+    const env = makeEnv();
+    const flow = await signIn(env);
+    const original = await accessToken(env, flow);
+    const [grantKey] = env.kv.keys("grant:");
+    const expiry = env.kv.entries.get(grantKey)?.expiresAt;
+    const now = Date.now.bind(Date);
+    vi.spyOn(Date, "now").mockImplementation(() => now() + 3601 * 1000);
+    const changed = makeEnv({ USER_GROUPS_JSON: JSON.stringify({ [ALICE]: EDITORIAL }) }, env.kv);
+
+    expect((await postMcp(changed, original.access_token)).status).toBe(401);
+    const wrongClient = await refreshAccessToken(changed, await registerClient(changed), original.refresh_token);
+    expect(wrongClient.status).toBe(400);
+    expect(await wrongClient.json()).toMatchObject({ error: "invalid_grant" });
+    const response = await refreshAccessToken(changed, flow.clientId, original.refresh_token);
+    expect(response.status).toBe(200);
+    const refreshed = await response.json() as typeof original;
+    expect(refreshed).toMatchObject({ expires_in: 3600, scope: "mcp", refresh_token: expect.any(String) });
+    expect(refreshed.access_token).not.toBe(original.access_token);
+    expect(refreshed.refresh_token).not.toBe(original.refresh_token);
+    expect(env.kv.entries.get(grantKey)?.expiresAt).toBe(expiry);
+    const token = await env.OAUTH_PROVIDER.unwrapToken(refreshed.access_token);
+    expect(token?.grant.props).toMatchObject({ userKey: ALICE, groups: EDITORIAL });
+    expect((await postMcp(changed, refreshed.access_token)).status).toBe(200);
+    expect((await verifyForwarded(changed, network.refdesk[0].headers.get("Authorization"))).payload.groups).toEqual(EDITORIAL);
+    expect(network.tokenRequests).toHaveLength(1);
+  });
+
+  it("revokes the grant and its access token when groups are removed before refresh", async () => {
+    const env = makeEnv();
+    const flow = await signIn(env);
+    const original = await accessToken(env, flow);
+    const removed = makeEnv({ USER_GROUPS_JSON: undefined }, env.kv);
+
+    const response = await refreshAccessToken(removed, flow.clientId, original.refresh_token);
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: "invalid_grant" });
+    expect(env.kv.keys("grant:")).toHaveLength(0);
+    expect(env.kv.keys("token:")).toHaveLength(0);
+    const rejectedAccess = await postMcp(env, original.access_token);
+    expect(rejectedAccess.status).toBe(401);
+    expect(rejectedAccess.headers.get("WWW-Authenticate")).toContain('error="invalid_token"');
+    const replay = await refreshAccessToken(env, flow.clientId, original.refresh_token);
+    expect(replay.status).toBe(400);
+    expect(await replay.json()).toMatchObject({ error: "invalid_grant" });
+    expect(network.refdesk).toHaveLength(0);
+  });
+
+  it("blocks an existing refresh token once refresh is disabled", async () => {
+    const env = makeEnv();
+    const flow = await signIn(env);
+    const original = await accessToken(env, flow);
+    const disabled = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "0" }, env.kv);
+    const response = await refreshAccessToken(disabled, flow.clientId, original.refresh_token);
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: "unsupported_grant_type" });
+    expect((await postMcp(disabled, original.access_token)).status).toBe(200);
+  });
+
+  it("uses the current groups when redeeming an outstanding authorization code", async () => {
+    const env = makeEnv();
+    const flow = await signIn(env, { email: ALICE.toUpperCase() });
+    const changed = makeEnv({ USER_GROUPS_JSON: JSON.stringify({ [ALICE]: EDITORIAL }) }, env.kv);
+    const { access_token } = await accessToken(changed, flow);
+    const token = await env.OAUTH_PROVIDER.unwrapToken(access_token);
+    expect(token?.grant.props).toMatchObject({ sub: "google:109234567890", userKey: ALICE, groups: EDITORIAL });
+    expect(network.tokenRequests).toHaveLength(1);
+  });
+
+  it("rejects and revokes an outstanding authorization code after access is removed", async () => {
+    const env = makeEnv();
+    const flow = await signIn(env);
+    expect(env.kv.keys("grant:")).toHaveLength(1);
+    const removed = makeEnv({ USER_GROUPS_JSON: undefined }, env.kv);
+    const response = await redeemCode(removed, flow);
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: "invalid_grant" });
+    expect(env.kv.keys("grant:")).toHaveLength(0);
+    expect(env.kv.keys("token:")).toHaveLength(0);
+    const replay = await redeemCode(env, flow);
+    expect(replay.status).toBe(400);
+    expect(await replay.json()).toMatchObject({ error: "invalid_grant" });
+  });
+
+  it("rejects and revokes an outstanding grant without a user key", async () => {
+    const env = makeEnv();
+    const flow = await grantWithProps(env, { sub: "google:109234567890", groups: ANALYTICS });
+    const response = await redeemCode(env, flow);
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: "invalid_grant" });
+    expect(env.kv.keys("grant:")).toHaveLength(0);
+    expect(env.kv.keys("token:")).toHaveLength(0);
+  });
+
+  it("rejects a code even if the provider cannot revoke its grant", async () => {
+    const env = makeEnv();
+    const flow = await signIn(env);
+    const removed = makeEnv({ USER_GROUPS_JSON: undefined }, env.kv);
+    vi.spyOn(env.kv, "delete").mockRejectedValueOnce(new Error("KV delete failed"));
+    const response = await redeemCode(removed, flow);
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: "invalid_grant" });
+    expect(env.kv.keys("grant:")).toHaveLength(1);
+    expect(env.kv.keys("token:")).toHaveLength(0);
+    expect(console.warn).toHaveBeenCalled();
+  });
+});
+
+describe.each([
+  ["Google hosted domain", makeEnv, { GOOGLE_ALLOWED_HD: "other.example" }],
+  ["Entra tenant", entraEnv, { ENTRA_TENANT_ID: OTHER_TENANT }],
+] as const)("%s changes on shared KV", (_, createEnv, tenantSettings) => {
+  const updatedSettings = {
+    ...tenantSettings,
+    USER_GROUPS_JSON: undefined,
+    DEFAULT_DOMAIN_GROUPS: EDITORIAL[0],
+  };
+
+  it("rejects and revokes an outstanding code from the previous tenant at /token", async () => {
+    const env = createEnv();
+    const flow = await signIn(env);
+    const updated = createEnv(updatedSettings, env.kv);
+
+    const response = await redeemCode(updated, flow);
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: "invalid_grant" });
+    expect(env.kv.keys("grant:")).toHaveLength(0);
+    expect(env.kv.keys("token:")).toHaveLength(0);
+  });
+
+  it("rejects an access token from the previous tenant at /mcp", async () => {
+    const env = createEnv();
+    const { access_token } = await accessToken(env, await signIn(env));
+    const updated = createEnv(updatedSettings, env.kv);
+
+    await expectInvalidToken(await postMcp(updated, access_token));
+    expect(network.refdesk).toHaveLength(0);
+  });
+});
+
+describe.each([
+  ["invalid group list", ["has space"]],
+  ["non-array group claim", ENTRA_GROUP],
+] as const)("Entra %s under an override", (_, groups) => {
+  const defaults = { DEFAULT_DOMAIN_GROUPS: ANALYTICS[0] };
+  const override = { ...defaults, USER_GROUPS_JSON: JSON.stringify({ [ENTRA_OID]: EDITORIAL }) };
+
+  it("cannot fall back to domain groups at /token after the override is removed", async () => {
+    const env = entraEnv(override);
+    const flow = await signIn(env, { groups });
+    const fallback = entraEnv(defaults, env.kv);
+
+    const response = await redeemCode(fallback, flow);
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: "invalid_grant" });
+    expect(env.kv.keys("grant:")).toHaveLength(0);
+    expect(env.kv.keys("token:")).toHaveLength(0);
+  });
+
+  it("cannot fall back to domain groups at /mcp after the override is removed", async () => {
+    const env = entraEnv(override);
+    const { access_token } = await accessToken(env, await signIn(env, { groups }));
+    expect((await postMcp(env, access_token)).status).toBe(200);
+    const { payload } = await verifyForwarded(env, network.refdesk[0].headers.get("authorization"));
+    expect(payload.groups).toEqual(EDITORIAL);
+
+    const fallback = entraEnv(defaults, env.kv);
+    await expectInvalidToken(await postMcp(fallback, access_token));
+    expect(network.refdesk).toHaveLength(1);
+  });
+});
+
+describe("POST /mcp", () => {
+  it("forwards only allowlisted headers and a fresh 60-second ES256 JWT that verifies against the Worker JWKS", async () => {
+    const env = makeEnv();
+    const { access_token } = await accessToken(env, await signIn(env));
+    const response = await postMcp(env, access_token, {
+      "Mcp-Protocol-Version": "2025-11-25",
+      "Mcp-Session-Id": "session-1",
+      Cookie: "session=secret",
+      "X-Forwarded-For": "203.0.113.7",
+      "X-Serverless-Authorization": "Bearer spoofed",
+    });
+    expect(response.status).toBe(200);
+    expect(network.refdesk).toHaveLength(1);
+    const [forwarded] = network.refdesk;
+    expect(forwarded.url).toBe(`${REFDESK}/mcp`);
+    expect(forwarded.method).toBe("POST");
+    expect(forwarded.body).toBe(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }));
+    expect([...forwarded.headers.keys()].sort()).toEqual(["accept", "authorization", "content-type", "mcp-protocol-version", "mcp-session-id"]);
+    expect(forwarded.headers.get("authorization")).not.toContain(access_token);
+
+    const { payload, protectedHeader } = await verifyForwarded(env, forwarded.headers.get("authorization"));
+    expect(protectedHeader).toEqual({ alg: "ES256", kid: "refdesk-worker-1", typ: "JWT" });
+    expect(Object.keys(payload).sort()).toEqual(["aud", "exp", "groups", "iat", "iss", "sub"]);
+    expect(payload).toMatchObject({ iss: ORIGIN, aud: RESOURCE, sub: "google:109234567890", groups: ANALYTICS });
+    expect((payload.exp ?? 0) - (payload.iat ?? 0)).toBe(60);
+    expect(Math.abs((payload.iat ?? 0) - Date.now() / 1000)).toBeLessThan(5);
+  });
+
+  it("mints a new JWT for every request", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const env = makeEnv();
+      const { access_token } = await accessToken(env, await signIn(env));
+      await postMcp(env, access_token);
+      vi.setSystemTime(Date.now() + 30_000);
+      await postMcp(env, access_token);
+      const [first, second] = await Promise.all(network.refdesk.map((request) => verifyForwarded(env, request.headers.get("authorization"))));
+      expect((second.payload.iat ?? 0) - (first.payload.iat ?? 0)).toBe(30);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("uses default groups for a verified domain user without a mapping", async () => {
+    const env = makeEnv({ DEFAULT_DOMAIN_GROUPS: "group:default/editorial, group:default/analytics" });
+    const { access_token } = await accessToken(env, await signIn(env, { email: "bob@acme.example" }));
+    await postMcp(env, access_token);
+    const { payload } = await verifyForwarded(env, network.refdesk[0].headers.get("authorization"));
+    expect(payload.groups).toEqual(["group:default/editorial", "group:default/analytics"]);
+  });
+
+  it("passes Entra group IDs through, unless USER_GROUPS_JSON overrides them by object ID", async () => {
+    const env = entraEnv();
+    await postMcp(env, (await accessToken(env, await signIn(env))).access_token);
+    const passThrough = await verifyForwarded(env, network.refdesk[0].headers.get("authorization"));
+    expect(passThrough.payload).toMatchObject({ sub: `entra:${ENTRA_OID}`, groups: [ENTRA_GROUP] });
+
+    const overridden = entraEnv({ USER_GROUPS_JSON: JSON.stringify({ [ENTRA_OID.toUpperCase()]: ["group:default/privacy"] }) });
+    await postMcp(overridden, (await accessToken(overridden, await signIn(overridden))).access_token);
+    const override = await verifyForwarded(overridden, network.refdesk[1].headers.get("authorization"));
+    expect(override.payload.groups).toEqual(["group:default/privacy"]);
+  });
+
+  it("downgrades and upgrades an existing token using the current per-user groups", async () => {
+    const env = makeEnv();
+    const { access_token } = await accessToken(env, await signIn(env, { email: ALICE.toUpperCase() }));
+    for (const groups of [ANALYTICS.slice(0, 1), [...ANALYTICS, ...EDITORIAL]]) {
+      // A settings update creates a new deployment, but the client token and KV persist.
+      const changed = makeEnv({ USER_GROUPS_JSON: JSON.stringify({ [ALICE]: groups }) }, env.kv);
+      expect((await postMcp(changed, access_token)).status).toBe(200);
+      const { payload } = await verifyForwarded(changed, network.refdesk.at(-1)!.headers.get("authorization"));
+      expect(payload.groups).toEqual(groups);
+    }
+    expect(network.tokenRequests).toHaveLength(1);
+  });
+
+  it("falls back to the current domain groups when a per-user mapping is removed", async () => {
+    const env = makeEnv({ DEFAULT_DOMAIN_GROUPS: ANALYTICS[0] });
+    const { access_token } = await accessToken(env, await signIn(env));
+    const fallback = makeEnv({ USER_GROUPS_JSON: undefined, DEFAULT_DOMAIN_GROUPS: EDITORIAL[0] }, env.kv);
+    expect((await postMcp(fallback, access_token)).status).toBe(200);
+    const { payload } = await verifyForwarded(fallback, network.refdesk[0].headers.get("authorization"));
+    expect(payload.groups).toEqual(EDITORIAL);
+    const changed = makeEnv({ USER_GROUPS_JSON: undefined, DEFAULT_DOMAIN_GROUPS: ANALYTICS[1] }, env.kv);
+    expect((await postMcp(changed, access_token)).status).toBe(200);
+    const updated = await verifyForwarded(changed, network.refdesk[1].headers.get("authorization"));
+    expect(updated.payload.groups).toEqual([ANALYTICS[1]]);
+  });
+
+  it("revokes all of the denied Google user's grants without affecting another user's token", async () => {
+    const env = makeEnv({ USER_GROUPS_JSON: JSON.stringify({ [ALICE]: ANALYTICS, "bob@acme.example": EDITORIAL }) });
+    const alice = (await accessToken(env, await signIn(env))).access_token;
+    const secondAlice = (await accessToken(env, await signIn(env))).access_token;
+    const bob = (await accessToken(env, await signIn(env, { email: "bob@acme.example", sub: "987654321" }))).access_token;
+    expect(env.kv.keys("grant:")).toHaveLength(3);
+    const removed = makeEnv({ USER_GROUPS_JSON: JSON.stringify({ "bob@acme.example": EDITORIAL }) }, env.kv);
+    // Force paginated listings so revocation must visit both grants.
+    const list = env.kv.list.bind(env.kv);
+    vi.spyOn(env.kv, "list").mockImplementation((options) => list({ ...options, limit: 1 }));
+    await expectInvalidToken(await postMcp(removed, alice));
+    expect(env.kv.keys("grant:")).toHaveLength(1);
+    expect(env.kv.keys("token:")).toHaveLength(1);
+    expect((await postMcp(env, alice)).status).toBe(401);
+    expect((await postMcp(env, secondAlice)).status).toBe(401);
+    expect(network.refdesk).toHaveLength(0);
+    expect((await postMcp(removed, bob)).status).toBe(200);
+    const freshAlice = (await accessToken(env, await signIn(env))).access_token;
+    expect((await postMcp(env, freshAlice)).status).toBe(200);
+  });
+
+  it("falls back to the Entra groups captured under a per-user override", async () => {
+    const env = entraEnv({ USER_GROUPS_JSON: JSON.stringify({ [ENTRA_OID]: EDITORIAL }) });
+    const { access_token } = await accessToken(env, await signIn(env, { oid: ENTRA_OID.toUpperCase() }));
+    const fallback = entraEnv({ DEFAULT_DOMAIN_GROUPS: ANALYTICS[0] }, env.kv);
+    expect((await postMcp(fallback, access_token)).status).toBe(200);
+    const { payload } = await verifyForwarded(fallback, network.refdesk[0].headers.get("authorization"));
+    expect(payload.groups).toEqual([ENTRA_GROUP]);
+  });
+
+  it.each([["absent", undefined], ["malformed", ["has space"]]] as const)(
+    "denies access when an Entra user's override is removed and their token groups were %s",
+    async (_, groups) => {
+      const env = entraEnv({ USER_GROUPS_JSON: JSON.stringify({ [ENTRA_OID]: EDITORIAL }) });
+      const { access_token } = await accessToken(env, await signIn(env, { groups }));
+      await expectInvalidToken(await postMcp(entraEnv({}, env.kv), access_token));
+      expect(env.kv.keys("grant:")).toHaveLength(1);
+      expect(env.kv.keys("token:")).toHaveLength(1);
+      expect(network.refdesk).toHaveLength(0);
+    },
+  );
+
+  it("leaves a separately authorized Entra session usable after denying another session for the same user", async () => {
+    const env = entraEnv({ USER_GROUPS_JSON: JSON.stringify({ [ENTRA_OID]: EDITORIAL }) });
+    const denied = await accessToken(env, await signIn(env, { groups: undefined }));
+    const allowed = await accessToken(env, await signIn(env));
+    const outstanding = await signIn(env, { groups: undefined });
+    const removed = entraEnv({}, env.kv);
+
+    await expectInvalidToken(await postMcp(removed, denied.access_token));
+    expect(network.refdesk).toHaveLength(0);
+    expect((await postMcp(removed, allowed.access_token)).status).toBe(200);
+    expect(env.kv.keys("grant:")).toHaveLength(3);
+
+    const response = await redeemCode(removed, outstanding);
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: "invalid_grant" });
+    expect(env.kv.keys("grant:")).toHaveLength(2);
+    expect((await postMcp(removed, allowed.access_token)).status).toBe(200);
+    for (const forwarded of network.refdesk) {
+      const { payload } = await verifyForwarded(removed, forwarded.headers.get("authorization"));
+      expect(payload.groups).toEqual([ENTRA_GROUP]);
+    }
+  });
+
+  it("denies access and still revokes other grants when one KV delete fails", async () => {
+    const env = makeEnv();
+    const { access_token } = await accessToken(env, await signIn(env));
+    await accessToken(env, await signIn(env));
+    const removed = makeEnv({ USER_GROUPS_JSON: undefined }, env.kv);
+    vi.spyOn(env.kv, "delete").mockRejectedValueOnce(new Error("KV delete failed"));
+    await expectInvalidToken(await postMcp(removed, access_token));
+    expect(env.kv.keys("grant:")).toHaveLength(1);
+    expect(env.kv.keys("token:")).toHaveLength(1);
+    expect(network.refdesk).toHaveLength(0);
+    expect(console.warn).toHaveBeenCalled();
+  });
+
+  it("challenges a request without a token", async () => {
+    const response = await call(makeEnv(), "/mcp", { method: "POST", body: "{}" });
+    expect(response.status).toBe(401);
+    expect(response.headers.get("WWW-Authenticate")).toContain(`resource_metadata="${ORIGIN}/.well-known/oauth-protected-resource/mcp"`);
+    expect(network.refdesk).toHaveLength(0);
+  });
+
+  it("allows only POST", async () => {
+    const env = makeEnv();
+    const { access_token } = await accessToken(env, await signIn(env));
+    const response = await call(env, "/mcp", { headers: { Authorization: `Bearer ${access_token}` } });
+    expect(response.status).toBe(405);
+    expect(network.refdesk).toHaveLength(0);
+  });
+
+  it("makes a grant without Refdesk identity props sign in again", async () => {
+    const env = makeEnv();
+    const flow = await grantWithProps(env, { refdeskJwt: "stale" });
+    const { access_token } = await accessToken(env, flow, legacyProvider);
+    await expectInvalidToken(await postMcp(env, access_token));
+    expect(network.refdesk).toHaveLength(0);
+  });
+
+  it.each([
+    ["a legacy grant without userKey", "google", {}],
+    ["a legacy grant without a tenant", "google", { userKey: ALICE, tenant: undefined }],
+    ["an Entra key in a Google grant", "google", { userKey: ENTRA_OID }],
+    ["a non-normalized Google key", "google", { userKey: ALICE.toUpperCase() }],
+    ["IdP groups in a Google grant", "google", { userKey: ALICE, idpGroups: [ENTRA_GROUP] }],
+    ["an invalid-claim marker in a Google grant", "google", { userKey: ALICE, idpGroupsInvalid: true }],
+    ["a Google key in an Entra grant", "entra", { userKey: ALICE }],
+    ["empty Entra IdP groups", "entra", { userKey: ENTRA_OID, idpGroups: [] }],
+    ["an invalid Entra IdP group", "entra", { userKey: ENTRA_OID, idpGroups: ["has space"] }],
+    ["too many Entra IdP groups", "entra", { userKey: ENTRA_OID, idpGroups: Array.from({ length: 201 }, (_, i) => String(i)) }],
+    ["a non-true invalid-claim marker", "entra", { userKey: ENTRA_OID, idpGroupsInvalid: false }],
+    ["both Entra IdP groups and an invalid-claim marker", "entra", { userKey: ENTRA_OID, idpGroups: [ENTRA_GROUP], idpGroupsInvalid: true }],
+  ] as const)("rejects %s even with domain defaults", async (_, idp, props) => {
+    const overrides = { DEFAULT_DOMAIN_GROUPS: EDITORIAL[0] };
+    const env = idp === "entra" ? entraEnv(overrides) : makeEnv(overrides);
+    const sub = idp === "entra" ? `entra:${ENTRA_OID}` : "google:109234567890";
+    const tenant = idp === "entra" ? TENANT : env.GOOGLE_ALLOWED_HD;
+    const flow = await grantWithProps(env, { sub, tenant, groups: ANALYTICS, ...props });
+    const { access_token } = await accessToken(env, flow, legacyProvider);
+    await expectInvalidToken(await postMcp(env, access_token));
+    expect(network.refdesk).toHaveLength(0);
+  });
+
+  it("answers 502 when Refdesk is unreachable", async () => {
+    const env = makeEnv();
+    const { access_token } = await accessToken(env, await signIn(env));
+    network.refdeskDown = true;
+    const response = await postMcp(env, access_token);
+    expect(response.status).toBe(502);
+    expect(await response.json()).toEqual({ error: "upstream_unavailable" });
+  });
+
+  it("answers 502 without following a redirect from Refdesk", async () => {
+    const env = makeEnv();
+    const { access_token } = await accessToken(env, await signIn(env));
+    network.refdeskRedirect = true;
+    const response = await postMcp(env, access_token);
+    expect(response.status).toBe(502);
+    expect(network.refdesk).toHaveLength(1);
+    expect(network.refdesk[0].redirect).toBe("manual");
+    expect(await response.json()).toEqual({ error: "upstream_unavailable" });
+  });
+
+  it("refuses to forward to a non-HTTPS Refdesk origin", async () => {
+    const env = makeEnv();
+    const { access_token } = await accessToken(env, await signIn(env));
+    const plain = makeEnv({ REFDESK_ORIGIN: "http://refdesk.acme.example" }, env.kv);
+    const response = await postMcp(plain, access_token);
+    expect(response.status).toBe(500);
+    expect(await response.json()).toEqual({ error: "server_misconfigured" });
+    expect(network.refdesk).toHaveLength(0);
+  });
+});
+
+describe("POST /mcp tool selectors and 2026-07-28 routing", () => {
+  const INVALID_SELECTOR = {
+    error: "invalid_selector",
+    allowed: { read_only: ["true", "false"], toolsets: ["catalog", "metrics", "concepts", "query", "feedback"] },
+  };
+
+  async function signedIn() {
+    const env = makeEnv();
+    return { env, token: (await accessToken(env, await signIn(env))).access_token };
+  }
+
+  async function expectInvalidSelector(response: Response) {
+    expect(response.status).toBe(400);
+    expect(response.headers.get("Cache-Control")).toBe("no-store");
+    expect(await response.json()).toEqual(INVALID_SELECTOR);
+  }
+
+  it("forwards the 2026-07-28 routing headers Mcp-Method and Mcp-Name", async () => {
+    const { env, token } = await signedIn();
+    const response = await postMcp(env, token, {
+      "MCP-Protocol-Version": "2026-07-28", "Mcp-Method": "tools/call", "Mcp-Name": "run_query",
+    });
+    expect(response.status).toBe(200);
+    const [forwarded] = network.refdesk;
+    expect(forwarded.headers.get("mcp-method")).toBe("tools/call");
+    expect(forwarded.headers.get("mcp-name")).toBe("run_query");
+    expect(forwarded.headers.get("mcp-protocol-version")).toBe("2026-07-28");
+  });
+
+  it("forwards the selector headers whatever their case", async () => {
+    const { env, token } = await signedIn();
+    expect((await postMcp(env, token, { "X-MCP-Readonly": "true", "x-mcp-toolsets": "metrics,query" })).status).toBe(200);
+    expect((await postMcp(env, token, { "x-Mcp-ReadOnly": "false", "X-MCP-TOOLSETS": "catalog" })).status).toBe(200);
+    const [first, second] = network.refdesk;
+    expect([...first.headers.keys()].sort()).toEqual([
+      "accept", "authorization", "content-type", "x-mcp-readonly", "x-mcp-toolsets",
+    ]);
+    expect([first.headers.get("x-mcp-readonly"), first.headers.get("x-mcp-toolsets")]).toEqual(["true", "metrics,query"]);
+    expect([second.headers.get("x-mcp-readonly"), second.headers.get("x-mcp-toolsets")]).toEqual(["false", "catalog"]);
+  });
+
+  it("forwards the query string to a fresh Refdesk URL, without a fragment and without changing the next request", async () => {
+    const { env, token } = await signedIn();
+    expect((await postMcp(env, token, {}, "/mcp?toolsets=metrics,query&read_only=true#fragment")).status).toBe(200);
+    expect((await postMcp(env, token)).status).toBe(200);
+    expect((await postMcp(env, token, {}, "/mcp?read_only=false")).status).toBe(200);
+    expect(network.refdesk.map((request) => request.url)).toEqual([
+      `${REFDESK}/mcp?toolsets=metrics,query&read_only=true`,
+      `${REFDESK}/mcp`,
+      `${REFDESK}/mcp?read_only=false`,
+    ]);
+    // The minted JWT's audience stays the canonical resource, whatever the query.
+    const { payload } = await verifyForwarded(env, network.refdesk[0].headers.get("authorization"));
+    expect(payload.aud).toBe(RESOURCE);
+  });
+
+  it.each([
+    ["an unknown x-mcp header", { "X-MCP-Exclude-Tools": "run_query" }],
+    ["a misspelled selector", { "X-MCP-Read-Only": "true" }],
+    ["any other x-mcp header", { "x-mcp-anything": "1" }],
+    ["a comma in X-MCP-Readonly", { "X-MCP-Readonly": "true,false" }],
+  ])("refuses %s with Refdesk's 400 after authentication, forwarding nothing", async (_, headers) => {
+    const { env, token } = await signedIn();
+    await expectInvalidSelector(await postMcp(env, token, headers));
+    expect(network.refdesk).toHaveLength(0);
+  });
+
+  it("refuses a repeated X-MCP-Readonly, which Fetch joins with a comma", async () => {
+    const { env, token } = await signedIn();
+    await expectInvalidSelector(await postMcp(env, token, [["X-MCP-Readonly", "true"], ["X-MCP-Readonly", "true"]]));
+    await expectInvalidSelector(await postMcp(env, token, [["X-MCP-Readonly", "true"], ["x-mcp-readonly", "false"]]));
+    expect(network.refdesk).toHaveLength(0);
+  });
+
+  it("forwards a repeated X-MCP-Toolsets joined, for Refdesk to refuse", async () => {
+    const { env, token } = await signedIn();
+    expect((await postMcp(env, token, [["X-MCP-Toolsets", "catalog"], ["X-MCP-Toolsets", "query"]])).status).toBe(200);
+    // Refdesk's list grammar allows neither spaces nor duplicates, so it answers this joined value with the same 400.
+    expect(network.refdesk[0].headers.get("x-mcp-toolsets")).toBe("catalog, query");
+  });
+
+  it("answers an unauthenticated request 401 before judging its selectors", async () => {
+    const env = makeEnv();
+    for (const token of [undefined, "not-a-token"]) {
+      const headers = { "X-MCP-Exclude-Tools": "run_query", "X-MCP-Readonly": "yes,no" };
+      const response = await postMcp(env, token, headers, "/mcp?bogus=1");
+      expect(response.status).toBe(401);
+      expect(response.headers.get("WWW-Authenticate")).toContain("resource_metadata=");
+    }
+    expect(network.refdesk).toHaveLength(0);
+  });
+
+  it("answers a revoked grant 401 before judging its selectors", async () => {
+    const { env, token } = await signedIn();
+    const removed = makeEnv({ USER_GROUPS_JSON: JSON.stringify({}) }, env.kv);
+    await expectInvalidToken(await postMcp(removed, token, { "X-MCP-Exclude-Tools": "run_query" }));
+    expect(network.refdesk).toHaveLength(0);
+  });
+});
+
+describe("FORWARD_REQUESTER_EMAIL", () => {
+  const BASE_CLAIMS = ["aud", "exp", "groups", "iat", "iss", "sub"];
+
+  async function forwardedPayload(env: Env, claims: Record<string, unknown> = {}) {
+    const before = network.refdesk.length;
+    expect((await postMcp(env, (await accessToken(env, await signIn(env, claims))).access_token)).status).toBe(200);
+    expect(network.refdesk).toHaveLength(before + 1);
+    return (await verifyForwarded(env, network.refdesk[before].headers.get("authorization"))).payload;
+  }
+
+  it.each([undefined, "", "false"])("forwards no email claim when set to %j", async (value) => {
+    const payload = await forwardedPayload(makeEnv({ FORWARD_REQUESTER_EMAIL: value }));
+    expect(Object.keys(payload).sort()).toEqual(BASE_CLAIMS);
+  });
+
+  it("adds the email Google verified at sign-in, lowercased, with a Boolean email_verified", async () => {
+    const payload = await forwardedPayload(makeEnv({ FORWARD_REQUESTER_EMAIL: "true" }), { email: ALICE.toUpperCase() });
+    expect(Object.keys(payload).sort()).toEqual([...BASE_CLAIMS, "email", "email_verified"].sort());
+    expect(payload).toMatchObject({ sub: "google:109234567890", groups: ANALYTICS, email: ALICE, email_verified: true });
+  });
+
+  it("never forwards an email for Entra, whose email claims are not verified", async () => {
+    const env = entraEnv({ FORWARD_REQUESTER_EMAIL: "true" });
+    const payload = await forwardedPayload(env, { email: ALICE, email_verified: true, preferred_username: ALICE });
+    expect(Object.keys(payload).sort()).toEqual(BASE_CLAIMS);
+    expect(JSON.stringify(payload)).not.toContain(ALICE);
+  });
+
+  it("applies to an existing grant from its next request, without a new sign-in", async () => {
+    const env = makeEnv();
+    const { access_token } = await accessToken(env, await signIn(env));
+    for (const [value, email] of [["true", ALICE], ["false", undefined]] as const) {
+      // A settings update creates a new deployment; the client token and KV persist.
+      const changed = makeEnv({ FORWARD_REQUESTER_EMAIL: value }, env.kv);
+      expect((await postMcp(changed, access_token)).status).toBe(200);
+      const { payload } = await verifyForwarded(changed, network.refdesk.at(-1)!.headers.get("authorization"));
+      expect(payload.email).toBe(email);
+      expect(payload.email_verified).toBe(email ? true : undefined);
+    }
+    expect(network.tokenRequests).toHaveLength(1);
+  });
+
+  it("tells the user on the consent page only when the email is forwarded", async () => {
+    const notice = "Refdesk receives your account ID, access groups and verified email address. Your email may be recorded with feedback you choose to send.";
+    const on = await openConsent(makeEnv({ FORWARD_REQUESTER_EMAIL: "true" }), new Browser());
+    expect(on.html).toContain(notice);
+    for (const env of [makeEnv(), makeEnv({ FORWARD_REQUESTER_EMAIL: "false" }), entraEnv({ FORWARD_REQUESTER_EMAIL: "true" })]) {
+      const { html } = await openConsent(env, new Browser());
+      expect(html).toContain("Refdesk receives your account ID and access groups.</p>");
+      expect(html).not.toContain("email");
+    }
+  });
+});
+
+describe("configuration", () => {
+  const otherKey = async () => exportJWK((await generateKeyPair("ES256", { extractable: true })).privateKey);
+
+  it.each(["-1", "abc", "2592001", "3.5", "1", "59", "60", "3659", " 86400", "86400 ", "86400\n", "86400s", "1e5", "true", true, false, 604800])(
+    "fails closed on invalid REFRESH_TOKEN_TTL_SECONDS %j", async (setting) => {
+      const env = Object.assign(makeEnv(), { REFRESH_TOKEN_TTL_SECONDS: setting });
+      const response = await call(env, "/.well-known/oauth-authorization-server");
+      expect(response.status).toBe(500);
+      expect(await response.json()).toEqual({ error: "server_misconfigured" });
+      expect(console.error).toHaveBeenCalledWith(
+        "Refdesk OAuth Worker is misconfigured:", expect.stringContaining("REFRESH_TOKEN_TTL_SECONDS"),
+      );
+    },
+  );
+
+  it.each<[string, () => Promise<Settings>]>([
+    ["a missing IDP_PROVIDER", async () => ({ IDP_PROVIDER: undefined })],
+    ["an unknown IDP_PROVIDER", async () => ({ IDP_PROVIDER: "github" })],
+    ["Google without GOOGLE_ALLOWED_HD", async () => ({ GOOGLE_ALLOWED_HD: "" })],
+    ["Entra with the common tenant", async () => ({ IDP_PROVIDER: "entra", ENTRA_TENANT_ID: "common", USER_GROUPS_JSON: undefined })],
+    ["Entra with the organizations tenant", async () => ({ IDP_PROVIDER: "entra", ENTRA_TENANT_ID: "organizations", USER_GROUPS_JSON: undefined })],
+    ["Entra with the consumer tenant", async () => ({ IDP_PROVIDER: "entra", ENTRA_TENANT_ID: "9188040d-6c67-4c5b-b112-36a304b66dad", USER_GROUPS_JSON: undefined })],
+    ["a missing client secret", async () => ({ OIDC_CLIENT_SECRET: undefined })],
+    ["a non-canonical REFDESK_AUDIENCE", async () => ({ REFDESK_AUDIENCE: "https://MCP.acme.example/mcp" })],
+    ["a REFDESK_AUDIENCE outside /mcp", async () => ({ REFDESK_AUDIENCE: `${ORIGIN}/other` })],
+    ["a REFDESK_ORIGIN with a path", async () => ({ REFDESK_ORIGIN: `${REFDESK}/api` })],
+    ["malformed USER_GROUPS_JSON", async () => ({ USER_GROUPS_JSON: "{" })],
+    ["USER_GROUPS_JSON with an empty group list", async () => ({ USER_GROUPS_JSON: JSON.stringify({ "alice@acme.example": [] }) })],
+    ["USER_GROUPS_JSON listing a user twice", async () => ({ USER_GROUPS_JSON: JSON.stringify({ "alice@acme.example": ANALYTICS, "ALICE@acme.example": ANALYTICS }) })],
+    ["Entra USER_GROUPS_JSON keyed by email", async () => ({ IDP_PROVIDER: "entra", ENTRA_TENANT_ID: TENANT })],
+    ["DEFAULT_DOMAIN_GROUPS with an empty entry", async () => ({ DEFAULT_DOMAIN_GROUPS: "group:default/a,,group:default/b" })],
+    ["FORWARD_REQUESTER_EMAIL in another case", async () => ({ FORWARD_REQUESTER_EMAIL: "TRUE" })],
+    ["FORWARD_REQUESTER_EMAIL set to yes", async () => ({ FORWARD_REQUESTER_EMAIL: "yes" })],
+    ["a public signing JWK", async () => ({ REFDESK_SIGNING_PRIVATE_JWK: JSON.stringify({ ...workerPrivateJwk, d: undefined }) })],
+    ["a signing JWK without kid", async () => ({ REFDESK_SIGNING_PRIVATE_JWK: JSON.stringify({ ...workerPrivateJwk, kid: undefined }) })],
+    ["a signing JWK whose public half does not match", async () => ({ REFDESK_SIGNING_PRIVATE_JWK: JSON.stringify({ ...(await otherKey()), x: workerPrivateJwk.x, y: workerPrivateJwk.y, kid: "k" }) })],
+    ["an RS256 signing JWK", async () => ({ REFDESK_SIGNING_PRIVATE_JWK: JSON.stringify({ ...idpPublicJwk, kid: "k" }) })],
+  ])("fails closed on %s", async (_, overrides) => {
+    const env = makeEnv(await overrides());
+    for (const path of ["/.well-known/jwks.json", "/authorize", "/.well-known/oauth-authorization-server"]) {
+      const response = await call(env, path);
+      expect(response.status).toBe(500);
+      const body = await response.text();
+      expect(body).toBe(JSON.stringify({ error: "server_misconfigured" }));
+    }
+    expect(console.error).toHaveBeenCalledWith("Refdesk OAuth Worker is misconfigured:", expect.any(String));
+    const logged = JSON.stringify(vi.mocked(console.error).mock.calls);
+    expect(logged).not.toContain(OIDC_CLIENT_SECRET);
+    expect(logged).not.toContain(String(workerPrivateJwk.d));
+  });
+});

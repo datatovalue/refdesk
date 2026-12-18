@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Documentation
+    url: https://refdesk.dev/docs/
+    about: Setup, configuration, deployment and schema guides.
+  - name: Report a security vulnerability
+    url: https://github.com/datatovalue/refdesk/security/advisories/new
+    about: Report vulnerabilities privately, never in a public issue.

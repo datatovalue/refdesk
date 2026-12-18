@@ -1,0 +1,218 @@
+# Cloudflare Worker OAuth front door
+
+An OAuth 2.1 authorization server for Refdesk on Cloudflare Workers. People sign in
+with Google Workspace or Microsoft Entra ID. For every MCP request, the Worker sends
+Refdesk a 60-second ES256 JWT carrying the user's subject and Refdesk groups. Cloud
+Run verifies that JWT against the Worker's public key. The Worker never forwards
+Google or Entra tokens and never logs MCP bodies.
+
+Built on [`@cloudflare/workers-oauth-provider`](https://github.com/cloudflare/workers-oauth-provider/tree/v1.4.2)
+(client registration, tokens, consent and state helpers) and [`jose`](https://github.com/panva/jose)
+(JWT verification and signing over Web Crypto).
+
+## How sign-in works
+
+1. The MCP client calls `https://mcp.acme.example/mcp`, gets a `401`, reads the
+   protected resource metadata, registers itself at `/register`, and opens `/authorize`.
+2. The Worker shows a consent page naming the client and the host that will receive
+   access. The client's name is self-asserted, so the page says it is not verified.
+   Nothing is sent to the identity provider until the user selects **Continue**.
+3. On **Continue**, the Worker creates a random `state`, OIDC `nonce` and PKCE verifier,
+   stores them encrypted in `OAUTH_KV` for 10 minutes, binds them to the browser with
+   an `HttpOnly; Secure; SameSite=Lax` `__Host-` cookie, and redirects to Google (with
+   `hd`) or the Entra tenant.
+4. At `/oidc/callback`, the Worker requires the matching cookie, consumes the state
+   once, exchanges the code with the PKCE verifier and client secret, and verifies the
+   RS256 ID token: signature (upstream JWKS, 10-second timeout, cached in memory),
+   `iss`, a single `aud` equal to `OIDC_CLIENT_ID`, `azp`, `exp`, `nonce`, and the
+   tenant lock (`hd` plus `email_verified` for Google, `tid` for Entra). A user with no
+   groups gets a `403` and no grant.
+5. At `/token`, the Worker checks the grant's tenant and the user's current groups
+   before exchanging the code for a one-hour access token and on every refresh.
+   By default, clients can refresh within seven days of exchanging the code.
+6. On each `POST /mcp`, the Worker validates the token and checks the tenant and
+   groups again.
+   `USER_GROUPS_JSON` takes precedence, followed by any Entra groups captured at
+   sign-in, then `DEFAULT_DOMAIN_GROUPS`. A malformed Entra group claim requires an
+   explicit override. With access, the Worker signs a new JWT with
+   `iss` = the Worker origin, `aud` = `REFDESK_AUDIENCE`, `sub`, `groups`, `iat` and
+   `exp` = `iat` + 60 (plus `email` and `email_verified` only with
+   [`FORWARD_REQUESTER_EMAIL`](#forward-the-requesters-email-optional)), and forwards the request to `REFDESK_ORIGIN/mcp`, with
+   the request's query string and only `Authorization`, `Accept`, `Content-Type`, `Mcp-Protocol-Version`,
+   `Mcp-Session-Id`, `Mcp-Method` and `Mcp-Name` (which route 2026-07-28 requests), and the
+   [tool selectors](#narrow-the-tools-per-connection) `X-MCP-Readonly` and `X-MCP-Toolsets`.
+
+Subjects are `google:<sub>` or `entra:<oid>`. Refdesk stores only a salted hash of the
+issuer and subject.
+
+### Client registration: DCR, not CIMD
+
+The example registers clients with Dynamic Client Registration at `/register`. MCP
+2026-07-28 deprecates DCR for new implementations in favour of Client ID Metadata
+Documents (CIMD). `@cloudflare/workers-oauth-provider` supports CIMD behind
+`clientIdMetadataDocumentEnabled: true`, which makes the Worker fetch URLs that clients
+supply. If you enable it, also add `"compatibility_flags": ["global_fetch_strictly_public"]`
+to `wrangler.jsonc`, so those fetches reach only the public internet and never an origin
+behind your own zone.
+
+## Narrow the tools per connection
+
+A client can show an agent fewer Refdesk tools than its groups allow, with `?read_only=true` or
+`?toolsets=metrics,query` on the MCP URL, or the same values in the `X-MCP-Readonly` and
+`X-MCP-Toolsets` headers. Selectors only narrow; Refdesk applies and validates them (see the
+Refdesk docs overview). The Worker forwards the query string and both headers unchanged,
+and after authentication refuses with Refdesk's own `400 invalid_selector` answer, before
+anything reaches Refdesk:
+
+- any other `X-MCP-*` header, so a typo such as `X-MCP-Read-Only` fails instead of silently
+  showing every tool;
+- an `X-MCP-Readonly` with a comma. Fetch joins a repeated header into one value with `, `, so
+  this is how a repeated `X-MCP-Readonly` arrives.
+
+A repeated `X-MCP-Toolsets` arrives joined the same way (`catalog, query`). The Worker forwards
+it, and Refdesk refuses it with the same `400`, because its list allows no spaces or duplicates.
+Send each selector once.
+
+## Set up the identity provider
+
+**Google Workspace.** In a Google Cloud project owned by your Workspace organization,
+set the OAuth consent screen to **Internal** and create an OAuth client of type
+**Web application** with the redirect URI `https://mcp.acme.example/oidc/callback`.
+Set `IDP_PROVIDER=google` and `GOOGLE_ALLOWED_HD` to the Workspace primary domain.
+Accounts without that `hd` claim, including consumer Gmail accounts, are refused.
+Map users to Refdesk groups by verified email in `USER_GROUPS_JSON`, for example
+`{"alice@acme.example": ["group:default/analytics"]}`. To give every verified user in the
+domain groups, set `DEFAULT_DOMAIN_GROUPS` (comma-separated). Leave it empty to refuse
+unmapped users.
+
+**Microsoft Entra ID.** Register a single-tenant app with the Web redirect URI
+`https://mcp.acme.example/oidc/callback` and a client secret. Under **Token
+configuration**, add a groups claim (security groups) to the ID token, and consider
+**Assignment required** on the enterprise application. Set `IDP_PROVIDER=entra` and
+`ENTRA_TENANT_ID` to the tenant ID (a GUID). The Worker refuses `common`,
+`organizations`, `consumers` and the personal Microsoft account tenant. The token's
+group object IDs pass through to Refdesk, which maps them with
+`REFDESK_OAUTH_GROUP_MAP`. Entra omits the groups claim for users in more than 200
+groups. To give a user groups directly, key `USER_GROUPS_JSON` by their object ID
+(`oid`). Entra email claims are not verified, so email keys are rejected for Entra.
+
+## Configure and deploy the Worker
+
+| Setting | Kind | Example | Meaning |
+| --- | --- | --- | --- |
+| `IDP_PROVIDER` | var | `google` | `google` or `entra` |
+| `OIDC_CLIENT_ID` | var | from the identity provider | Upstream OAuth client ID |
+| `OIDC_CLIENT_SECRET` | secret | from the identity provider | Upstream OAuth client secret |
+| `GOOGLE_ALLOWED_HD` | var | `acme.example` | Required for Google |
+| `ENTRA_TENANT_ID` | var | `00000000-0000-0000-0000-000000000000` | Required for Entra |
+| `USER_GROUPS_JSON` | var or secret | `{"alice@acme.example":["group:default/analytics"]}` | Groups per user; replaces Entra token groups for that user |
+| `DEFAULT_DOMAIN_GROUPS` | var | `group:default/analytics` | Groups for allowed users with no other groups |
+| `FORWARD_REQUESTER_EMAIL` | var | `false` | `true` adds the verified Google email to each Refdesk JWT; see below |
+| `REFRESH_TOKEN_TTL_SECONDS` | var | `"604800"` | Defaults to seven days when unset or empty. In `wrangler.jsonc` use a quoted string. Use `"0"` to disable refresh or a whole number of seconds from `"3660"` to `"2592000"` (30 days). |
+| `REFDESK_ORIGIN` | var | `https://acme-refdesk.example` | Cloud Run origin, HTTPS, no path |
+| `REFDESK_AUDIENCE` | var | `https://mcp.acme.example/mcp` | This Worker's MCP URL: the OAuth resource and the JWT audience |
+| `REFDESK_SIGNING_PRIVATE_JWK` | secret | generated below | ES256 private JWK with a `kid` |
+
+Group values are printable ASCII without spaces, at most 128 characters and 200 per
+user. If any setting is missing or invalid, every route answers `500` and the Worker
+logs the setting's name, never its value.
+
+```sh
+npm ci
+npx wrangler@4.174.0 kv namespace create OAUTH_KV   # put the ID in wrangler.jsonc
+# Edit wrangler.jsonc: custom domain, vars. The private key goes straight from stdin to the secret.
+node --input-type=module -e 'import { exportJWK, generateKeyPair } from "jose";
+const { privateKey } = await generateKeyPair("ES256", { extractable: true });
+console.log(JSON.stringify({ ...(await exportJWK(privateKey)), kid: `refdesk-${new Date().toISOString().slice(0, 10)}` }));' \
+  | npx wrangler@4.174.0 secret put REFDESK_SIGNING_PRIVATE_JWK
+npx wrangler@4.174.0 secret put OIDC_CLIENT_SECRET
+npx wrangler@4.174.0 deploy
+```
+
+`wrangler.jsonc` serves the Worker on its custom domain only (`workers_dev` and
+`preview_urls` are off), because tokens are bound to `REFDESK_AUDIENCE`.
+
+## Configure Refdesk on Cloud Run
+
+| Environment variable | Value |
+| --- | --- |
+| `REFDESK_OAUTH_ISSUER` | `https://mcp.acme.example` |
+| `REFDESK_OAUTH_JWKS_URI` | `https://mcp.acme.example/.well-known/jwks.json` |
+| `REFDESK_OAUTH_AUDIENCE` | `https://mcp.acme.example/mcp` |
+| `REFDESK_OAUTH_RESOURCE` | `https://mcp.acme.example/mcp` |
+| `REFDESK_OAUTH_ALGORITHMS` | `ES256` |
+| `REFDESK_OAUTH_SCOPES` | `mcp` |
+| `REFDESK_OAUTH_GROUP_MAP` | Entra pass-through: `{"<group-object-id>":"group:default/analytics"}` |
+| `REFDESK_ACTOR_HASH_SALT` | A stable per-deployment secret from Secret Manager |
+
+When `REFDESK_OAUTH_GROUP_MAP` is set, Refdesk keeps only groups listed in it and drops
+`group:` values the Worker sends directly. Leave it unset when the Worker sends Refdesk
+groups (Google, or Entra users in `USER_GROUPS_JSON`). If you combine both, map each
+Refdesk group to itself as well.
+
+The Worker does not authenticate to Cloud Run itself; Refdesk's JWT check is the
+gate. If the origin enforces Cloud Run IAM, extend the Worker to send a Cloud Run
+identity token in `X-Serverless-Authorization` and give its identity Run Invoker. Keep
+the Refdesk JWT in `Authorization`. See
+[Cloud Run service authentication](https://cloud.google.com/run/docs/authenticating/service-to-service).
+
+## Forward the requester's email (optional)
+
+Off by default: feedback names only a pseudonymous actor. For the data team to follow up on
+feedback by email, turn on both settings. With only one, no email is recorded.
+
+1. **Worker:** `FORWARD_REQUESTER_EMAIL=true`. For Google, each Refdesk JWT also carries
+   `email` (the address Google verified at sign-in, lowercased) and `email_verified: true`.
+   Entra forwards nothing, because its email claims are not verified. A value other than
+   `true`, `false` or unset fails closed like any other invalid setting.
+2. **Refdesk `gateway.yaml`:** `feedback.requester_identity: email`. Refdesk reads the email
+   only from a JWT that passed the signature, issuer, audience, expiry and group checks and
+   has a Boolean `email_verified: true`, and writes it only into `report_feedback` records
+   (see Requester email in the Refdesk Authentication docs). The tool description tells the
+   agent to mention it before the user confirms.
+
+The consent page says the email is sent. Grants issued before you turn this on keep
+working and forward the email from their next request, without new consent. For everyone to
+see the new consent text, delete the `grant:` and `token:` keys in `OAUTH_KV` first, so
+everyone signs in again.
+
+Where the email ends up: the feedback log line reaches the `mcp_feedback` sink table and also
+stays in the project's `_Default` log bucket for its retention period. Whoever can read that
+dataset or the project's logs can read the email. If that is too broad, add a `_Default`
+exclusion for feedback events and a partition expiration on `mcp_feedback`. To erase one
+requester's email, delete their rows from the sink table.
+
+## Operate
+
+- **Remove access.** Once new Worker settings are live, changes to `USER_GROUPS_JSON`
+  and `DEFAULT_DOMAIN_GROUPS` apply on the next `POST /mcp`, code exchange or refresh. A grant
+  that resolves to zero groups is denied at once: `/token` answers `invalid_grant` and
+  revokes that grant in KV, and `POST /mcp` answers `401 invalid_token`. For Google, the
+  Worker also tries to revoke all of the user's grants. Other Entra sessions stay in KV,
+  each with its own group snapshot. Grants whose hosted domain or tenant no longer
+  matches need a new sign-in.
+
+  Refresh re-checks the stored grant against current Worker group settings and never
+  contacts Google or Entra. Suspending or deleting an account at the identity provider
+  alone can leave it with access for the full `REFRESH_TOKEN_TTL_SECONDS` window,
+  especially with `DEFAULT_DOMAIN_GROUPS` or Entra groups captured at sign-in. Allow
+  up to 10 minutes for an outstanding authorization code to be exchanged and account
+  for any access token still within its lifetime.
+
+  To cut access sooner, remove the user from `USER_GROUPS_JSON` if no default or
+  Entra pass-through groups cover them. Otherwise, delete all their `grant:<user>:*`
+  and matching `token:<user>:*` keys in `OAUTH_KV`. Use `google%3A<sub>` or
+  `entra%3A<oid>` for `<user>`. KV deletions usually propagate within 60 seconds.
+  Setting `REFRESH_TOKEN_TTL_SECONDS` to `"0"` blocks refreshes for everyone once
+  the new settings are live. Active access tokens can still last up to an hour.
+- **Rotate the signing key.** Store a new JWK with a new `kid`. Refdesk refetches the
+  JWKS when it sees an unknown `kid`. JWTs are minted per request, so only requests from
+  Worker instances still running the old key during the rollout can fail.
+- **Replay.** Callback `state` is deleted after use, but Cloudflare KV has no atomic
+  get-and-delete and deletes propagate with a delay, so a second callback (concurrent, or
+  from another edge location) can still read the state. Reusing the *same* authorization
+  code still fails at the identity provider (single-use codes and PKCE). Blocking a second
+  callback with a *different* valid code for the same browser transaction needs a Durable
+  Object for an atomic claim.
+- **Test.** `npm ci && npm test && npm run typecheck` run the Worker offline against
+  in-memory KV and simulated Google, Entra and Refdesk endpoints.

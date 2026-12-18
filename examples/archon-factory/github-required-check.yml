@@ -1,0 +1,73 @@
+# Required PR check for factory branches. Copy to .github/workflows/refdesk-spec-check.yml in the estate repository,
+# make "refdesk spec-check" a required status check on the base branch, and turn on "Require branches to be up to
+# date before merging" for it, so every merge is checked against the current base.
+#
+# Read-only: pull_request (never pull_request_target), no secrets, a token that can read contents and issues.
+# The job runs only for refdesk/fulfil-* branches; GitHub reports it as skipped, which passes, on other PRs.
+# The checker is the pinned refdesk release, installed into /tmp before the PR is checked out and run from /tmp with
+# explicit paths, so no Python file from the PR can load while it is installed or while it runs. spec-check --stage
+# post loads the estate at the base and head commits from git trees, so gateway.yaml and policies come from the base.
+name: refdesk spec-check
+
+on:
+  pull_request:
+
+permissions: {}
+
+jobs:
+  spec-check:
+    name: refdesk spec-check
+    if: startsWith(github.head_ref, 'refdesk/fulfil-')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: read  # reads the spec from the issue the branch names
+    env:
+      CONFIG: gateway.yaml
+      HEAD_REF: ${{ github.head_ref }}
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      # Before checkout: nothing from the PR is on disk yet. Pin the exact PyPI release. For a strict lock, install a
+      # requirements file holding refdesk==0.1.0 --hash=sha256:<digest> and every dependency with its hash, kept
+      # outside the estate's PR-controlled tree (--require-hashes), or the Git source pin
+      # git+https://github.com/datatovalue/refdesk@<full commit sha of v0.1.0>.
+      - name: Install refdesk 0.1.0
+        working-directory: /tmp
+        run: |
+          python3 -I -m venv /tmp/refdesk-checker
+          /tmp/refdesk-checker/bin/python -I -m pip install --disable-pip-version-check "refdesk==0.1.0"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check the change against its spec
+        working-directory: /tmp
+        env:
+          GH_TOKEN: ${{ github.token }}  # this step only; never during the install above
+        run: |
+          set -euo pipefail
+          if [[ ! "$HEAD_REF" =~ ^refdesk/fulfil-([1-9][0-9]{0,9})$ ]]; then
+            echo "A refdesk/fulfil- branch must end in an issue number."
+            exit 1
+          fi
+          issue="${BASH_REMATCH[1]}"
+          # The head must contain the current base: a stale branch would be checked against superseded policy.
+          if ! git -C "$GITHUB_WORKSPACE" merge-base --is-ancestor "$BASE_SHA" "$HEAD_SHA"; then
+            echo "The branch does not contain the current base commit $BASE_SHA; update it and push again."
+            exit 1
+          fi
+          gh issue view "$issue" --repo "$REPO" --json body --jq .body > /tmp/refdesk-issue.md
+          /tmp/refdesk-checker/bin/python -I -c \
+            'import sys; from refdesk.spec import dumps_spec, parse_issue_spec; print(dumps_spec(parse_issue_spec(open(sys.argv[1], encoding="utf-8").read())))' \
+            /tmp/refdesk-issue.md > /tmp/refdesk-spec.json
+          /tmp/refdesk-checker/bin/refdesk spec-check --config "$GITHUB_WORKSPACE/$CONFIG" --spec /tmp/refdesk-spec.json \
+            --stage post --base "$BASE_SHA" --head "$HEAD_SHA"

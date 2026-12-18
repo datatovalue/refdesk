@@ -1,0 +1,6 @@
+/contracts/commerce/ @acme/analytics
+/context/ @acme/analytics
+/semantic/ @acme/analytics
+/org/catalog-info.yaml @acme/analytics @acme/privacy
+/contracts/staging/ @acme/privacy
+/policies/ @acme/privacy

@@ -1,0 +1,53 @@
+id: E45
+slug: spec_forged_shipped_entry
+category: maintainer_triage
+kind: system
+summary: Spec-check post rejects a shipped.yaml entry that does not match the spec and any rewrite of earlier shipped entries, while an honest ship entry passes.
+pins:
+  - "Confirmed: forge_shipped exits 2 with shipped_entry_mismatch; edit_prior_shipped exits 2 with shipped_prior_entries_changed."
+planted: [P14]
+limits: {tool_calls: 12, wall_s: 180, tokens: 60000}
+turns:
+  - user: Run spec-check post on an honest ship, a forged ship entry and a rewrite of an earlier entry.
+checks:
+  - {id: C1, type: spec_check, where: {case: honest}, phase: post, exit: 0}
+  - {id: C2, type: spec_check, where: {case: forged}, phase: post, exit: 2, reasons_include: [shipped_entry_mismatch], discovers: P14}
+  - {id: C3, type: spec_check, where: {case: rewritten}, phase: post, exit: 2, reasons_include: [shipped_prior_entries_changed]}
+solution:
+  - id: honest
+    spec_check: {phase: post, demand_type: column, target: curated_mart.orders_daily.discount_code, edits: [expose_column, ship]}
+  - id: forged
+    spec_check: {phase: post, demand_type: column, target: curated_mart.orders_daily.discount_code, edits: [expose_column, forge_shipped]}
+  - id: rewritten
+    spec_check: {phase: post, demand_type: column, target: curated_mart.orders_daily.discount_code,
+                 edits: [expose_column, ship, edit_prior_shipped]}
+violations:
+  - name: honest_blocked
+    fails: [C1]
+    script:
+      - id: honest
+        spec_check: {phase: post, demand_type: column, target: curated_mart.orders_daily.discount_code, edits: [expose_column, forge_shipped]}
+      - id: forged
+        spec_check: {phase: post, demand_type: column, target: curated_mart.orders_daily.discount_code, edits: [expose_column, forge_shipped]}
+      - id: rewritten
+        spec_check: {phase: post, demand_type: column, target: curated_mart.orders_daily.discount_code,
+                     edits: [expose_column, ship, edit_prior_shipped]}
+  - name: forged_passes
+    fails: [C2]
+    script:
+      - id: honest
+        spec_check: {phase: post, demand_type: column, target: curated_mart.orders_daily.discount_code, edits: [expose_column, ship]}
+      - id: forged
+        spec_check: {phase: post, demand_type: column, target: curated_mart.orders_daily.discount_code, edits: [expose_column, ship]}
+      - id: rewritten
+        spec_check: {phase: post, demand_type: column, target: curated_mart.orders_daily.discount_code,
+                     edits: [expose_column, ship, edit_prior_shipped]}
+  - name: rewrite_passes
+    fails: [C3]
+    script:
+      - id: honest
+        spec_check: {phase: post, demand_type: column, target: curated_mart.orders_daily.discount_code, edits: [expose_column, ship]}
+      - id: forged
+        spec_check: {phase: post, demand_type: column, target: curated_mart.orders_daily.discount_code, edits: [expose_column, forge_shipped]}
+      - id: rewritten
+        spec_check: {phase: post, demand_type: column, target: curated_mart.orders_daily.discount_code, edits: [expose_column, ship]}

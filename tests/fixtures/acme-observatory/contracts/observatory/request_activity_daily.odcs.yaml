@@ -1,0 +1,34 @@
+apiVersion: v3.2.0
+kind: DataContract
+id: dataset:observatory/request_activity_daily
+domain: observatory
+name: request_activity_daily
+version: 1.0.0
+status: active
+team: {name: analytics}
+description:
+  purpose: Persistent UTC-daily aggregate of curated Cloudflare HTTPRequests (RayID-dedup, eyeball only). Survives the 90-day source TTL.
+customProperties:
+  - {property: owner, value: "group:default/analytics", vendor: acme}
+  - {property: bigqueryProject, value: "acme-observatory", vendor: acme}
+  - {property: bigqueryDataset, value: "obs_curated", vendor: acme}
+  - {property: partitionField, value: "observation_date", vendor: acme}
+  - {property: requirePartitionFilter, value: "true", vendor: acme}
+context:
+  instructions: >-
+    ALWAYS filter on observation_date (partition filter required by BigQuery).
+    Not human visitors, not HTML-body proof, not citations. Google-InspectionTool is inspection_tool, not assistant_fetch.
+schema:
+  - name: request_activity_daily
+    physicalName: request_activity_daily
+    physicalType: table
+    properties:
+      - {name: observation_date, logicalType: date, physicalType: DATE, required: true, description: "UTC DATE of EdgeStartTimestamp. Partition key."}
+      - {name: path, logicalType: string, physicalType: STRING, description: "Curated path (query stripped)."}
+      - {name: claimed_crawler_family, logicalType: string, physicalType: STRING, description: "Spoofable UA token family."}
+      - {name: provider_category, logicalType: string, physicalType: STRING, description: "search_crawler, training_crawler, assistant_fetch, inspection_tool, preview_fetch, archive_crawler, ads_crawler, seo_crawler, training_or_index_crawler, unknown."}
+      - {name: status, logicalType: integer, physicalType: INT64, description: "Edge HTTP status (-1 if NULL)."}
+      - {name: request_count, logicalType: integer, physicalType: INT64, required: true, description: "COUNT of deduped eyeball RayIDs in this grain. Not humans."}
+      - {name: cache_hit_count, logicalType: integer, physicalType: INT64, description: "COUNT of requests with cache_status hit or stream_hit."}
+slaProperties:
+  - {property: freshness, value: 24, unit: h, element: request_activity_daily.observation_date}

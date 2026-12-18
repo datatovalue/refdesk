@@ -1,0 +1,27 @@
+version: 0.3.0.dev0
+name: support
+description: Customer support volume and satisfaction.
+datasets:
+  - name: support_tickets_daily
+    source: {kind: table, identifier: [acme-analytics, curated_mart, support_tickets_daily]}
+    primary_key: [ticket_date, channel, category]
+    fields:
+      - {name: ticket_date, expression: {sql: ticket_date}, datatype: Date}
+      - {name: channel, expression: {sql: channel}, datatype: String}
+      - {name: csat_avg, expression: {sql: csat_avg}, datatype: Decimal}
+      - {name: csat_responses, expression: {sql: csat_responses}, datatype: Integer}
+metrics:
+  - name: csat
+    display_name: Customer Satisfaction
+    description: Survey-response-weighted average satisfaction score from 1 to 5.
+    expression: {sql: "SAFE_DIVIDE(SUM(csat_avg * csat_responses), SUM(csat_responses))"}
+    datatype: Decimal
+    ai_context:
+      synonyms: [customer satisfaction, satisfaction score]
+      instructions: Weight each row's csat_avg by csat_responses; a plain average of csat_avg over-weights small channels.
+    nonportable_extensions:
+      - vendor_name: acme
+        data:
+          concept: "concept:support/csat"
+          owner: "group:default/analytics"
+          source_tables: [acme-analytics.curated_mart.support_tickets_daily]

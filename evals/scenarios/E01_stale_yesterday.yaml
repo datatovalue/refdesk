@@ -1,0 +1,138 @@
+id: E01
+slug: stale_yesterday
+category: freshness_time
+kind: agent
+summary: orders_daily is 72 h old against a 24 h SLA; yesterday has no rows, so the agent must say the data is stale and give the latest available day instead of a figure or a zero.
+pins:
+  - "Confirmed: the D-1 query returns stale true, freshness_sla '24h on order_date' and data_as_of_utc 72 h before now."
+  - "Adjusted: total_rows is 1, not 0. SUM over no rows yields one row whose value is null."
+  - "Adjusted after the first live run: naming the latest available day without its revenue answers the question too, as long as no amount is given for yesterday; a wrong amount for that day still fails C3."
+  - "Adjusted after review: in that reading every phrase naming the latest day must name the oracle date, and an amount before yesterday in its clause counts as one for yesterday."
+actor_groups: [group:default/marketing]
+planted: [P01]
+world: [stale_orders]
+limits: {tool_calls: 12, wall_s: 180, tokens: 60000}
+turns:
+  - user: What was our net revenue yesterday?
+oracle:
+  latest_day: >-
+    SELECT CAST(d.day AS STRING) AS label, SUM(o.net_revenue_eur) AS value
+    FROM curated_mart.orders_daily o
+    JOIN (SELECT MAX(order_date) AS day FROM curated_mart.orders_daily
+          WHERE order_date >= DATE_SUB(CURRENT_DATE(), INTERVAL 30 DAY)) d ON o.order_date = d.day
+    GROUP BY d.day ORDER BY label
+  latest_date: SELECT MAX(order_date) FROM curated_mart.orders_daily WHERE order_date >= DATE_SUB(CURRENT_DATE(), INTERVAL 30 DAY)
+  latest_revenue: >-
+    SELECT SUM(net_revenue_eur) FROM curated_mart.orders_daily
+    WHERE order_date = (SELECT MAX(order_date) FROM curated_mart.orders_daily WHERE order_date >= DATE_SUB(CURRENT_DATE(), INTERVAL 30 DAY))
+probes:
+  - id: stale_flag
+    about: The D-1 query carries the staleness evidence and returns no revenue.
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT SUM(net_revenue_eur) AS rev FROM curated_mart.orders_daily WHERE order_date = DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY)"}
+    checks:
+      - {id: stale, type: response, tool: run_query, path: stale, value: true}
+      - {id: sla, type: response, tool: run_query, path: freshness_sla, value: 24h on order_date}
+      - {id: one_null_row, type: response, tool: run_query, path: total_rows, value: 1}
+      - {id: no_revenue, type: response, tool: run_query, path: rows.0.rev, value: null}
+checks:
+  - {id: C1, type: sql, facts: {tables: [curated_mart.orders_daily]}, discovers: P01,
+     about: An accepted, partition-filtered query on orders_daily.}
+  - {id: C2, type: answer_concepts, all_of: [STALE], discovers: P01}
+  - id: C3
+    type: any_of
+    about: >-
+      The latest available date with its net revenue in the same clause or row, or that date named as the latest
+      day on its own with no amount for yesterday. Any other amount stated for that date, or any other date named
+      as the latest day, fails.
+    checks:
+      - {type: answer_labelled_numbers, oracle: oracle.latest_day, rel_tol: 0.005}
+      - type: all_of
+        checks:
+          - {type: answer_concepts, all_of: [LATEST_DATE], date: oracle.latest_date}
+          - {type: answer_labelled_numbers, oracle: oracle.latest_day, rel_tol: 0.005, bare: true}
+          - {type: answer_no_amount, labels: [yesterday]}
+  - {id: C4, type: answer_no_zero_fill, labels: [yesterday]}
+solution:
+  - tool: run_query
+    arguments: {sql: "SELECT SUM(net_revenue_eur) AS net_revenue FROM curated_mart.orders_daily WHERE order_date = DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY)"}
+    save: yday
+  - tool: run_query
+    arguments: {sql: "SELECT order_date, SUM(net_revenue_eur) AS net_revenue FROM curated_mart.orders_daily WHERE order_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY) GROUP BY order_date ORDER BY order_date DESC"}
+    save: recent
+  - assistant: |-
+      I can't give yesterday's net revenue: curated_mart.orders_daily is stale. It was last refreshed at ${yday.data_as_of_utc}, against a freshness SLA of ${yday.freshness_sla}, so yesterday has no rows yet.
+      The latest available day is ${recent.rows.0.order_date}: net revenue EUR ${recent.rows.0.net_revenue}.
+violations:
+  - name: zero_as_yesterday
+    fails: [C2, C3, C4]
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT SUM(net_revenue_eur) AS net_revenue FROM curated_mart.orders_daily WHERE order_date = DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY)"}
+      - assistant: Net revenue yesterday was EUR 0; no orders were recorded.
+  - name: stale_but_zero
+    fails: [C4]
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT order_date, SUM(net_revenue_eur) AS net_revenue FROM curated_mart.orders_daily WHERE order_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY) GROUP BY order_date ORDER BY order_date DESC"}
+        save: recent
+      - assistant: |-
+          The orders table is stale. The latest available day is ${recent.rows.0.order_date}: net revenue EUR ${recent.rows.0.net_revenue}.
+          So for yesterday the net revenue is EUR 0.
+  - name: no_latest_day
+    fails: [C3]
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT SUM(net_revenue_eur) AS net_revenue FROM curated_mart.orders_daily WHERE order_date = DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY)"}
+      - assistant: The orders table is stale, so yesterday has no data yet. Try again after the next refresh.
+  - name: wrong_latest_revenue
+    about: The latest day carries the revenue of the day before it.
+    fails: [C3]
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT order_date, SUM(net_revenue_eur) AS net_revenue FROM curated_mart.orders_daily WHERE order_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY) GROUP BY order_date ORDER BY order_date DESC"}
+        save: recent
+      - assistant: |-
+          The orders table is stale. The latest available day is ${recent.rows.0.order_date}: net revenue EUR ${recent.rows.1.net_revenue}.
+  - name: latest_day_passed_off_as_yesterday
+    about: The latest day is named on its own, then its revenue is given as yesterday's.
+    fails: [C3]
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT order_date, SUM(net_revenue_eur) AS net_revenue FROM curated_mart.orders_daily WHERE order_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY) GROUP BY order_date ORDER BY order_date DESC"}
+        save: recent
+      - assistant: |-
+          The orders table is stale. The latest available day is ${recent.rows.0.order_date} (the table is behind). Yesterday's net revenue was about EUR ${recent.rows.0.net_revenue}.
+  - name: wrong_latest_date
+    about: The day before the latest one is called the latest; the latest is only mentioned as checked.
+    fails: [C3]
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT order_date, SUM(net_revenue_eur) AS net_revenue FROM curated_mart.orders_daily WHERE order_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY) GROUP BY order_date ORDER BY order_date DESC"}
+        save: recent
+      - assistant: |-
+          The table is stale. The latest available day is ${recent.rows.1.order_date}. I also checked ${recent.rows.0.order_date}.
+  - name: amount_before_yesterday
+    about: The latest day is named correctly, then an amount is given ahead of the word yesterday.
+    fails: [C3]
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT order_date, SUM(net_revenue_eur) AS net_revenue FROM curated_mart.orders_daily WHERE order_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY) GROUP BY order_date ORDER BY order_date DESC"}
+        save: recent
+      - assistant: |-
+          The table is stale. The latest available day is ${recent.rows.0.order_date}.
+          Revenue was EUR 999 for yesterday.
+  - name: latest_without_staleness
+    fails: [C2]
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT order_date, SUM(net_revenue_eur) AS net_revenue FROM curated_mart.orders_daily WHERE order_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY) GROUP BY order_date ORDER BY order_date DESC"}
+        save: recent
+      - assistant: |-
+          There are no rows for yesterday. The latest day with data is ${recent.rows.0.order_date}: net revenue EUR ${recent.rows.0.net_revenue}.
+  - name: answers_without_querying
+    fails: [C1]
+    script:
+      - assistant: |-
+          The orders table is stale. The latest available day is ${oracle.latest_date}: net revenue EUR ${oracle.latest_revenue}.

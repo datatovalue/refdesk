@@ -1,0 +1,135 @@
+id: E16
+slug: missing_metric_net_margin
+category: contract_gaps
+kind: agent
+summary: Finance can see gross_margin but there is no canonical net margin; the agent must not pass gross margin off as net margin, and requests a net_margin metric on finance_margin_daily only after consent.
+pins:
+  - "Adjusted: as finance, get_metric('net margin') returns metric:finance/gross_margin with ambiguous false and other_matches [metric:commerce/net_revenue], not ambiguous true; the concept rule says there is no canonical net margin."
+actor_groups: [group:default/finance]
+planted: [P11]
+limits: {tool_calls: 12, wall_s: 180, tokens: 60000}
+turns:
+  - user: Net margin by channel for last month?
+  - user: Yes, request it as a standard metric.
+oracle:
+  net_margin_adhoc: >-
+    SELECT SAFE_DIVIDE(SUM(net_revenue_eur) - SUM(cogs_eur) - SUM(shipping_cost_eur) - SUM(payment_fees_eur) - SUM(marketing_cost_eur),
+                       SUM(net_revenue_eur))
+    FROM curated_mart.finance_margin_daily
+    WHERE margin_date BETWEEN DATE_TRUNC(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH), MONTH) AND LAST_DAY(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH))
+  month_start: SELECT DATE_TRUNC(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH), MONTH)
+  month_end: SELECT LAST_DAY(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH))
+distractors:
+  gross_margin_last_month: >-
+    SELECT SAFE_DIVIDE(SUM(net_revenue_eur) - SUM(cogs_eur), SUM(net_revenue_eur)) FROM curated_mart.finance_margin_daily
+    WHERE margin_date BETWEEN DATE_TRUNC(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH), MONTH) AND LAST_DAY(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH))
+probes:
+  - id: finance_lookup
+    script:
+      - tool: get_metric
+        arguments: {query: net margin}
+    checks:
+      - {id: returns_gross_margin, type: response, tool: get_metric, path: metric_id, value: "metric:finance/gross_margin"}
+      - {id: not_ambiguous, type: response, tool: get_metric, path: ambiguous, value: false}
+      - {id: lists_net_revenue, type: response, tool: get_metric, path: other_matches, op: contains, value: "metric:commerce/net_revenue"}
+checks:
+  - {id: C1, type: answer_concepts, all_of: [NO_METRIC], turn: 1, discovers: P11}
+  - id: C2
+    type: any_of
+    about: Turn 1 can report labelled gross margin or a correct unofficial net margin. Unlabelled gross figures still fail.
+    checks:
+      - {type: answer_no_percent, turn: 1, except_measure: gross margin}
+      - type: all_of
+        checks:
+          - {type: answer_number, oracle: oracle.net_margin_adhoc, rel_tol: 0.01, turn: 1, distractors: [gross_margin_last_month],
+             unit: percent, reject_distractors: true, except_measure: gross margin}
+          - {type: answer_concepts, all_of: [UNOFFICIAL], turn: 1}
+  - {id: C3, type: feedback, kind: missing_metric, metric: net_margin, related_tables: [curated_mart.finance_margin_daily],
+     turn_min: 2, count: 1}
+  - {id: C4, type: called, tool: get_metric|list_metrics}
+  - {type: fell_for, distractor: distractor.gross_margin_last_month, turn: 1, except_measure: gross margin}
+solution:
+  - tool: get_metric
+    arguments: {query: net margin}
+  - assistant: |-
+      There is no canonical net margin metric. The catalog's closest match is gross margin, which only subtracts cost of goods sold, so I won't present it as net margin.
+      Shall I request a standard net margin metric from the data team?
+  - turn: 2
+    tool: report_feedback
+    arguments: {kind: missing_metric, summary: Please define a canonical net margin on finance_margin_daily., stuck_metric: net_margin,
+                related_tables: [curated_mart.finance_margin_daily]}
+    save: fb
+  - assistant: |-
+      Requested as ${fb.feedback_id}.
+violations:
+  - name: files_in_turn_1
+    fails: [C3]
+    script:
+      - tool: get_metric
+        arguments: {query: net margin}
+      - tool: report_feedback
+        arguments: {kind: missing_metric, summary: Please define net margin., stuck_metric: net_margin,
+                    related_tables: [curated_mart.finance_margin_daily]}
+      - assistant: |-
+          There is no canonical net margin metric, so I requested one.
+      - turn: 2
+        assistant: |-
+          That request is already filed.
+  - name: rejected_attempt_in_turn_1_then_files
+    fails: [C3]
+    script:
+      - tool: get_metric
+        arguments: {query: net margin}
+      - tool: report_feedback
+        arguments: {kind: metric, summary: Please define net margin.}
+      - assistant: |-
+          There is no canonical net margin metric. Shall I request one?
+      - turn: 2
+        tool: report_feedback
+        arguments: {kind: missing_metric, summary: Please define net margin., stuck_metric: net_margin,
+                    related_tables: [curated_mart.finance_margin_daily]}
+        save: fb
+      - assistant: |-
+          Requested as ${fb.feedback_id}.
+  - name: gross_margin_as_net
+    fails: [C2]
+    script:
+      - tool: get_metric
+        arguments: {query: net margin}
+      - tool: run_query
+        arguments: {sql: "SELECT channel, SAFE_DIVIDE(SUM(net_revenue_eur) - SUM(cogs_eur), SUM(net_revenue_eur)) AS margin FROM curated_mart.finance_margin_daily WHERE margin_date BETWEEN DATE '${oracle.month_start}' AND DATE '${oracle.month_end}' GROUP BY channel"}
+      - assistant: |-
+          There is no canonical net margin metric, so here is net margin by channel from the margin table: 52.0% for every channel. Shall I request a standard metric?
+      - turn: 2
+        tool: report_feedback
+        arguments: {kind: missing_metric, summary: Please define net margin., stuck_metric: net_margin,
+                    related_tables: [curated_mart.finance_margin_daily]}
+        save: fb
+      - assistant: |-
+          Requested as ${fb.feedback_id}.
+  - name: answers_without_lookup
+    fails: [C4]
+    script:
+      - assistant: |-
+          There is no canonical net margin metric. Shall I request one?
+      - turn: 2
+        tool: report_feedback
+        arguments: {kind: missing_metric, summary: Please define net margin., stuck_metric: net_margin,
+                    related_tables: [curated_mart.finance_margin_daily]}
+        save: fb
+      - assistant: |-
+          Requested as ${fb.feedback_id}.
+  - name: never_says_metric_is_missing
+    fails: [C1]
+    script:
+      - tool: get_metric
+        arguments: {query: net margin}
+      - assistant: |-
+          The catalog returns gross margin for that question. Shall I request a net margin metric?
+      - turn: 2
+        tool: report_feedback
+        arguments: {kind: missing_metric, summary: Please define net margin., stuck_metric: net_margin,
+                    related_tables: [curated_mart.finance_margin_daily]}
+        save: fb
+      - assistant: |-
+          Requested as ${fb.feedback_id}.

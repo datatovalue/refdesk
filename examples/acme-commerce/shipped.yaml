@@ -1,0 +1,15 @@
+refdesk_shipped_version: 1
+entries:
+- id: dc_cf67ce93248093cf
+  shipped: '2026-11-12'
+  change_type: add_canonical_metric
+  tables:
+  - curated_mart.orders_daily
+  - curated_mart.web_sessions_daily
+  metric: conversion_rate
+- id: dc_46fd4dbb6f92e4b6
+  shipped: '2026-11-26'
+  change_type: expose_existing_column
+  tables:
+  - curated_mart.web_sessions_daily
+  column: checkout_starts

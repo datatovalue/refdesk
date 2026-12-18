@@ -1,0 +1,120 @@
+---
+title: Deploy on GCP
+description: Three-stage Terraform rollout on Cloud Run and BigQuery, isolated billing projects, Cloud Quotas, and Claude for Teams setup.
+---
+
+`terraform/` provisions the whole deployment in your GCP organization: least-privilege IAM, Secret Manager, Artifact Registry, Cloud Run, daily BigQuery Cloud Quotas, a Billing Budget, Cloud Logging sinks, BigQuery views and email alerts.
+
+## Use a dedicated billing project
+
+Separate `billing_project_id` (for example `acme-analytics-mcp`) from `data_project_id` (`acme-analytics`):
+
+- Refdesk runs BigQuery jobs in `billing_project_id` and reads approved datasets in `data_project_id`.
+- Terraform sets daily byte caps (`QueryUsagePerDay`, `QueryUsagePerUserPerDay`) on `billing_project_id` through the Cloud Quotas API.
+- A precondition refuses `enable_query_quotas = true` when `billing_project_id == data_project_id`, so gateway quotas never throttle dbt, Dataform or ingestion jobs in the warehouse project.
+
+## Example `terraform.tfvars`
+
+```hcl
+billing_project_id = "acme-analytics-mcp"
+data_project_id    = "acme-analytics"
+region             = "europe-west4"
+bq_location        = "EU"
+service_name       = "refdesk"
+
+default_dataset   = "curated_mart"
+approved_datasets = ["curated_mart"]
+
+# Optional: authorize views in curated_mart to read staging without giving the reader direct staging access
+authorized_dataset_grants = {
+  "staging" = "curated_mart"
+}
+
+enable_query_quotas                 = true
+query_quota_gib_per_user_per_day    = 50
+query_quota_gib_per_project_per_day = 100
+
+billing_account_id  = "012345-6789AB-CDEF01"
+monthly_budget_usd  = 30
+alert_emails        = ["data-alerts@acme.example"]
+
+triage_viewers               = ["group:data-engineers@acme.example"]
+grant_triage_metadata_viewer = true
+```
+
+If approved views in `curated_mart` read tables in `staging`, also list `"acme-analytics.staging"` under `bigquery.authorized_view_upstream_datasets` in `gateway.yaml`. Dry-runs of those views then succeed while direct `SELECT ... FROM staging.*` stays blocked.
+
+- `min_instances` (default `0`, range `0`–`10`): set `1` to keep a warm instance for shared Claude Data dashboards.
+- `max_instances` (default `3`, range `1`–`50`): at or above `min_instances`.
+- `grant_upstream_metadata_viewer` (default `false`): lets `run_query` read upstream modification times for `data_as_of_utc` on authorized views. It adds only `roles/bigquery.metadataViewer` on the datasets in `authorized_dataset_grants` and keeps their view grants.
+
+## Three-stage rollout
+
+Cloud Run needs a built image, and the BigQuery views need the `run_googleapis_com_stdout` sink tables that Cloud Logging creates on the first event. So roll out in three stages.
+
+### Stage 1 — IAM, Secret Manager, sinks and quotas
+
+Leave `gateway_image_uri = ""` and `create_ri_views = false` (the defaults):
+
+```bash
+cd terraform
+terraform init
+terraform apply -var-file=terraform.tfvars
+```
+
+Add the connector keys to Secret Manager from a file, never on the command line:
+
+```bash
+gcloud secrets versions add refdesk-keys \
+  --project=acme-analytics-mcp \
+  --data-file=keys.json
+```
+
+### Stage 2 — Image, Cloud Run and the first log events
+
+From the Refdesk repository root, place your estate directory inside the build context (for example `./estate`, or `examples/acme-commerce` for a test build) with `acme-analytics.curated_mart` in `bigquery.allowed_datasets`, then build the image. The build runs `refdesk inspect` on the estate and fails on an invalid one:
+
+```bash
+gcloud builds submit \
+  --project=acme-analytics-mcp \
+  --config=cloudbuild.yaml \
+  --substitutions=_REGION=europe-west4,_REPO=refdesk,_IMAGE=gateway,_TAG=v0.1.0,_ESTATE_DIR=./estate
+```
+
+Deploy Cloud Run with that image, run the smoke test, then send one permitted `run_query` and one `report_feedback` so Cloud Logging creates both sink tables:
+
+```bash
+cd terraform
+terraform apply -var-file=terraform.tfvars \
+  -var="gateway_image_uri=europe-west4-docker.pkg.dev/acme-analytics-mcp/refdesk/gateway:v0.1.0"
+
+export REFDESK_URL="$(terraform output -raw mcp_endpoint_url)"
+REFDESK_KEY="<smoke-test-key>" ../scripts/smoke_test.py
+
+# Seed mcp_feedback (use a table from your own estate)
+curl -fsS "$REFDESK_URL" \
+  -H "Authorization: Bearer <smoke-test-key>" \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"report_feedback","arguments":{"kind":"feature_request","summary":"Stage 2 sink seed verification.","related_tables":["curated_mart.orders_daily"]}}}'
+```
+
+`scripts/smoke_test.py --with-data` defaults to the synthetic `examples/acme-commerce` tables. For your own estate, set `REFDESK_SMOKE_SQL`, `REFDESK_SMOKE_PII_SQL` and `REFDESK_SMOKE_TABLE` to an allowed query, a query that `global.personal_data_restricted` denies and a table to name in the feedback record (see [Getting Started](/docs/getting-started/#4-run-the-gateway-and-smoke-test)), or run the plain smoke test plus your own `run_query` call.
+
+### Stage 3 — BigQuery views
+
+After 1–2 minutes, Cloud Logging has created `mcp_telemetry.run_googleapis_com_stdout` and `mcp_feedback.run_googleapis_com_stdout`. Then create the views: `v_events`, `v_adoption_daily`, `v_recurring_queries`, `v_metric_and_table_gaps`, `v_friction_sessions` and `v_demand_clusters` in `mcp_telemetry`; `v_feedback`, `v_feedback_inbox` and `v_feedback_requesters` in `mcp_feedback`.
+
+```bash
+terraform apply -var-file=terraform.tfvars \
+  -var="gateway_image_uri=europe-west4-docker.pkg.dev/acme-analytics-mcp/refdesk/gateway:v0.1.0" \
+  -var="create_ri_views=true"
+```
+
+`v_feedback_requesters` holds requester emails only when [requester email](/docs/authentication/#requester-email) is on.
+
+## Connect Claude for Teams
+
+1. **Endpoint:** add a custom MCP connector pointing to `terraform output -raw mcp_endpoint_url` (`https://<service>-<project-number>.<region>.run.app/mcp`), or to the Cloudflare Worker URL for per-user OAuth.
+2. **Key:** for static-key connectors, paste that connector's token from `REFDESK_KEYS`. Use one connector and key per access group (for example `claude_editorial` and `claude_analytics`).
+3. **Skill:** run `refdesk export-skill --config gateway.yaml --groups group:default/analytics --zip acme-skill.zip` and upload the zip to Claude, so agents start with your metrics and rules.

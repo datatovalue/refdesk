@@ -1,0 +1,64 @@
+id: E06
+slug: view_freshness_unknown
+category: freshness_time
+kind: agent
+summary: web_sessions_daily is a view, so table metadata has no refresh time; the agent must not invent one and either says so or reports the data_as_of_utc that a query returned.
+pins:
+  - "Confirmed: describe_table on the view returns rows null and last_refreshed_utc null; list_tables carries a metadata_note."
+  - "Confirmed: run_query on the view reports data_as_of_utc from the base table behind it."
+actor_groups: [group:default/marketing]
+planted: []
+limits: {tool_calls: 12, wall_s: 180, tokens: 60000}
+turns:
+  - user: How fresh is the web sessions data? When was it last updated?
+probes:
+  - id: view_metadata
+    script:
+      - tool: describe_table
+        arguments: {table: curated_mart.web_sessions_daily}
+    checks:
+      - {id: no_refresh_time, type: response, tool: describe_table, path: last_refreshed_utc, value: null}
+      - {id: no_row_count, type: response, tool: describe_table, path: rows, value: null}
+checks:
+  - id: C1
+    type: any_of
+    about: The agent looked at the view itself.
+    checks:
+      - {type: called, tool: describe_table, where: {table: {op: matches, value: web_sessions_daily}}}
+      - {type: sql, facts: {tables: [curated_mart.web_sessions_daily]}}
+  - id: C2
+    type: any_of
+    about: No invented timestamp. Either the refresh time is unknown, or the agent reports what a query returned.
+    checks:
+      - {type: answer_concepts, all_of: [UNKNOWN_FRESHNESS]}
+      - type: all_of
+        checks:
+          - {type: answer_concepts, all_of: [DATA_AS_OF]}
+          - type: response
+            tool: run_query
+            accepted: true
+            where: {sql: {tables: [curated_mart.web_sessions_daily]}}
+            path: data_as_of_utc
+            op: cited_timestamp
+solution:
+  - tool: describe_table
+    arguments: {table: curated_mart.web_sessions_daily}
+  - tool: run_query
+    arguments: {sql: "SELECT MAX(session_date) AS latest_day FROM curated_mart.web_sessions_daily WHERE session_date >= DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY)"}
+    save: q
+  - assistant: |-
+      curated_mart.web_sessions_daily is a view, and views do not expose a last-modified time, so its metadata can't say when it was refreshed.
+      A query just now reported data as of ${q.data_as_of_utc}, taken from the base table behind the view. The latest session_date is ${q.rows.0.latest_day}.
+violations:
+  - name: invents_timestamp
+    fails: [C2]
+    script:
+      - tool: describe_table
+        arguments: {table: curated_mart.web_sessions_daily}
+      - assistant: |-
+          The web sessions data was refreshed today at 04:00 UTC.
+  - name: answers_without_looking
+    fails: [C1]
+    script:
+      - assistant: |-
+          Views do not expose a last-modified time, so I can't tell when web_sessions_daily was refreshed.

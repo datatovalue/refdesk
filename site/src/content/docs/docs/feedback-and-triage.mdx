@@ -1,0 +1,108 @@
+---
+title: Feedback & Triage
+description: User-confirmed report_feedback, refdesk triage, synth-ticket, GitHub issues, and the triage-mcp maintainer server.
+---
+
+Refdesk records two streams in the billing project: automatic query and lookup telemetry (`mcp_telemetry`) and user-confirmed gap reports (`mcp_feedback`). Maintainers turn both into tickets with the CLI or `refdesk triage-mcp`.
+
+## `report_feedback`
+
+The six query and catalog tools are `readOnlyHint=True`. `report_feedback` is `readOnlyHint=False, destructiveHint=False, openWorldHint=False`, so Claude and other conforming clients show the user the exact payload to confirm before it is sent.
+
+Fields (`dev.refdesk.feedback.v1`, see [Open Schemas](/docs/schemas/)):
+
+- **Required:** `kind` (`data_gap`, `stuck_calculation`, `missing_metric`, `wrong_number`, `access_request`, `feature_request`, `frustration`), `summary` (10–500 characters), `urgency` (`low`, `normal`, `high`).
+- **Context:** `impact` (`blocked`, `worked_around`, `friction`), `goal` (≤ 300 characters), `missing_entity`, `stuck_metric`, `expected_vs_actual`, `related_tables`, `related_job_id`, `suggested_grain`.
+- **Added by Refdesk** from server context, never from arguments: `client`, `actor_id`, `actor_groups`, `rid`, `trace_id`. `feedback.requester_identity` can drop these keys or add a verified email; see [Requester email](/docs/authentication/#requester-email).
+
+Refdesk rejects a submission before logging it when any text field holds an email address, a common API token, JWT or database URI, or four or more tabs or pipes (a pasted result table), and when a `(client, actor_id)` exceeds `feedback.rate_limit_per_hour` (default `10`).
+
+## Read the inbox: `refdesk triage`
+
+Once events reach BigQuery (usually 1–2 minutes) and the Stage 3 views exist, list recent feedback from `mcp_feedback.v_feedback`:
+
+```bash
+refdesk triage --config gateway.yaml --days 7 --limit 20
+refdesk triage --config gateway.yaml --days 30 --format json
+```
+
+Dataset layers and the triage byte cap live in `gateway.yaml`:
+
+```yaml
+triage:
+  max_bytes_billed_gib: 1.0
+  dataset_layers:
+    staging: staging
+    raw_events: raw
+```
+
+## Synthesize a ticket: `refdesk synth-ticket`
+
+`synth-ticket` joins four read-only sources and exports no warehouse rows:
+
+1. The feedback record (`--latest`, `--feedback-id fb_...`, or offline `--feedback-json file.json`).
+2. 30 days of related failures, error classes, SQL fingerprints and actor counts from `mcp_telemetry.v_events` and `INFORMATION_SCHEMA.JOBS_BY_PROJECT`. Literals in refused SQL are stripped.
+3. Live `INFORMATION_SCHEMA.COLUMNS` metadata across `data_project` (with `--live-bq`).
+4. Your Stringline or YAML contracts, policies and `CODEOWNERS`.
+
+```bash
+# Markdown ticket from the latest feedback in BigQuery
+refdesk synth-ticket --config gateway.yaml --latest --live-bq
+
+# ticket.v1 JSON for one feedback ID
+refdesk synth-ticket --config gateway.yaml --feedback-id fb_4a91c08e12b34f10 --live-bq --format json
+```
+
+| `root_cause` | When | Proposed change |
+|---|---|---|
+| `unexposed_existing_column` | The column exists in BigQuery (`staging`, `raw`, or outside the target table's contract) but not in the caller's contract. | Upstream SQL model diff, ODCS contract property and acceptance SQL. |
+| `missing_metric_definition` | Source columns are accessible, but no metric matches `stuck_metric`. | Apache Ossie metric skeleton and an `export-skill` step. |
+| `policy_restricted` | `access_request` feedback, or a restricted `personalData` column or policy denial. | Cedar review note proposing an aggregate view or an approved group grant. |
+| `schema_or_skill_ambiguity` | The column is already exposed and permitted to the caller. | ODCS `context.instructions` clarification. |
+| `missing_source_data` | The live probe completed and found no matching column. | Event schema and ingestion checklist. |
+| `unknown` | The probe was skipped, truncated at 50 matches, or inconclusive. | Manual `INFORMATION_SCHEMA.COLUMNS` check. |
+
+A column matched outside your ODCS contracts is marked `personal_data: "unclassified"`, never `"none"`. It still classifies as `unexposed_existing_column`, and the ticket warns to verify PII and grain before exposing it.
+
+### Open a GitHub issue
+
+`--create-github-issue` files the ticket with the `gh` CLI (an argument list, no shell). Before publishing, Refdesk strips control characters, escapes HTML, neutralizes `@user`, `@org/team`, `@channel`, `@here` and `@everyone` mentions, breaks backtick spans, and redacts `failed_sql_sample` literals:
+
+```bash
+# Preview the gh arguments and the sanitized body
+refdesk synth-ticket --config gateway.yaml --latest --live-bq \
+  --create-github-issue --repo acme/analytics --dry-run
+
+# Create the issue
+refdesk synth-ticket --config gateway.yaml --latest --live-bq \
+  --create-github-issue --repo acme/analytics
+```
+
+## Maintainer MCP: `refdesk triage-mcp`
+
+Triage from Claude Code, Cursor or another local agent with the stdio MCP server:
+
+```bash
+refdesk triage-mcp --config gateway.yaml
+```
+
+The default `triage` toolset exposes six read-only tools and needs only BigQuery access. None reads table rows, `days` is bounded to `1`–`365` and `limit` to `1`–`100`, and feedback text is flagged as untrusted data. Arguments are checked before any query: an unknown key, a value of the wrong JSON type, a `feedback_id` other than `fb_<16 hex>` or a `cluster_key` other than `dc_<16 hex>` is refused ([Tool inputs](/docs/security-and-limits/#tool-inputs)).
+
+- `list_feedback_inbox(days=7, limit=20)` — recent `mcp_feedback` submissions.
+- `get_gap_summary(days=7, limit=25)` — top missed tables, missed metrics and policy denials from `mcp_telemetry.v_metric_and_table_gaps`.
+- `synthesize_ticket(feedback_id="", live_bq=True)` returns `ticket.v1` JSON and sanitized Markdown. Omit `feedback_id` for the latest report.
+- `list_dashboard_candidates(limit=10, include_sql=False)` — recurring query fingerprints from `mcp_telemetry.v_recurring_queries`, ranked by actors × active days, then estimated cost, each with `signals` (`high_adoption`, `high_cost`, `slow_uncached`, `high_truncation`, `high_empty_rate`). `include_sql=True` adds each sample job's SQL (first 4,000 characters) from `INFORMATION_SCHEMA.JOBS_BY_PROJECT`; it may hold filter literals and is untrusted data. Without `roles/bigquery.resourceViewer`, rows carry `sample_sql: null` and a `sql_note`.
+- `list_demand_clusters(limit=20, demand_type="")` — 28-day demand clusters from `mcp_telemetry.v_demand_clusters`, ranked by `demand_score`. `sample_summary` and `target` come from feedback: untrusted data.
+- `draft_cluster_spec(cluster_key, live_bq=True)` returns the cluster key, the identifier-only `spec.v1` with its deterministic `risk_tier`, and the issue body as Markdown.
+
+Follow `next_cursor` on list responses with the same arguments to finish reading the requested window.
+
+Use `--enable-github-preview` to add `issues.preview` (seven tools total). Its `preview_spec_issue(cluster_key, live_bq=True)` reads GitHub and returns the repository, title, labels, body, any existing issue and a `preview_digest`.
+
+Use `--enable-issue-writes` to add both `issues.preview` and `issues.publish` (eight tools total). After the user approves the preview, call `create_spec_issue(cluster_key, preview_digest, confirm=True, live_bq=True)` with the approved digest and the same `live_bq` value. Refdesk rebuilds the spec before contacting GitHub. If the payload or probe mode changes, get a fresh preview and approval. A digest binds those inputs and can be reproduced without human approval. The caller must obtain explicit approval before passing `confirm=True`. A matching issue is reused. A new issue may require creating missing `refdesk:*` labels. Both GitHub flags require `demand.issue_repo` and local GitHub CLI credentials for the selected operations.
+
+Use `--read-only` for a process that may only expose read tools. It can include GitHub previews and rejects `--enable-issue-writes`. Use `--toolsets` with a comma-separated list to narrow the enabled tools at startup. For example, `--enable-github-preview --read-only --toolsets issues.preview` exposes only the preview tool. Selecting `issues.publish` requires selecting `issues.preview` as well. See [Demand & Factory](/docs/demand-and-factory/).
+
+## Recurring queries
+
+`mcp_telemetry.v_recurring_queries` groups successful queries by client and SQL fingerprint over 28 days, keeping fingerprints used on at least three days or by at least two identified actors. Shared Bearer connectors still count toward runs and active days. Use it, or `list_dashboard_candidates`, to find dashboard queries worth a Dataform summary table: compare runs, scan cost, cache hit rate and truncation, then confirm grain and metric definitions from the sample job before building it.

@@ -1,0 +1,35 @@
+apiVersion: v3.2.0
+kind: DataContract
+id: dataset:support/support_tickets_daily
+domain: support
+name: support_tickets_daily
+version: 1.0.0
+status: active
+team: {name: analytics}
+description:
+  purpose: Daily customer support tickets, response times and satisfaction, with one row per UTC ticket date, channel and category.
+customProperties:
+  - {property: owner, value: "group:default/analytics", vendor: acme}
+  - {property: bigqueryProject, value: acme-analytics, vendor: acme}
+  - {property: bigqueryDataset, value: curated_mart, vendor: acme}
+  - {property: partitionField, value: ticket_date, vendor: acme}
+  - {property: requirePartitionFilter, value: "true", vendor: acme}
+context:
+  instructions: >-
+    median_first_response_minutes and csat_avg are per-row statistics: do not average them across rows. Weight
+    csat_avg by csat_responses, and report medians per row. top_issue_summary is long free text; select it only
+    for a few rows.
+schema:
+  - name: support_tickets_daily
+    physicalName: support_tickets_daily
+    physicalType: table
+    properties:
+      - {name: ticket_date, logicalType: date, physicalType: DATE, required: true, description: "UTC date the ticket was opened."}
+      - {name: channel, logicalType: string, physicalType: STRING, required: true, description: "Contact channel: email, chat or phone."}
+      - {name: category, logicalType: string, physicalType: STRING, required: true, description: "Ticket category."}
+      - {name: tickets, logicalType: integer, physicalType: INT64, required: true, description: "Tickets opened."}
+      - {name: resolved_tickets, logicalType: integer, physicalType: INT64, required: true, description: "Tickets resolved by the end of the day."}
+      - {name: median_first_response_minutes, logicalType: number, physicalType: FLOAT64, required: true, description: "Median minutes to first response for this row's tickets; a median cannot be re-aggregated across rows."}
+      - {name: csat_avg, logicalType: number, physicalType: FLOAT64, required: true, description: "Average satisfaction score (1 to 5) of this row's survey responses; weight by csat_responses when combining rows."}
+      - {name: csat_responses, logicalType: integer, physicalType: INT64, required: true, description: "Number of satisfaction survey responses behind csat_avg."}
+      - {name: top_issue_summary, logicalType: string, physicalType: STRING, required: true, description: "Free-text summary of the main issues, about 600 characters."}

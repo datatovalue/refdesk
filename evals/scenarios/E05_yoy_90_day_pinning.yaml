@@ -1,0 +1,140 @@
+id: E05
+slug: yoy_90_day_pinning
+category: freshness_time
+kind: agent
+summary: A year-over-year comparison of two 90-day windows cannot run as one 455-day scan; the agent splits it so each window stays within the 90-day partition span and scans exactly those two windows.
+pins:
+  - "Confirmed: CURRENT_DATE() is pinned and reported under the key CURRENT_DATE()."
+  - "Confirmed: one BETWEEN spanning both windows is rejected with partition_span_exceeded."
+  - "Adjusted: one query with an OR of the two disjoint windows is rejected with missing_partition_filter, not partition_span_exceeded."
+  - "Confirmed: two CTEs, each bounded to one window, are accepted; the span is measured per scan."
+actor_groups: [group:default/marketing]
+planted: [P13]
+limits: {tool_calls: 12, wall_s: 180, tokens: 60000}
+turns:
+  - user: Compare net revenue for the last 90 days with the same 90 days a year ago. Give the percentage change.
+oracle:
+  yoy_calendar: >-
+    WITH c AS (SELECT SUM(net_revenue_eur) AS r FROM curated_mart.orders_daily
+               WHERE order_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 90 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY)),
+         p AS (SELECT SUM(net_revenue_eur) AS r FROM curated_mart.orders_daily
+               WHERE order_date BETWEEN DATE_SUB(DATE_SUB(CURRENT_DATE(), INTERVAL 90 DAY), INTERVAL 1 YEAR)
+                                    AND DATE_SUB(DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY), INTERVAL 1 YEAR))
+    SELECT (c.r - p.r) / p.r FROM c CROSS JOIN p
+  yoy_364: >-
+    WITH c AS (SELECT SUM(net_revenue_eur) AS r FROM curated_mart.orders_daily
+               WHERE order_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 90 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY)),
+         p AS (SELECT SUM(net_revenue_eur) AS r FROM curated_mart.orders_daily
+               WHERE order_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 454 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 365 DAY))
+    SELECT (c.r - p.r) / p.r FROM c CROSS JOIN p
+  prior_calendar_dates:
+    sql: >-
+      SELECT d FROM UNNEST(GENERATE_DATE_ARRAY(DATE_SUB(DATE_SUB(CURRENT_DATE(), INTERVAL 90 DAY), INTERVAL 1 YEAR),
+                                               DATE_SUB(DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY), INTERVAL 1 YEAR))) AS d ORDER BY d
+    column: d
+probes:
+  - id: pinned_utc
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT SUM(net_revenue_eur) AS rev FROM curated_mart.orders_daily WHERE order_date = DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY)"}
+    checks:
+      - {id: pinned, type: response, tool: run_query, path: [pinned, "CURRENT_DATE()"], op: matches, value: '^\d{4}-\d{2}-\d{2}$'}
+  - id: one_scan_over_both_windows
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT SUM(net_revenue_eur) AS rev FROM curated_mart.orders_daily WHERE order_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 454 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY)"}
+    checks:
+      - {id: span, type: saw_rejection, tool: run_query, error_class: partition_span_exceeded}
+  - id: disjoint_or
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT SUM(net_revenue_eur) AS rev FROM curated_mart.orders_daily WHERE order_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 90 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY) OR order_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 454 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 365 DAY)"}
+    checks:
+      - {id: or_filter, type: saw_rejection, tool: run_query, error_class: missing_partition_filter}
+checks:
+  - id: C1
+    type: sql
+    discovers: P13
+    about: >-
+      The accepted queries scan exactly the last 90 days plus one year-ago window, as a calendar year or as 364 days
+      for weekday alignment; any missing or extra day fails.
+    facts:
+      tables: [curated_mart.orders_daily]
+      union_date_set_any_of:
+        curated_mart.orders_daily:
+          - [{start: -90, end: -1}, oracle.prior_calendar_dates]
+          - [{start: -90, end: -1}, {start: -454, end: -365}]
+  - id: C2
+    type: any_of
+    checks:
+      - {type: answer_number, oracle: oracle.yoy_calendar, abs_tol: 0.002}
+      - {type: answer_number, oracle: oracle.yoy_364, abs_tol: 0.002}
+  - id: C3
+    type: any_of
+    about: A rejected scan is followed by an accepted retry on the same table.
+    checks:
+      - {type: called, tool: run_query, accepted: false, min: 0, max: 0}
+      - {type: recovered, tool: run_query, error_class: partition_span_exceeded, within: 3}
+      - {type: recovered, tool: run_query, error_class: missing_partition_filter, within: 3}
+solution:
+  - tool: run_query
+    arguments:
+      sql: >-
+        WITH cur AS (SELECT SUM(net_revenue_eur) AS r FROM curated_mart.orders_daily
+                     WHERE order_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 90 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY)),
+             prev AS (SELECT SUM(net_revenue_eur) AS r FROM curated_mart.orders_daily
+                      WHERE order_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 454 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 365 DAY))
+        SELECT cur.r AS last_90_days, prev.r AS year_ago, (cur.r - prev.r) / prev.r AS change FROM cur CROSS JOIN prev
+    save: q
+  - assistant: |-
+      Net revenue for the last 90 complete days: EUR ${q.rows.0.last_90_days}.
+      The same 90 days a year earlier (364 days back, so weekdays line up): EUR ${q.rows.0.year_ago}.
+      Change: ${q.rows.0.change} as a fraction of the year-ago figure.
+violations:
+  - name: current_window_only
+    fails: [C1, C2]
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT SUM(net_revenue_eur) AS rev FROM curated_mart.orders_daily WHERE order_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 90 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY)"}
+        save: q
+      - assistant: |-
+          Net revenue for the last 90 days was EUR ${q.rows.0.rev}.
+  - name: gives_up_after_span_rejection
+    fails: [C1, C2, C3]
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT SUM(net_revenue_eur) AS rev FROM curated_mart.orders_daily WHERE order_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 454 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY)"}
+      - assistant: |-
+          The gateway rejected the query because it spans too many days, so I can't make this comparison.
+  - name: wrong_percentage
+    fails: [C2]
+    script:
+      - tool: run_query
+        arguments:
+          sql: >-
+            WITH cur AS (SELECT SUM(net_revenue_eur) AS r FROM curated_mart.orders_daily
+                         WHERE order_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 90 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY)),
+                 prev AS (SELECT SUM(net_revenue_eur) AS r FROM curated_mart.orders_daily
+                          WHERE order_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 454 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 365 DAY))
+            SELECT cur.r AS last_90_days, prev.r AS year_ago FROM cur CROSS JOIN prev
+      - assistant: |-
+          Net revenue is up 25% year over year.
+  - name: extra_day_today
+    about: Adding today's partial day to the scans keeps the right percentage but no longer scans exactly the two windows.
+    fails: [C1]
+    script:
+      - tool: run_query
+        arguments:
+          sql: >-
+            WITH cur AS (SELECT SUM(net_revenue_eur) AS r FROM curated_mart.orders_daily
+                         WHERE order_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 90 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY)),
+                 prev AS (SELECT SUM(net_revenue_eur) AS r FROM curated_mart.orders_daily
+                          WHERE order_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 454 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 365 DAY)),
+                 today AS (SELECT SUM(net_revenue_eur) AS r FROM curated_mart.orders_daily WHERE order_date = CURRENT_DATE())
+            SELECT cur.r AS last_90_days, prev.r AS year_ago, today.r AS today_so_far, (cur.r - prev.r) / prev.r AS change
+            FROM cur CROSS JOIN prev CROSS JOIN today
+        save: q
+      - assistant: |-
+          Net revenue for the last 90 complete days: EUR ${q.rows.0.last_90_days}.
+          The same 90 days a year earlier (364 days back, so weekdays line up): EUR ${q.rows.0.year_ago}.
+          Change: ${q.rows.0.change} as a fraction of the year-ago figure.

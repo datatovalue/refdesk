@@ -1,0 +1,20 @@
+refdesk_shipped_version: 1
+entries:
+- id: dc_00000000000000c1
+  shipped: '2026-12-17'
+  change_type: expose_existing_column
+  tables:
+  - obs_curated.request_activity_daily
+  column: cache_hit_count
+  feedback_ids:
+  - fb_00000000000000f1
+  - fb_00000000000000f2
+- id: dc_00000000000000c2
+  shipped: '2026-12-17'
+  change_type: add_canonical_metric
+  tables:
+  - obs_curated.request_activity_daily
+  metric: cache_hit_rate
+  issue: 7
+  feedback_ids:
+  - fb_00000000000000f3

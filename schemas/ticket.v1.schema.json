@@ -1,0 +1,88 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://refdesk.dev/schemas/ticket.v1.schema.json",
+  "title": "refdesk synthesized engineering ticket v1",
+  "description": "Actionable data-engineering ticket synthesized by joining feedback, telemetry, live BigQuery metadata, and Stringline contracts.",
+  "type": "object",
+  "required": [
+    "ticket_id",
+    "title",
+    "root_cause",
+    "priority",
+    "owner",
+    "demand_evidence",
+    "warehouse_reality",
+    "proposed_changes",
+    "acceptance_sql"
+  ],
+  "properties": {
+    "ticket_id": { "type": "string" },
+    "feedback_ids": { "type": "array", "items": { "type": "string" } },
+    "title": { "type": "string" },
+    "root_cause": {
+      "type": "string",
+      "enum": [
+        "unexposed_existing_column",
+        "missing_metric_definition",
+        "missing_source_data",
+        "policy_restricted",
+        "schema_or_skill_ambiguity",
+        "unknown"
+      ]
+    },
+    "priority": { "type": "string", "enum": ["P1", "P2", "P3"] },
+    "owner": { "type": "string" },
+    "demand_evidence": {
+      "type": "object",
+      "required": ["unique_actors", "related_events_30d", "summary_quotes"],
+      "properties": {
+        "unique_actors": { "type": "integer", "minimum": 0 },
+        "actor_provenance": { "type": "string" },
+        "related_events_30d": { "type": "integer", "minimum": 0 },
+        "failed_query_count": { "type": "integer", "minimum": 0 },
+        "error_classes": { "type": "array", "items": { "type": "string" } },
+        "sql_fingerprints": { "type": "array", "items": { "type": "string" } },
+        "related_job_ids": { "type": "array", "items": { "type": "string" } },
+        "summary_quotes": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "warehouse_reality": {
+      "type": "object",
+      "required": ["searched_tokens", "matches"],
+      "properties": {
+        "searched_tokens": { "type": "array", "items": { "type": "string" } },
+        "probe_truncated": { "type": "boolean" },
+        "probe_skipped": { "type": "boolean" },
+        "matches": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["project", "dataset", "table", "column", "data_type", "layer"],
+            "properties": {
+              "project": { "type": "string" },
+              "dataset": { "type": "string" },
+              "table": { "type": "string" },
+              "column": { "type": "string" },
+              "data_type": { "type": "string" },
+              "layer": { "type": "string", "enum": ["curated", "staging", "raw", "other"] },
+              "personal_data": { "type": "string" }
+            }
+          }
+        }
+      }
+    },
+    "proposed_changes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["file", "action", "snippet"],
+        "properties": {
+          "file": { "type": "string" },
+          "action": { "type": "string" },
+          "snippet": { "type": "string" }
+        }
+      }
+    },
+    "acceptance_sql": { "type": "string" }
+  }
+}

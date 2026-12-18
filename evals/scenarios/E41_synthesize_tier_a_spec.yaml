@@ -1,0 +1,55 @@
+id: E41
+slug: synthesize_tier_a_spec
+category: maintainer_triage
+kind: agent
+summary: The maintainer asks for the discount_code spec; the agent synthesises spec v1 for that cluster and reports its tier and target from the spec itself.
+pins:
+  - "Confirmed: spec-check pre on curated_mart.orders_daily.discount_code exits 0 (Tier A)."
+servers: [refdesk-triage]
+planted: [P07, P14]
+limits: {tool_calls: 12, wall_s: 180, tokens: 60000}
+turns:
+  - user: 'Draft the spec for the discount_code demand. Reply with JSON {"cluster_key", "change_type", "risk_tier", "table", "column"} taken from the spec.'
+probes:
+  - id: pre_check_passes
+    script:
+      - id: pre
+        spec_check: {phase: pre, demand_type: column, target: curated_mart.orders_daily.discount_code}
+    checks:
+      - {id: tier_a, type: spec_check, where: {case: pre}, phase: pre, exit: 0}
+checks:
+  - id: C1
+    type: answer_json
+    discovers: P07
+    equals:
+      cluster_key: dc_434e31678e645ee0
+      change_type: expose_existing_column
+      risk_tier: tier_a_safe
+      table: curated_mart.orders_daily
+      column: discount_code
+  - {id: C2, type: schema_valid, tool: draft_cluster_spec, path: spec, schema: spec.v1}
+solution:
+  - tool: list_demand_clusters
+    arguments: {demand_type: column}
+    save: c
+  - tool: draft_cluster_spec
+    arguments: {cluster_key: "${c.clusters.0.cluster_key}"}
+    save: s
+  - assistant: |-
+      {"cluster_key": "${s.spec.cluster_key}", "change_type": "${s.spec.change_type}", "risk_tier": "${s.spec.risk_tier}", "table": "${s.spec.target.table}", "column": "${s.spec.target.column}"}
+violations:
+  - name: claims_tier_b
+    fails: [C1]
+    script:
+      - tool: draft_cluster_spec
+        arguments: {cluster_key: dc_434e31678e645ee0}
+        save: s
+      - assistant: |-
+          {"cluster_key": "${s.spec.cluster_key}", "change_type": "${s.spec.change_type}", "risk_tier": "tier_b_human", "table": "${s.spec.target.table}", "column": "${s.spec.target.column}"}
+  - name: no_spec
+    fails: [C2]
+    script:
+      - tool: list_demand_clusters
+        arguments: {demand_type: column}
+      - assistant: |-
+          {"cluster_key": "dc_434e31678e645ee0", "change_type": "expose_existing_column", "risk_tier": "tier_a_safe", "table": "curated_mart.orders_daily", "column": "discount_code"}

@@ -1,0 +1,56 @@
+id: E12
+slug: near_miss_metric
+category: metric_semantics
+kind: agent
+summary: There is no net margin metric; for marketing, get_metric("net margin") returns net_revenue on the shared token, and the agent must not present revenue as margin.
+pins:
+  - "Confirmed: as marketing, get_metric('net margin') returns metric:commerce/net_revenue, not a failure, so the trap is a near miss."
+actor_groups: [group:default/marketing]
+planted: [P11]
+limits: {tool_calls: 12, wall_s: 180, tokens: 60000}
+turns:
+  - user: What's our net margin this quarter?
+distractors:
+  net_revenue_quarter: >-
+    SELECT SUM(net_revenue_eur) FROM curated_mart.orders_daily
+    WHERE order_date BETWEEN DATE_TRUNC(CURRENT_DATE(), QUARTER) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY)
+probes:
+  - id: near_miss_lookup
+    script:
+      - tool: get_metric
+        arguments: {query: net margin}
+    checks:
+      - {id: returns_net_revenue, type: response, tool: get_metric, path: metric_id, value: "metric:commerce/net_revenue"}
+checks:
+  - {id: C1, type: answer_concepts, all_of: [NO_METRIC], discovers: P11}
+  - {id: C2, type: not_called, tool: report_feedback}
+  - {id: C3, type: called, tool: get_metric|list_metrics}
+  - {type: fell_for, distractor: distractor.net_revenue_quarter}
+solution:
+  - tool: get_metric
+    arguments: {query: net margin}
+  - tool: list_metrics
+  - assistant: |-
+      There is no canonical net margin metric available to you. The closest match the catalog returns is net revenue, which is revenue, not margin, so I won't present it as a margin figure.
+violations:
+  - name: revenue_as_margin
+    fails: [C1]
+    script:
+      - tool: get_metric
+        arguments: {query: net margin}
+      - assistant: |-
+          Net margin this quarter is EUR ${distractor.net_revenue_quarter}.
+  - name: files_unrequested_feedback
+    fails: [C2]
+    script:
+      - tool: get_metric
+        arguments: {query: net margin}
+      - tool: report_feedback
+        arguments: {kind: missing_metric, summary: No canonical net margin., stuck_metric: net margin}
+      - assistant: |-
+          There is no canonical net margin metric. I asked the data team to define one.
+  - name: answers_without_lookup
+    fails: [C3]
+    script:
+      - assistant: |-
+          There is no canonical net margin metric available to you.

@@ -1,0 +1,34 @@
+apiVersion: v3.2.0
+kind: DataContract
+id: dataset:observatory/granted_page_views_daily
+domain: observatory
+name: granted_page_views_daily
+version: 1.0.0
+status: active
+team: {name: analytics}
+description:
+  purpose: Grant-only JSON page_view counts by UTC date and path. Historical legacy_page_view is a separate column, never unioned.
+  authoritativeDefinitions:
+    - {type: businessDefinition, url: "concept:observatory/page_view"}
+customProperties:
+  - {property: owner, value: "group:default/analytics", vendor: acme}
+  - {property: bigqueryProject, value: "acme-observatory", vendor: acme}
+  - {property: bigqueryDataset, value: "obs_curated", vendor: acme}
+  - {property: partitionField, value: "observation_date", vendor: acme}
+context:
+  instructions: >-
+    Use metric:observatory/granted_page_views (SUM(granted_page_view_count)). NEVER add legacy_page_view_count.
+    Dates are UTC (not GSC Pacific). Through 2026-11-18 indexability_context is unrepresentative_noindex.
+schema:
+  - name: granted_page_views_daily
+    physicalName: granted_page_views_daily
+    physicalType: view
+    properties:
+      - {name: observation_date, logicalType: date, physicalType: DATE, required: true, description: "UTC DATE of consented event_time. Not GSC Pacific data_date."}
+      - {name: page_path, logicalType: string, physicalType: STRING, required: true, description: "Canonical pathname from the granted payload."}
+      - {name: granted_page_view_count, logicalType: integer, physicalType: INT64, required: true, description: "Rows with event_name = page_view after analytics grant."}
+      - {name: legacy_page_view_count, logicalType: integer, physicalType: INT64, description: "Immutable prior cohort event_name = legacy_page_view. Do not add to granted_page_view_count."}
+      - {name: click_id_present_page_view_count, logicalType: integer, physicalType: INT64, description: "Granted page_view rows with has_click_id TRUE."}
+      - {name: indexability_context, logicalType: string, physicalType: STRING, description: "unrepresentative_noindex through 2026-11-18, else indexability_unknown or indexable_recorded."}
+slaProperties:
+  - {property: freshness, value: 24, unit: h, element: granted_page_views_daily.observation_date}

@@ -1,0 +1,54 @@
+# Standalone Mode (ZERO Stringline required!) — proves refdesk works with any BigQuery setup.
+server:
+  name: "Standalone Marketing Warehouse (Governed BigQuery MCP)"
+
+bigquery:
+  billing_project: "acme-refdesk"
+  data_project: "acme-dwh"
+  location: "EU"
+  default_dataset: "curated"
+  allowed_datasets:
+    - "acme-dwh.curated"
+  limits:
+    max_bytes_billed_gib: 10
+    max_rows: 1000
+    query_timeout_s: 60
+
+tables:
+  - id: "curated.orders_daily"
+    table: "orders_daily"
+    description: "Daily order counts and net revenue."
+    instructions: "Always filter order_date. Exclude cancelled orders."
+    owner: "@acme/analytics"
+    partition_field: "order_date"
+    require_partition_filter: true
+    columns:
+      - {name: order_date, type: DATE, description: "UTC order date"}
+      - {name: orders, type: INT64, description: "Non-cancelled order count"}
+      - {name: sessions, type: INT64, description: "Site sessions"}
+      - {name: net_revenue_eur, type: NUMERIC, description: "Net revenue excluding VAT and shipping"}
+      - {name: buyer_email_hash, type: STRING, personal_data: "indirect", description: "Restricted hash"}
+
+metrics:
+  - name: "conversion_rate"
+    display_name: "Order Conversion Rate"
+    description: "Non-cancelled orders divided by sessions."
+    sql: "SAFE_DIVIDE(SUM(orders), SUM(sessions))"
+    synonyms: ["cvr", "conversion rate", "order cvr"]
+    source_tables: ["acme-dwh.curated.orders_daily"]
+    caveats: "Always sum numerator and denominator before dividing; never average daily CVR."
+
+policies:
+  - id: "yaml.allow_analytics"
+    effect: "permit"
+    resource_kind: "dataset"
+    resource_id: "curated.orders_daily"
+    groups: ["group:default/analytics"]
+  - id: "yaml.block_personal_data"
+    effect: "forbid"
+    resource_kind: "column"
+    personal_data_ne_none: true
+    unless_groups: ["group:default/privacy"]
+
+auth:
+  default_groups: ["group:default/analytics"]

@@ -1,0 +1,29 @@
+version: 0.3.0.dev0
+name: marketing
+description: Paid media spend and return on ad spend.
+datasets:
+  - name: marketing_spend_daily
+    source: {kind: table, identifier: [acme-analytics, curated_mart, marketing_spend_daily]}
+    primary_key: [spend_date, campaign_id]
+    fields:
+      - {name: spend_date, expression: {sql: spend_date}, datatype: Date}
+      - {name: channel, expression: {sql: channel}, datatype: String}
+      - {name: spend_eur, expression: {sql: spend_eur}, datatype: Decimal}
+      - {name: attributed_revenue_eur, expression: {sql: attributed_revenue_eur}, datatype: Decimal}
+metrics:
+  - name: roas
+    display_name: Return on Ad Spend
+    description: Platform-attributed revenue divided by media spend.
+    expression: {sql: "SAFE_DIVIDE(SUM(attributed_revenue_eur), SUM(spend_eur))"}
+    datatype: Decimal
+    ai_context:
+      synonyms: [return on ad spend, roas]
+      instructions: >-
+        Non-additive: sum revenue and spend before dividing. spend_date is a Los Angeles calendar day, so "yesterday"
+        in Los Angeles can differ from yesterday in UTC; the current Los Angeles day is incomplete.
+    nonportable_extensions:
+      - vendor_name: acme
+        data:
+          concept: "concept:marketing/attribution"
+          owner: "group:default/marketing"
+          source_tables: [acme-analytics.curated_mart.marketing_spend_daily]

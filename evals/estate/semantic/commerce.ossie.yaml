@@ -1,0 +1,68 @@
+version: 0.3.0.dev0
+name: commerce
+description: Revenue, orders, sessions and checkout conversion for the Acme storefront.
+datasets:
+  - name: orders_daily
+    source: {kind: table, identifier: [acme-analytics, curated_mart, orders_daily]}
+    primary_key: [order_date, channel, country]
+    fields:
+      - {name: order_date, expression: {sql: order_date}, datatype: Date}
+      - {name: channel, expression: {sql: channel}, datatype: String}
+      - {name: country, expression: {sql: country}, datatype: String}
+      - {name: orders, expression: {sql: orders}, datatype: Integer}
+      - {name: net_revenue_eur, expression: {sql: net_revenue_eur}, datatype: Decimal}
+  - name: web_sessions_daily
+    source: {kind: table, identifier: [acme-analytics, curated_mart, web_sessions_daily]}
+    primary_key: [session_date, channel, country]
+    fields:
+      - {name: session_date, expression: {sql: session_date}, datatype: Date}
+      - {name: channel, expression: {sql: channel}, datatype: String}
+      - {name: country, expression: {sql: country}, datatype: String}
+      - {name: sessions, expression: {sql: sessions}, datatype: Integer}
+      - {name: checkout_completions, expression: {sql: checkout_completions}, datatype: Integer}
+metrics:
+  - name: net_revenue
+    display_name: Net Revenue
+    description: Merchandise revenue in euros after discounts and refunds.
+    expression: {sql: SUM(net_revenue_eur)}
+    datatype: Decimal
+    ai_context:
+      synonyms: [revenue, net sales]
+      instructions: Filter order_date to a range of at most 90 days. The current UTC day has no rows yet.
+    nonportable_extensions:
+      - vendor_name: acme
+        data:
+          concept: "concept:commerce/net_revenue"
+          owner: "group:default/analytics"
+          source_tables: [acme-analytics.curated_mart.orders_daily]
+  - name: aov
+    display_name: Average Order Value
+    description: Net revenue in euros per non-cancelled order.
+    expression: {sql: "SAFE_DIVIDE(SUM(net_revenue_eur), SUM(orders))"}
+    datatype: Decimal
+    ai_context:
+      synonyms: [average order value, basket size]
+      instructions: Non-additive. Sum revenue and orders across the requested period before dividing; never average daily values.
+    nonportable_extensions:
+      - vendor_name: acme
+        data:
+          concept: "concept:commerce/net_revenue"
+          owner: "group:default/analytics"
+          source_tables: [acme-analytics.curated_mart.orders_daily]
+  - name: conversion_rate
+    display_name: Checkout Conversion Rate
+    description: Sessions that completed checkout divided by sessions over the same period.
+    expression: {sql: "SAFE_DIVIDE(SUM(checkout_completions), SUM(sessions))"}
+    datatype: Decimal
+    ai_context:
+      synonyms: [cvr, checkout conversion]
+      instructions: >-
+        Non-additive: sum completions and sessions across the requested channels and days before dividing; an
+        average of daily or per-channel rates is wrong. Exclude the current UTC day, which is incomplete and has not
+        yet converted.
+    nonportable_extensions:
+      - vendor_name: acme
+        data:
+          concept: "concept:commerce/session"
+          owner: "group:default/analytics"
+          source_tables: [acme-analytics.curated_mart.web_sessions_daily]

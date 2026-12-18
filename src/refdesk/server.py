@@ -1,0 +1,1697 @@
+"""Governed BigQuery MCP Server (Streamable HTTP, Cloud Run ready).
+
+Exposes:
+  Read-only tools (readOnlyHint=True — zero approval friction in Claude):
+    - list_tables
+    - describe_table
+    - list_metrics
+    - get_metric
+    - get_concept
+    - run_query
+  Explicit user-approved feedback tool (readOnlyHint=False — triggers confirmation card in Claude),
+  registered only when `feedback.enabled`:
+    - report_feedback
+  MCP Resources:
+    - guide://agent-skill
+    - metric://{name}
+    - concept://{name}
+  MCP Prompts:
+    - analyze_metric
+"""
+import dataclasses
+import functools
+import hashlib
+import json
+import os
+import threading
+import time
+from collections import OrderedDict
+from collections.abc import Callable
+from concurrent.futures import Future
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Annotated, Any, Literal
+
+from google.api_core import exceptions as gexc
+from google.auth import exceptions as gauth_exc
+from google.cloud import bigquery
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ResourceError, ToolError
+from mcp.server.transport_security import TransportSecuritySettings
+from mcp_types import CallToolResult, ToolAnnotations
+from pydantic import BaseModel, ConfigDict, Field
+from starlette.requests import Request
+from starlette.responses import PlainTextResponse
+
+from refdesk.auth import AuthMiddleware, parse_keys_json
+from refdesk.config import FeedbackConfig, GatewayConfig, TableSpec, load_gateway_config
+from refdesk.feedback import FeedbackRejected, RateLimiter, build_feedback_event
+from refdesk.mcp_common import (
+    GATEWAY_TOOLSETS,
+    MAX_ERROR_BYTES,
+    MAX_RESULT_BYTES,
+    Cursor,
+    CursorError,
+    CursorSigner,
+    PageTooLarge,
+    Scoping,
+    apply_contract,
+    binding_digest,
+    cursor_error_result,
+    decode_cursor,
+    encode_cursor,
+    error_result,
+    estimate_tool_result_bytes,
+    item_bytes,
+    list_position,
+    listing_revision,
+    oversize_text,
+    page,
+    registered_tools,
+    resume_offset,
+    stamp_reserve,
+    tool_result,
+    verify_cursor,
+    visible_tools,
+)
+from refdesk.policy import PolicyDecision, PolicyEngine
+from refdesk.query_guard import (
+    MAX_TABLE_REF_CHARS,
+    AstFacts,
+    DryRunFacts,
+    QueryRejected,
+    analyze_sql_ast,
+    check_ast_and_policies,
+    check_dry_run,
+    check_sql_text,
+    check_table_name,
+    classify_error,
+    format_bytes,
+    jsonable,
+    label_value,
+    pin_current_date,
+    sql_fingerprint,
+)
+from refdesk.semantic import SemanticEngine
+from refdesk.shipped import ShippedEntry, entry_visible, render_entry_summary, visible_entries
+from refdesk.telemetry import (
+    RequestLog,
+    configure_logging,
+    current_actor_groups,
+    current_actor_id,
+    current_client,
+    current_requester_email,
+    current_rid,
+    current_trace_id,
+    safe_log,
+    tool_visible,
+)
+
+QUESTION_CATEGORIES = Literal[
+    "kpi_lookup", "trend", "breakdown", "comparison", "diagnostic", "exploration", "other"
+]
+FEEDBACK_KINDS = Literal[
+    "data_gap", "stuck_calculation", "missing_metric", "wrong_number", "access_request", "feature_request", "frustration"
+]
+URGENCY_LEVELS = Literal["low", "normal", "high"]
+IMPACT_LEVELS = Literal["", "blocked", "worked_around", "friction"]
+
+# What a standalone GatewayRuntime (no MCP server to measure) assumes the 2026-07-28 envelope adds to a result: more
+# than any serverInfo stamp `apply_contract` accepts, since that stamp must leave a 2 KiB error result room for text.
+CONSERVATIVE_STAMP_RESERVE = MAX_ERROR_BYTES
+RUN_QUERY_OVERSIZE_HINT = "Select fewer or narrower columns, or aggregate in SQL."
+# The recovery sentence each gateway tool's oversized result ends with.
+OVERSIZE_HINTS = {
+    "describe_table": "Table instructions exceed the 64 KiB limit; ask the data team.",
+    "get_metric": "Definition exceeds the 64 KiB limit; ask the data team.",
+    "get_concept": "Definition exceeds the 64 KiB limit; ask the data team.",
+    "run_query": RUN_QUERY_OVERSIZE_HINT,
+}
+# Response fields that differ between callers of one shared query result, so they are left out when the shared rows
+# are fitted: every caller's own fields can only add bytes to what the shared rows were fitted against.
+_CALLER_FIELDS = ("pinned", "stale", "served_from", "cached_at_utc", "cache_hit", "bytes_billed")
+MAX_LOGGED_NAME_CHARS = 256         # telemetry.v1 maxLength of `table`, `denied_resource` and referenced names
+VIEW_METADATA_NOTE = (
+    "BigQuery views do not expose row counts or data refresh timestamps in catalog metadata; run_query returns "
+    "data_as_of_utc when base-table metadata is accessible (avoid running a separate freshness query unless "
+    "data_as_of_utc is null)."
+)
+# The view note for a caller whose selectors hide run_query.
+VIEW_METADATA_NOTE_WITHOUT_QUERY = "BigQuery views do not expose row counts or data refresh timestamps in catalog metadata."
+EMPTY_RESULT_HINT = "Query succeeded with 0 rows. Verify filter values or date range."
+EMPTY_RESULT_FEEDBACK_HINT = (
+    "Query succeeded with 0 rows. Verify filter values or date range; if the data appears missing or stale, you may "
+    "optionally offer to log it via `report_feedback` after confirming with the user."
+)
+FRESHNESS_UNAVAILABLE_NOTE = (
+    "Base-table refresh timestamp is unavailable (missing upstream metadataViewer permission or view-only metadata)."
+)
+# The L3 result cache holds at most this many results and this many serialized bytes in total, so a
+# 512 MiB Cloud Run instance cannot run out of memory on cached results.
+MAX_RESULT_CACHE_ENTRIES = 256
+MAX_RESULT_CACHE_BYTES = 20_000_000
+# Deadline of one `tables.get` metadata lookup, per HTTP request and across BigQuery's retries (whose default
+# deadline is 600 s), so a slow metadata endpoint cannot hold up a catalog call or a finished query's result.
+TABLE_METADATA_TIMEOUT_S = 5.0
+_TABLE_METADATA_RETRY = bigquery.DEFAULT_RETRY.with_deadline(TABLE_METADATA_TIMEOUT_S)
+# How long a singleflight follower waits beyond `query_timeout_s` for the leader's dry run, job, result paging and
+# freshness lookups.
+FOLLOWER_WAIT_MARGIN_S = 30.0
+
+
+@dataclass(frozen=True)
+class _CacheEntry:
+    """One finished BigQuery result: shared with singleflight followers and kept in the L3 result cache."""
+
+    payload: str                        # JSON of the response fields every caller shares; parsed per caller
+    cached_at_utc: str                  # ISO-8601 UTC time the result was produced
+    expires_at: float                   # `time.monotonic()` deadline for L3 hits
+    data_as_of: datetime | None         # oldest base-table refresh, for each caller's own `stale`
+    freshness_sla_seconds: int | None   # strictest contracted SLA, for each caller's own `stale`
+
+    @property
+    def size(self) -> int:
+        return len(self.payload)  # json.dumps escapes non-ASCII, so characters are bytes
+
+
+def _parse_utc(value: Any) -> datetime | None:
+    """An ISO-8601 timestamp as an aware UTC datetime; None when missing or unreadable. BigQuery reports UTC."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        stamp = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return (stamp if stamp.tzinfo else stamp.replace(tzinfo=timezone.utc)).astimezone(timezone.utc)
+
+
+def _tool_annotations(read_only: bool) -> ToolAnnotations:
+    return ToolAnnotations(
+        read_only_hint=read_only,
+        destructive_hint=False,
+        idempotent_hint=read_only,
+        open_world_hint=False,
+    )
+
+
+class ResponseTooLarge(Exception):
+    """A query result whose fields other than `rows` alone exceed MAX_RESULT_BYTES, so not even zero rows fit."""
+
+    def __init__(self) -> None:
+        super().__init__(oversize_text(RUN_QUERY_OVERSIZE_HINT))
+
+
+def _size_cap_hint(kept: int, total: int) -> str:
+    return (
+        f"Result truncated at the 64 KiB response limit after {kept} of {total} rows. Select fewer or narrower "
+        "columns, or aggregate in SQL. Dashboards must display a partial-data warning."
+    )
+
+
+def _fit_query_rows(response: dict[str, Any], stamp_reserve: int) -> dict[str, Any]:
+    """`response` with the longest whole-row prefix whose complete tool result fits MAX_RESULT_BYTES.
+
+    Measured against the real envelope: every other field of `response` in both copies, the size-cap hint when rows
+    are cut, and `stamp_reserve` for the 2026-07-28 envelope. Each row is measured once, and only rows up to the
+    first that does not fit. A result that fits whole is returned unchanged; a cut one is marked `response_size_cap`
+    and gets the hint naming how many rows were kept. Raises ResponseTooLarge when not even zero rows fit.
+    """
+    rows, total = response["rows"], response["total_rows"]
+
+    def size(candidate: dict[str, Any]) -> int:
+        return estimate_tool_result_bytes(candidate, stamp_reserve=stamp_reserve)
+
+    costs: list[int] = []
+
+    def fitting(header: int, limit: int) -> int:
+        """How many leading rows fit beside `header` bytes, looking at no more than `limit` rows."""
+        used = header
+        for index in range(limit):
+            if index == len(costs):
+                costs.append(item_bytes(rows[index], index))
+            used += costs[index]
+            if used > MAX_RESULT_BYTES:
+                return index
+        return limit
+
+    whole_header = size({**response, "rows": []})
+    if whole_header <= MAX_RESULT_BYTES and fitting(whole_header, len(rows)) == len(rows):
+        return response
+
+    def capped(kept: int) -> dict[str, Any]:
+        return {
+            **response, "rows": rows[:kept], "truncated": True, "truncated_reason": "response_size_cap",
+            "hint": _size_cap_hint(kept, total),
+        }
+
+    # The hint for len(rows) has the most digits any kept count can need, so this header is never too small.
+    header = size({**capped(0), "hint": _size_cap_hint(len(rows), total)})
+    kept = fitting(header, len(rows) - 1) if header <= MAX_RESULT_BYTES else 0
+    while kept + 1 < len(rows) and size(capped(kept + 1)) <= MAX_RESULT_BYTES:  # a shorter count can free a row
+        kept += 1
+    result = capped(kept)
+    if size(result) > MAX_RESULT_BYTES:
+        if kept == 0:
+            raise ResponseTooLarge()
+        raise AssertionError("exact row sizing overran the result budget")  # unreachable: sizes are additive
+    return result
+
+
+def _view_metadata_note() -> str:
+    """The note a view's catalog entry carries, naming run_query only to a caller who can call it."""
+    return VIEW_METADATA_NOTE if tool_visible("run_query") else VIEW_METADATA_NOTE_WITHOUT_QUERY
+
+
+def _with_cursor(result: dict[str, Any], next_cursor: str | None) -> dict[str, Any]:
+    if next_cursor:
+        result["next_cursor"] = next_cursor
+    return result
+
+
+class _Output(BaseModel):
+    """A tool's structuredContent: closed, so a key no model declares fails validation instead of reaching clients."""
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class ListTablesOutput(_Output):
+    estate_notes: str
+    tables: list[dict[str, Any]]
+    whats_new: list[dict[str, Any]] | None = None
+    hint: str | None = None
+    next_cursor: str | None = None
+
+
+class DescribeTableOutput(_Output):
+    table: str
+    fq_name: str
+    dataset_id: str
+    physical_type: str
+    description: str
+    instructions: str
+    owner: str
+    freshness_sla: str
+    rows: int | None
+    last_refreshed_utc: str | None
+    partitioned_by: str | None
+    require_partition_filter: bool
+    clustered_by: list[str]
+    columns: list[dict[str, Any]]
+    restricted_column_count: int
+    uncontracted_column_count: int
+    metadata_note: str | None = None
+    restricted_columns_note: str | None = None
+    uncontracted_columns_note: str | None = None
+    next_cursor: str | None = None
+
+
+class ListMetricsOutput(_Output):
+    metrics: list[dict[str, Any]]
+    next_cursor: str | None = None
+
+
+class GetMetricOutput(_Output):
+    metric_id: str
+    name: str
+    display_name: str
+    description: str
+    canonical_sql: str
+    datatype: str
+    source_tables: list[str]
+    synonyms: list[str]
+    caveats: str
+    owner: str
+    concept: dict[str, Any] | None  # null for a metric linked to no concept
+    ambiguous: bool
+    other_matches: list[str]
+    clarification: str | None = None  # only when several metrics match equally well
+
+
+class GetConceptOutput(_Output):
+    concept_id: str
+    title: str
+    description: str
+    owner: str
+    agent_rules: list[str]
+    not_to_be_confused_with: list[str]
+    body_markdown: str
+
+
+class RunQueryOutput(_Output):
+    job_id: str
+    columns: list[str]
+    rows: list[dict[str, Any]]
+    total_rows: int
+    truncated: bool
+    truncated_reason: Literal["row_cap", "response_size_cap"] | None = None  # null when complete
+    bytes_scanned: int
+    bytes_billed: int
+    cache_hit: bool
+    served_from: Literal["bigquery", "bigquery_cache", "refdesk_cache"]
+    data_as_of_utc: str | None
+    freshness_note: str | None = None
+    freshness_sla: str | None = None
+    hint: str | None = None
+    pinned: dict[str, str] | None = None
+    stale: bool | None = None
+    cached_at_utc: str | None = None
+
+
+class ReportFeedbackOutput(_Output):
+    status: str
+    feedback_id: str
+    sovereignty_mode: str
+    message: str
+
+
+class GatewayRuntime:
+    """Core tool handlers separated from HTTP/MCP transport for fast, deterministic testing.
+
+    MCP runs sync tools concurrently on worker threads, so the lazy BigQuery client, the metadata cache, the L3
+    result cache and the in-flight query map are guarded by locks.
+    """
+
+    def __init__(self, config: GatewayConfig, bq_client: Any | None = None, metadata_ttl_s: float = 300.0):
+        self.config = config
+        # Bytes the 2026-07-28 envelope adds to a result: create_mcp_server sets the server's exact stamp reserve.
+        self.stamp_reserve = CONSERVATIVE_STAMP_RESERVE
+        self.policy = PolicyEngine(config)
+        self.semantic = SemanticEngine(config, self.policy)
+        self.rate_limiter = RateLimiter(config.feedback.rate_limit_per_hour)
+        self._bq = bq_client
+        self._bq_lock = threading.Lock()  # client construction can be slow (ADC lookup); keep it off `_lock`
+        self._metadata_ttl_s = metadata_ttl_s
+        self._lock = threading.Lock()     # guards the four structures below
+        self._table_meta_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._result_cache: OrderedDict[str, _CacheEntry] = OrderedDict()  # LRU order: oldest first
+        self._result_cache_bytes = 0
+        self._inflight: dict[str, Future] = {}
+
+    @property
+    def bq(self) -> bigquery.Client:
+        client = self._bq
+        if client is None:
+            with self._bq_lock:
+                if self._bq is None:
+                    self._bq = bigquery.Client(project=self.config.billing_project, location=self.config.location)
+                client = self._bq
+        return client
+
+    def _result_cache_key(self, groups: tuple[str, ...], exec_sql: str, limit: int) -> str:
+        """Everything that decides a result: caller groups and config digest keep groups and policies apart."""
+        material = [
+            sorted(set(groups)), self.config.config_digest, exec_sql,
+            self.config.data_project, self.config.default_dataset, limit,
+        ]
+        return hashlib.sha256(json.dumps(material, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+    def _cache_get(self, key: str, now: float) -> _CacheEntry | None:
+        """A fresh L3 entry for `key` (marked most recently used), else None. Caller holds `_lock`."""
+        entry = self._result_cache.get(key)
+        if entry is None:
+            return None
+        if entry.expires_at <= now:
+            self._cache_drop(key)
+            return None
+        self._result_cache.move_to_end(key)
+        return entry
+
+    def _cache_put(self, key: str, entry: _CacheEntry, now: float) -> None:
+        """Cache `entry` after dropping expired entries, then evict least recently used entries until both the
+        entry and byte caps hold. An entry larger than the byte cap is not cached. Caller holds `_lock`."""
+        for stale_key in [k for k, e in self._result_cache.items() if e.expires_at <= now]:
+            self._cache_drop(stale_key)
+        self._cache_drop(key)
+        if entry.size > MAX_RESULT_CACHE_BYTES:
+            return
+        self._result_cache[key] = entry
+        self._result_cache_bytes += entry.size
+        while len(self._result_cache) > MAX_RESULT_CACHE_ENTRIES or self._result_cache_bytes > MAX_RESULT_CACHE_BYTES:
+            _, evicted = self._result_cache.popitem(last=False)
+            self._result_cache_bytes -= evicted.size
+
+    def _cache_drop(self, key: str) -> None:
+        """Remove `key` from the L3 cache, if present. Caller holds `_lock`."""
+        dropped = self._result_cache.pop(key, None)
+        if dropped is not None:
+            self._result_cache_bytes -= dropped.size
+
+    def _finish_flight(
+        self, key: str, future: Future, entry: _CacheEntry | None = None, error: BaseException | None = None
+    ) -> None:
+        """Retire the in-flight query for `key`: cache a successful entry, then release its followers.
+
+        The entry goes into L3 under the same lock that removes `key` from `_inflight`, so a request arriving
+        in between finds one or the other. Errors are never cached.
+        """
+        try:
+            with self._lock:
+                try:
+                    if entry is not None and self.config.limits.result_cache_s > 0:
+                        self._cache_put(key, entry, time.monotonic())
+                finally:
+                    self._inflight.pop(key, None)
+        finally:
+            if error is not None:
+                future.set_exception(error)
+            else:
+                future.set_result(entry)
+
+    def _groups(self) -> tuple[str, ...]:
+        return current_actor_groups.get() or self.config.default_groups
+
+    def _feedback_offered(self) -> bool:
+        """Whether a message to this caller may offer `report_feedback`: it is registered (feedback enabled) and the
+        caller's selectors leave it visible."""
+        return self.config.feedback.enabled and tool_visible("report_feedback")
+
+    def _log(self, build, *, attach_context: bool = True) -> None:
+        """Emit one telemetry event under this runtime's own `telemetry.enabled` setting."""
+        safe_log(build, enabled=self.config.telemetry.enabled, attach_context=attach_context)
+
+    def _live_table_meta(self, fq_name: str, *, log_failure: bool = True) -> dict[str, Any] | None:
+        """Live BigQuery metadata for `fq_name`, or None when it is missing or unreadable. `log_failure=False` keeps an
+        unreadable table out of telemetry, for a caller that logs its own single event for the call."""
+        now = time.monotonic()
+        with self._lock:  # never held across the BigQuery call below
+            cached = self._table_meta_cache.get(fq_name)
+        if cached and (now - cached[0]) < self._metadata_ttl_s:
+            return cached[1]
+        try:
+            t = self.bq.get_table(fq_name, retry=_TABLE_METADATA_RETRY, timeout=TABLE_METADATA_TIMEOUT_S)
+        except gexc.NotFound:
+            return None
+        except (gexc.GoogleAPIError, gauth_exc.GoogleAuthError, TimeoutError) as exc:
+            # API, credential (e.g. no ADC) and deadline failures (`RetryError` once the retry deadline passes)
+            # degrade to contract-only metadata; other exceptions propagate.
+            detail = getattr(exc, "message", None) or str(exc) or type(exc).__name__
+            if not log_failure:
+                return None
+            self._log(
+                lambda: {
+                    "event": "table_inspect",
+                    "client": current_client.get(),
+                    "actor_id": current_actor_id.get(),
+                    "actor_groups": list(self._groups()),
+                    "table": fq_name[:MAX_LOGGED_NAME_CHARS],
+                    "found": False,
+                    "error_class": classify_error(detail),
+                    "reason": str(detail)[:500],
+                }
+            )
+            return None
+        # BigQuery `tables.get` always reports num_rows=0 and view-DDL mtime on VIEWs; never pass those
+        # off as row counts or data freshness, or agents will falsely report live views as empty.
+        is_view = getattr(t, "table_type", None) == "VIEW"
+        meta = {
+            "is_view": is_view,
+            "rows": None if is_view else t.num_rows,
+            "last_refreshed_utc": None if is_view else (t.modified.isoformat() if t.modified else None),
+            "bq_description": t.description or "",
+            "partitioned_by": t.time_partitioning.field if t.time_partitioning else None,
+            "require_partition_filter": bool(t.require_partition_filter),
+            "clustered_by": list(t.clustering_fields or []),
+            "bq_columns": [
+                {"name": f.name, "type": f.field_type, "description": f.description or ""}
+                for f in t.schema
+            ],
+        }
+        with self._lock:
+            self._table_meta_cache[fq_name] = (now, meta)
+        return meta
+
+    def _freshness(self, dry_facts: DryRunFacts, ast_facts: AstFacts) -> tuple[dict[str, Any], datetime | None, int | None]:
+        """Freshness fields for a result, plus the oldest refresh time and strictest SLA seconds behind them.
+
+        `data_as_of_utc` is the oldest refresh time among the physical base tables (the dry run's referenced
+        tables, else the query's own), since a join is only as fresh as its stalest input; it is None, with a
+        note, when any base table's refresh time is unknown (a view, missing metadata permission, no timestamp).
+        `freshness_sla` is the strictest SLA among the contracted tables the query reads.
+        """
+        base_tables = dry_facts.referenced_tables or list(ast_facts.direct_tables)
+        names = list(dict.fromkeys(f"{p}.{d}.{t}" for p, d, t in base_tables))
+        refreshed: list[datetime] = []
+        for name in names:
+            try:
+                meta = self._live_table_meta(name)
+            except Exception as exc:  # the job already ran and was billed: an unknown refresh time must not lose it
+                self._log(
+                    lambda exc=exc, name=name: {
+                        "event": "table_inspect",
+                        "client": current_client.get(),
+                        "actor_id": current_actor_id.get(),
+                        "actor_groups": list(self._groups()),
+                        "tool": "run_query",
+                        "table": name[:MAX_LOGGED_NAME_CHARS],
+                        "found": False,
+                        "error_class": "internal",
+                        "reason": f"{type(exc).__name__}: {exc}"[:500],
+                    }
+                )
+                meta = None
+            stamp = _parse_utc((meta or {}).get("last_refreshed_utc"))
+            if stamp is None:
+                refreshed = []
+                break
+            refreshed.append(stamp)
+        data_as_of = min(refreshed) if refreshed else None
+        fields: dict[str, Any] = {"data_as_of_utc": data_as_of.isoformat() if data_as_of else None}
+        if data_as_of is None and names:
+            fields["freshness_note"] = FRESHNESS_UNAVAILABLE_NOTE
+
+        slas = [
+            (spec.freshness_sla_seconds, spec.freshness)
+            for spec in (self.config.find_table(".".join(key)) for key in ast_facts.direct_tables)
+            if spec is not None and spec.freshness_sla_seconds is not None
+        ]
+        sla_seconds = None
+        if slas:
+            sla_seconds, fields["freshness_sla"] = min(slas, key=lambda s: s[0])
+        return fields, data_as_of, sla_seconds
+
+    def list_tables(self) -> dict[str, Any]:
+        groups = self._groups()
+        out: list[dict[str, Any]] = []
+        seen_fq: set[str] = set()
+
+        # 1. Declared tables permitted by policy (fast path, enriched with cached BQ metadata)
+        for spec in self.policy.visible_tables(groups):
+            seen_fq.add(spec.fq_name.lower())
+            live = self._live_table_meta(spec.fq_name) or {}
+            is_view = spec.physical_type == "view" or bool(live.get("is_view"))
+            entry = {
+                "table": spec.short_name,
+                "fq_name": spec.fq_name,
+                "dataset_id": spec.dataset_id,
+                "physical_type": spec.physical_type,
+                "description": (spec.description or live.get("bq_description", ""))[:400],
+                "instructions": spec.instructions[:400],
+                "owner": spec.owner,
+                "freshness_sla": spec.freshness,
+                "partition_field": spec.partition_field or live.get("partitioned_by"),
+                "require_partition_filter": spec.require_partition_filter or bool(live.get("require_partition_filter")),
+                "rows": None if is_view else live.get("rows"),
+                "last_refreshed_utc": None if is_view else live.get("last_refreshed_utc"),
+            }
+            if is_view:
+                entry["metadata_note"] = _view_metadata_note()
+            out.append(entry)
+
+        # 2. If standalone mode without explicit table contracts, discover from allowed_datasets
+        discovery_failed = False
+        if not self.config.tables:
+            for proj, ds in self.config.allowed_datasets:
+                try:
+                    for item in self.bq.list_tables(f"{proj}.{ds}"):
+                        fq = f"{proj}.{ds}.{item.table_id}"
+                        if fq.lower() in seen_fq:
+                            continue
+                        spec = TableSpec(dataset_id=f"{ds}.{item.table_id}", project=proj, dataset=ds, table=item.table_id)
+                        if not self.policy.can_access_table(groups, spec).allowed:
+                            continue
+                        live = self._live_table_meta(fq) or {}
+                        entry = {
+                            "table": spec.short_name,
+                            "fq_name": spec.fq_name,
+                            "dataset_id": spec.dataset_id,
+                            "physical_type": "table",
+                            "description": (live.get("bq_description") or "")[:400],
+                            "rows": live.get("rows"),
+                            "last_refreshed_utc": live.get("last_refreshed_utc"),
+                        }
+                        if live.get("is_view"):
+                            entry["metadata_note"] = _view_metadata_note()
+                        out.append(entry)
+                except Exception:
+                    discovery_failed = True
+
+        self._log(
+            lambda: {
+                "event": "table_inspect",
+                "client": current_client.get(),
+                "actor_id": current_actor_id.get(),
+                "actor_groups": list(groups),
+                "tool": "list_tables",
+                "found": True,
+                "rows_returned": len(out),
+            }
+        )
+        # claude.ai ignores server.instructions for custom connectors, so estate notes travel here.
+        result: dict[str, Any] = {"estate_notes": self.config.instructions_extra.strip(), "tables": out}
+        whats_new = self._whats_new(groups)
+        if whats_new:
+            result["whats_new"] = whats_new
+        if not out:
+            result["hint"] = self._empty_catalog_hint(discovery_failed)
+        return result
+
+    def _empty_catalog_hint(self, discovery_failed: bool) -> str:
+        """Why `list_tables` found no table: discovery failed, this caller has no grant, or nothing was discovered.
+
+        Tool visibility does not depend on grants, so this is where a caller without any learns why."""
+        if discovery_failed:
+            return "Table discovery failed; check the gateway configuration and BigQuery permissions."
+        if self.config.stringline_root or self.policy.dataset_rules:  # a contract-backed estate: access is granted
+            return "No tables are granted to this caller." + (
+                " If the user needs access, you may optionally offer `report_feedback(kind='access_request')` after "
+                "confirming with them." if self._feedback_offered() else ""
+            )
+        return (
+            "No tables were discovered in the approved datasets. This does not show that access is missing; check "
+            "the gateway configuration."
+        )
+
+    def _shipped_entry_visible(self, entry: ShippedEntry, groups: tuple[str, ...], visible_fq: set[str]) -> bool:
+        return entry_visible(
+            self.config, entry, groups, visible_fq, self.policy,
+            lambda metric: self.semantic.is_metric_visible(metric, groups),
+        )
+
+    def _whats_new(self, groups: tuple[str, ...]) -> list[dict[str, Any]]:
+        if not self.config.shipped:
+            return []
+        visible_fq = {t.fq_name.lower() for t in self.policy.visible_tables(groups)}
+        entries = visible_entries(
+            self.config.shipped,
+            today=datetime.now(timezone.utc).date(),
+            cfg=self.config.whats_new,
+            is_visible=lambda entry: self._shipped_entry_visible(entry, groups, visible_fq),
+        )
+        return [
+            {
+                "shipped": entry.shipped.isoformat(),
+                "change_type": entry.change_type,
+                "summary": render_entry_summary(entry),
+                "tables": list(entry.tables),
+            }
+            for entry in entries
+        ]
+
+    def describe_table(self, table: str) -> dict[str, Any]:
+        groups = self._groups()
+        try:
+            cleaned = check_table_name(table)
+        except QueryRejected as exc:
+            raise ToolError(str(exc)) from exc
+
+        spec = self.config.find_table(cleaned)
+        # A bare name that uniquely names a table outside the default dataset which this caller may not query: the
+        # caller is answered exactly as for an unknown bare name, so nothing names that dataset, while the denial
+        # telemetry records the real table, so access demand is grouped under it.
+        hidden: tuple[TableSpec, PolicyDecision] | None = None
+        if spec is None and (unique := self.config.find_table(cleaned, allow_unique_name=True)) is not None:
+            unique_decision = self.policy.can_access_table(groups, unique)
+            if unique_decision.allowed:
+                spec = unique
+            else:
+                hidden = (unique, unique_decision)
+        if spec is None:
+            parts = cleaned.split(".")
+            if len(parts) == 1:
+                proj, ds, tbl = self.config.data_project, self.config.default_dataset, parts[0]
+            elif len(parts) == 2:
+                proj, ds, tbl = self.config.data_project, parts[0], parts[1]
+            else:
+                proj, ds, tbl = parts[0], parts[1], parts[2]
+            spec = TableSpec(dataset_id=f"{ds}.{tbl}", project=proj, dataset=ds, table=tbl)
+
+        def log_denial(denied_spec: TableSpec, denied: PolicyDecision) -> None:
+            self._log(
+                lambda: {
+                    "event": "policy_denied",
+                    "client": current_client.get(),
+                    "actor_id": current_actor_id.get(),
+                    "actor_groups": list(groups),
+                    "tool": "describe_table",
+                    "table": denied_spec.short_name[:MAX_LOGGED_NAME_CHARS],
+                    "error_class": "policy_denied",
+                    "policy_rule": denied.rule_id,
+                    "denied_resource": denied_spec.dataset_id[:MAX_LOGGED_NAME_CHARS],
+                    "reason": denied.reason[:500],
+                }
+            )
+
+        decision = self.policy.can_access_table(groups, spec)
+        if not decision.allowed:
+            log_denial(*(hidden or (spec, decision)))
+            if "." not in cleaned:  # a bare name: an unknown, hidden or ungranted table reads alike
+                raise ToolError(self._bare_name_denial(cleaned))
+            raise ToolError(decision.reason)
+
+        # A hidden table's call logs its denial alone, even when the fallback's metadata lookup fails.
+        live = self._live_table_meta(spec.fq_name, log_failure=hidden is None)
+        if not spec.columns and live is None:
+            if hidden is not None:  # one demand record per call: the denial under the real table, never also a miss
+                log_denial(*hidden)
+            else:
+                self._log(
+                    lambda: {
+                        "event": "table_inspect",
+                        "client": current_client.get(),
+                        "actor_id": current_actor_id.get(),
+                        "actor_groups": list(groups),
+                        "tool": "describe_table",
+                        "table": cleaned[:MAX_LOGGED_NAME_CHARS],
+                        "found": False,
+                    }
+                )
+            raise ToolError(
+                f"Table `{cleaned}` was not found in approved datasets. Call `list_tables` to inspect available tables"
+                + (
+                    "; if the user needs this table, you may optionally offer to log a `data_gap` via `report_feedback` "
+                    "after confirming with them." if self._feedback_offered() else "."
+                )
+            )
+
+        live = live or {}
+        # A contracted table exposes only its permitted contract columns (run_query rejects the rest);
+        # a table without a column contract exposes its live BigQuery schema.
+        restricted = {c.name.lower() for c, _ in self.policy.restricted_columns(groups, spec)}
+        live_cols = live.get("bq_columns", [])
+        if spec.columns:
+            live_cols_map = {c["name"].lower(): c for c in live_cols}
+            contracted = {c.name.lower() for c in spec.columns}
+            columns = [
+                {
+                    "name": c.name,
+                    "type": live_cols_map.get(c.name.lower(), {}).get("type") or c.data_type,
+                    "description": c.description or live_cols_map.get(c.name.lower(), {}).get("description", ""),
+                }
+                for c in spec.columns
+                if c.name.lower() not in restricted
+            ]
+            uncontracted_count = sum(1 for c in live_cols if c["name"].lower() not in contracted)
+        else:
+            columns = list(live_cols)
+            uncontracted_count = 0
+
+        self._log(
+            lambda: {
+                "event": "table_inspect",
+                "client": current_client.get(),
+                "actor_id": current_actor_id.get(),
+                "actor_groups": list(groups),
+                "tool": "describe_table",
+                "table": spec.short_name[:MAX_LOGGED_NAME_CHARS],
+                "found": True,
+            }
+        )
+        is_view = spec.physical_type == "view" or bool(live.get("is_view"))
+        out: dict[str, Any] = {
+            "table": spec.short_name,
+            "fq_name": spec.fq_name,
+            "dataset_id": spec.dataset_id,
+            "physical_type": spec.physical_type,
+            "description": spec.description or live.get("bq_description", ""),
+            "instructions": spec.instructions,
+            "owner": spec.owner,
+            "freshness_sla": spec.freshness,
+            "rows": None if is_view else live.get("rows"),
+            "last_refreshed_utc": None if is_view else live.get("last_refreshed_utc"),
+            "partitioned_by": spec.partition_field or live.get("partitioned_by"),
+            "require_partition_filter": spec.require_partition_filter or bool(live.get("require_partition_filter")),
+            "clustered_by": live.get("clustered_by", []),
+            "columns": columns,
+            "restricted_column_count": len(restricted),
+            "uncontracted_column_count": uncontracted_count,
+        }
+        if is_view:
+            out["metadata_note"] = _view_metadata_note()
+        # A count only: describe_table never names a column the caller's groups may not read. Every page repeats this
+        # header, and the table may also have uncontracted columns, so it never says what an unlisted field is.
+        if restricted:
+            out["restricted_columns_note"] = (
+                f"{len(restricted)} more column(s) are restricted for your access groups by policy (for example "
+                "personal data). They cannot be selected, filtered or aggregated, COUNT(DISTINCT) included. Before "
+                "saying a field is missing, check any remaining pages (next_cursor); a field still not listed may be "
+                "restricted by policy rather than missing. Only a confirmed policy restriction, such as a query refused "
+                "by policy, is an access request; a missing or uncontracted field is a data gap."
+            )
+        if uncontracted_count:
+            out["uncontracted_columns_note"] = (
+                f"The warehouse table has {uncontracted_count} more column(s) outside the data contract; "
+                "they cannot be queried."
+                + (
+                    " If the user needs one, you may optionally offer `report_feedback(kind='data_gap')` after confirming with them."
+                    if self._feedback_offered() else ""
+                )
+            )
+        return out
+
+    def _bare_name_denial(self, name: str) -> str:
+        """The denial for a bare table name this caller may not query. It reads the same for an unknown name, an
+        ungranted table in the default dataset and a hidden table elsewhere, so it confirms no table and names no
+        dataset (not even the default one the name was resolved against)."""
+        return (
+            f"`{name}` is not a table your access groups may query: it does not exist in the approved datasets, or "
+            "your groups have no grant."
+            + (
+                " If the user needs it, you may optionally offer `report_feedback(kind='access_request', ...)` after "
+                "confirming with them." if self._feedback_offered() else ""
+            )
+        )
+
+    def list_metrics(self) -> list[dict[str, Any]]:
+        groups = self._groups()
+        metrics = self.semantic.list_metrics(actor_groups=groups)
+        self._log(
+            lambda: {
+                "event": "metric_lookup",
+                "client": current_client.get(),
+                "actor_id": current_actor_id.get(),
+                "actor_groups": list(groups),
+                "tool": "list_metrics",
+                "found": bool(metrics),
+                "matched_metrics": [m["metric_id"] for m in metrics[:20]],
+            }
+        )
+        return metrics
+
+    def get_metric(self, query: str) -> dict[str, Any]:
+        groups = self._groups()
+        detail = self.semantic.get_metric_detail(query, actor_groups=groups)
+        if detail is None and self.semantic.is_hidden_metric(query, groups):
+            self._log(
+                lambda: {
+                    "event": "policy_denied",
+                    "client": current_client.get(),
+                    "actor_id": current_actor_id.get(),
+                    "actor_groups": list(groups),
+                    "tool": "get_metric",
+                    "metric_query": (query or "")[:160],
+                    "policy_rule": "policy.metric_source_denied",
+                    "denied_resource": (query or "")[:MAX_LOGGED_NAME_CHARS],
+                }
+            )
+            # Never name the hidden metric, its formula or its source tables.
+            raise ToolError(
+                f"The metric matching `{(query or '')[:160]}` is built on data your access group may not query. "
+                f"Tell the user{self._access_request_offer()}"
+            )
+        self._log(
+            lambda: {
+                "event": "metric_lookup",
+                "client": current_client.get(),
+                "actor_id": current_actor_id.get(),
+                "actor_groups": list(groups),
+                "tool": "get_metric",
+                "metric_query": (query or "")[:160],
+                "found": detail is not None,
+                "matched_metrics": [detail["metric_id"]] if detail else [],
+            }
+        )
+        if detail is None:
+            raise ToolError(
+                f"No canonical metric found matching `{query}`. Call `list_metrics` to see defined KPIs"
+                + (
+                    "; if the user wants this KPI standardized, you may optionally offer "
+                    "`report_feedback(kind='missing_metric', stuck_metric=..., related_tables=[its source tables])` after "
+                    "confirming with them."
+                    if self._feedback_offered() else "."
+                )
+            )
+        return detail
+
+    def _access_request_offer(self) -> str:
+        """End of a denial after "Tell the user": an `access_request` offer, or just "." when `report_feedback` is
+        not offered (feedback disabled, so it is not registered, or hidden by the caller's selectors)."""
+        if not self._feedback_offered():
+            return "."
+        return "; if they need access, you may optionally offer `report_feedback(kind='access_request')` after confirming with them."
+
+    def concept_denial(self, query: str, groups: tuple[str, ...]) -> str | None:
+        """If `query` names a concept hidden from `groups`: log `policy_denied` and return a denial message."""
+        if not self.semantic.is_hidden_concept(query, groups):
+            return None
+        self._log(
+            lambda: {
+                "event": "policy_denied",
+                "client": current_client.get(),
+                "actor_id": current_actor_id.get(),
+                "actor_groups": list(groups),
+                "tool": "get_concept",
+                "metric_query": (query or "")[:160],
+                "policy_rule": "policy.concept_source_denied",
+                "denied_resource": (query or "")[:MAX_LOGGED_NAME_CHARS],
+            }
+        )
+        # Never name the hidden concept, its rules or its body.
+        return (
+            f"The business concept matching `{(query or '')[:160]}` belongs to data your access group may not query. "
+            f"Tell the user{self._access_request_offer()}"
+        )
+
+    def get_concept(self, query: str) -> dict[str, Any]:
+        groups = self._groups()
+        concept = self.semantic.get_concept(query, actor_groups=groups)
+        if concept is None and (denial := self.concept_denial(query, groups)):
+            raise ToolError(denial)
+        self._log(
+            lambda: {
+                "event": "concept_lookup",
+                "client": current_client.get(),
+                "actor_id": current_actor_id.get(),
+                "tool": "get_concept",
+                "metric_query": (query or "")[:160],
+                "found": concept is not None,
+            }
+        )
+        if concept is None:
+            raise ToolError(f"No business concept found matching `{query}`.")
+        return {
+            "concept_id": concept.concept_id,
+            "title": concept.title,
+            "description": concept.description,
+            "owner": concept.owner,
+            "agent_rules": list(concept.agent_rules),
+            "not_to_be_confused_with": list(concept.not_to_be_confused_with),
+            "body_markdown": concept.body_markdown,
+        }
+
+    def run_query(
+        self,
+        sql: str,
+        max_rows: int | None = None,
+        question_category: QUESTION_CATEGORIES = "other",
+    ) -> dict[str, Any]:
+        """Run one guarded query; an omitted `max_rows` means `limits.default_rows`, clamped to 1..`limits.max_rows`.
+
+        CURRENT_DATE calls are pinned to dates at one instant, then Layers 2-3 check the pinned SQL for this
+        caller. Only then may identical requests (same groups, config, executed SQL and row limit) share a
+        result: a fresh L3 cache entry answers at once, and a concurrent identical request waits for the one
+        already running (singleflight) instead of starting a second BigQuery job. SQL with a volatile expression
+        (CURRENT_TIMESTAMP, RAND, GENERATE_UUID, an unpinned CURRENT_DATE, ...) never shares: it always runs its own job.
+        """
+        groups = self._groups()
+        actor_id = current_actor_id.get()
+        now_utc = datetime.now(timezone.utc)  # one instant for pinning, partition spans and `stale`
+        log_fp = self.config.telemetry.log_sql_fingerprint
+        fp = sql_fingerprint(sql) if log_fp else ""
+        job = None
+        joined = False  # this request waits on an identical query another request started
+
+        def log_query(response: dict[str, Any], ast_facts: AstFacts, query_ms: int, **job_stats: int) -> None:
+            self._log(
+                lambda: {
+                    "event": "query",
+                    "client": current_client.get(),
+                    "actor_id": actor_id,
+                    "actor_groups": list(groups),
+                    "job_id": response["job_id"],
+                    "sql_fingerprint": fp,
+                    "referenced_tables": [f"{d}.{t}"[:MAX_LOGGED_NAME_CHARS] for _, d, t in ast_facts.direct_tables],
+                    "referenced_columns": [c[:MAX_LOGGED_NAME_CHARS] for c in ast_facts.referenced_columns[:50]],
+                    "question_category": question_category,
+                    "has_date_filter": ast_facts.has_date_filter,
+                    "dry_run_bytes": job_stats.get("dry_run_bytes"),  # no dry run behind a refdesk_cache answer
+                    "bytes_billed": response["bytes_billed"],
+                    "cache_hit": response["cache_hit"],
+                    "served_from": response["served_from"],
+                    "slot_ms": job_stats.get("slot_ms", 0),
+                    "query_duration_ms": query_ms,
+                    "rows_returned": len(response["rows"]),
+                    "total_rows": response["total_rows"],
+                    "truncated": response["truncated"],
+                    "truncated_reason": response["truncated_reason"],
+                    "empty_result": response["total_rows"] == 0,  # what BigQuery returned, not what fit in the response
+                }
+            )
+
+        def personalize(response: dict[str, Any], entry: _CacheEntry, pinned_map: dict[str, str]) -> dict[str, Any]:
+            """Add the fields that depend on this caller: its pinned dates, staleness at its own instant, and on an empty
+            result the `report_feedback` offer, which only a caller who may call it gets."""
+            if response["total_rows"] == 0 and self._feedback_offered():
+                response["hint"] = EMPTY_RESULT_FEEDBACK_HINT
+            if pinned_map:
+                response["pinned"] = dict(pinned_map)
+            if entry.data_as_of is not None and entry.freshness_sla_seconds is not None:
+                response["stale"] = (now_utc - entry.data_as_of).total_seconds() > entry.freshness_sla_seconds
+            return response
+
+        def serve_shared(entry: _CacheEntry, ast_facts: AstFacts, pinned_map: dict[str, str], started: float) -> dict[str, Any]:
+            """Answer from an L3 entry or a finished in-flight query, logged under this caller's identity."""
+            response = json.loads(entry.payload)  # a private copy per caller
+            response.update(served_from="refdesk_cache", cache_hit=True, bytes_billed=0, cached_at_utc=entry.cached_at_utc)
+            # The shared rows fit beside the shared fields only: fit them to this caller's whole envelope before logging.
+            response = _fit_query_rows(personalize(response, entry, pinned_map), self.stamp_reserve)
+            log_query(response, ast_facts, int((time.monotonic() - started) * 1000))
+            return response
+
+        def run_on_bigquery(
+            exec_sql: str, ast_facts: AstFacts, limit: int, pinned_map: dict[str, str],
+        ) -> tuple[_CacheEntry, Callable[[], dict[str, Any]]]:
+            """Run the job; return the entry any caller can be served from, and `deliver()` for this caller's own
+            response, fitted to its envelope and logged. Call `deliver()` only once the entry is shared, so a field
+            only this caller has can never cost another caller a row or an answer."""
+            nonlocal job
+            # Layer 4: BigQuery Dry-Run validation
+            default_ds = bigquery.DatasetReference(self.config.data_project, self.config.default_dataset)
+            dry = self.bq.query(
+                exec_sql,
+                job_config=bigquery.QueryJobConfig(
+                    dry_run=True,
+                    use_query_cache=False,
+                    default_dataset=default_ds,
+                ),
+            )
+            stats = (getattr(dry, "_properties", None) or {}).get("statistics", {}).get("query", {})
+            dry_facts = DryRunFacts(
+                statement_type=dry.statement_type,
+                referenced_tables=[(t.project, t.dataset_id, t.table_id) for t in (dry.referenced_tables or [])],
+                referenced_routines=[str(r) for r in stats.get("referencedRoutines", [])],
+                bytes_processed=int(dry.total_bytes_processed or 0),
+            )
+            check_dry_run(dry_facts, self.config, ast_facts=ast_facts)
+
+            # Execute with hard cost, row, and timeout caps + billing labels
+            labels = {
+                "source": "refdesk",
+                "client": label_value(current_client.get()),
+            }
+            if actor_id:
+                labels["actor"] = label_value(actor_id)
+
+            t0 = time.monotonic()
+            job = self.bq.query(
+                exec_sql,
+                job_config=bigquery.QueryJobConfig(
+                    default_dataset=default_ds,
+                    maximum_bytes_billed=self.config.limits.max_bytes_billed,  # >= 10 MiB, enforced at config load
+                    labels=labels,
+                    job_timeout_ms=int(self.config.limits.query_timeout_s * 1000),
+                ),
+            )
+            result = job.result(timeout=self.config.limits.query_timeout_s, max_results=limit)
+            query_ms = int((time.monotonic() - t0) * 1000)
+
+            rows = []
+            for idx, row in enumerate(result):
+                if idx >= limit:
+                    break
+                rows.append({k: jsonable(v) for k, v in row.items()})
+
+            total_rows = int(result.total_rows or len(rows))
+            truncated_reason = "row_cap" if total_rows > len(rows) else None
+            bq_cache_hit = bool(getattr(job, "cache_hit", False))
+            freshness, data_as_of, sla_seconds = self._freshness(dry_facts, ast_facts)
+
+            shared: dict[str, Any] = {
+                "job_id": job.job_id,
+                "columns": [f.name for f in result.schema],
+                "rows": rows,
+                "total_rows": total_rows,
+                "truncated": truncated_reason is not None,
+                "truncated_reason": truncated_reason,
+                "bytes_scanned": dry_facts.bytes_processed,
+                "bytes_billed": int(job.total_bytes_billed or 0),
+                "cache_hit": bq_cache_hit,
+                **freshness,
+            }
+            if total_rows == 0:  # the tool-neutral hint; `personalize` adds the feedback offer per caller
+                shared["hint"] = EMPTY_RESULT_HINT
+            elif truncated_reason == "row_cap":
+                shared["hint"] = (
+                    f"Only {len(rows)} of {total_rows} rows returned (row cap). Do NOT compute totals or averages from "
+                    "partial rows: aggregate in SQL (fewer GROUP BY columns) or use ORDER BY ... LIMIT for top-N. "
+                    "Dashboards must display a partial-data warning."
+                )
+            # Rows are fitted twice. The shared rows are those that fit beside the fields every caller shares, so no
+            # caller is cut short by another's longer fields; each caller's own response is then fitted to its exact
+            # envelope before it is logged, so the telemetry and the wire hold the same rows.
+            shared.update(_fit_query_rows(
+                {key: value for key, value in shared.items() if key not in _CALLER_FIELDS}, self.stamp_reserve,
+            ))
+            entry = _CacheEntry(
+                payload=json.dumps(shared, default=str),
+                cached_at_utc=datetime.now(timezone.utc).isoformat(),
+                expires_at=t0 + self.config.limits.result_cache_s,
+                data_as_of=data_as_of,
+                freshness_sla_seconds=sla_seconds,
+            )
+            job_stats = {"dry_run_bytes": dry_facts.bytes_processed, "slot_ms": int(getattr(job, "slot_millis", 0) or 0)}
+
+            def deliver() -> dict[str, Any]:
+                response = personalize(dict(shared), entry, pinned_map)
+                response["served_from"] = "bigquery_cache" if bq_cache_hit else "bigquery"
+                response = _fit_query_rows(response, self.stamp_reserve)
+                log_query(response, ast_facts, query_ms, **job_stats)
+                return response
+
+            return entry, deliver
+
+        def log_query_error(error_class: str, reason: str) -> None:
+            self._log(
+                lambda: {
+                    "event": "query_error",
+                    "client": current_client.get(),
+                    "actor_id": actor_id,
+                    "actor_groups": list(groups),
+                    "job_id": getattr(job, "job_id", None),
+                    "sql_fingerprint": fp,
+                    "question_category": question_category,
+                    "error_class": error_class,
+                    "reason": reason[:500],
+                    "sql": str(sql)[:4000] if self.config.telemetry.log_refused_sql else None,
+                }
+            )
+
+        try:
+            # Layer 1: Lexer-aware text guard, on the SQL as written (pinning lengthens it)
+            check_sql_text(sql, max_chars=self.config.limits.max_sql_chars)
+
+            # Deterministic dates: CURRENT_DATE calls become the DATE literals they return at `now_utc`.
+            pinned_sql, pinned_map = pin_current_date(sql, now_utc=now_utc)
+            if log_fp:
+                fp = sql_fingerprint(pinned_sql)  # literals are stripped, so pinned days cluster together
+
+            # Layer 2: AST table & column extraction
+            ast_facts = analyze_sql_ast(pinned_sql, self.config.data_project, self.config.default_dataset)
+
+            # Layer 3: Policy engine (dataset + column + SELECT * + partition filter), for every caller,
+            # before any shared result can be reached.
+            check_ast_and_policies(ast_facts, self.config, self.policy, groups, now_utc=now_utc)
+
+            # BigQuery resolves 2-part `dataset.table` names against billing_project, not default_dataset.project.
+            exec_sql = (
+                ast_facts.qualified_sql
+                if self.config.billing_project != self.config.data_project and ast_facts.qualified_sql
+                else pinned_sql
+            )
+            requested = self.config.limits.default_rows if max_rows is None else int(max_rows)
+            limit = max(1, min(requested, self.config.limits.max_rows))
+            if ast_facts.has_volatile_expression:
+                # Each run may return other values, so the result is neither cached nor shared with a concurrent
+                # identical request (BigQuery does not cache such queries either).
+                _, deliver = run_on_bigquery(exec_sql, ast_facts, limit, pinned_map)
+                return deliver()
+            cache_key = self._result_cache_key(groups, exec_sql, limit)
+
+            # L3 result cache, then L2 singleflight: one lock decides hit, follower or leader.
+            started = time.monotonic()
+            with self._lock:
+                entry = self._cache_get(cache_key, started) if self.config.limits.result_cache_s > 0 else None
+                if entry is None:
+                    future = self._inflight.get(cache_key)
+                    joined = future is not None
+                    if not joined:
+                        future = self._inflight[cache_key] = Future()
+            if entry is not None:
+                return serve_shared(entry, ast_facts, pinned_map, started)
+            if joined:
+                # The leader's exception, if any, re-raises here and is logged under this caller below.
+                entry = future.result(timeout=self.config.limits.query_timeout_s + FOLLOWER_WAIT_MARGIN_S)
+                return serve_shared(entry, ast_facts, pinned_map, started)
+            try:
+                entry, deliver = run_on_bigquery(exec_sql, ast_facts, limit, pinned_map)
+            except BaseException as exc:
+                self._finish_flight(cache_key, future, error=exc)
+                raise
+            self._finish_flight(cache_key, future, entry=entry)
+            return deliver()
+
+        except QueryRejected as exc:
+            # Uncontracted columns count as access demand in the telemetry gap views.
+            denied = exc.error_class in ("policy_denied", "select_star_restricted", "uncontracted_column")
+            event_name = "policy_denied" if denied else "query_rejected"
+            self._log(
+                lambda exc=exc: {  # bind now: Python unbinds `exc` when the except block ends
+                    "event": event_name,
+                    "client": current_client.get(),
+                    "actor_id": actor_id,
+                    "actor_groups": list(groups),
+                    "sql_fingerprint": fp,
+                    "question_category": question_category,
+                    "error_class": exc.error_class,
+                    "policy_rule": exc.policy_rule,
+                    "denied_resource": (exc.denied_resource or "")[:MAX_LOGGED_NAME_CHARS],
+                    "reason": str(exc)[:500],
+                    "sql": str(sql)[:4000] if self.config.telemetry.log_refused_sql else None,
+                }
+            )
+            raise ToolError(f"Query rejected: {exc}") from exc
+
+        except gexc.GoogleAPICallError as exc:
+            detail = (
+                (exc.errors[0].get("message") if getattr(exc, "errors", None) else None)
+                or getattr(exc, "message", None)
+                or str(exc)
+            )
+            err_cls = classify_error(detail)
+            log_query_error(err_cls, str(detail))
+            raise ToolError(f"BigQuery error ({err_cls}): {detail}") from exc
+
+        except TimeoutError as exc:  # concurrent.futures.TimeoutError is TimeoutError on Python 3.11+
+            # Only the request is known: `cancel()` does not wait for BigQuery to stop the job.
+            if joined:  # the request that started the shared job owns its cancellation
+                cancellation = "it was waiting on an identical query started by another request"
+            elif job is None:
+                cancellation = "no job handle was returned, so no cancellation was attempted"
+            else:
+                try:
+                    job.cancel()
+                    cancellation = "cancellation was requested"
+                except Exception:
+                    cancellation = "cancellation failed"
+            timeout_s = self.config.limits.query_timeout_s
+            log_query_error("timeout", f"Query timed out; {cancellation}.")
+            raise ToolError(
+                f"The query did not finish within {timeout_s:g}s; {cancellation}. "
+                "Narrow the date range or aggregate further, then try again."
+            ) from exc
+
+        except ResponseTooLarge as exc:
+            # The job ran, but its columns and metadata alone exceed the result budget: an error on the wire, so an
+            # error in telemetry, never a delivered row count.
+            log_query_error("other", str(exc))
+            raise ToolError(str(exc)) from exc
+
+        except Exception as exc:
+            log_query_error("internal", f"{type(exc).__name__}: {exc}")
+            raise ToolError("Internal query execution error.") from exc
+
+    def report_feedback(
+        self,
+        kind: FEEDBACK_KINDS,
+        summary: str,
+        urgency: URGENCY_LEVELS = "normal",
+        impact: IMPACT_LEVELS = "",
+        goal: str = "",
+        missing_entity: str = "",
+        stuck_metric: str = "",
+        expected_vs_actual: str = "",
+        related_tables: list[str] | None = None,
+        related_job_id: str = "",
+        suggested_grain: str = "",
+    ) -> dict[str, Any]:
+        groups = self._groups()
+        mode = self.config.feedback.requester_identity
+        try:
+            payload = build_feedback_event(
+                config=self.config,
+                rate_limiter=self.rate_limiter,
+                client=current_client.get(),
+                actor_id=current_actor_id.get(),
+                actor_groups=groups,
+                rid=current_rid.get(),
+                trace_id=current_trace_id.get(),
+                requester_email=current_requester_email.get() if mode == "email" else "",
+                anonymous=mode == "none",
+                kind=kind,
+                summary=summary,
+                urgency=urgency,
+                impact=impact,
+                goal=goal,
+                missing_entity=missing_entity,
+                stuck_metric=stuck_metric,
+                expected_vs_actual=expected_vs_actual,
+                related_tables=related_tables,
+                related_job_id=related_job_id,
+                suggested_grain=suggested_grain,
+            )
+        except FeedbackRejected as exc:
+            raise ToolError(f"Feedback rejected: {exc}") from exc
+
+        # Under `none` the ambient rid, trace and session ids must not be put back onto the record.
+        self._log(lambda: payload.log_record, attach_context=mode != "none")
+        return {
+            "status": "submitted_to_client_gcp",
+            "feedback_id": payload.feedback_id,
+            "sovereignty_mode": self.config.feedback.sovereignty_mode,
+            "message": (
+                f"Submitted to Cloud Logging sink in {self.config.billing_project} (target: mcp_feedback) "
+                f"as {payload.feedback_id}. Delivery to BigQuery typically takes 1-2 minutes."
+            ),
+        }
+
+
+def create_mcp_server(config: GatewayConfig, bq_client: Any | None = None, *, cursor_signer: CursorSigner | None = None):
+    """Build the configured MCP server + GatewayRuntime.
+
+    `cursor_signer` signs the list tools' cursors; without one, cursors are valid in this process only.
+    """
+    rt = GatewayRuntime(config, bq_client=bq_client)
+    signer = cursor_signer or CursorSigner.ephemeral()
+    instructions = rt.semantic.build_server_instructions()  # for a caller who sees every tool
+
+    # subscriptions=False: no subscriptions/listen stream that would hold Cloud Run requests open.
+    mcp = MCPServer(name=config.server_name, instructions=instructions, subscriptions=False)
+    reserve = rt.stamp_reserve = stamp_reserve(mcp)
+
+    def listing_page(
+        tool: str, cursor: str, params: dict[str, Any], discover: Callable[[], tuple[Any, ...]],
+    ) -> CallToolResult:
+        """One page of a gateway listing. `discover()` returns its items, their unique key, the listing revision and
+        the page builder; it runs only once a cursor's signature, version and tool check out, so a malformed or forged
+        cursor never reaches the catalog or BigQuery. Listings are recomputed under this caller's own grants on every
+        call; a cursor resumes only for the same client, actor, groups, visible tools (after selectors), policy,
+        listing revision and arguments, after the last item it returned."""
+        try:
+            if cursor:
+                verify_cursor(signer, cursor, tool=tool)
+            items, key, revision, build = discover()
+            binding = binding_digest(
+                client=current_client.get(), actor=current_actor_id.get(), groups=rt._groups(),
+                visible_tools=visible_tools(tool_names), config_digest=config.config_digest, listing_revision=revision,
+                tool=tool, params=params,
+            )
+            start = resume_offset(items, decode_cursor(signer, cursor, tool=tool, binding=binding), key) if cursor else 0
+            return tool_result(page(
+                items, start, build, stamp_reserve=reserve,
+                make_cursor=lambda end: encode_cursor(
+                    signer, tool=tool, binding=binding, position=list_position(items, end, key),
+                ),
+            ))
+        except CursorError:
+            return cursor_error_result()
+        except PageTooLarge:
+            return error_result(oversize_text(OVERSIZE_HINTS.get(tool)))
+    # claude.ai ignores server.instructions for custom connectors, so each description carries its tool's workflow.
+    # Descriptions stay one line under 250 characters; argument guidance lives in each field's description.
+    limits = config.limits
+    feedback_kinds = tuple(kind for kind in config.feedback.allowed_kinds if kind in FeedbackConfig.allowed_kinds)
+    if config.feedback.enabled and not feedback_kinds:
+        raise ValueError("feedback.allowed_kinds names no known kind: list at least one, or disable feedback.")
+
+    @mcp.tool(
+        title="List tables",
+        annotations=_tool_annotations(read_only=True),
+        description=(
+            "List the tables this caller may query, with descriptions, freshness and estate notes. Start here; call "
+            "describe_table before writing SQL."
+            + (
+                " When the result has `whats_new` (recently shipped data changes), mention those items to the user "
+                "once, briefly."
+                if config.shipped else ""
+            )
+        ),
+    )
+    def list_tables(cursor: Cursor = "") -> Annotated[CallToolResult, ListTablesOutput]:
+        def discover() -> tuple[Any, ...]:
+            listing = rt.list_tables()
+            visible = sorted(spec.fq_name.lower() for spec in rt.policy.visible_tables(rt._groups()))
+            header = {name: value for name, value in listing.items() if name != "tables"}
+            return (
+                listing["tables"], lambda entry: entry["fq_name"].lower(), listing_revision([visible, header]),
+                lambda tables, next_cursor: _with_cursor({**listing, "tables": tables}, next_cursor),
+            )
+
+        return listing_page("list_tables", cursor, {}, discover)
+
+    @mcp.tool(
+        title="Describe table",
+        annotations=_tool_annotations(read_only=True),
+        description=(
+            "Describe one table before querying it: permitted columns with types, the partition filter requirement, "
+            "freshness and usage instructions. Wide schemas are paged: pass next_cursor as cursor to continue."
+        ),
+    )
+    def describe_table(
+        table: Annotated[
+            str,
+            Field(
+                min_length=1,
+                max_length=MAX_TABLE_REF_CHARS,
+                description="Table name from list_tables: `table`, `dataset.table` or `project.dataset.table`.",
+            ),
+        ],
+        cursor: Cursor = "",
+    ) -> Annotated[CallToolResult, DescribeTableOutput]:
+        def discover() -> tuple[Any, ...]:
+            described = rt.describe_table(table)
+            # Every page repeats the table's header; the contract and its columns are the listing a cursor must not
+            # outlive.
+            contract = {name: value for name, value in described.items() if name not in ("rows", "last_refreshed_utc")}
+            return (
+                described["columns"], lambda column: column["name"].lower(), listing_revision(contract),
+                lambda columns, next_cursor: _with_cursor({**described, "columns": columns}, next_cursor),
+            )
+
+        return listing_page("describe_table", cursor, {"table": table}, discover)
+
+    @mcp.tool(
+        title="List metrics",
+        annotations=_tool_annotations(read_only=True),
+        description=(
+            "List the governed metrics this caller may use, with names, synonyms and source tables. Returns no SQL: "
+            "call get_metric for the formula before calculating."
+        ),
+    )
+    def list_metrics(cursor: Cursor = "") -> Annotated[CallToolResult, ListMetricsOutput]:
+        def discover() -> tuple[Any, ...]:
+            metrics = rt.list_metrics()
+            groups = rt._groups()
+            # Metric definitions are outside config_digest: any change to a visible one ends its open cursors.
+            definitions = [dataclasses.asdict(m) for m in config.metrics if rt.semantic.is_metric_visible(m, groups)]
+            return (
+                metrics, lambda metric: metric["metric_id"], listing_revision(definitions),
+                lambda items, next_cursor: _with_cursor({"metrics": items}, next_cursor),
+            )
+
+        return listing_page("list_metrics", cursor, {}, discover)
+
+    @mcp.tool(
+        title="Get metric definition",
+        annotations=_tool_annotations(read_only=True),
+        description=(
+            "Resolve a metric name or synonym to its canonical SQL, source tables and caveats. Use that SQL as given. "
+            "If the match is ambiguous, ask the user to choose."
+        ),
+    )
+    def get_metric(
+        query: Annotated[str, Field(min_length=1, max_length=160, description="Metric name or synonym.")],
+    ) -> Annotated[CallToolResult, GetMetricOutput]:
+        return tool_result(rt.get_metric(query))
+
+    @mcp.tool(
+        title="Get concept",
+        annotations=_tool_annotations(read_only=True),
+        description=(
+            "Look up a business term: its definition, interpretation rules and what it is not to be confused with. "
+            "Use it for meaning; use a metric definition for calculation."
+        ),
+    )
+    def get_concept(
+        query: Annotated[str, Field(min_length=1, max_length=160, description="Business term or concept ID.")],
+    ) -> Annotated[CallToolResult, GetConceptOutput]:
+        return tool_result(rt.get_concept(query))
+
+    @mcp.tool(
+        title="Run query",
+        annotations=_tool_annotations(read_only=True),
+        description=(
+            "Run one read-only BigQuery SELECT on approved tables. Filter on the partition column. Compute totals and "
+            "rates in SQL, never from returned rows; row-level SELECTs of permitted columns are allowed. State source, "
+            "timezone, freshness and caveats."
+        ),
+    )
+    def run_query(
+        sql: Annotated[
+            str,
+            Field(
+                min_length=1,
+                max_length=limits.max_sql_chars,  # the lexer's own limit, so an oversized string never reaches it
+                description=(
+                    "One BigQuery Standard SQL SELECT statement. "
+                    f"Limits: {format_bytes(limits.dry_run_cap)} scanned, {limits.query_timeout_s:g}s."
+                ),
+            ),
+        ],
+        # GatewayRuntime.run_query still clamps to 1..max_rows for callers that bypass this schema.
+        max_rows: Annotated[
+            int,
+            Field(
+                ge=1,
+                le=limits.max_rows,
+                description="Most rows to return. Results also stop at the 64 KiB response limit.",
+            ),
+        ] = limits.default_rows,
+        question_category: Annotated[
+            QUESTION_CATEGORIES, Field(description="Kind of question, for usage statistics.")
+        ] = "other",
+    ) -> Annotated[CallToolResult, RunQueryOutput]:
+        # The runtime fits rows to this server's exact envelope before caching and logging them.
+        try:
+            return tool_result(rt.run_query(sql=sql, max_rows=max_rows, question_category=question_category))
+        except ToolError as exc:
+            if isinstance(exc.__cause__, ResponseTooLarge):  # worded like every other oversized result
+                return error_result(str(exc.__cause__))
+            raise
+
+    # With feedback disabled the server advertises only read-only tools; GatewayRuntime.report_feedback
+    # still refuses direct calls.
+    if config.feedback.enabled:
+        related_table = Annotated[str, Field(pattern=r"^[A-Za-z0-9_.-]{1,256}$")]
+
+        @mcp.tool(
+            title="Report feedback",
+            annotations=_tool_annotations(read_only=False),
+            description=(
+                "File a data-gap report for the data team, ONLY after the user explicitly approves. Describe the "
+                "analytical need; no personal data, secrets or result rows."
+                + (
+                    " Their verified sign-in email is recorded with each report; tell the user when confirming."
+                    if config.feedback.requester_identity == "email" else ""
+                )
+            ),
+        )
+        def report_feedback(
+            kind: Annotated[Literal[feedback_kinds], Field(description="Type of gap.")],
+            summary: Annotated[
+                str,
+                Field(
+                    min_length=10,
+                    max_length=min(config.feedback.max_summary_chars, 500),
+                    description="What the user needs and what blocked it, in one or two sentences.",
+                ),
+            ],
+            urgency: Annotated[URGENCY_LEVELS, Field(description="How soon the user needs it.")] = "normal",
+            impact: Annotated[IMPACT_LEVELS, Field(description="Effect on the user's work.")] = "",
+            goal: Annotated[str, Field(max_length=300, description="The analysis the user was trying to do.")] = "",
+            missing_entity: Annotated[
+                str,
+                Field(
+                    max_length=160,
+                    description="For a missing table or column: its identifier, e.g. table.column (not only in summary).",
+                ),
+            ] = "",
+            stuck_metric: Annotated[
+                str,
+                Field(
+                    max_length=160,
+                    description="For a missing or stuck metric: its snake_case metric name (not only in summary).",
+                ),
+            ] = "",
+            expected_vs_actual: Annotated[
+                str, Field(max_length=300, description="For a discrepancy: the expected value and the observed value.")
+            ] = "",
+            related_tables: Annotated[
+                list[related_table],
+                Field(
+                    max_length=10,
+                    description=(
+                        "Only the table(s) the request is about: where a missing column belongs, or the source tables "
+                        "a missing metric would be computed from. Not every table you inspected. As dataset.table."
+                    ),
+                ),
+            ] = [],
+            related_job_id: Annotated[
+                str,
+                Field(pattern=r"^([A-Za-z0-9_:-]{1,128})?$", description="job_id of the related query result."),
+            ] = "",
+            suggested_grain: Annotated[
+                str, Field(max_length=120, description="Grain the user needs, e.g. daily by country.")
+            ] = "",
+        ) -> Annotated[CallToolResult, ReportFeedbackOutput]:
+            return tool_result(rt.report_feedback(
+                kind=kind,
+                summary=summary,
+                urgency=urgency,
+                impact=impact,
+                goal=goal,
+                missing_entity=missing_entity,
+                stuck_metric=stuck_metric,
+                expected_vs_actual=expected_vs_actual,
+                related_tables=related_tables,
+                related_job_id=related_job_id,
+                suggested_grain=suggested_grain,
+            ))
+
+    @mcp.resource("guide://agent-skill")
+    def resource_agent_skill() -> str:
+        """Auto-generated domain skill & semantic rulebook, limited to what the caller's groups may use."""
+        return rt.semantic.export_claude_skill(actor_groups=rt._groups())
+
+    @mcp.resource("metric://{name}")
+    def resource_metric(name: str) -> str:
+        detail = rt.semantic.get_metric_detail(name, actor_groups=rt._groups())
+        if not detail:
+            return f"Metric `{name}` not found."
+        return (
+            f"# {detail['display_name']} (`{detail['metric_id']}`)\n\n"
+            f"{detail['description']}\n\n"
+            f"## Canonical SQL\n```sql\n{detail['canonical_sql']}\n```\n\n"
+            f"Source tables: {', '.join(detail['source_tables'])}\n"
+            f"Caveats: {detail['caveats'] or 'None'}\n"
+        )
+
+    @mcp.resource("concept://{name}")
+    def resource_concept(name: str) -> str:
+        groups = rt._groups()
+        concept = rt.semantic.get_concept(name, actor_groups=groups)
+        if concept is None and (denial := rt.concept_denial(name, groups)):
+            raise ResourceError(denial)  # an anticipated failure: the client gets this message, not a crash
+        return concept.body_markdown if concept else f"Concept `{name}` not found."
+
+    @mcp.prompt()
+    def analyze_metric(metric_name: str, time_range: str = "last 30 days") -> str:
+        """Guide the AI through a governed KPI lookup using canonical definitions."""
+        # Listed only to callers who see get_metric and run_query (Scoping below); the other steps follow visibility.
+        steps = [
+            "Call `get_metric` first to load the exact canonical SQL and caveats.",
+            *(["Call `describe_table` on every source table."] if tool_visible("describe_table") else []),
+            "Run one aggregated `run_query` filtered by the partition column.",
+            "Report the number first, followed by source table, timezone, and any caveats.",
+        ]
+        return (
+            f"Calculate `{metric_name}` for {time_range}.\n"
+            + "\n".join(f"{number}. {step}" for number, step in enumerate(steps, 1))
+            + (" If data or the metric definition is missing, offer to call `report_feedback`." if rt._feedback_offered() else "")
+        )
+
+    @mcp.custom_route("/health", methods=["GET"])
+    async def health(request: Request) -> PlainTextResponse:
+        return PlainTextResponse("ok")
+
+    registered = tuple(registered_tools(mcp))
+    in_toolsets = {tool for members in GATEWAY_TOOLSETS.values() for tool in members}
+    if unassigned := [tool for tool in registered if tool not in in_toolsets]:
+        raise ValueError(f"Tools in no toolset, so no selector could keep them: {', '.join(unassigned)}.")
+    scoping = Scoping(
+        # A pure function of the configuration and the visible set, so one text per set serves every caller.
+        instructions=functools.cache(rt.semantic.build_server_instructions),
+        prompts={"analyze_metric": ("get_metric", "run_query")},
+        resources={
+            "metric://{name}": ("get_metric",),
+            "concept://{name}": ("get_concept",),
+            "guide://agent-skill": registered,  # the whole rulebook, so only for a caller who sees every tool
+        },
+    )
+    # Read by listing_page when a tool runs, which is only after this function has returned.
+    tool_names = apply_contract(mcp, oversize_hints=OVERSIZE_HINTS, scoping=scoping)
+    return mcp, rt
+
+
+def _cursor_signer(config: GatewayConfig, keys_json: str | None) -> CursorSigner:
+    """The cursor key all instances of one deployment derive alike, so a cursor resumes on any of them.
+
+    From REFDESK_ACTOR_HASH_SALT when it is a real secret, else from the client keys the app authenticates with
+    (`keys_json`, or REFDESK_KEYS); never from an empty value or an empty key map. Without either, cursors are valid
+    in this process only. Rotating the secret ends every open cursor.
+    """
+    salt = os.environ.get("REFDESK_ACTOR_HASH_SALT", "")
+    if salt.strip() and salt != "refdesk-default":
+        return CursorSigner.from_secret(salt.encode("utf-8"))
+    raw_keys = keys_json if keys_json is not None else os.environ.get("REFDESK_KEYS", "")
+    if raw_keys.strip() and parse_keys_json(raw_keys, config.default_groups):
+        return CursorSigner.from_secret(raw_keys.encode("utf-8"))
+    return CursorSigner.ephemeral()
+
+
+def build_asgi_app(config: GatewayConfig, bq_client: Any | None = None, keys_json: str | None = None):
+    """Build the full production ASGI app (AuthMiddleware -> RequestLog -> MCP Streamable HTTP)."""
+    configure_logging()
+    mcp, rt = create_mcp_server(config, bq_client=bq_client, cursor_signer=_cursor_signer(config, keys_json))
+    hosts = list(config.allowed_hosts)
+    sec = TransportSecuritySettings(
+        enable_dns_rebinding_protection=bool(hosts),
+        allowed_hosts=hosts + [f"{h}:443" for h in hosts],
+        allowed_origins=[f"https://{h}" for h in hosts] + ["https://claude.ai"],
+    )
+    mcp_app = mcp.streamable_http_app(stateless_http=True, json_response=True, transport_security=sec)
+    request_log = RequestLog(mcp_app, telemetry_enabled=config.telemetry.enabled)
+    return AuthMiddleware(request_log, config=config, keys_json=keys_json, tools=registered_tools(mcp)), rt
+
+
+# Default Cloud Run ASGI entrypoint (configured via REFDESK_CONFIG env var)
+_default_cfg_path = os.environ.get("REFDESK_CONFIG")
+app = build_asgi_app(load_gateway_config(_default_cfg_path))[0] if _default_cfg_path else None

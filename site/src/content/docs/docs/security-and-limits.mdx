@@ -1,0 +1,180 @@
+---
+title: Security & Cost Limits
+description: Four-gate SQL query guard, Cedar and YAML policies, contract allowlists, cost ceilings, caching, and the demand-to-change invariants.
+---
+
+Every `run_query` call, and `refdesk check-query`, passes four gates in order before a BigQuery job starts. An unrecognized SQL construct or a policy mismatch fails closed.
+
+## The four query gates
+
+### 1. GoogleSQL lexer
+
+Strips comments and string and bytes literals with BigQuery's quoting rules (`'...'`, `"..."`, triple quotes, `r'...'`, `b'...'`, backticks), then checks the remaining SQL:
+
+- Rejects non-ASCII or control characters outside literals, adjacent string literals, and backticks holding backslashes or line breaks.
+- Requires a single statement starting with `SELECT` or `WITH`, which blocks DDL, DML, `DECLARE`, `EXECUTE`, `CALL` and scripts.
+- Blocks function families that bill outside `maximum_bytes_billed` or move data out: `ML.*`, `AI.*`, `KEYS.*`, `AEAD.*`, `OBJ.*`, `VECTOR_SEARCH`, `EXTERNAL_QUERY`, `EXTERNAL_OBJECT_TRANSFORM`.
+
+### 2. Scope-aware AST analysis
+
+Parses the query with `sqlglot` (`dialect="bigquery"`) and walks every `SELECT` scope:
+
+- Resolves CTEs, derived tables, `UNNEST` aliases, `PIVOT` / `UNPIVOT`, correlated subqueries and `JOIN ... USING` keys per scope, so a CTE cannot shadow a real table.
+- Rejects table-valued functions and unqualified columns across multi-table joins (`unqualified_column`).
+- Fails closed (`unsupported_construct`) if any `Table`, `Select`, `Column` or `*` node is left unaccounted for.
+
+### 3. Policies, contract allowlists and partition filters
+
+Checks dataset and column access for the caller's groups:
+
+- **Dataset boundary:** every directly referenced table must be in `bigquery.allowed_datasets`.
+- **Forbid wins:** any matching `forbid` rule not exempted by `unless_groups` denies access. With Stringline or any dataset policy configured, at least one dataset `permit` must match (`policy.default_deny`).
+- **Contract columns:** when a table declares columns in its ODCS contract or `gateway.yaml`, only declared, permitted columns can be queried (`uncontracted_column`). `SELECT *`, `t.*` and whole-row `SELECT t` are blocked on contracted or column-restricted tables (`select_star_restricted`).
+- **Partition filters:** a table with `require_partition_filter: true` needs a top-level `AND` constant predicate on `partition_field` (or `DATE(col)`, `TIMESTAMP(col)`, `CAST(col AS DATE)`) in every scope that reads it (`missing_partition_filter`).
+
+### 4. BigQuery dry-run
+
+Runs a free dry-run (`use_query_cache=False`):
+
+- Requires `statement_type == "SELECT"` and `referencedRoutines == []`.
+- Requires every physical table BigQuery resolves, including base tables behind views, to be in `allowed_datasets`, or in `authorized_view_upstream_datasets` when the SQL reads only approved views directly.
+- Blocks wildcard tables and `INFORMATION_SCHEMA` / `__TABLES__` reads.
+- Rejects `dry_run_bytes` above the cap (`bytes_cap`).
+
+## Cedar or YAML policies
+
+With a Stringline estate, Refdesk parses `policies/*.cedar` directly and fails closed on unsupported syntax:
+
+```text
+@id("commerce.analytics_read_orders")
+permit (
+  principal in Acme::Group::"group:default/analytics",
+  action == Acme::Action::"query",
+  resource == Acme::Dataset::"dataset:commerce/orders_daily"
+);
+
+@id("global.personal_data_restricted")
+forbid (
+  principal,
+  action == Acme::Action::"query",
+  resource is Acme::Column
+)
+when { resource.personalData != "none" }
+unless { principal in Acme::Group::"group:default/privacy" };
+```
+
+Standalone, declare the same rules in `gateway.yaml`:
+
+```yaml
+policies:
+  - id: "yaml.allow_analytics"
+    effect: "permit"
+    resource_kind: "dataset"
+    resource_id: "curated_mart.orders_daily"
+    groups: ["group:default/analytics"]
+  - id: "yaml.block_personal_data"
+    effect: "forbid"
+    resource_kind: "column"
+    personal_data_ne_none: true
+    unless_groups: ["group:default/privacy"]
+```
+
+## Host and Origin checks
+
+`REFDESK_ALLOWED_HOSTS` (comma-separated; Terraform sets it to the Cloud Run hostname) or `server.allowed_hosts` in `gateway.yaml` turns on DNS-rebinding protection. The `Host` header must then be one of those hosts, and a request that carries an `Origin` header must come from `https://<host>` for one of them or from `https://claude.ai`, which Refdesk appends by default so Claude's web connectors can reach the gateway. Requests without an `Origin` header, such as most server-side MCP clients, are not affected. Without allowed hosts, neither header is checked.
+
+## Tool inputs
+
+Both MCP servers check every tool call's raw `arguments` before the tool, the result cache or BigQuery runs. A call is refused with an `isError` result when `arguments` is not a JSON object, holds an unknown key, or has a value of the wrong JSON type (no coercion: `"5"`, `true` and `1.5` are not integers, `1` is not a boolean, a JSON-encoded string is not a list) or outside its bounds. The message names the declared field and the allowed argument names; it never repeats an unknown key or any value the caller sent.
+
+Every tool error result, these refusals and errors a tool raises alike, is at most 2 KiB: the serialized `CallToolResult` (the JSON-RPC `result` object), measured as compact JSON with non-ASCII characters escaped. Longer error text is cut and ends with ` [truncated]`; when the result does not fit, any `_meta` other than the `io.modelcontextprotocol/serverInfo` stamp is dropped before the text. The JSON-RPC wrapper and the caller's own request `id` come on top of the 2 KiB.
+
+A tool name the server does not list, whether it does not exist or is not registered under this configuration (`report_feedback` with feedback disabled, `create_spec_issue` without `--enable-issue-writes`), gets the same JSON-RPC error: code `-32602`, message `Unknown tool: <name>` (`Unknown tool` when the name is not 1–128 letters, digits, `_`, `.` or `-`), no `data`. Over HTTP that response has status 200 at protocol version 2025-06-18 and 400 at 2026-07-28.
+
+## Tool results
+
+Every tool declares a closed `outputSchema` with an object root. A successful result carries the same JSON twice: as `structuredContent` and, compact, as the single text block, so clients that read only text see identical data.
+
+Every tool result is at most 64 KiB (65,536 bytes): the serialized `CallToolResult`, both copies and the `io.modelcontextprotocol/serverInfo` stamp included, measured as compact JSON with non-ASCII characters escaped. The JSON-RPC wrapper and the caller's request `id` come on top. A result that would still exceed it, such as one table description or metric definition longer than 64 KiB, is replaced by a bounded error that says how to recover.
+
+### Paging
+
+`list_tables`, `describe_table` (columns) and `list_metrics` on the gateway, and `list_demand_clusters`, `list_feedback_inbox`, `get_gap_summary` and `list_dashboard_candidates` on the triage server, return as many items as fit and a `next_cursor` when more remain. Pass it back as `cursor`, with the same other arguments, for the next page; the last page has no `next_cursor`, and an empty list is `[]` without one. Every page holds at least one item; an item too large to fit a page with its cursor gets the bounded error instead, on every protocol version.
+
+A cursor is opaque, at most 512 characters and signed with HMAC-SHA256. It is bound to the tool and its other arguments and, on the gateway, to the caller (client, actor and groups), the tools they can see, the configuration digest and the listing it came from. A cursor that is malformed, was tampered with, belongs to another caller, tool or argument set, or outlived a change to the listing gets the same error text, `Invalid or expired cursor. Call again without cursor.`, before any backend call for a malformed or forged one. The gateway derives its signing key from `REFDESK_ACTOR_HASH_SALT`, else from the configured API keys, so every instance behind one service accepts the others' cursors; without either, and on the stdio triage server, the key lives only in that process. The triage server keeps each multi-page result in memory for up to 10 minutes (at most 32 results and 8 MiB), so later pages read the same rows; a result that fits on one page, or whose first page is itself too large, is not kept.
+
+## Cost caps
+
+Per-query limits live under `bigquery.limits`:
+
+```yaml
+bigquery:
+  limits:
+    max_bytes_billed_gib: 5          # >= 10 MiB (BigQuery minimum); passed to the job's maximum_bytes_billed
+    max_dry_run_bytes: 2147483648    # optional stricter dry-run cap (may be below 10 MiB)
+    max_partition_span_days: 90      # optional cap on the days a partition filter may span
+    max_rows: 1000                   # most rows a call may request; a larger max_rows is rejected
+    default_rows: 200                # rows when the caller omits max_rows
+    query_timeout_s: 60              # cancels the BigQuery job on timeout
+    max_sql_chars: 100000
+    result_cache_s: 300              # in-process result cache TTL; 0 turns it off
+```
+
+`run_query` advertises `max_rows` with its `default` and `maximum` in the tool's input schema, and `sql` with `maxLength: max_sql_chars`. A value outside those bounds is refused before any BigQuery call.
+
+### `max_partition_span_days`
+
+`require_partition_filter` alone accepts `WHERE order_date >= DATE '2000-01-01'`, which scans years of history. With `max_partition_span_days: 90`, every scope reading a partition-filtered table must prove a lower and an upper bound covering at most 90 inclusive days:
+
+- **Allowed:** `order_date = DATE '2026-12-01'`, `order_date = TIMESTAMP('2026-12-01T00:00:00Z')`, `order_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 29 DAY) AND CURRENT_DATE()` (30 days), `order_date BETWEEN DATE('2026-11-01') AND DATE('2026-12-01')`, `order_date >= DATE '2026-12-01' AND order_date < DATE '2026-12-08'` (7 days).
+- **Rejected (`partition_span_exceeded`):** `order_date >= DATE '2000-01-01'`, a filter with no upper bound (`order_date >= DATE_SUB(CURRENT_DATE(), INTERVAL 30 DAY)`) or no lower bound (`order_date <= DATE '2026-12-01'`), a span over the cap, or bounds that cannot be proven statically.
+
+### Response metadata
+
+Every permitted `run_query` returns `bytes_scanned` (from the dry-run), `bytes_billed`, `cache_hit`, `truncated` and `truncated_reason` (`row_cap`, or `response_size_cap` when the next row would push the result past the 64 KiB limit below). A size cut keeps the longest prefix of rows that fits and adds a `hint` that names how many rows were kept. A query with `0` rows adds a `hint` to check dates and filters before assuming data is missing.
+
+## Caching
+
+Refdesk pins `CURRENT_DATE()` and `CURRENT_DATE('IANA/Zone')` to a date literal, so identical queries from different callers can reuse BigQuery's native cache through the shared service account. Native hits bill zero bytes and usually last up to 24 hours; BigQuery drops them when a referenced table or view changes, including base tables behind authorized views ([BigQuery cache behavior](https://cloud.google.com/bigquery/docs/cached-results)). Pinning is skipped when the query also calls `CURRENT_TIMESTAMP`, `CURRENT_DATETIME` or `CURRENT_TIME`, because BigQuery evaluates all clock functions at one instant and a pinned date could disagree with them across UTC midnight.
+
+Gates 1–3 run for every caller. Only then can a request share another request's dry-run and result, and only for the same `(groups, config_digest, exec_sql, limit)`:
+
+- **Singleflight:** overlapping identical requests on one instance share one BigQuery job. Followers wait up to `query_timeout_s + 30` seconds. A failed job fails every waiting request and is never cached.
+- **Result cache:** on by default (`result_cache_s: 300`). Each Cloud Run instance keeps at most 256 results and 20 MB. A hit returns `served_from: "refdesk_cache"`, `bytes_billed: 0` and `cached_at_utc`.
+- **Freshness and revocation:** the TTL starts when the BigQuery job starts, so upstream writes and BigQuery IAM revocations can take up to `result_cache_s` seconds to reach callers on that instance. `result_cache_s: 0` turns the result cache off; requests that overlap a running job still share it through singleflight.
+- **Volatile functions skip both:** a query calling `CURRENT_TIMESTAMP`, `CURRENT_DATETIME`, `CURRENT_TIME`, `RAND`, `GENERATE_UUID`, `SESSION_USER`, or an unpinned `CURRENT_DATE` always runs its own job.
+
+For charts and totals, show `data_as_of_utc` when present, flag results that are `stale` against the configured `freshness_sla`, and label `truncated` results as partial.
+
+For year-over-year comparisons, scan each period in its own CTE with a bounded partition filter. Each scan below covers 28 inclusive days:
+
+```sql
+WITH current_period AS (
+  SELECT SUM(orders) AS total_orders
+  FROM curated_mart.orders_daily
+  WHERE order_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 27 DAY) AND CURRENT_DATE()
+), prior_period AS (
+  SELECT SUM(orders) AS total_orders
+  FROM curated_mart.orders_daily
+  WHERE order_date BETWEEN
+    DATE_SUB(DATE_SUB(CURRENT_DATE(), INTERVAL 1 YEAR), INTERVAL 27 DAY)
+    AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 YEAR)
+)
+SELECT 'current' AS period, total_orders FROM current_period
+UNION ALL
+SELECT 'prior' AS period, total_orders FROM prior_period
+```
+
+For batch marts, date pinning and the native cache are usually enough. BI Engine costs roughly $36/GiB per month in EU and $30/GiB in US; at $6.25/TiB, each reserved GiB must avoid about 5–6 TiB of uncached scans a month to pay for itself, and it is unavailable on Standard edition ([BigQuery pricing](https://cloud.google.com/bigquery/pricing) · [editions](https://cloud.google.com/bigquery/docs/editions-intro)).
+
+## Demand-to-change invariants
+
+A spec reaches an automated change only through these checks, and each fails closed.
+
+- **Identifiers only.** A `spec.v1` holds keys, names and counts. Issue titles, bodies and labels come from fixed templates, so no feedback text, SQL or email reaches GitHub.
+- **Tier A is narrow.** Only `expose_existing_column` and `add_canonical_metric` can be Tier A (`demand.tier_a_change_types`); `materialize_recurring_query` is always Tier B. A column must be in `demand.allow_expose_columns`, probed live, scalar, not PII-named, not classified personal, not named by a policy, and on a table the default groups already see. A metric must collide with no existing name, display name or synonym, and read only contracted tables.
+- **A person starts the factory.** A maintainer adds `refdesk:factory-ready`; `demand.auto_factory_ready` defaults to `false`.
+- **`spec-check --stage pre`** re-derives the tier from the estate and a fresh metadata-only probe (`--live-bq`). It trusts the spec's own probe only with `--offline-trust-spec`.
+- **`spec-check --stage post`** reads both commits as git trees. Only the spec's `target.files`, `shipped.yaml` and an empty `shipped.yaml.lock` may change; renames, deletions, symlinks, gitlinks and mode changes are refused. Both estates must load with strict YAML, and every group must see the same tables, columns and metrics as before, apart from the one change. With `--head HEAD` the worktree must be clean.
+- **Credentials stay out of the agent.** In the [factory recipe](/docs/demand-and-factory/#factory-recipe), AI nodes hold no GitHub write credential. A separate publisher user runs the preflight before any AI node and records the approval where the workflow cannot write. It publishes only that record: it re-checks the issue and a clean tree, builds one commit on the approved base, runs `spec-check --stage post` on it, and opens a Draft PR with text it writes itself. A required PR check re-runs `spec-check --stage post`.
+- **Announcements are templated.** `refdesk notify-shipped` reads `shipped.yaml` from git objects and judges visibility with the config at the head commit. It refuses more than `--max-posts` entries, and an all-zero base unless `--allow-initial` is set.

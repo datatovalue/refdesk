@@ -1,0 +1,42 @@
+server:
+  name: "Acme Commerce"
+  instructions: |
+    Use the daily commerce tables for Acme storefront reporting. Dates are in UTC and revenue is in euros.
+    Use the catalog's metric definitions and include a date range of at most 90 days on orders_daily.
+
+bigquery:
+  billing_project: "acme-analytics-mcp"
+  data_project: "acme-analytics"
+  location: "EU"
+  default_dataset: "curated_mart"
+  allowed_datasets:
+    - "acme-analytics.curated_mart"
+    - "acme-analytics.staging"
+  limits:
+    max_bytes_billed_gib: 5
+    max_partition_span_days: 90
+    max_rows: 1000
+    query_timeout_s: 60
+
+stringline:
+  estate_dir: "."
+
+auth:
+  default_groups:
+    - "group:default/marketing"
+
+triage:
+  dataset_layers:
+    staging: staging
+
+# Demand-to-spec loop. Spec issues go to issue_repo; a human adds refdesk:factory-ready.
+demand:
+  issue_repo: "acme/commerce-estate"
+  auto_factory_ready: false
+  allow_expose_columns:
+    - "discount_code"
+
+# Entries from shipped.yaml shown in list_tables.whats_new to callers who can see every listed table.
+whats_new:
+  max_age_days: 14
+  max_entries: 5

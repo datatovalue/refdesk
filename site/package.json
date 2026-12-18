@@ -1,0 +1,23 @@
+{
+  "name": "refdesk-site",
+  "type": "module",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "predev": "mkdir -p public/schemas && cp ../schemas/*.json public/schemas/",
+    "dev": "astro dev",
+    "prebuild": "mkdir -p public/schemas && cp ../schemas/*.json public/schemas/",
+    "build": "astro build",
+    "postbuild": "node scripts/write-third-party-licenses.mjs",
+    "preview": "astro preview"
+  },
+  "dependencies": {
+    "@astrojs/starlight": "^0.43.3",
+    "@tailwindcss/vite": "4.3.5",
+    "astro": "7.5.2",
+    "tailwindcss": "4.3.5"
+  },
+  "devDependencies": {
+    "wrangler": "4.174.0"
+  }
+}

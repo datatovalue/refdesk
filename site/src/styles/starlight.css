@@ -1,0 +1,130 @@
+/* Refdesk Starlight theme — stone/zinc + crisp cobalt palette matching index.astro */
+
+:root,
+::backdrop {
+  --sl-font: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --sl-font-mono: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, monospace;
+
+  /* Dark mode tokens (#111214 bg, #181a1d surface, #60a5fa cobalt accent) */
+  --sl-color-white: #ffffff;
+  --sl-color-gray-1: #eceef2;
+  --sl-color-gray-2: #d5d8df;
+  --sl-color-gray-3: #9ca3af;
+  --sl-color-gray-4: #4b515c;
+  --sl-color-gray-5: #262a31;
+  --sl-color-gray-6: #181a1d;
+  --sl-color-black: #111214;
+
+  --sl-color-accent-low: #172554;
+  --sl-color-accent: #3b82f6;
+  --sl-color-accent-high: #60a5fa;
+
+  --sl-color-bg: #111214;
+  --sl-color-bg-nav: #141619;
+  --sl-color-bg-sidebar: #141619;
+  --sl-color-bg-inline-code: #1f2227;
+  --sl-color-hairline: #2e323a;
+  --sl-color-hairline-light: #2e323a;
+  --sl-color-hairline-shade: #181a1d;
+
+  --sl-text-h1: 1.875rem;
+  --sl-text-h2: 1.375rem;
+  --sl-text-h3: 1.125rem;
+  --sl-text-h4: 1rem;
+  --sl-line-height: 1.65;
+  --sl-content-width: 46rem;
+  --sl-sidebar-width: 17.5rem;
+}
+
+:root[data-theme="light"],
+[data-theme="light"] ::backdrop {
+  /* Light mode tokens (#fafaf8 stone bg, #ffffff surface, #1d4ed8 cobalt accent) */
+  --sl-color-white: #141517;
+  --sl-color-gray-1: #1b1d20;
+  --sl-color-gray-2: #26282c;
+  --sl-color-gray-3: #52555c;
+  --sl-color-gray-4: #767a82;
+  --sl-color-gray-5: #c9c8c0;
+  --sl-color-gray-6: #ecebe5;
+  --sl-color-gray-7: #f3f3ef;
+  --sl-color-black: #fafaf8;
+
+  --sl-color-accent-high: #1e3a8a;
+  --sl-color-accent: #1d4ed8;
+  --sl-color-accent-low: #dbeafe;
+
+  --sl-color-bg: #fafaf8;
+  --sl-color-bg-nav: #fafaf8;
+  --sl-color-bg-sidebar: #fafaf8;
+  --sl-color-bg-inline-code: #efefea;
+  --sl-color-hairline: #d6d5ce;
+  --sl-color-hairline-light: #d6d5ce;
+  --sl-color-hairline-shade: #e6e5de;
+}
+
+@media (min-width: 50em) {
+  :root {
+    --sl-text-h1: 2.125rem;
+    --sl-text-h2: 1.45rem;
+    --sl-text-h3: 1.15rem;
+    --sl-text-h4: 1rem;
+  }
+}
+
+/* Wordmark parity with landing page */
+.site-title {
+  font-family: var(--sl-font-mono);
+  font-size: 1rem;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--sl-color-white);
+  gap: 0.625rem;
+}
+
+.site-title img {
+  height: 22px;
+  width: 22px;
+}
+
+/* Crisp headings and inline code */
+.sl-markdown-content :is(h1, h2, h3, h4) {
+  letter-spacing: -0.02em;
+  font-weight: 650;
+}
+
+#_top,
+.content-panel h1 {
+  letter-spacing: -0.025em;
+  font-weight: 650;
+}
+
+.sl-markdown-content :not(pre) > code {
+  border-radius: 3px;
+  padding: 0.12em 0.35em;
+  font-size: 0.875em;
+}
+
+/* Clean hairline tables */
+.sl-markdown-content table:not(:where(.not-content *)) {
+  font-size: 0.875rem;
+}
+
+.sl-markdown-content th:not(:where(.not-content *)) {
+  font-family: var(--sl-font-mono);
+  font-size: 0.75rem;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--sl-color-gray-3);
+  font-weight: 600;
+}
+
+/* Calm pagination cards without heavy shadows */
+.pagination-links a {
+  box-shadow: none;
+  border-radius: 6px;
+  border-color: var(--sl-color-hairline-light);
+}
+
+.pagination-links a:hover {
+  border-color: var(--sl-color-accent);
+}

@@ -1,0 +1,74 @@
+[build-system]
+requires = ["hatchling>=1.27,<2"]
+build-backend = "hatchling.build"
+
+[project]
+name = "refdesk"
+dynamic = ["version"]
+description = "MIT-licensed governed BigQuery MCP gateway for GCP with Stringline semantic/policy integration, query telemetry, structured agent+user feedback, and automated engineering ticket synthesis."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+authors = [{ name = "Data to Value B.V." }]
+keywords = ["mcp", "bigquery", "gcp", "data-governance", "stringline", "semantic-layer", "terraform", "cloud-run"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Database",
+]
+dependencies = [
+    "mcp>=2.3.0,<2.4",  # MCPServer.middleware is provisional; refdesk.mcp_common relies on its 2.3 behaviour
+    "google-cloud-bigquery>=3.25",
+    "sqlglot>=30.35,<31",
+    "pyyaml>=6.0",
+    "uvicorn>=0.30",
+    "starlette>=0.40",
+    "PyJWT[crypto]>=2.10",
+    "tzdata>=2024.1",  # IANA zones for CURRENT_DATE pinning where the OS has none (python:*-slim)
+    "jsonschema>=4.20",  # validates shipped.yaml at config load
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "httpx>=0.27",
+    "ruff>=0.9",
+]
+# Local eval warehouse for `python -m evals` (top-level `evals/`, never shipped in the wheel or image).
+eval = ["duckdb>=2.0,<3"]
+
+[project.urls]
+Homepage = "https://refdesk.dev"
+Documentation = "https://refdesk.dev/docs/"
+Repository = "https://github.com/datatovalue/refdesk"
+Issues = "https://github.com/datatovalue/refdesk/issues"
+Changelog = "https://github.com/datatovalue/refdesk/blob/main/CHANGELOG.md"
+
+[project.scripts]
+refdesk = "refdesk.cli:main"
+
+[tool.hatch.version]
+path = "src/refdesk/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/refdesk"]
+
+[tool.hatch.build.targets.wheel.force-include]
+# refdesk.config.load_schema reads these from the installed package.
+"schemas" = "refdesk/_schemas"
+
+[tool.hatch.build.targets.sdist]
+only-include = ["src/refdesk", "schemas", "README.md", "LICENSE", "pyproject.toml"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "."]
+
+[tool.ruff.lint]
+# Pinned so a newer ruff's wider default rule set cannot change what CI enforces.
+select = ["E4", "E7", "E9", "F"]

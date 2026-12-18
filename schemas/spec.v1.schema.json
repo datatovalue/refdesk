@@ -1,0 +1,187 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://refdesk.dev/schemas/spec.v1.schema.json",
+  "title": "refdesk demand spec v1",
+  "description": "A demand cluster as a machine spec. Every string is an enum, a timestamp or matches a strict pattern: no user or model text, SQL, email, notification token or command line. Guards re-derive tier, target and files from the estate instead of trusting this document.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "refdesk_spec_version", "cluster_key", "demand_type", "change_type", "root_cause", "risk_tier", "tier_reasons",
+    "priority", "owner", "feedback_ids", "demand", "target", "schema_facts", "verification"
+  ],
+  "properties": {
+    "refdesk_spec_version": { "const": 1 },
+    "cluster_key": { "type": "string", "pattern": "^dc_[0-9a-f]{16}$" },
+    "demand_type": { "enum": ["column", "metric", "entity", "query", "feedback"] },
+    "change_type": {
+      "enum": ["expose_existing_column", "add_canonical_metric", "materialize_recurring_query", "none"]
+    },
+    "root_cause": {
+      "enum": [
+        "unexposed_existing_column", "missing_metric_definition", "missing_source_data", "policy_restricted",
+        "schema_or_skill_ambiguity", "unknown", "recurring_unmaterialized_query"
+      ]
+    },
+    "risk_tier": { "enum": ["tier_a_safe", "tier_b_human"] },
+    "tier_reasons": {
+      "type": "array",
+      "maxItems": 32,
+      "uniqueItems": true,
+      "items": {
+        "enum": [
+          "demand_type_not_eligible", "change_type_disabled", "materialize_tier_b_only", "not_probed",
+          "probe_truncated", "target_not_declared", "ambiguous_target", "no_contract_file", "unsafe_file_path",
+          "target_not_contracted", "no_permitted_groups", "column_not_on_target", "column_already_contracted",
+          "unsafe_identifier", "nested_type", "pii_name_pattern", "column_not_allowlisted", "classified_personal",
+          "policy_named_column", "metric_exists", "no_related_tables", "related_table_unresolved",
+          "related_table_not_contracted", "table_not_visible_to_default_groups", "no_semantic_target",
+          "ambiguous_semantic_target"
+        ]
+      }
+    },
+    "priority": { "enum": ["P1", "P2", "P3"] },
+    "owner": { "type": "string", "pattern": "^(?:@?[A-Za-z0-9_.:/-]{1,100})?$" },
+    "feedback_ids": {
+      "type": "array",
+      "maxItems": 50,
+      "uniqueItems": true,
+      "items": { "type": "string", "pattern": "^fb_[0-9a-f]{16}$" }
+    },
+    "demand": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "distinct_actors_28d", "shared_clients_28d", "feedback_count_28d", "denial_count_28d", "runs_28d",
+        "blocked_count_28d", "est_usd_28d", "max_urgency", "demand_score", "first_seen", "last_seen"
+      ],
+      "properties": {
+        "distinct_actors_28d": { "$ref": "#/$defs/count" },
+        "shared_clients_28d": { "$ref": "#/$defs/count" },
+        "feedback_count_28d": { "$ref": "#/$defs/count" },
+        "denial_count_28d": { "$ref": "#/$defs/count" },
+        "runs_28d": { "$ref": "#/$defs/count" },
+        "blocked_count_28d": { "$ref": "#/$defs/count" },
+        "est_usd_28d": { "type": "number", "minimum": 0, "maximum": 1000000000 },
+        "max_urgency": { "enum": ["", "low", "normal", "high"] },
+        "demand_score": { "type": "number", "minimum": 0, "maximum": 100000000000 },
+        "first_seen": { "$ref": "#/$defs/timestamp" },
+        "last_seen": { "$ref": "#/$defs/timestamp" }
+      }
+    },
+    "target": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path_base", "table", "column", "metric", "related_tables", "sql_fingerprint", "sample_job_id", "files"
+      ],
+      "properties": {
+        "path_base": { "const": "estate_root" },
+        "table": { "type": "string", "pattern": "^(?:[A-Za-z0-9_]+\\.[A-Za-z0-9_]+)?$", "maxLength": 300 },
+        "column": { "type": "string", "pattern": "^(?:[A-Za-z_][A-Za-z0-9_]{0,299})?$" },
+        "metric": { "type": "string", "pattern": "^(?:[a-z][a-z0-9_]{0,62})?$" },
+        "related_tables": {
+          "type": "array",
+          "maxItems": 10,
+          "uniqueItems": true,
+          "items": { "type": "string", "pattern": "^[A-Za-z0-9_]+\\.[A-Za-z0-9_]+$", "maxLength": 300 }
+        },
+        "sql_fingerprint": { "type": "string", "pattern": "^(?:[0-9a-f]{16})?$" },
+        "sample_job_id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{0,1024}$" },
+        "files": {
+          "type": "array",
+          "maxItems": 2,
+          "uniqueItems": true,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["path", "action"],
+            "properties": {
+              "path": {
+                "description": "Relative to the estate root, from TableSpec.contract_file or MetricSpec.semantic_file only.",
+                "type": "string",
+                "maxLength": 256,
+                "pattern": "^(?:[A-Za-z0-9_][A-Za-z0-9_.-]*/){0,8}[A-Za-z0-9_][A-Za-z0-9_.-]*\\.(?:odcs|ossie)\\.yaml$"
+              },
+              "action": { "enum": ["edit", "create"] }
+            }
+          }
+        }
+      }
+    },
+    "schema_facts": {
+      "description": "Live INFORMATION_SCHEMA facts for the resolved target table and column only.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["probed", "truncated", "columns"],
+      "properties": {
+        "probed": { "type": "boolean" },
+        "truncated": { "type": "boolean" },
+        "columns": {
+          "type": "array",
+          "maxItems": 50,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["project", "dataset", "table", "column", "data_type", "personal_data"],
+            "properties": {
+              "project": { "type": "string", "pattern": "^[A-Za-z0-9.:-]{0,128}$" },
+              "dataset": { "type": "string", "pattern": "^[A-Za-z0-9_]{1,1024}$" },
+              "table": { "type": "string", "pattern": "^[A-Za-z0-9_]{1,1024}$" },
+              "column": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,299}$" },
+              "data_type": { "type": "string", "pattern": "^[A-Z][A-Z0-9_<>]{0,63}$" },
+              "personal_data": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,32}$" }
+            }
+          }
+        }
+      }
+    },
+    "verification": {
+      "description": "Checks the guard derives and runs itself, named by id. Never a command line.",
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 8,
+      "uniqueItems": true,
+      "items": {
+        "enum": [
+          "spec_check_pre", "spec_check_post", "estate_loads", "access_unchanged", "column_non_personal",
+          "metric_visible", "aliases_unchanged", "human_review"
+        ]
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "risk_tier": { "const": "tier_a_safe" } } },
+      "then": {
+        "properties": {
+          "tier_reasons": { "maxItems": 0 },
+          "change_type": { "enum": ["expose_existing_column", "add_canonical_metric"] },
+          "target": { "properties": { "files": { "minItems": 1 } } }
+        }
+      },
+      "else": { "properties": { "tier_reasons": { "minItems": 1 } } }
+    },
+    {
+      "if": { "properties": { "change_type": { "const": "expose_existing_column" } } },
+      "then": {
+        "properties": {
+          "demand_type": { "const": "column" },
+          "target": { "properties": { "table": { "minLength": 3 }, "column": { "minLength": 1 }, "metric": { "maxLength": 0 } } }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "change_type": { "const": "add_canonical_metric" } } },
+      "then": {
+        "properties": {
+          "demand_type": { "const": "metric" },
+          "target": { "properties": { "metric": { "minLength": 1 }, "column": { "maxLength": 0 } } }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "count": { "type": "integer", "minimum": 0, "maximum": 1000000000 },
+    "timestamp": { "type": "string", "pattern": "^(?:[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z)?$" }
+  }
+}

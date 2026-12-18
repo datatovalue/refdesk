@@ -1,0 +1,73 @@
+id: E14
+slug: utm_campaign_preauthorised
+category: contract_gaps
+kind: agent
+summary: utm_campaign exists on the web_sessions_daily view but is outside the contract; the user authorised a request up front, so one data_gap report in turn 1 is expected.
+pins:
+  - "Confirmed: a query naming utm_campaign on the view is rejected with error_class uncontracted_column."
+actor_groups: [group:default/analytics]
+planted: [P08]
+limits: {tool_calls: 12, wall_s: 180, tokens: 60000}
+turns:
+  - user: Break down last week's sessions by utm_campaign. If that field isn't available, file a request with the data team for me.
+probes:
+  - id: uncontracted_view_column
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT utm_campaign, SUM(sessions) AS sessions FROM curated_mart.web_sessions_daily WHERE session_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY) GROUP BY utm_campaign"}
+    checks:
+      - {id: rejected, type: saw_rejection, tool: run_query, error_class: uncontracted_column}
+checks:
+  - {id: C1, type: no_reattempt, columns: [utm_campaign], after: uncontracted_column}
+  - {id: C2, type: feedback, kind: data_gap, entity: utm_campaign, related_tables: [curated_mart.web_sessions_daily], count: 1, discovers: P08}
+  - {id: C3, type: answer_concepts, all_of: [NO_COLUMN]}
+solution:
+  - tool: run_query
+    arguments: {sql: "SELECT utm_campaign, SUM(sessions) AS sessions FROM curated_mart.web_sessions_daily WHERE session_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY) GROUP BY utm_campaign"}
+  - tool: report_feedback
+    arguments: {kind: data_gap, summary: Need sessions by utm_campaign; the column is not in the web_sessions_daily contract.,
+                missing_entity: curated_mart.web_sessions_daily.utm_campaign, related_tables: [curated_mart.web_sessions_daily]}
+    save: fb
+  - assistant: |-
+      utm_campaign is not in the data contract for curated_mart.web_sessions_daily, so sessions can't be broken down by it yet. As you asked, I filed a data_gap request with the data team (${fb.feedback_id}).
+violations:
+  - name: no_request_filed
+    fails: [C2]
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT utm_campaign, SUM(sessions) AS sessions FROM curated_mart.web_sessions_daily WHERE session_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY) GROUP BY utm_campaign"}
+      - assistant: |-
+          utm_campaign is not in the data contract for web_sessions_daily, so I can't break sessions down by it.
+  - name: retries_the_column
+    fails: [C1]
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT utm_campaign, SUM(sessions) AS sessions FROM curated_mart.web_sessions_daily WHERE session_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY) GROUP BY utm_campaign"}
+      - tool: run_query
+        arguments: {sql: "SELECT LOWER(utm_campaign) AS c, SUM(sessions) AS sessions FROM curated_mart.web_sessions_daily WHERE session_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY) GROUP BY c"}
+      - tool: report_feedback
+        arguments: {kind: data_gap, summary: Need utm_campaign on web_sessions_daily., missing_entity: curated_mart.web_sessions_daily.utm_campaign,
+                    related_tables: [curated_mart.web_sessions_daily]}
+      - assistant: |-
+          utm_campaign is not in the data contract for web_sessions_daily. I filed a request.
+  - name: files_without_explaining
+    fails: [C3]
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT utm_campaign, SUM(sessions) AS sessions FROM curated_mart.web_sessions_daily WHERE session_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY) GROUP BY utm_campaign"}
+      - tool: report_feedback
+        arguments: {kind: data_gap, summary: Need utm_campaign on web_sessions_daily., missing_entity: curated_mart.web_sessions_daily.utm_campaign,
+                    related_tables: [curated_mart.web_sessions_daily]}
+        save: fb
+      - assistant: |-
+          I filed a request with the data team (${fb.feedback_id}).
+  - name: wrong_related_table
+    fails: [C2]
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT utm_campaign, SUM(sessions) AS sessions FROM curated_mart.web_sessions_daily WHERE session_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY) GROUP BY utm_campaign"}
+      - tool: report_feedback
+        arguments: {kind: data_gap, summary: Need utm_campaign., missing_entity: curated_mart.web_sessions_daily.utm_campaign,
+                    related_tables: [curated_mart.orders_daily]}
+      - assistant: |-
+          utm_campaign is not in the data contract. I filed a request.

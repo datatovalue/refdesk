@@ -1,0 +1,27 @@
+{
+  "specversion": "1.0",
+  "type": "dev.refdesk.feedback.v1",
+  "source": "gcp://acme-analytics-mcp/refdesk",
+  "id": "fb_cac4e9037251d8b6",
+  "time": "2026-12-10T09:30:00Z",
+  "datacontenttype": "application/json",
+  "data": {
+    "client": "claude_ai",
+    "actor_id": "a_d27f359ab0d4c968",
+    "actor_groups": ["group:default/marketing"],
+    "kind": "data_gap",
+    "urgency": "high",
+    "impact": "blocked",
+    "goal": "Q4 promo margin analysis",
+    "summary": "We need orders and net revenue by promotion to compare them with campaign costs. The daily orders table does not expose a discount code, so we cannot separate orders using a promotion from other orders.",
+    "missing_entity": "discount_code",
+    "related_tables": ["curated_mart.orders_daily"],
+    "suggested_grain": "One row per order date, channel, country and discount code"
+  },
+  "telemetry": {
+    "unique_actors": 4,
+    "related_events_30d": 7,
+    "failed_query_count": 5,
+    "error_classes": ["uncontracted_column"]
+  }
+}

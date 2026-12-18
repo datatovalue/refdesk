@@ -1,0 +1,593 @@
+"""Synthesize engineering tickets from feedback, telemetry, contracts and warehouse metadata."""
+from __future__ import annotations
+
+import hashlib
+import re
+from dataclasses import dataclass, field
+from typing import Any
+
+from refdesk.config import ColumnSpec, GatewayConfig, TableSpec
+
+_UNKNOWN_PRIVACY = "unclassified"
+_PRIVACY_REVIEW = "WARNING: unclassified upstream column — verify PII/privacy status and aggregation grain before exposing"
+_UNCONFIRMED_PRIVACY = ("", "none", _UNKNOWN_PRIVACY)
+
+
+def _neutralize_untrusted_text(text: str) -> str:
+    text = re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", "", text)
+    text = re.sub(r"@(?=(?:channel|here|everyone)\b)", "@\u200b", text, flags=re.IGNORECASE)
+    return re.sub(r"``(?=`)", "``\u200b", text)
+
+
+def sanitize_untrusted_text(text: str) -> str:
+    """Neutralize control characters, GitHub @user and @org/team mentions, code fences, raw HTML and entities."""
+    # Escaping `&` first keeps an entity such as `&#64;` from rendering as a live `@`.
+    text = _neutralize_untrusted_text(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    # An `@` not glued to an ASCII letter or digit can start a mention once Markdown renders: after `_x_`, a
+    # closing backtick or a non-ASCII letter, the `@` begins a new text node.
+    return re.sub(r"(?<![A-Za-z0-9])@(?=[A-Za-z0-9])", "@\u200b", text)
+
+
+def _markdown_line(text: str) -> str:
+    return " ".join(sanitize_untrusted_text(text).splitlines())
+
+
+def _code(value: object) -> str:
+    """`value` as one inline code span, without its own backticks so it cannot close the span early."""
+    return f"`{str(value).replace('`', '')}`"
+
+
+def _inline_code(text: str) -> str:
+    """Untrusted `text` as one sanitized, single-line inline code span."""
+    return f"`{_markdown_line(str(text).replace('`', ''))}`"
+
+
+@dataclass(frozen=True)
+class FeedbackInput:
+    feedback_id: str
+    kind: str
+    urgency: str
+    summary: str
+    client: str = "claude_ai"
+    actor_id: str = ""
+    actor_groups: tuple[str, ...] = ()
+    impact: str = ""
+    goal: str = ""
+    missing_entity: str = ""
+    stuck_metric: str = ""
+    expected_vs_actual: str = ""
+    related_tables: tuple[str, ...] = ()
+    related_job_id: str = ""
+    suggested_grain: str = ""
+
+
+@dataclass(frozen=True)
+class TelemetryEvidence:
+    unique_actors: int = 1
+    related_events_30d: int = 1
+    failed_query_count: int = 0
+    error_classes: tuple[str, ...] = ()
+    sql_fingerprints: tuple[str, ...] = ()
+    related_job_ids: tuple[str, ...] = ()
+    failed_sql_sample: str = ""
+    policy_rules_hit: tuple[str, ...] = ()
+    actor_provenance: str = ""
+
+
+@dataclass(frozen=True)
+class ColumnLocation:
+    project: str
+    dataset: str
+    table: str
+    column: str
+    data_type: str
+    layer: str              # curated | staging | raw | other
+    personal_data: str = "none"
+
+
+@dataclass
+class SynthesizedTicket:
+    ticket_id: str
+    feedback_ids: list[str]
+    title: str
+    root_cause: str
+    priority: str
+    owner: str
+    demand_evidence: dict[str, Any]
+    warehouse_reality: dict[str, Any]
+    proposed_changes: list[dict[str, str]] = field(default_factory=list)
+    acceptance_sql: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ticket_id": self.ticket_id,
+            "feedback_ids": self.feedback_ids,
+            "title": self.title,
+            "root_cause": self.root_cause,
+            "priority": self.priority,
+            "owner": self.owner,
+            "demand_evidence": self.demand_evidence,
+            "warehouse_reality": self.warehouse_reality,
+            "proposed_changes": self.proposed_changes,
+            "acceptance_sql": self.acceptance_sql,
+        }
+
+    def markdown_title(self) -> str:
+        return _markdown_line(self.title)
+
+    def to_markdown(self) -> str:
+        feedback_ids = ", ".join(_inline_code(fid) for fid in self.feedback_ids)
+        lines = [
+            f"# [{self.priority}] {self.markdown_title()}",
+            "",
+            f"- **Ticket ID:** `{self.ticket_id}`",
+            f"- **Root Cause:** `{self.root_cause}`",
+            f"- **Owner:** {_inline_code(self.owner)}",
+            f"- **Feedback IDs:** {feedback_ids}",
+            "",
+            "## 1. Demand & Friction Evidence (Last 30 Days)",
+            f"- **Unique actors affected:** {self.demand_evidence['unique_actors']}",
+            f"- **Related telemetry / feedback events:** {self.demand_evidence['related_events_30d']}",
+            f"- **Failed queries:** {self.demand_evidence.get('failed_query_count', 0)}",
+        ]
+        if self.demand_evidence.get("actor_provenance") == "shared_connector":
+            lines.append("- **Actor estimate:** Events without an actor ID are grouped by shared connector.")
+        for key, label in (("error_classes", "Error classes"), ("sql_fingerprints", "SQL fingerprints"),
+                           ("related_job_ids", "BigQuery Job IDs")):
+            if values := self.demand_evidence.get(key):
+                formatted = ", ".join(_inline_code(value) for value in values)
+                lines.append(f"- **{label}:** {formatted}")
+        for key, label in (("impact", "Impact"), ("goal", "Goal")):
+            if value := self.demand_evidence.get(key):
+                lines.append(f"- **{label}:** {_markdown_line(value)}")
+        for quote in self.demand_evidence.get("summary_quotes", []):
+            lines.append("")
+            lines.extend(f"> {line}" for line in sanitize_untrusted_text(quote).split("\n"))
+
+        lines.extend(["", "## 2. Warehouse Reality Check (BigQuery Metadata — Zero Rows Exported)"])
+        lines.append(f"Search tokens: {', '.join(f'`{t}`' for t in self.warehouse_reality.get('searched_tokens', []))}")
+        probe_note = _probe_note(
+            not self.warehouse_reality.get("probe_skipped", False),
+            self.warehouse_reality.get("probe_truncated", False),
+        )
+        if probe_note:
+            lines.append(f"\n_{probe_note}_")
+        matches = self.warehouse_reality.get("matches", [])
+        if matches:
+            lines.extend(
+                [
+                    "",
+                    "| Layer | Dataset.Table | Column | Type | Personal Data |",
+                    "|---|---|---|---|---|",
+                ]
+            )
+            for m in matches:
+                resource = _inline_code(f"{m['project']}.{m['dataset']}.{m['table']}")
+                lines.append(
+                    f"| **{m['layer']}** | {resource} | {_inline_code(m['column'])} | "
+                    f"{_inline_code(m['data_type'])} | {_inline_code(m.get('personal_data', _UNKNOWN_PRIVACY))} |"
+                )
+        elif not probe_note:
+            lines.append("\n_No matching columns found in BigQuery `INFORMATION_SCHEMA.COLUMNS` in the configured region._")
+
+        lines.extend(["", "## 3. Proposed Engineering Changes"])
+        for ch in self.proposed_changes:
+            lines.extend(
+                [
+                    f"### {_inline_code(ch['file'])} — {_markdown_line(ch['action'])}",
+                    "```",
+                    _neutralize_untrusted_text(ch["snippet"]).rstrip(),
+                    "```",
+                    "",
+                ]
+            )
+
+        lines.append("## 4. Acceptance Test SQL")
+        if self.acceptance_sql:
+            lines.extend([
+                "Run through the MCP gateway after deployment with a non-empty result.",
+                "```sql",
+                _neutralize_untrusted_text(self.acceptance_sql).rstrip(),
+                "```",
+            ])
+        else:
+            lines.append("Pending a complete warehouse metadata check.")
+        return "\n".join(lines).rstrip() + "\n"
+
+
+def classify_dataset_layer(dataset: str, config: GatewayConfig) -> str:
+    d = dataset.lower()
+    for name, layer in config.triage.dataset_layers.items():
+        if name.lower() == d:
+            return layer
+    if any(ds.lower() == d for _, ds in config.allowed_datasets):
+        return "curated"
+    if "raw" in d:
+        return "raw"
+    if "staging" in d or "stg" in d:
+        return "staging"
+    return "other"
+
+
+def extract_search_tokens(fb: FeedbackInput) -> list[str]:
+    """Derive concrete BigQuery column/table search tokens from feedback fields."""
+    tokens: list[str] = []
+    for raw in (fb.missing_entity, fb.stuck_metric):
+        if raw:
+            stripped = raw.strip().strip("`")
+            # For dotted refs like `dataset.table.column`, search the leaf entity only so dataset/table
+            # prefixes never sweep unrelated tables or policy denials into the ticket evidence.
+            target = stripped.rsplit(".", 1)[-1] if "." in stripped and " " not in stripped else stripped
+            clean = re.sub(r"[^a-zA-Z0-9_]+", "_", target.lower()).strip("_")
+            if len(clean) >= 3:
+                tokens.append(clean)
+            for part in re.findall(r"[a-z0-9_]{3,}", target.lower()):
+                if part not in {"the", "and", "for", "with", "from", "rate", "metric", "table", "column", "missing"}:
+                    tokens.append(part)
+    if not tokens:
+        for part in re.findall(r"[a-z][a-z0-9_]{3,}", fb.summary.lower()):
+            if "_" in part:
+                tokens.append(part)
+    return list(dict.fromkeys(tokens))[:8]
+
+
+def probe_bigquery_columns_live(
+    bq_client: Any,
+    config: GatewayConfig,
+    tokens: list[str],
+) -> tuple[list[ColumnLocation], bool]:
+    """Metadata-only BigQuery probe against region INFORMATION_SCHEMA.COLUMNS (zero table rows read)."""
+    from refdesk.evidence import like_patterns, query_rows
+
+    patterns = like_patterns(tokens)
+    if not patterns.values:
+        return [], False
+    region = f"region-{config.location.lower()}"
+    sql = f"""
+        SELECT table_catalog, table_schema, table_name, column_name, data_type
+        FROM `{config.data_project}.{region}.INFORMATION_SCHEMA.COLUMNS`
+        WHERE EXISTS (SELECT 1 FROM UNNEST(@patterns) AS pat WHERE LOWER(column_name) LIKE pat)
+        ORDER BY table_schema, table_name, column_name
+        LIMIT 51
+    """
+    rows = query_rows(bq_client, config, sql, [patterns])
+    matches: list[ColumnLocation] = []
+    for row in rows[:50]:
+        proj = str(row["table_catalog"])
+        ds = str(row["table_schema"])
+        tbl = str(row["table_name"])
+        col = str(row["column_name"])
+        dtype = str(row["data_type"])
+        spec = config.find_table(f"{proj}.{ds}.{tbl}")
+        column = spec.column_map().get(col.lower()) if spec else None
+        matches.append(
+            ColumnLocation(
+                project=proj,
+                dataset=ds,
+                table=tbl,
+                column=col,
+                data_type=dtype,
+                layer=classify_dataset_layer(ds, config),
+                personal_data=column.personal_data if column else _UNKNOWN_PRIVACY,
+            )
+        )
+    return matches, len(rows) > 50
+
+
+def _probe_note(executed: bool, truncated: bool) -> str:
+    if not executed:
+        return "The warehouse metadata probe was skipped."
+    if truncated:
+        return "The warehouse metadata probe was truncated to 50 matches."
+    return ""
+
+
+def _resolve_owner(config: GatewayConfig, related_tables: tuple[str, ...]) -> str:
+    for t_name in related_tables:
+        spec = config.find_table(t_name)
+        if spec and spec.owner:
+            return spec.owner
+    for t in config.tables:
+        if t.owner:
+            return t.owner
+    for owner in config.codeowners.values():
+        return owner
+    return "@data-team"
+
+
+def _compute_priority(fb: FeedbackInput, tel: TelemetryEvidence) -> str:
+    if fb.urgency == "high" or fb.impact == "blocked" or tel.unique_actors >= 3 or tel.related_events_30d >= 10:
+        return "P1"
+    if fb.urgency == "normal" or fb.impact == "worked_around" or tel.failed_query_count >= 2 or fb.kind in ("wrong_number", "missing_metric"):
+        return "P2"
+    return "P3"
+
+
+def synthesize_ticket(
+    *,
+    config: GatewayConfig,
+    feedback: FeedbackInput,
+    telemetry: TelemetryEvidence,
+    warehouse_matches: list[ColumnLocation],
+    probe_executed: bool = True,
+    probe_truncated: bool = False,
+    actor_provenance: str = "",
+) -> SynthesizedTicket:
+    """Core deterministic engine tying feedback + telemetry + BQ metadata + Stringline into a ticket."""
+    from refdesk.policy import PolicyEngine
+
+    tokens = extract_search_tokens(feedback)
+    owner = _resolve_owner(config, feedback.related_tables)
+    priority = _compute_priority(feedback, telemetry)
+    pe = PolicyEngine(config)
+
+    table_lookup = config.table_lookup()
+    requested_tables = [name.strip().strip("`").lower() for name in feedback.related_tables]
+    target_spec = next((table_lookup[rt] for rt in requested_tables if rt in table_lookup), None)
+    if target_spec is None and config.tables:
+        target_spec = config.tables[0]
+
+    target_fq_set = {
+        table_lookup[rt].fq_name.lower() if rt in table_lookup else rt for rt in requested_tables
+    }
+    actor_groups = feedback.actor_groups or config.default_groups
+    actor_provenance = actor_provenance or telemetry.actor_provenance
+    probe_note = _probe_note(probe_executed, probe_truncated)
+
+    exposed_to_caller: list[ColumnLocation] = []
+    unexposed_elsewhere: list[ColumnLocation] = []
+    uncontracted_on_target: list[tuple[ColumnLocation, TableSpec]] = []
+    denied_rules: list[str] = []
+    for m in warehouse_matches:
+        fq = f"{m.project}.{m.dataset}.{m.table}".lower()
+        spec = table_lookup.get(fq)
+        on_target = fq in target_fq_set if target_fq_set else spec is not None and spec == target_spec
+        eligible = on_target or (not target_fq_set and m.layer == "curated")
+        if not eligible or spec is None:
+            unexposed_elsewhere.append(m)
+            continue
+        column = spec.column_map().get(m.column.lower())
+        if column is None:
+            # Evaluate named and table policies without treating missing metadata as a classification.
+            classification = "" if m.personal_data.lower() == _UNKNOWN_PRIVACY else m.personal_data
+            policy_column = ColumnSpec(m.column, m.data_type, personal_data=classification)
+        else:
+            policy_column = column
+        decision = pe.can_access_column(actor_groups, spec, policy_column)
+        if not decision.allowed:
+            if on_target:
+                denied_rules.append(decision.rule_id)
+        elif spec.columns and column is None:
+            if on_target:
+                uncontracted_on_target.append((m, spec))
+            else:
+                unexposed_elsewhere.append(m)
+        else:
+            exposed_to_caller.append(m)
+
+    # Prefer curated or staging upstream sources over raw inputs.
+    layer_rank = {"curated": 0, "staging": 1, "other": 2, "raw": 3}
+    unexposed_elsewhere.sort(key=lambda m: (layer_rank.get(m.layer, 9), m.dataset, m.table, m.column))
+
+    restricted_hit = any(m.personal_data.lower() not in _UNCONFIRMED_PRIVACY for m in warehouse_matches)
+
+    # Classify root cause deterministically. Only the built-in contract allowlist marker
+    # (`contract.uncontracted_column`) is demand for an unexposed column; operator-defined
+    # policy rules (even if named `contract.*`) remain access restrictions.
+    access_rules = tuple(r for r in telemetry.policy_rules_hit if r != "contract.uncontracted_column")
+    policy_rules = access_rules or tuple(denied_rules)
+    if feedback.kind == "access_request" or access_rules or (
+        (denied_rules or restricted_hit) and not exposed_to_caller
+    ):
+        root_cause = "policy_restricted"
+    elif uncontracted_on_target:
+        root_cause = "unexposed_existing_column"
+    elif not warehouse_matches and probe_note:
+        root_cause = "unknown"
+    elif feedback.kind in ("missing_metric", "stuck_calculation") and (exposed_to_caller or not feedback.missing_entity):
+        root_cause = "missing_metric_definition"
+    elif not exposed_to_caller and unexposed_elsewhere:
+        root_cause = "unexposed_existing_column"
+    elif exposed_to_caller:
+        root_cause = "schema_or_skill_ambiguity"
+    elif warehouse_matches:
+        root_cause = "unknown"
+    else:
+        root_cause = "missing_source_data"
+
+    proposed: list[dict[str, str]] = []
+    entity_label = feedback.missing_entity or feedback.stuck_metric or (tokens[0] if tokens else "requested_field")
+    contract_file = (target_spec.contract_file if target_spec and target_spec.contract_file else "contracts/<domain>/<table>.odcs.yaml")
+    semantic_file = (config.metrics[0].semantic_file if config.metrics and config.metrics[0].semantic_file else "semantic/<domain>.ossie.yaml")
+    target_table_fq = target_spec.fq_name if target_spec else f"{config.data_project}.{config.default_dataset}.<table>"
+    target_table_short = target_spec.short_name if target_spec else f"{config.default_dataset}.<table>"
+
+    if root_cause == "unexposed_existing_column" and uncontracted_on_target:
+        src, target = uncontracted_on_target[0]
+        contract_file = target.contract_file or "contracts/<domain>/<table>.odcs.yaml"
+        title = f"Expose existing column {_code(src.column)} in {_code(target.short_name)}"
+        privacy_note = _PRIVACY_REVIEW if src.personal_data.lower() == _UNKNOWN_PRIVACY else (
+            "Set logicalType and review privacy classification and caller access."
+        )
+        proposed.append({
+            "file": contract_file,
+            "action": f"Expose existing warehouse column {src.column} in ODCS contract {contract_file}",
+            "snippet": (
+                f"      - name: {src.column}\n"
+                f"        physicalType: {src.data_type}\n"
+                f"        # {privacy_note}"
+            ),
+        })
+        acceptance_sql = f"SELECT `{src.column}` FROM `{target.fq_name}` LIMIT 20"
+
+    elif root_cause == "unexposed_existing_column":
+        src = unexposed_elsewhere[0]
+        upstream = _code(f"{src.dataset}.{src.table}")
+        title = f"Expose {_code(src.column)} from {upstream} into {_code(target_table_short)}"
+        privacy_note = f"-- {_PRIVACY_REVIEW}\n" if src.personal_data.lower() == _UNKNOWN_PRIVACY else ""
+        proposed.append(
+            {
+                "file": f"models/{target_spec.table if target_spec else '<target_table>'}.sqlx (or Dataform/dbt model)",
+                "action": f"Select {_code(src.column)} ({src.data_type}) from upstream {upstream} (verify privacy/aggregation grain)",
+                "snippet": (
+                    f"{privacy_note}"
+                    f"-- Upstream column already exists in `{src.project}.{src.dataset}.{src.table}` ({src.data_type}, personalData={src.personal_data})\n"
+                    f"SELECT\n"
+                    f"  ...,\n"
+                    f"  COALESCE(NULLIF({src.column}, ''), '(unknown)') AS {src.column}\n"
+                    f"FROM `{src.project}.{src.dataset}.{src.table}`"
+                ),
+            }
+        )
+        proposed.append(
+            {
+                "file": contract_file,
+                "action": f"Document {_code(src.column)} in ODCS contract schema",
+                "snippet": (
+                    f"      - name: {src.column}\n"
+                    f"        logicalType: string\n"
+                    f"        physicalType: {src.data_type}\n"
+                    f"        description: \"Exposed from {src.dataset}.{src.table} to answer user demand ({feedback.feedback_id}).\""
+                ),
+            }
+        )
+        acceptance_sql = (
+            f"SELECT {src.column}, COUNT(*) AS row_count\n"
+            f"FROM `{target_table_fq}`\n"
+            f"GROUP BY 1 ORDER BY 2 DESC LIMIT 20"
+        )
+
+    elif root_cause == "missing_metric_definition":
+        metric_slug = re.sub(r"[^a-z0-9_]+", "_", (feedback.stuck_metric or entity_label).lower()).strip("_")
+        title = f"Add canonical metric {_code(metric_slug)} to semantic layer"
+        proposed.append(
+            {
+                "file": semantic_file,
+                "action": f"Declare canonical {_code(metric_slug)} formula and synonyms in Apache Ossie model",
+                "snippet": (
+                    f"  - name: {metric_slug}\n"
+                    f"    display_name: \"{feedback.stuck_metric or metric_slug}\"\n"
+                    "    description: \"<Describe the metric and its business purpose>\"\n"
+                    f"    expression:\n"
+                    f"      sql: \"SAFE_DIVIDE(SUM(<numerator>), SUM(<denominator>))\"\n"
+                    f"    datatype: Decimal\n"
+                    f"    ai_context:\n"
+                    f"      synonyms: [{metric_slug.replace('_', ' ')}]"
+                ),
+            }
+        )
+        proposed.append(
+            {
+                "file": "skills/ (regenerated via `refdesk export-skill`)",
+                "action": "Re-export companion Claude Skill and redeploy gateway catalog",
+                "snippet": "refdesk export-skill --config gateway.yaml --out SKILL.md",
+            }
+        )
+        acceptance_sql = (
+            f"-- Verify canonical metric `{metric_slug}` runs cleanly through `run_query`\n"
+            f"SELECT COUNT(*) AS rows_checked FROM `{target_table_fq}` LIMIT 10"
+        )
+
+    elif root_cause == "policy_restricted":
+        rule_ref = policy_rules[0] if policy_rules else "policies/*.cedar"
+        title = f"Review access policy {_code(rule_ref)} for {_code(entity_label)} (privacy-safe aggregation or group grant)"
+        proposed.append(
+            {
+                "file": "policies/*.cedar",
+                "action": "DO NOT relax personalData forbid blindly — either create a privacy-safe aggregate view or add group permit after DPO review",
+                "snippet": (
+                    f"// Triggered by feedback {feedback.feedback_id} (groups: {list(feedback.actor_groups)})\n"
+                    f"// Option A (preferred): build a consent-gated / k-anonymous aggregate view without personalData columns.\n"
+                    f"// Option B (if approved by privacy owner): permit specific group in policies/*.cedar."
+                ),
+            }
+        )
+        acceptance_sql = f"-- Verify permitted aggregate view works for {list(feedback.actor_groups) or ['analytics']} without exposing personalData"
+
+    elif root_cause == "schema_or_skill_ambiguity":
+        title = f"Clarify schema / agent instructions on {_code(target_table_short)} for {_code(entity_label)}"
+        proposed.append(
+            {
+                "file": contract_file,
+                "action": "Clarify column description & `context.instructions` to eliminate AI SQL errors",
+                "snippet": (
+                    f"context:\n"
+                    f"  instructions: |\n"
+                    f"    Clarify handling of `{entity_label}` (errors observed: {', '.join(telemetry.error_classes) or 'discrepancy'}).\n"
+                ),
+            }
+        )
+        acceptance_sql = (
+            telemetry.failed_sql_sample
+            or f"SELECT * FROM `{target_table_fq}` LIMIT 10"
+        )
+
+    elif root_cause == "unknown":
+        title = f"Verify warehouse availability of {_code(entity_label)}"
+        proposed.append({
+            "file": "BigQuery INFORMATION_SCHEMA.COLUMNS",
+            "action": "Check the relevant datasets and target contract before planning changes",
+            "snippet": probe_note or "The available matches did not establish the reported cause.",
+        })
+        acceptance_sql = ""
+
+    else:  # missing_source_data
+        title = f"Investigate ingestion for missing source field {_code(entity_label)}"
+        proposed.append(
+            {
+                "file": "events/ & ingestion pipeline (dlt / sGTM / collector)",
+                "action": f"Capture {_code(entity_label)} upstream after checking the field name and source",
+                "snippet": (
+                    f"# Not found in `{config.data_project}` INFORMATION_SCHEMA.COLUMNS for tokens: {tokens}\n"
+                    f"# 1. Add `{entity_label}` to Stringline event schema (`events/...schema.yaml`)\n"
+                    f"# 2. Update collector / ingestion pipeline to land field in staging\n"
+                    f"# 3. Expose in `{target_table_short}` + ODCS contract"
+                ),
+            }
+        )
+        acceptance_sql = f"SELECT {entity_label} FROM `{target_table_fq}` WHERE {entity_label} IS NOT NULL LIMIT 10"
+
+    digest = hashlib.sha256(f"{feedback.feedback_id}:{root_cause}:{entity_label}".encode("utf-8")).hexdigest()[:8]
+    ticket_id = f"TKT-{digest.upper()}"
+
+    job_ids = list(dict.fromkeys(([feedback.related_job_id] if feedback.related_job_id else []) + list(telemetry.related_job_ids)))
+
+    return SynthesizedTicket(
+        ticket_id=ticket_id,
+        feedback_ids=[feedback.feedback_id],
+        title=title,
+        root_cause=root_cause,
+        priority=priority,
+        owner=owner,
+        demand_evidence={
+            "unique_actors": telemetry.unique_actors,
+            "related_events_30d": telemetry.related_events_30d,
+            "failed_query_count": telemetry.failed_query_count,
+            "error_classes": list(telemetry.error_classes),
+            "sql_fingerprints": list(telemetry.sql_fingerprints),
+            "related_job_ids": job_ids,
+            "summary_quotes": [feedback.summary],
+            **({"impact": feedback.impact} if feedback.impact else {}),
+            **({"goal": feedback.goal} if feedback.goal else {}),
+            **({"actor_provenance": actor_provenance} if actor_provenance else {}),
+        },
+        warehouse_reality={
+            "searched_tokens": tokens,
+            "probe_truncated": probe_truncated,
+            "probe_skipped": not probe_executed,
+            "matches": [
+                {
+                    "project": m.project,
+                    "dataset": m.dataset,
+                    "table": m.table,
+                    "column": m.column,
+                    "data_type": m.data_type,
+                    "layer": m.layer,
+                    "personal_data": m.personal_data,
+                }
+                for m in warehouse_matches
+            ],
+        },
+        proposed_changes=proposed,
+        acceptance_sql=acceptance_sql,
+    )

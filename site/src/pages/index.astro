@@ -1,0 +1,489 @@
+---
+import "../styles/global.css";
+
+const version = "0.1.0";
+const tag = `v${version}`;
+
+const gatewayYaml = `server:
+  name: "Acme Commerce"
+
+bigquery:
+  billing_project: "acme-analytics-mcp"
+  data_project: "acme-analytics"
+  location: "EU"
+  default_dataset: "curated_mart"
+  allowed_datasets:
+    - "acme-analytics.curated_mart"
+    - "acme-analytics.staging"
+  limits:
+    max_bytes_billed_gib: 5
+    max_partition_span_days: 90
+    max_rows: 1000
+    query_timeout_s: 60
+
+stringline:
+  estate_dir: "./estate"
+
+demand:
+  issue_repo: "acme/commerce-estate"
+  allow_expose_columns: ["discount_code"]
+
+whats_new:
+  max_age_days: 14`;
+
+const guardOutput = [
+  ["$ refdesk check-query --config examples/acme-commerce/gateway.yaml --groups group:default/analytics \\", "muted"],
+  ["    --sql \"SELECT event_date, customer_email FROM staging.customer_events WHERE event_date = DATE '2026-12-01'\"", "muted"],
+  ["{", ""],
+  ["  \"status\": \"rejected\",", "fail"],
+  ["  \"error_class\": \"policy_denied\",", "fail"],
+  ["  \"policy_rule\": \"global.personal_data_restricted\",", ""],
+  ["  \"denied_resource\": \"dataset:staging/customer_events.customer_email\"", ""],
+  ["}", ""],
+];
+
+const ticketOutput = [
+  ["$ refdesk synth-ticket --config gateway.yaml --latest --live-bq", "muted"],
+  ["# [P1] Expose `discount_code` from `staging.customer_events` into `curated_mart.orders_daily`", "pass"],
+  ["- Root Cause: `unexposed_existing_column`", ""],
+  ["- Demand (30d): 4 actors · 5 failed queries (`uncontracted_column`) · impact: blocked", ""],
+  ["- Warehouse: `acme-analytics.staging.customer_events.discount_code` (STRING, personal data: none)", ""],
+  ["- Changes: `models/orders_daily.sqlx` + `contracts/commerce/orders_daily.odcs.yaml` + acceptance SQL", ""],
+];
+
+const demandFlow = `refdesk demand                    ranks 28-day clusters of feedback, denials and recurring queries
+refdesk spec --create-issue       files an identifier-only spec.v1 issue, Tier A or Tier B
+refdesk:factory-ready             a maintainer approves a Tier A spec for the factory
+refdesk spec-check --stage post   only the spec's files change; no other access changes
+refdesk shipped-add               records the change in shipped.yaml
+list_tables + notify-shipped      What's New for callers who can see the tables, and Slack`;
+
+// Every cell strictly <= 15 words.
+const capabilities = [
+  [
+    "Query & column guard",
+    "GoogleSQL lexer + sqlglot AST + Cedar/YAML",
+    "Blocks non-SELECT SQL, uncontracted or personalData columns, and SELECT * on restricted tables.",
+  ],
+  [
+    "Cost & scan caps",
+    "Dry-run + maximum_bytes_billed + Cloud Quotas",
+    "Enforces per-query byte, row, timeout, and partition-span caps plus daily project quotas.",
+  ],
+  [
+    "Shared metrics",
+    "Stringline (ODCS, Ossie, OKF) or YAML",
+    "Serves group-filtered SQL metric formulas via MCP tools, resources, and Claude skill zips.",
+  ],
+  [
+    "Team & user auth",
+    "Static Bearer keys + OAuth 2.1 JWT",
+    "Supports per-connector keys and asymmetric OIDC JWTs with salted hashed actor IDs.",
+  ],
+  [
+    "Confirmed feedback",
+    "report_feedback (readOnlyHint=False)",
+    "Triggers client confirmation, blocks PII and row dumps, and logs CloudEvents to BigQuery.",
+  ],
+  [
+    "Ticket synthesis",
+    "triage + synth-ticket + triage-mcp",
+    "Joins feedback, 30-day query failures, and INFORMATION_SCHEMA.COLUMNS into diffs or GitHub issues.",
+  ],
+  [
+    "Demand to spec",
+    "demand + spec --create-issue",
+    "Ranks 28-day demand and files identifier-only spec.v1 issues, Tier A or Tier B.",
+  ],
+  [
+    "Change guard",
+    "spec-check --stage pre | post",
+    "Re-derives the tier and refuses changes beyond the spec's files or access.",
+  ],
+  [
+    "What's New",
+    "shipped.yaml + notify-shipped",
+    "Announces shipped changes in list_tables and Slack from fixed templates.",
+  ],
+];
+
+const schemas = [
+  [
+    "Feedback CloudEvent",
+    "/schemas/feedback.v1.schema.json",
+    "dev.refdesk.feedback.v1 — user-confirmed gap reports with impact, goal, and trace ID.",
+  ],
+  [
+    "Telemetry event",
+    "/schemas/telemetry.v1.schema.json",
+    "Stdout JSON log schema for queries, fingerprints, table/metric misses, and policy denials.",
+  ],
+  [
+    "Synthesized ticket",
+    "/schemas/ticket.v1.schema.json",
+    "Engineering ticket with 30-day demand counts, column matches, file diffs, and acceptance SQL.",
+  ],
+  [
+    "Demand spec",
+    "/schemas/spec.v1.schema.json",
+    "Identifier-only spec of a demand cluster: change type, risk tier, target files, checks.",
+  ],
+  [
+    "Shipped log",
+    "/schemas/shipped.v1.schema.json",
+    "shipped.yaml entries that feed What's New and notify-shipped.",
+  ],
+];
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>Refdesk · Read-only BigQuery MCP gateway and demand loop</title>
+    <meta
+      name="description"
+      content="Self-hosted, read-only BigQuery MCP gateway on Cloud Run. Enforce column policies, cost caps, and shared metrics, and turn missing data into checked changes."
+    />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="canonical" href="https://refdesk.dev/" />
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://refdesk.dev/" />
+    <meta property="og:title" content="Refdesk · Read-only BigQuery MCP gateway and demand loop" />
+    <meta
+      property="og:description"
+      content="Self-hosted, read-only BigQuery MCP gateway on Cloud Run. Enforce column policies, cost caps, and shared metrics, and turn missing data into checked changes."
+    />
+    <meta property="og:image" content="https://refdesk.dev/og.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="refdesk: Read-only BigQuery MCP gateway and demand loop" />
+    <meta name="twitter:card" content="summary_large_image" />
+  </head>
+  <body>
+    <a class="skip" href="#main">Skip to content</a>
+    <header class="site-header">
+      <div class="wrap">
+        <a class="wordmark" href="/" aria-label="Refdesk home">
+          <span class="wordmark-mark" aria-hidden="true">
+            <img src="/favicon.svg" alt="" width="22" height="22" />
+          </span>
+          refdesk
+        </a>
+        <nav aria-label="Sections">
+          <ul>
+            <li><a href="/docs/">Docs</a></li>
+            <li><a href="#capabilities">Capabilities</a></li>
+            <li><a href="#loop">Loop</a></li>
+            <li><a href="#schemas">Schemas</a></li>
+            <li><a href="#quickstart">Quickstart</a></li>
+            <li><a href="#limits">Limits</a></li>
+            <li><a href="https://github.com/datatovalue/refdesk">GitHub</a></li>
+          </ul>
+        </nav>
+      </div>
+    </header>
+
+    <main id="main">
+      <section class="hero" aria-labelledby="title">
+        <div class="wrap">
+          <p class="status">v0.1 · MIT</p>
+          <h1 id="title">Read-only BigQuery access for AI agents. Missing data becomes a reviewed change.</h1>
+          <p class="lead prose">
+            Refdesk is a self-hosted MCP server on Cloud Run. It checks table and column policies, scan caps, and
+            shared SQL metrics before any query runs. Failed queries and confirmed feedback land in your own BigQuery
+            project, where Refdesk ranks repeated demand, files it as issues, and checks a change against its spec before it ships.
+          </p>
+          <div class="actions">
+            <a class="button" href="/docs/">Read the docs</a>
+            <a href="https://github.com/datatovalue/refdesk">GitHub</a>
+            <a href="#schemas">Schemas</a>
+          </div>
+          <p class="caption">
+            <code>gateway.yaml</code> — runs on a <a href="https://stringline.org">Stringline</a> estate or standalone YAML
+          </p>
+          <pre tabindex="0"><code>{gatewayYaml}</code></pre>
+          <p class="caption prose">
+            The Cloud Run service account holds zero BigQuery write roles. Query logs and feedback flow through stdout
+            JSON into Cloud Logging sinks in your GCP project.
+          </p>
+        </div>
+      </section>
+
+      <section aria-labelledby="why">
+        <div class="wrap">
+          <p class="kicker">Why</p>
+          <h2 id="why">Warehouse access for agents fails in two ways: unbounded queries and silent dead ends.</h2>
+          <ul class="pillars">
+            <li>
+              <h3>Checked before BigQuery runs</h3>
+              <p>
+                Every query passes a GoogleSQL lexer, scope-aware AST column check, Cedar or YAML group policies,
+                partition-span rules, and a BigQuery dry-run byte cap. Agents cannot scan full history, read restricted{" "}
+                <code>personalData</code> columns, or call external and ML functions.
+              </p>
+            </li>
+            <li>
+              <h3>Zero write IAM, zero external relay</h3>
+              <p>
+                The gateway service account holds <code>bigquery.dataViewer</code> on approved datasets only. Query
+                logs and user feedback land in your own BigQuery datasets via Cloud Logging sinks, and optional alert
+                emails carry only <code>kind</code>, <code>urgency</code>, and the project ID.
+              </p>
+            </li>
+            <li>
+              <h3>Demand becomes a checked change</h3>
+              <p>
+                <code>report_feedback</code> records a confirmed gap in <code>mcp_feedback</code>.
+                <code>refdesk demand</code> ranks repeated requests, <code>refdesk spec</code> files them as issues, and{" "}
+                <code>spec-check</code> refuses any change beyond the spec. Shipped changes appear in What's New.
+              </p>
+            </li>
+          </ul>
+        </div>
+      </section>
+
+      <section id="loop" aria-labelledby="loop-h">
+        <div class="wrap">
+          <p class="kicker">Two-way loop</p>
+          <h2 id="loop-h">Block unsafe SQL at the door. Triage missing data from warehouse metadata.</h2>
+          <figure class="diagram">
+            <div class="diagram-scroll" role="region" tabindex="0" aria-label="Refdesk two-way architecture">
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                viewBox="0 0 920 316"
+                width="920"
+                height="316"
+                role="img"
+                aria-labelledby="arch-title arch-desc"
+              >
+                <title id="arch-title">Refdesk two-way architecture: read-only query path and zero-write feedback loop</title>
+                <desc id="arch-desc">
+                  Outbound: MCP clients send POST /mcp requests with a Bearer key or OAuth 2.1 JWT to Refdesk on Cloud Run,
+                  which runs lexer, AST, Cedar or YAML policy, and dry-run checks before querying approved BigQuery datasets
+                  read-only. Inbound: Refdesk writes structured JSON to stdout; Cloud Logging sinks route events to
+                  mcp_telemetry and mcp_feedback in BigQuery; maintainers run refdesk triage, synth-ticket, or triage-mcp
+                  against those sinks and INFORMATION_SCHEMA.COLUMNS to generate engineering tickets.
+                </desc>
+                <style>
+                  .rf-card { fill: var(--surface); stroke: var(--border); stroke-width: 1; }
+                  .rf-card-accent { fill: var(--surface); stroke: var(--accent); stroke-width: 1.5; }
+                  .rf-muted-box { fill: var(--surface-muted); stroke: var(--border); stroke-width: 1; }
+                  .rf-arrow { stroke: var(--accent); stroke-width: 1.5; fill: none; }
+                  .rf-arrow-muted { stroke: var(--ink-muted); stroke-width: 1.25; stroke-dasharray: 4 3; fill: none; }
+                  .rf-head { fill: var(--accent); }
+                  .rf-head-muted { fill: var(--ink-muted); }
+                  .rf-kicker { font: 600 10px var(--mono); letter-spacing: 0.06em; fill: var(--accent); text-transform: uppercase; }
+                  .rf-h { font: 600 13px var(--sans); fill: var(--ink); }
+                  .rf-sub { font: 400 11.5px var(--sans); fill: var(--ink-muted); }
+                  .rf-code { font: 400 11px var(--mono); fill: var(--ink); }
+                </style>
+                <defs>
+                  <marker id="rf-arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                    <path d="M 0 1 L 10 5 L 0 9 z" class="rf-head" />
+                  </marker>
+                  <marker id="rf-arr-m" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                    <path d="M 0 1 L 10 5 L 0 9 z" class="rf-head-muted" />
+                  </marker>
+                </defs>
+
+                <!-- Lane 1: Read-only Query Path -->
+                <text x="20" y="22" class="rf-kicker">1 · Read-only query path</text>
+
+                <rect x="20" y="36" width="214" height="92" rx="6" class="rf-card" />
+                <text x="36" y="62" class="rf-h">MCP Client</text>
+                <text x="36" y="82" class="rf-sub">Claude · Cursor · IDE agents</text>
+                <text x="36" y="106" class="rf-code">Bearer key or OAuth 2.1 JWT</text>
+
+                <line x1="234" y1="82" x2="298" y2="82" class="rf-arrow" marker-end="url(#rf-arr)" />
+                <text x="266" y="73" text-anchor="middle" class="rf-code">POST /mcp</text>
+
+                <rect x="304" y="36" width="260" height="92" rx="6" class="rf-card-accent" />
+                <text x="320" y="62" class="rf-h">Refdesk (Cloud Run)</text>
+                <text x="320" y="82" class="rf-sub">Lexer · AST · Cedar/YAML · Dry-run caps</text>
+                <text x="320" y="106" class="rf-code">Zero BigQuery write IAM</text>
+
+                <line x1="564" y1="82" x2="630" y2="82" class="rf-arrow" marker-end="url(#rf-arr)" />
+                <text x="597" y="73" text-anchor="middle" class="rf-code">SELECT</text>
+
+                <rect x="636" y="36" width="264" height="92" rx="6" class="rf-card" />
+                <text x="652" y="62" class="rf-h">BigQuery Data Project</text>
+                <text x="652" y="82" class="rf-sub">Approved datasets &amp; views only</text>
+                <text x="652" y="106" class="rf-code">curated_mart.orders_daily</text>
+
+                <!-- Lane 2: Zero-Write Feedback & Triage Loop -->
+                <text x="20" y="160" class="rf-kicker">2 · Zero-write log sinks &amp; ticket synthesis</text>
+
+                <path d="M 434 128 L 434 180 L 180 180 L 180 202" class="rf-arrow" marker-end="url(#rf-arr)" />
+                <text x="307" y="172" text-anchor="middle" class="rf-code">stdout JSON lines</text>
+
+                <rect x="20" y="208" width="214" height="92" rx="6" class="rf-muted-box" />
+                <text x="36" y="234" class="rf-h">Cloud Logging Sinks</text>
+                <text x="36" y="254" class="rf-sub">Dedicated sink writer identities</text>
+                <text x="36" y="278" class="rf-code">telemetry.v1 · feedback.v1</text>
+
+                <line x1="234" y1="254" x2="298" y2="254" class="rf-arrow" marker-end="url(#rf-arr)" />
+
+                <rect x="304" y="208" width="260" height="92" rx="6" class="rf-card" />
+                <text x="320" y="234" class="rf-h">BigQuery Billing Project</text>
+                <text x="320" y="254" class="rf-sub">Partitioned log tables &amp; gap views</text>
+                <text x="320" y="278" class="rf-code">mcp_telemetry · mcp_feedback</text>
+
+                <line x1="564" y1="254" x2="630" y2="254" class="rf-arrow" marker-end="url(#rf-arr)" />
+
+                <rect x="636" y="208" width="264" height="92" rx="6" class="rf-card-accent" />
+                <text x="652" y="234" class="rf-h">Maintainer Triage</text>
+                <text x="652" y="254" class="rf-sub">Diffs, acceptance SQL, GitHub Issue</text>
+                <text x="652" y="278" class="rf-code">triage · synth-ticket · triage-mcp</text>
+
+                <path d="M 884 128 L 884 202" class="rf-arrow-muted" marker-end="url(#rf-arr-m)" />
+                <text x="874" y="172" text-anchor="end" class="rf-code">INFORMATION_SCHEMA.COLUMNS</text>
+              </svg>
+            </div>
+          </figure>
+          <p class="label">Blocked before BigQuery runs</p>
+          <pre tabindex="0"><code>{guardOutput.map(([line, tone], i) => <span class={tone}>{i ? "\n" : ""}{line}</span>)}</code></pre>
+          <p class="label">Synthesized from live metadata (summary)</p>
+          <pre tabindex="0"><code>{ticketOutput.map(([line, tone], i) => <span class={tone}>{i ? "\n" : ""}{line}</span>)}</code></pre>
+          <p class="label">From demand to a shipped change</p>
+          <pre tabindex="0"><code>{demandFlow}</code></pre>
+          <p class="prose">
+            Only Tier A specs reach the <a href="/docs/demand-and-factory/">factory recipe</a>, and only after a
+            maintainer approves them. AI agents in the factory hold no GitHub write credential; a separate publisher
+            re-runs the checks and opens a Draft PR for a person to review.
+          </p>
+        </div>
+      </section>
+
+      <section id="capabilities" aria-labelledby="capabilities-h">
+        <div class="wrap">
+          <p class="kicker">Capabilities</p>
+          <h2 id="capabilities-h">What runs in the gateway and CLI</h2>
+          <p class="prose">
+            Pairs natively with <a href="https://stringline.org">Stringline</a> (ODCS contracts, Apache Ossie metrics,
+            OKF concepts, Cedar policies) or runs standalone from a single <code>gateway.yaml</code>.
+          </p>
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Capability</th>
+                <th scope="col">Mechanism</th>
+                <th scope="col">What it does</th>
+              </tr>
+            </thead>
+            <tbody>
+              {
+                capabilities.map(([cap, mech, desc]) => (
+                  <tr>
+                    <th scope="row">{cap}</th>
+                    <td data-label="Mechanism"><code>{mech}</code></td>
+                    <td data-label="Details">{desc}</td>
+                  </tr>
+                ))
+              }
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="schemas" aria-labelledby="schemas-h">
+        <div class="wrap">
+          <p class="kicker">Open schemas</p>
+          <h2 id="schemas-h">Warehouse-agnostic JSON Schema 2020-12 contracts</h2>
+          <p class="prose">
+            Log events, feedback, tickets, demand specs, and the shipped log follow versioned schemas published at{" "}
+            <code>https://refdesk.dev/schemas/</code>. See the <a href="/docs/schemas/">schema field reference</a>.
+          </p>
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Contract</th>
+                <th scope="col">Schema URL</th>
+                <th scope="col">Purpose</th>
+              </tr>
+            </thead>
+            <tbody>
+              {
+                schemas.map(([name, href, purpose]) => (
+                  <tr>
+                    <th scope="row">{name}</th>
+                    <td data-label="Schema URL">
+                      <a href={href}><code>{href}</code></a>
+                    </td>
+                    <td data-label="Purpose">{purpose}</td>
+                  </tr>
+                ))
+              }
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="quickstart" aria-labelledby="quickstart-h">
+        <div class="wrap">
+          <p class="kicker">Quickstart</p>
+          <h2 id="quickstart-h">Inspect, check queries, and run locally</h2>
+          <p class="prose">
+            Catalog inspection, skill export, and local SQL policy checks run offline with Python 3.11+ and{" "}
+            <a href="https://docs.astral.sh/uv/">uv</a>. Install Refdesk {version} from PyPI (or{" "}
+            <code>pip install refdesk=={version}</code>). See <a href="/docs/getting-started/">Getting Started</a>{" "}
+            for live BigQuery dry-runs and <a href="/docs/deploy-gcp/">Deploy on GCP</a> for Terraform setup.
+          </p>
+          <pre tabindex="0"><code>uv tool install refdesk=={version}
+refdesk --version</code></pre>
+          <p class="prose">Clone the tag to run the bundled examples and tests:</p>
+          <pre tabindex="0"><code>git clone --branch {tag} https://github.com/datatovalue/refdesk && cd refdesk
+uv venv --python 3.12 .venv
+uv pip install --python .venv/bin/python -e ".[dev]"
+.venv/bin/pytest -q
+
+.venv/bin/refdesk inspect --config examples/standalone/gateway.yaml
+.venv/bin/refdesk check-query --config examples/standalone/gateway.yaml \
+  --sql "SELECT order_date, SUM(orders) FROM curated.orders_daily WHERE order_date >= DATE '2026-12-01' GROUP BY 1"</code></pre>
+        </div>
+      </section>
+
+      <section id="limits" aria-labelledby="limits-h">
+        <div class="wrap">
+          <p class="kicker">Limits</p>
+          <h2 id="limits-h">What {tag} does not do</h2>
+          <ul class="limits prose">
+            <li>
+              <strong>BigQuery + Cloud Run first.</strong> The query guard, log sinks, and Terraform module target GCP
+              BigQuery. The JSON Schemas stay warehouse-agnostic so future Snowflake, Databricks, or Postgres adapters
+              can share the same triage format.
+            </li>
+            <li>
+              <strong>Read-only SELECT subset.</strong> Refdesk rejects DDL, DML, multi-statement scripts, routines,
+              table-valued functions, <code>INFORMATION_SCHEMA</code>, and <code>ML.*</code> / <code>AI.*</code> /
+              <code>EXTERNAL_QUERY</code> calls.
+            </li>
+            <li>
+              <strong>Constant partition bounds when span caps are on.</strong> When{" "}
+              <code>max_partition_span_days</code> is configured, partition filters must use constant dates or{" "}
+              <code>CURRENT_DATE()</code> intervals; dynamic subquery bounds fail closed.
+            </li>
+            <li>
+              <strong>Narrow automation.</strong> The factory implements only Tier A specs, exposing an allowlisted,
+              non-personal column or adding a metric, and opens a Draft PR that a person reviews and merges. Everything
+              else is a Tier B issue for a person.
+            </li>
+            <li>
+              <strong>Shared keys do not identify individuals.</strong> Static Bearer keys authenticate a connector and
+              its groups with an empty <code>actor_id</code>; per-user salted hashed <code>actor_id</code> attribution
+              requires OAuth 2.1 / OIDC JWT mode.
+            </li>
+          </ul>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <div class="wrap">
+        Refdesk {tag} · MIT · <a href="/docs/">Docs</a> · <a href="https://github.com/datatovalue/refdesk">GitHub</a> · Maintained by <a href="https://datatovalue.com">Data to Value</a>
+      </div>
+    </footer>
+  </body>
+</html>

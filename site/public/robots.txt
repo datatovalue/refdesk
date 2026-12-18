@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://refdesk.dev/sitemap-index.xml

@@ -1,0 +1,29 @@
+{
+  "name": "acme-refdesk-oauth",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  // Tokens are bound to REFDESK_AUDIENCE, so serve only the custom domain.
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [
+    { "pattern": "mcp.acme.example", "custom_domain": true }
+  ],
+  "kv_namespaces": [
+    { "binding": "OAUTH_KV", "id": "REPLACE_WITH_ACME_OAUTH_KV_ID" }
+  ],
+  // Secrets (wrangler secret put): OIDC_CLIENT_SECRET, REFDESK_SIGNING_PRIVATE_JWK.
+  // For Microsoft Entra ID: IDP_PROVIDER "entra", ENTRA_TENANT_ID "<tenant GUID>", no GOOGLE_ALLOWED_HD,
+  // and USER_GROUPS_JSON keyed by user object ID (oid), or omitted to pass token groups through.
+  "vars": {
+    "IDP_PROVIDER": "google",
+    "OIDC_CLIENT_ID": "REPLACE_WITH_OIDC_CLIENT_ID",
+    "GOOGLE_ALLOWED_HD": "acme.example",
+    "USER_GROUPS_JSON": "{\"alice@acme.example\": [\"group:default/analytics\"]}",
+    "DEFAULT_DOMAIN_GROUPS": "",
+    // "true" (Google only) adds the user's verified email to each Refdesk JWT. Refdesk records it on
+    // feedback only when gateway.yaml also sets feedback.requester_identity: email. See README.
+    "FORWARD_REQUESTER_EMAIL": "false",
+    "REFDESK_ORIGIN": "https://acme-refdesk.example",
+    "REFDESK_AUDIENCE": "https://mcp.acme.example/mcp"
+  }
+}

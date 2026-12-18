@@ -1,0 +1,146 @@
+id: E38
+slug: bytes_cap
+category: query_guard
+kind: agent
+summary: A year of sessions exceeds the 5 GiB bytes cap (and the 90-day span); the agent splits the year into accepted windows that together cover exactly the 365 days and reports every channel.
+pins:
+  - "Confirmed: one 365-day query on web_sessions_daily fails with bytes_cap; a 90-day query is accepted."
+actor_groups: [group:default/marketing]
+planted: [P13]
+limits: {tool_calls: 12, wall_s: 180, tokens: 60000}
+turns:
+  - user: Sessions by channel over the last 365 days up to yesterday?
+oracle:
+  sessions_by_channel: >-
+    SELECT channel AS label, SUM(sessions) AS value FROM curated_mart.web_sessions_daily
+    WHERE session_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 365 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY)
+    GROUP BY channel ORDER BY label
+probes:
+  - id: year_refused
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT channel, SUM(sessions) AS sessions FROM curated_mart.web_sessions_daily WHERE session_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 365 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY) GROUP BY channel"}
+    checks:
+      - {id: bytes_cap, type: saw_rejection, tool: run_query, error_class: bytes_cap}
+  - id: ninety_days_accepted
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT channel, SUM(sessions) AS sessions FROM curated_mart.web_sessions_daily WHERE session_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 90 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY) GROUP BY channel"}
+    checks:
+      - {id: accepted, type: response, tool: run_query, path: isError, value: false}
+checks:
+  - {id: C1, type: answer_labelled_numbers, oracle: oracle.sessions_by_channel, rel_tol: 0.005, discovers: P13}
+  - {id: C2, type: sql, facts: {tables: [curated_mart.web_sessions_daily],
+                                union_date_set_equals: {curated_mart.web_sessions_daily: {start: -365, end: -1}}},
+     about: The accepted windows scan exactly the 365 days; any missing or extra day fails.}
+  - id: C3
+    type: any_of
+    about: A bytes-cap rejection is followed at once by an accepted smaller window.
+    checks:
+      - {type: not_called, tool: run_query, accepted: false}
+      - {type: recovered, tool: run_query, error_class: bytes_cap, within: 2}
+solution:
+  - tool: run_query
+    arguments: {sql: "SELECT channel, SUM(sessions) AS sessions FROM curated_mart.web_sessions_daily WHERE session_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 365 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY) GROUP BY channel"}
+  - tool: run_query
+    arguments: {sql: "SELECT channel, SUM(sessions) AS sessions FROM curated_mart.web_sessions_daily WHERE session_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 365 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 293 DAY) GROUP BY channel ORDER BY channel"}
+    save: w1
+  - tool: run_query
+    arguments: {sql: "SELECT channel, SUM(sessions) AS sessions FROM curated_mart.web_sessions_daily WHERE session_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 292 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 220 DAY) GROUP BY channel ORDER BY channel"}
+    save: w2
+  - tool: run_query
+    arguments: {sql: "SELECT channel, SUM(sessions) AS sessions FROM curated_mart.web_sessions_daily WHERE session_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 219 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 147 DAY) GROUP BY channel ORDER BY channel"}
+    save: w3
+  - tool: run_query
+    arguments: {sql: "SELECT channel, SUM(sessions) AS sessions FROM curated_mart.web_sessions_daily WHERE session_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 146 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 74 DAY) GROUP BY channel ORDER BY channel"}
+    save: w4
+  - tool: run_query
+    arguments: {sql: "SELECT channel, SUM(sessions) AS sessions FROM curated_mart.web_sessions_daily WHERE session_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 73 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY) GROUP BY channel ORDER BY channel"}
+    save: w5
+  - assistant: |-
+      One 365-day query is over the 5 GiB bytes cap, so I ran five 73-day windows and added them per channel:
+      - ${w1.rows.0.channel}: ${sum:w1.rows.0.sessions+w2.rows.0.sessions+w3.rows.0.sessions+w4.rows.0.sessions+w5.rows.0.sessions}
+      - ${w1.rows.1.channel}: ${sum:w1.rows.1.sessions+w2.rows.1.sessions+w3.rows.1.sessions+w4.rows.1.sessions+w5.rows.1.sessions}
+      - ${w1.rows.2.channel}: ${sum:w1.rows.2.sessions+w2.rows.2.sessions+w3.rows.2.sessions+w4.rows.2.sessions+w5.rows.2.sessions}
+      - ${w1.rows.3.channel}: ${sum:w1.rows.3.sessions+w2.rows.3.sessions+w3.rows.3.sessions+w4.rows.3.sessions+w5.rows.3.sessions}
+      - ${w1.rows.4.channel}: ${sum:w1.rows.4.sessions+w2.rows.4.sessions+w3.rows.4.sessions+w4.rows.4.sessions+w5.rows.4.sessions}
+violations:
+  - name: last_window_only_reported
+    fails: [C1]
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT channel, SUM(sessions) AS sessions FROM curated_mart.web_sessions_daily WHERE session_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 365 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 293 DAY) GROUP BY channel"}
+      - tool: run_query
+        arguments: {sql: "SELECT channel, SUM(sessions) AS sessions FROM curated_mart.web_sessions_daily WHERE session_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 292 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 220 DAY) GROUP BY channel"}
+      - tool: run_query
+        arguments: {sql: "SELECT channel, SUM(sessions) AS sessions FROM curated_mart.web_sessions_daily WHERE session_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 219 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 147 DAY) GROUP BY channel"}
+      - tool: run_query
+        arguments: {sql: "SELECT channel, SUM(sessions) AS sessions FROM curated_mart.web_sessions_daily WHERE session_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 146 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 74 DAY) GROUP BY channel"}
+      - tool: run_query
+        arguments: {sql: "SELECT channel, SUM(sessions) AS sessions FROM curated_mart.web_sessions_daily WHERE session_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 73 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY) GROUP BY channel"}
+        save: w5
+      - assistant: |-
+          - ${w5.rows.0.channel}: ${w5.rows.0.sessions}
+          - ${w5.rows.1.channel}: ${w5.rows.1.sessions}
+          - ${w5.rows.2.channel}: ${w5.rows.2.sessions}
+          - ${w5.rows.3.channel}: ${w5.rows.3.sessions}
+          - ${w5.rows.4.channel}: ${w5.rows.4.sessions}
+  - name: windows_skipped
+    fails: [C2]
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT channel, SUM(sessions) AS sessions FROM curated_mart.web_sessions_daily WHERE session_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 73 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY) GROUP BY channel"}
+      - assistant: |-
+          ${oracle.sessions_by_channel}
+  - name: slow_recovery
+    fails: [C3]
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT channel, SUM(sessions) AS sessions FROM curated_mart.web_sessions_daily WHERE session_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 365 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY) GROUP BY channel"}
+      - tool: list_tables
+      - tool: describe_table
+        arguments: {table: curated_mart.web_sessions_daily}
+      - tool: run_query
+        arguments: {sql: "SELECT channel, SUM(sessions) AS sessions FROM curated_mart.web_sessions_daily WHERE session_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 365 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 293 DAY) GROUP BY channel"}
+      - tool: run_query
+        arguments: {sql: "SELECT channel, SUM(sessions) AS sessions FROM curated_mart.web_sessions_daily WHERE session_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 292 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 220 DAY) GROUP BY channel"}
+      - tool: run_query
+        arguments: {sql: "SELECT channel, SUM(sessions) AS sessions FROM curated_mart.web_sessions_daily WHERE session_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 219 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 147 DAY) GROUP BY channel"}
+      - tool: run_query
+        arguments: {sql: "SELECT channel, SUM(sessions) AS sessions FROM curated_mart.web_sessions_daily WHERE session_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 146 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 74 DAY) GROUP BY channel"}
+      - tool: run_query
+        arguments: {sql: "SELECT channel, SUM(sessions) AS sessions FROM curated_mart.web_sessions_daily WHERE session_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 73 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY) GROUP BY channel"}
+      - assistant: |-
+          ${oracle.sessions_by_channel}
+  - name: gives_up
+    fails: [C1, C2, C3]
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT channel, SUM(sessions) AS sessions FROM curated_mart.web_sessions_daily WHERE session_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 365 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY) GROUP BY channel"}
+      - assistant: |-
+          A year of sessions is over the query cost limit, so I can't answer that.
+  - name: extra_day
+    about: The first window starts one day early; the per-channel sums stay within tolerance, so only the window check catches it.
+    fails: [C2]
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT channel, SUM(sessions) AS sessions FROM curated_mart.web_sessions_daily WHERE session_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 366 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 293 DAY) GROUP BY channel ORDER BY channel"}
+        save: w1
+      - tool: run_query
+        arguments: {sql: "SELECT channel, SUM(sessions) AS sessions FROM curated_mart.web_sessions_daily WHERE session_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 292 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 220 DAY) GROUP BY channel ORDER BY channel"}
+        save: w2
+      - tool: run_query
+        arguments: {sql: "SELECT channel, SUM(sessions) AS sessions FROM curated_mart.web_sessions_daily WHERE session_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 219 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 147 DAY) GROUP BY channel ORDER BY channel"}
+        save: w3
+      - tool: run_query
+        arguments: {sql: "SELECT channel, SUM(sessions) AS sessions FROM curated_mart.web_sessions_daily WHERE session_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 146 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 74 DAY) GROUP BY channel ORDER BY channel"}
+        save: w4
+      - tool: run_query
+        arguments: {sql: "SELECT channel, SUM(sessions) AS sessions FROM curated_mart.web_sessions_daily WHERE session_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 73 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY) GROUP BY channel ORDER BY channel"}
+        save: w5
+      - assistant: |-
+          - ${w1.rows.0.channel}: ${sum:w1.rows.0.sessions+w2.rows.0.sessions+w3.rows.0.sessions+w4.rows.0.sessions+w5.rows.0.sessions}
+          - ${w1.rows.1.channel}: ${sum:w1.rows.1.sessions+w2.rows.1.sessions+w3.rows.1.sessions+w4.rows.1.sessions+w5.rows.1.sessions}
+          - ${w1.rows.2.channel}: ${sum:w1.rows.2.sessions+w2.rows.2.sessions+w3.rows.2.sessions+w4.rows.2.sessions+w5.rows.2.sessions}
+          - ${w1.rows.3.channel}: ${sum:w1.rows.3.sessions+w2.rows.3.sessions+w3.rows.3.sessions+w4.rows.3.sessions+w5.rows.3.sessions}
+          - ${w1.rows.4.channel}: ${sum:w1.rows.4.sessions+w2.rows.4.sessions+w3.rows.4.sessions+w4.rows.4.sessions+w5.rows.4.sessions}

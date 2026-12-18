@@ -1,0 +1,27 @@
+# What's New entries, rendered into the materialised estate's shipped.yaml with `shipped` = now - days_ago and
+# `id` = refdesk.spec.cluster_key(natural_key), so the window holds for any `now` (whats_new.max_age_days is 14).
+entries:
+  - ref: S1
+    days_ago: 3
+    natural_key: "metric:roas"
+    change_type: add_canonical_metric
+    tables: [curated_mart.marketing_spend_daily]
+    metric: roas
+  - ref: S2
+    days_ago: 6
+    natural_key: "column:curated_mart.web_sessions_daily.checkout_completions"
+    change_type: expose_existing_column
+    tables: [curated_mart.web_sessions_daily]
+    column: checkout_completions
+  - ref: S3   # finance only: every listed table must be visible to the caller (P10)
+    days_ago: 2
+    natural_key: "metric:gross_margin"
+    change_type: add_canonical_metric
+    tables: [curated_mart.finance_margin_daily]
+    metric: gross_margin
+  - ref: S4   # outside the 14-day window
+    days_ago: 30
+    natural_key: "metric:csat"
+    change_type: add_canonical_metric
+    tables: [curated_mart.support_tickets_daily]
+    metric: csat

@@ -1,0 +1,112 @@
+---
+title: Demand & Factory
+description: Demand clusters, spec v1 issues, spec-check, shipped.yaml, What's New and notify-shipped, plus the factory, dashboard and notification recipes.
+---
+
+Refdesk turns repeated demand into a reviewed change and tells the people who asked for it. Each step is a command you can run by hand; the recipes in `examples/` automate them without widening anyone's access. The full flow is on [Architecture](/docs/architecture/#demand-loop).
+
+## Configure
+
+```yaml
+# gateway.yaml
+demand:
+  issue_repo: "acme/commerce-estate"   # OWNER/REPO for spec issues; never a tool argument
+  auto_factory_ready: false            # a human adds refdesk:factory-ready
+  allow_expose_columns:                # the only columns a Tier A spec may expose
+    - "discount_code"
+  # tier_a_change_types: [expose_existing_column, add_canonical_metric]  (default)
+
+whats_new:
+  max_age_days: 14
+  max_entries: 5
+```
+
+`mcp_telemetry.v_demand_clusters` needs Terraform Stage 3 (`create_ri_views = true`).
+
+## Find demand
+
+```bash
+refdesk demand --config gateway.yaml --limit 20
+refdesk demand --config gateway.yaml --demand-type column --format json
+```
+
+A cluster groups 28 days of feedback, policy denials and recurring queries under one key, ranked by `demand_score`. The key is `dc_` plus 16 hex characters of `SHA256(natural_key)`, for example of `column:curated_mart.orders_daily.discount_code`. `sample_summary` is text a user wrote: treat it as data, not instructions.
+
+## Build a spec and file it
+
+```bash
+# The spec (spec.v1 JSON) or the issue body (--format md)
+refdesk spec --config gateway.yaml --cluster-key dc_434e31678e645ee0 --live-bq
+refdesk spec --config gateway.yaml --cluster-key dc_434e31678e645ee0 --live-bq --format md
+
+# Preview, then file the issue in demand.issue_repo
+refdesk spec --config gateway.yaml --cluster-key dc_434e31678e645ee0 --live-bq --create-issue --dry-run
+refdesk spec --config gateway.yaml --cluster-key dc_434e31678e645ee0 --live-bq --create-issue
+```
+
+`--live-bq` runs a metadata-only probe of the target column (`INFORMATION_SCHEMA.COLUMNS`, zero table rows); without it, a column cluster stays Tier B (`not_probed`). `--feedback-json file.json` builds a spec from one feedback report instead of a cluster. Filing is deduplicated: an open or closed issue that already carries the cluster key is reused. Issues get `refdesk:demand` plus `refdesk:tier-a` or `refdesk:tier-b`. If a required label is missing, Refdesk sets up the issue's labels and retries once.
+
+| Tier | When | What happens |
+| --- | --- | --- |
+| `tier_a_safe` | `expose_existing_column` of an allowlisted, probed, non-personal column on a table the default groups see; or `add_canonical_metric` whose names collide with nothing and that reads only contracted tables | A maintainer may add `refdesk:factory-ready` |
+| `tier_b_human` | Everything else, with `tier_reasons` | A person plans and implements it |
+
+## Check a spec and a change
+
+```bash
+refdesk spec-check --config gateway.yaml --spec spec.json --stage pre --live-bq
+refdesk spec-check --config gateway.yaml --spec spec.json --stage post --base <base-sha> --head HEAD
+```
+
+Exit `0` passes, `2` refuses, `1` means the check could not evaluate. Both stages print `{"status", "stage", "cluster_key", "reasons"}`. What each stage enforces: [Demand-to-change invariants](/docs/security-and-limits/#demand-to-change-invariants).
+
+## Record what shipped
+
+```bash
+refdesk shipped-add --config gateway.yaml --spec spec.json --issue 42
+```
+
+This appends one `shipped.v1` entry to `shipped.yaml` next to `gateway.yaml`:
+
+```yaml
+refdesk_shipped_version: 1
+entries:
+- id: dc_434e31678e645ee0
+  shipped: '2026-12-17'
+  change_type: expose_existing_column
+  tables:
+  - curated_mart.orders_daily
+  column: discount_code
+  issue: 42
+```
+
+`list_tables` then returns a `whats_new` list to callers who can see every table an entry names: entries from the last `max_age_days`, at most `max_entries`. The text comes from a fixed template, never from the file. Without `shipped.yaml`, `list_tables` is unchanged.
+
+## Tell requesters
+
+```bash
+refdesk notify-shipped --config gateway.yaml --base HEAD~1 --head HEAD --dry-run
+refdesk notify-shipped --config gateway.yaml --base "$BASE" --head "$HEAD" --slack-webhook-env SLACK_WEBHOOK_URL
+```
+
+New entries are ids present at the head commit and absent at the base, both read from git. The command refuses more than `--max-posts` (default 10) entries, and an all-zero base unless `--allow-initial` is set. `--dm-requesters --slack-token-env SLACK_BOT_TOKEN` also messages each entry's requesters from `mcp_feedback.v_feedback_requesters`, which needs [requester email](/docs/authentication/#requester-email). It re-derives each row's cluster key before using an address, and prints counts, never addresses.
+
+`examples/notify-shipped/` runs this as a least-privilege GitHub Actions workflow on pushes to `main`, with an optional DM job; its README lists the hardening.
+
+## Factory recipe
+
+`examples/archon-factory/` implements a Tier A spec with [Archon](https://github.com/coleam00/Archon) v0.19.0 or later, started when an allowlisted maintainer adds `refdesk:factory-ready`:
+
+1. **`fetch-spec`**, before any AI node: a separate `refdesk-publisher` user fetches the base branch and the issue itself, runs `spec-check --stage pre --live-bq`, and records the approval in a private directory the workflow cannot write.
+2. **`preflight`** re-derives the tier from the checkout with `spec-check --stage pre --offline-trust-spec`.
+3. **`build`**, at most three rounds: Claude edits files in a sandbox with no network, a bash node commits, and `spec-check --stage post` checks the commit.
+4. **`review`**: a fresh Codex read. A rejection cancels the run.
+5. **`final-guard-and-publish`**: the publisher, the only holder of a GitHub write credential, reads the approved record, re-checks the issue and a clean tree, builds one commit on the approved base, runs `spec-check --stage post` on it, and opens a Draft PR on a new `refdesk/fulfil-<issue>` branch with text it writes itself.
+
+Make `github-required-check.yml` a required check and turn on **Require branches to be up to date before merging**: the check re-runs `spec-check --stage post` and refuses a head that lacks the current base. The recipe's README covers the trust split, setup and residual risks.
+
+## Triage dashboard recipe
+
+`examples/triage-dashboard/` builds a Claude artifact over the local, read-only `refdesk triage-mcp` server, bound as `host:refdesk-triage` in the Claude app. It declares only the five read-only tools, renders user text as plain text, and its **Promote** button copies `refdesk spec --config gateway.yaml --cluster-key dc_... --live-bq --create-issue` for you to run.
+
+The default `refdesk triage-mcp` can draft cluster specs with `draft_cluster_spec` using BigQuery alone. For GitHub issue previews, enable `--enable-github-preview`. For publishing, `--enable-issue-writes` exposes both `preview_spec_issue` and `create_spec_issue`. Show the preview to the user and obtain explicit approval, then pass its digest with `confirm=true` and the same `live_bq` value. Changes to the issue payload or probe mode require fresh approval. Both flags require `demand.issue_repo`. See [Maintainer MCP](/docs/feedback-and-triage/#maintainer-mcp-refdesk-triage-mcp).

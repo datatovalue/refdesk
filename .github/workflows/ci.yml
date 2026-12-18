@@ -1,0 +1,127 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Clean-room guard
+        # No client or maintainer names in shipped code, infrastructure, schemas, the site, the examples, the
+        # eval suite, scripts, tests, packaging or contributor docs (tracked and untracked files; .gitignore'd ones
+        # are not shipped). No directory is exempt, and `_` separates words too, so identifiers carrying a name
+        # fail. Only three complete public URLs are removed before the check, so a longer name built on one still
+        # fails. File paths are checked too, so a named directory fails even when its files are clean.
+        run: |
+          set -uo pipefail
+          pattern='datatovalue|(^|[^A-Za-z0-9])tips([^A-Za-z0-9]|$)'
+          paths=(src terraform schemas site examples evals scripts tests cloudbuild.yaml Dockerfile pyproject.toml \
+            AGENTS.md README.md CHANGELOG.md CONTRIBUTING.md SECURITY.md .github/ISSUE_TEMPLATE .github/dependabot.yml)
+          matches="$(git grep --untracked --no-color -nIiE "$pattern" -- "${paths[@]}")"
+          status=$?
+          if [ "$status" -gt 1 ]; then echo "Clean-room guard: git grep failed ($status)."; exit 2; fi
+          names="$(git ls-files --cached --others --exclude-standard -- "${paths[@]}")" \
+            || { echo "Clean-room guard: git ls-files failed."; exit 2; }
+          hits="$(printf '%s\n%s\n' "$matches" "$names" \
+            | sed -E 's#https://(github\.com/datatovalue/(refdesk|stringline)|datatovalue\.com)([^A-Za-z0-9_.-]|$)#\3#g' \
+            | grep -iE "$pattern")" || true
+          if [ -n "$hits" ]; then
+            echo "Clean-room guard: names outside the allowed public URLs:"
+            printf '%s\n' "$hits"
+            exit 1
+          fi
+          echo "Clean-room guard: clean."
+      - uses: astral-sh/setup-uv@61cb8a9741eeb8a550a1b8544337180c0fc8476b # v7.2.0
+      - run: uv venv --python 3.12 .venv
+      - run: uv pip install --python .venv/bin/python -e ".[dev,eval]"
+      - run: .venv/bin/ruff check src tests evals
+      - run: .venv/bin/pytest -q
+      - name: Behaviour evals (deterministic, no model)
+        run: .venv/bin/python -m evals verify --budget-s 45
+      - name: Eval mutations
+        run: .venv/bin/python -m evals mutate
+      - name: ASGI smoke test (standalone config, no GCP credentials)
+        env:
+          REFDESK_CONFIG: examples/standalone/gateway.yaml
+          REFDESK_KEYS: '{"ci":"ci-smoke-key"}'
+          REFDESK_URL: http://127.0.0.1:8765/mcp
+          REFDESK_KEY: ci-smoke-key
+          NO_GCE_CHECK: "true"  # no GCE metadata server here; skip google-auth's probe
+        run: |
+          .venv/bin/uvicorn refdesk.server:app --host 127.0.0.1 --port 8765 --log-level warning &
+          UVICORN_PID=$!
+          trap 'kill "$UVICORN_PID" 2>/dev/null || true; wait "$UVICORN_PID" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 50); do
+            kill -0 "$UVICORN_PID"  # fail fast if uvicorn exited (e.g. config error)
+            curl -fsS http://127.0.0.1:8765/health >/dev/null 2>&1 && break
+            sleep 0.2
+          done
+          .venv/bin/python scripts/smoke_test.py
+
+  terraform:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: terraform
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
+        with:
+          terraform_version: "1.10.0"
+      - run: terraform fmt -check -recursive
+      - run: terraform init -backend=false -lockfile=readonly
+      - run: terraform validate
+      - run: terraform test
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: docker build -t refdesk:ci-standalone .
+      - run: docker build --build-arg ESTATE_DIR=examples/acme-commerce -t refdesk:ci-acme .
+
+  site:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: site/package-lock.json
+      - run: npm --prefix site ci
+      - run: npm --prefix site run build
+      - run: |
+          test -f site/dist/index.html && test -f site/dist/docs/index.html
+          for schema in telemetry feedback ticket spec shipped; do test -f "site/dist/schemas/$schema.v1.schema.json"; done
+          test -f site/dist/docs/demand-and-factory/index.html
+
+  oauth-worker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: examples/cloudflare-oauth-worker/package-lock.json
+      - run: npm --prefix examples/cloudflare-oauth-worker ci
+      - run: npm --prefix examples/cloudflare-oauth-worker run typecheck
+      - run: npm --prefix examples/cloudflare-oauth-worker test

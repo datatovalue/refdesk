@@ -1,0 +1,593 @@
+"""CLI for inspecting, checking, serving and triaging a Refdesk gateway."""
+from __future__ import annotations
+
+import argparse
+import json
+import shlex
+import subprocess
+import sys
+from dataclasses import replace
+from pathlib import Path
+
+from google.cloud import bigquery
+
+from refdesk import __version__
+from refdesk.config import load_gateway_config
+from refdesk import spec as spec_mod
+from refdesk.evidence import (
+    _PROJECT_ID,
+    EvidenceUnavailable,
+    list_demand_clusters,
+    list_feedback_inbox,
+    probe_target_column,
+    synthesize_from_inbox,
+    synthesize_spec,
+    synthesize_with_metadata,
+)
+from refdesk.policy import PolicyEngine
+from refdesk.query_guard import (
+    DryRunFacts,
+    QueryRejected,
+    analyze_sql_ast,
+    check_ast_and_policies,
+    check_dry_run,
+    check_sql_text,
+    jsonable,
+    sql_fingerprint,
+)
+from refdesk.semantic import SemanticEngine
+from refdesk.triage import FeedbackInput, TelemetryEvidence
+
+
+def _billing_project_id(value: str) -> str:
+    if not _PROJECT_ID.fullmatch(value):
+        raise argparse.ArgumentTypeError("must be a valid GCP project ID")
+    return value
+
+
+def _load_config(args: argparse.Namespace):
+    cfg = load_gateway_config(args.config)
+    bp = getattr(args, "billing_project", None)
+    return replace(cfg, billing_project=bp) if bp else cfg
+
+
+def cmd_inspect(args: argparse.Namespace) -> int:
+    cfg = _load_config(args)
+    pe = PolicyEngine(cfg)
+    payload = {
+        "server_name": cfg.server_name,
+        "org": cfg.org,
+        "stringline_root": cfg.stringline_root,
+        "billing_project": cfg.billing_project,
+        "data_project": cfg.data_project,
+        "location": cfg.location,
+        "allowed_datasets": [f"{p}.{d}" for p, d in cfg.allowed_datasets],
+        "tables": [
+            {
+                "dataset_id": t.dataset_id,
+                "fq_name": t.fq_name,
+                "columns": len(t.columns),
+                "owner": t.owner,
+                "permitted_for_default_groups": pe.can_access_table(cfg.default_groups, t).allowed,
+            }
+            for t in cfg.tables
+        ],
+        "metrics": [{"id": m.metric_id, "name": m.name, "synonyms": list(m.synonyms)} for m in cfg.metrics],
+        "concepts": [c.concept_id for c in cfg.concepts],
+        "policies": [r.rule_id for r in cfg.policies],
+    }
+    print(json.dumps(payload, indent=2))
+    return 0
+
+
+def cmd_export_skill(args: argparse.Namespace) -> int:
+    cfg = load_gateway_config(args.config)
+    sem = SemanticEngine(cfg, PolicyEngine(cfg))
+    groups = tuple(g.strip() for g in args.groups.split(",") if g.strip()) if args.groups is not None else None
+    if args.zip:
+        sem.export_claude_skill_zip(args.zip, actor_groups=groups)
+        print(f"Wrote Claude skill to {args.zip}")
+        return 0
+    md = sem.export_claude_skill(actor_groups=groups)
+    if args.out:
+        Path(args.out).write_text(md, encoding="utf-8")
+        print(f"Wrote Claude skill to {args.out}")
+    else:
+        print(md)
+    return 0
+
+
+def cmd_check_query(args: argparse.Namespace) -> int:
+    cfg = _load_config(args)
+    pe = PolicyEngine(cfg)
+    groups = tuple(g.strip() for g in args.groups.split(",") if g.strip()) if args.groups else cfg.default_groups
+
+    try:
+        check_sql_text(args.sql, max_chars=cfg.limits.max_sql_chars)
+        ast = analyze_sql_ast(args.sql, cfg.data_project, cfg.default_dataset)
+        check_ast_and_policies(ast, cfg, pe, groups)
+        out = {
+            "status": "allowed_local_guards",
+            "groups": list(groups),
+            "sql_fingerprint": sql_fingerprint(args.sql),
+            "direct_tables": [f"{p}.{d}.{t}" for p, d, t in ast.direct_tables],
+            "referenced_columns": list(ast.referenced_columns),
+            "has_select_star": ast.has_select_star,
+            "has_date_filter": ast.has_date_filter,
+        }
+        if args.dry_run:
+            bq = bigquery.Client(project=cfg.billing_project, location=cfg.location)
+            default_ds = bigquery.DatasetReference(cfg.data_project, cfg.default_dataset)
+            dry_sql = ast.qualified_sql if cfg.billing_project != cfg.data_project and ast.qualified_sql else args.sql
+            dry = bq.query(
+                dry_sql,
+                job_config=bigquery.QueryJobConfig(dry_run=True, use_query_cache=False, default_dataset=default_ds),
+            )
+            stats = (getattr(dry, "_properties", None) or {}).get("statistics", {}).get("query", {})
+            facts = DryRunFacts(
+                statement_type=dry.statement_type,
+                referenced_tables=[(t.project, t.dataset_id, t.table_id) for t in (dry.referenced_tables or [])],
+                referenced_routines=[str(r) for r in stats.get("referencedRoutines", [])],
+                bytes_processed=int(dry.total_bytes_processed or 0),
+            )
+            check_dry_run(facts, cfg, ast_facts=ast)
+            out["status"] = "allowed_live_dry_run"
+            out["dry_run_bytes"] = facts.bytes_processed
+            out["dry_run_referenced_tables"] = [f"{p}.{d}.{t}" for p, d, t in facts.referenced_tables]
+        print(json.dumps(out, indent=2))
+        return 0
+    except QueryRejected as exc:
+        print(
+            json.dumps(
+                {
+                    "status": "rejected",
+                    "error_class": exc.error_class,
+                    "policy_rule": exc.policy_rule,
+                    "denied_resource": exc.denied_resource,
+                    "reason": str(exc),
+                },
+                indent=2,
+            )
+        )
+        return 1
+
+
+def _read_feedback_json(path: str) -> tuple[FeedbackInput, TelemetryEvidence]:
+    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    fb_data = raw.get("data", raw)
+    fb = FeedbackInput(
+        feedback_id=raw.get("id") or fb_data.get("feedback_id") or "fb_manual000001",
+        kind=fb_data["kind"],
+        urgency=fb_data.get("urgency", "normal"),
+        summary=fb_data["summary"],
+        client=fb_data.get("client", "claude_ai"),
+        actor_id=fb_data.get("actor_id", ""),
+        actor_groups=tuple(fb_data.get("actor_groups", [])),
+        impact=fb_data.get("impact", ""),
+        goal=fb_data.get("goal", ""),
+        missing_entity=fb_data.get("missing_entity", ""),
+        stuck_metric=fb_data.get("stuck_metric", ""),
+        expected_vs_actual=fb_data.get("expected_vs_actual", ""),
+        related_tables=tuple(fb_data.get("related_tables", [])),
+        related_job_id=fb_data.get("related_job_id", ""),
+        suggested_grain=fb_data.get("suggested_grain", ""),
+    )
+
+    tel_raw = raw.get("telemetry", {})
+    tel = TelemetryEvidence(
+        unique_actors=int(tel_raw.get("unique_actors", 1)),
+        related_events_30d=int(tel_raw.get("related_events_30d", 1)),
+        failed_query_count=int(tel_raw.get("failed_query_count", 0)),
+        error_classes=tuple(tel_raw.get("error_classes", [])),
+        sql_fingerprints=tuple(tel_raw.get("sql_fingerprints", [])),
+        related_job_ids=tuple(tel_raw.get("related_job_ids", [])),
+        failed_sql_sample=str(tel_raw.get("failed_sql_sample", "")),
+        policy_rules_hit=tuple(tel_raw.get("policy_rules_hit", [])),
+        actor_provenance=tel_raw.get("actor_provenance", ""),
+    )
+    return fb, tel
+
+
+def cmd_triage(args: argparse.Namespace) -> int:
+    cfg = _load_config(args)
+    bq = bigquery.Client(project=cfg.billing_project, location=cfg.location)
+    try:
+        rows = list_feedback_inbox(bq, cfg, days=args.days, limit=args.limit)
+    except EvidenceUnavailable as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    if args.format == "json":
+        print(json.dumps(jsonable(rows), indent=2))
+    else:
+        print("feedback_id\ttimestamp\tkind\turgency\tsummary")
+        for row in rows:
+            summary = " ".join((row["summary"] or "").split())[:80]
+            print(f"{row['feedback_id']}\t{jsonable(row['timestamp'])}\t{row['kind']}\t{row['urgency']}\t{summary}")
+    return 0
+
+
+def cmd_synth_ticket(args: argparse.Namespace) -> int:
+    cfg = _load_config(args)
+    bq = None
+    if args.live_bq or not args.feedback_json:
+        bq = bigquery.Client(project=cfg.billing_project, location=cfg.location)
+    if args.feedback_json:
+        fb, tel = _read_feedback_json(args.feedback_json)
+        if args.create_github_issue:
+            # Refused SQL may contain literals; a published issue carries its metadata only, as the inbox path does.
+            tel = replace(tel, failed_sql_sample="")
+        ticket = synthesize_with_metadata(cfg, fb, tel, bq)
+    else:
+        try:
+            ticket = synthesize_from_inbox(
+                bq, cfg, feedback_id=args.feedback_id, days=args.days, live_bq=args.live_bq,
+            )
+        except EvidenceUnavailable as exc:
+            print(exc, file=sys.stderr)
+            return 1
+
+    if args.out or not args.create_github_issue:
+        output = json.dumps(ticket.to_dict(), indent=2) + "\n" if args.format == "json" else ticket.to_markdown()
+        if args.out:
+            Path(args.out).write_text(output, encoding="utf-8")
+        else:
+            print(output, end="")
+    if args.create_github_issue:
+        markdown = ticket.to_markdown()
+        command = ["gh", "issue", "create"]
+        if args.repo:
+            command.extend(["--repo", args.repo])
+        command.extend(["--title", ticket.markdown_title(), "--body-file", "-"])
+        if args.dry_run:
+            print(shlex.join(command))
+            print(markdown, end="")
+        else:
+            try:
+                subprocess.run(command, input=markdown, text=True, check=True)
+            except (OSError, subprocess.CalledProcessError) as exc:
+                print(f"Could not create GitHub issue: {exc}", file=sys.stderr)
+                return 1
+    return 0
+
+
+def cmd_triage_mcp(args: argparse.Namespace) -> int:
+    from refdesk.triage_mcp import create_triage_mcp_server
+
+    cfg = _load_config(args)
+    flags = {
+        name: True for name in ("enable_github_preview", "enable_issue_writes", "read_only") if getattr(args, name)
+    }
+    if args.toolsets is not None:
+        flags["toolsets"] = args.toolsets
+    try:
+        server = create_triage_mcp_server(cfg, cache_ttl_s=args.cache_ttl, **flags)
+    except ValueError as exc:
+        print(f"refdesk triage-mcp: {exc}", file=sys.stderr)
+        return 2
+    server.run(transport="stdio")
+    return 0
+
+
+def _bq(cfg) -> bigquery.Client:
+    return bigquery.Client(project=cfg.billing_project, location=cfg.location)
+
+
+def cmd_demand(args: argparse.Namespace) -> int:
+    cfg = _load_config(args)
+    try:
+        rows = list_demand_clusters(_bq(cfg), cfg, limit=args.limit, demand_type=args.demand_type)
+    except EvidenceUnavailable as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    if args.format == "json":
+        print(json.dumps(jsonable(rows), indent=2))
+        return 0
+    print("cluster_key\tdemand_type\tdemand_score\tactors\tfeedback\tdenials\truns\tlast_seen")
+    for row in rows:
+        print(
+            f"{row['cluster_key']}\t{row['demand_type']}\t{row['demand_score']}\t{row['distinct_actors_28d']}\t"
+            f"{row['feedback_count_28d']}\t{row['denial_count_28d']}\t{row['runs_28d']}\t{jsonable(row['last_seen'])}"
+        )
+    return 0
+
+
+def cmd_spec(args: argparse.Namespace) -> int:
+    from refdesk import issues
+
+    cfg = _load_config(args)
+    feedback = _read_feedback_json(args.feedback_json)[0] if args.feedback_json else None
+    bq = _bq(cfg) if args.cluster_key or args.live_bq else None
+    try:
+        build = synthesize_spec(
+            bq, cfg, cluster_key=args.cluster_key or "", feedback=feedback, live_bq=args.live_bq,
+        )
+    except (EvidenceUnavailable, ValueError) as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    if args.out or not args.create_issue:
+        output = spec_mod.dumps_spec(build.spec) if args.format == "json" else spec_mod.render_issue(build.spec)
+        if args.out:
+            Path(args.out).write_text(output, encoding="utf-8")
+        else:
+            print(output, end="")
+    if args.create_issue:
+        try:
+            result = issues.create_spec_issue(build.spec, cfg, repo=args.repo or "", dry_run=args.dry_run)
+        except (issues.IssuePublishError, ValueError) as exc:
+            print(f"Could not publish the spec issue: {exc}", file=sys.stderr)
+            return 1
+        print(json.dumps(result, indent=2))
+    return 0
+
+
+def _spec_check_result(status: str, stage: str, cluster: str, reasons: list[str]) -> None:
+    print(json.dumps({"status": status, "stage": stage, "cluster_key": cluster, "reasons": reasons}, indent=2))
+
+
+def cmd_spec_check(args: argparse.Namespace) -> int:
+    """Exit 0 pass, 2 refuse, 1 error (the guard could not evaluate)."""
+    try:
+        spec = spec_mod.load_spec_file(args.spec)
+    except (OSError, ValueError):
+        _spec_check_result("refused", args.stage, "", ["invalid_spec"])
+        return 2
+    cluster = spec["cluster_key"]
+    try:
+        if args.stage == "pre":
+            cfg = _load_config(args)
+            probe = None
+            if args.live_bq and spec["change_type"] == "expose_existing_column":
+                target = spec["target"]
+                table, column = spec_mod.resolve_column_target(cfg, f"{target['table']}.{target['column']}")
+                probe = probe_target_column(_bq(cfg), cfg, table, column) if table else spec_mod.ColumnProbe()
+            reasons = spec_mod.check_spec_pre(spec, cfg, probe=probe, offline_trust_spec=args.offline_trust_spec)
+        else:
+            reasons = spec_mod.check_spec_post(spec, args.config, base=args.base, head=args.head)
+    except (spec_mod.SpecCheckError, EvidenceUnavailable, OSError, ValueError) as exc:
+        print(f"spec-check could not evaluate: {str(exc)[:500]}", file=sys.stderr)
+        _spec_check_result("error", args.stage, cluster, [])
+        return 1
+    _spec_check_result("refused" if reasons else "pass", args.stage, cluster, reasons)
+    return 2 if reasons else 0
+
+
+def cmd_shipped_add(args: argparse.Namespace) -> int:
+    import datetime as dt
+
+    from refdesk.shipped import add_entry
+
+    try:
+        spec = spec_mod.load_spec_file(args.spec)
+    except (OSError, ValueError) as exc:
+        print(f"Invalid spec: {exc}", file=sys.stderr)
+        return 2
+    target = spec["target"]
+    change_type = spec["change_type"]
+    if change_type == "expose_existing_column":
+        tables = [target["table"]]
+    elif change_type == "add_canonical_metric":
+        tables = list(target["related_tables"])
+    else:
+        change_type = change_type if change_type == "materialize_recurring_query" else "other"
+        tables = list(args.table or ())
+    if args.table and tables != list(args.table):
+        print("--table is only for specs without a target table (materialize or human-reviewed changes).", file=sys.stderr)
+        return 2
+    if not tables:
+        print("This spec names no table; pass --table DATASET.TABLE for what shipped.", file=sys.stderr)
+        return 2
+    try:
+        entry = add_entry(
+            Path(args.config).parent / "shipped.yaml",
+            entry_id=spec["cluster_key"],
+            change_type=change_type,
+            tables=tables,
+            shipped=dt.date.fromisoformat(args.shipped) if args.shipped else None,
+            column=target["column"] if change_type == "expose_existing_column" else "",
+            metric=target["metric"] if change_type == "add_canonical_metric" else "",
+            issue=args.issue,
+            feedback_ids=spec["feedback_ids"],
+        )
+    except ValueError as exc:
+        print(f"Could not add the shipped entry: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(entry.to_doc(), indent=2))
+    return 0
+
+
+def cmd_notify_shipped(args: argparse.Namespace) -> int:
+    """Exit 0 sent (or dry run), 2 refused, 1 error or a failed delivery. Prints counts, never addresses."""
+    from refdesk import notify
+
+    try:
+        result = notify.notify_shipped(
+            args.config,
+            base=args.base,
+            head=args.head,
+            allow_initial=args.allow_initial,
+            max_posts=args.max_posts,
+            slack_webhook_env=args.slack_webhook_env or "",
+            dm=args.dm_requesters,
+            slack_token_env=args.slack_token_env or "",
+            dry_run=args.dry_run,
+            billing_project=args.billing_project or "",
+        )
+    except notify.NotifyRefused as exc:
+        print(f"Refused: {exc}", file=sys.stderr)
+        return 2
+    except notify.NotifyError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps(result, indent=2))
+    return 1 if result["status"] == "partial_failure" else 0
+
+
+def _non_negative_int(value: str) -> int:
+    number = int(value)
+    if number < 0:
+        raise argparse.ArgumentTypeError("must be a non-negative integer")
+    return number
+
+
+def _positive_int(value: str) -> int:
+    number = int(value)
+    if number <= 0:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return number
+
+
+def cmd_serve(args: argparse.Namespace) -> int:
+    import uvicorn
+    from refdesk.server import build_asgi_app
+
+    cfg = load_gateway_config(args.config)
+    app, _ = build_asgi_app(cfg)
+    uvicorn.run(app, host=args.host, port=args.port, proxy_headers=True, forwarded_allow_ips="*")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(prog="refdesk", description="Governed BigQuery MCP gateway, feedback triage, and demand CLI")
+    parser.add_argument("-V", "--version", action="version", version=f"refdesk {__version__}")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_ins = sub.add_parser("inspect", help="Inspect loaded Stringline / YAML catalog")
+    p_ins.add_argument("--config", required=True)
+    p_ins.set_defaults(func=cmd_inspect)
+
+    p_sk = sub.add_parser("export-skill", help="Export companion Claude SKILL.md from catalog")
+    p_sk.add_argument("--config", required=True)
+    p_sk.add_argument("--groups", help="Comma-separated actor groups")
+    skill_output = p_sk.add_mutually_exclusive_group()
+    skill_output.add_argument("--out")
+    skill_output.add_argument("--zip", help="Write an uploadable Claude skill zip")
+    p_sk.set_defaults(func=cmd_export_skill)
+
+    p_chk = sub.add_parser("check-query", help="Test a SQL query against safety, policy, and optional live BQ dry-run")
+    p_chk.add_argument("--config", required=True)
+    p_chk.add_argument("--sql", required=True)
+    p_chk.add_argument("--groups", default="")
+    p_chk.add_argument("--dry-run", action="store_true")
+    p_chk.set_defaults(func=cmd_check_query)
+
+    p_triage = sub.add_parser("triage", help="List recent feedback in the BigQuery inbox")
+    p_triage.add_argument("--config", required=True)
+    p_triage.add_argument("--days", type=_positive_int, default=7)
+    p_triage.add_argument("--limit", type=_positive_int, default=20)
+    p_triage.add_argument("--format", choices=["table", "json"], default="table")
+    p_triage.set_defaults(func=cmd_triage)
+
+    p_triage_mcp = sub.add_parser("triage-mcp", help="Run the maintainer MCP server over stdio")
+    p_triage_mcp.add_argument("--config", required=True)
+    p_triage_mcp.add_argument(
+        "--cache-ttl", type=_non_negative_int, default=300,
+        help="In-process TTL cache seconds for read-only triage queries (default: 300; 0 disables)",
+    )
+    p_triage_mcp.add_argument(
+        "--enable-github-preview", action="store_true",
+        help="Add read-only GitHub issue previews in demand.issue_repo",
+    )
+    p_triage_mcp.add_argument(
+        "--enable-issue-writes", action="store_true",
+        help="Add GitHub preview and confirmed issue publishing in demand.issue_repo",
+    )
+    p_triage_mcp.add_argument(
+        "--read-only", action="store_true", help="Require a read-only surface (incompatible with --enable-issue-writes)",
+    )
+    p_triage_mcp.add_argument(
+        "--toolsets", help="Select enabled toolsets from triage,issues.preview,issues.publish (comma-separated)",
+    )
+    p_triage_mcp.set_defaults(func=cmd_triage_mcp)
+
+    p_demand = sub.add_parser("demand", help="List demand clusters from v_demand_clusters")
+    p_demand.add_argument("--config", required=True)
+    p_demand.add_argument("--limit", type=_positive_int, default=20)
+    p_demand.add_argument("--demand-type", choices=["", *spec_mod.DEMAND_TYPES], default="")
+    p_demand.add_argument("--format", choices=["table", "json"], default="table")
+    p_demand.set_defaults(func=cmd_demand)
+
+    p_spec = sub.add_parser("spec", help="Build the spec v1 of a demand cluster or a feedback report")
+    p_spec.add_argument("--config", required=True)
+    spec_source = p_spec.add_mutually_exclusive_group(required=True)
+    spec_source.add_argument("--cluster-key", help="A dc_<16 hex> key from `refdesk demand`")
+    spec_source.add_argument("--feedback-json")
+    p_spec.add_argument("--live-bq", action="store_true", help="Probe the target column's live metadata")
+    p_spec.add_argument("--format", choices=["json", "md"], default="json", help="json: the spec; md: the issue body")
+    p_spec.add_argument("--out", help="Write the spec (or issue body) to this file")
+    p_spec.add_argument("--create-issue", action="store_true", help="File the spec as a GitHub issue (deduplicated)")
+    p_spec.add_argument("--repo", metavar="OWNER/REPO", help="Issue destination (defaults to demand.issue_repo)")
+    p_spec.add_argument("--dry-run", action="store_true", help="Preview the issue without creating it")
+    p_spec.set_defaults(func=cmd_spec)
+
+    p_sc = sub.add_parser("spec-check", help="Check a spec before (pre) or a change after (post) a factory run")
+    p_sc.add_argument("--config", required=True)
+    p_sc.add_argument("--spec", required=True)
+    p_sc.add_argument("--stage", choices=["pre", "post"], required=True)
+    p_sc.add_argument("--base", help="Base commit (post stage)")
+    p_sc.add_argument("--head", default="HEAD", help="Head commit (post stage; HEAD requires a clean worktree)")
+    p_sc.add_argument("--live-bq", action="store_true", help="Probe the target column live (pre stage)")
+    p_sc.add_argument("--offline-trust-spec", action="store_true",
+                      help="Pre stage without --live-bq: trust the spec's own probe facts")
+    p_sc.set_defaults(func=cmd_spec_check)
+
+    p_sa = sub.add_parser("shipped-add", help="Record a shipped spec in shipped.yaml next to gateway.yaml")
+    p_sa.add_argument("--config", required=True)
+    p_sa.add_argument("--spec", required=True)
+    p_sa.add_argument("--issue", type=_positive_int)
+    p_sa.add_argument("--shipped", metavar="YYYY-MM-DD", help="Ship date (default: today, UTC)")
+    p_sa.add_argument("--table", action="append", help="DATASET.TABLE, only for specs without a target table")
+    p_sa.set_defaults(func=cmd_shipped_add)
+
+    p_ns = sub.add_parser("notify-shipped", help="Announce shipped.yaml entries added between two commits")
+    p_ns.add_argument("--config", required=True)
+    p_ns.add_argument("--base", required=True, help="Base commit (an all-zero SHA needs --allow-initial)")
+    p_ns.add_argument("--head", default="HEAD")
+    p_ns.add_argument("--allow-initial", action="store_true", help="Treat an all-zero base as an empty shipped.yaml")
+    p_ns.add_argument("--max-posts", type=_positive_int, default=10,
+                      help="Refuse the run when more entries are new than this")
+    p_ns.add_argument("--slack-webhook-env", metavar="ENV", help="Env var holding an https://hooks.slack.com/ URL")
+    p_ns.add_argument("--dm-requesters", action="store_true", help="DM each entry's requesters through Slack")
+    p_ns.add_argument("--slack-token-env", metavar="ENV", help="Env var holding the Slack bot token for DMs")
+    p_ns.add_argument("--dry-run", action="store_true", help="Show what would be sent; send nothing")
+    p_ns.set_defaults(func=cmd_notify_shipped)
+
+    p_tk = sub.add_parser("synth-ticket", help="Synthesize an engineering ticket from feedback + telemetry + BQ metadata")
+    p_tk.add_argument("--config", required=True)
+    feedback_source = p_tk.add_mutually_exclusive_group(required=True)
+    feedback_source.add_argument("--feedback-json")
+    feedback_source.add_argument("--feedback-id", help="Find a feedback event by ID within the last 30 days")
+    feedback_source.add_argument("--latest", action="store_true", help="Use the most recent feedback event")
+    p_tk.add_argument("--days", type=_positive_int, default=30, help="Lookback window for --latest")
+    p_tk.add_argument("--live-bq", action="store_true", help="Probe live warehouse column metadata")
+    p_tk.add_argument("--format", choices=["md", "json"], default="md")
+    p_tk.add_argument("--out", help="Write the ticket to this file")
+    p_tk.add_argument("--create-github-issue", action="store_true", help="Publish the ticket to GitHub")
+    p_tk.add_argument("--repo", metavar="OWNER/REPO", help="GitHub issue destination (defaults to the current repository)")
+    p_tk.add_argument("--dry-run", action="store_true", help="Preview GitHub issue creation without publishing")
+    p_tk.set_defaults(func=cmd_synth_ticket)
+
+    p_srv = sub.add_parser("serve", help="Run the MCP gateway locally")
+    p_srv.add_argument("--config", required=True)
+    p_srv.add_argument("--host", default="127.0.0.1")
+    p_srv.add_argument("--port", type=int, default=8765)
+    p_srv.set_defaults(func=cmd_serve)
+
+    for p_bq in (p_ins, p_chk, p_triage, p_triage_mcp, p_demand, p_spec, p_sc, p_ns, p_tk):
+        p_bq.add_argument(
+            "--billing-project",
+            type=_billing_project_id,
+            help="Override bigquery.billing_project (also read from REFDESK_BILLING_PROJECT)",
+        )
+
+    args = parser.parse_args(argv)
+    if args.command == "synth-ticket" and (args.repo or args.dry_run) and not args.create_github_issue:
+        p_tk.error("--repo and --dry-run require --create-github-issue")
+    if args.command == "spec" and (args.repo or args.dry_run) and not args.create_issue:
+        p_spec.error("--repo and --dry-run require --create-issue")
+    if args.command == "spec-check" and args.stage == "post" and not args.base:
+        p_sc.error("--stage post requires --base")
+    if args.command == "spec-check" and args.stage == "post" and args.billing_project:
+        p_sc.error("--billing-project is only for --stage pre")
+    if args.command == "notify-shipped" and args.dm_requesters and not args.dry_run and not args.slack_token_env:
+        p_ns.error("--dm-requesters requires --slack-token-env (or --dry-run)")
+    sys.exit(args.func(args))

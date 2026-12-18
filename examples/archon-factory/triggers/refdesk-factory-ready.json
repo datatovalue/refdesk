@@ -1,0 +1,25 @@
+{
+  "bindingId": "refdesk-factory-ready",
+  "hostId": "factory-host",
+  "runAsUserId": "00000000-0000-4000-8000-000000000000",
+  "resource": "github:acme/commerce-estate:refdesk-fulfill",
+  "overlap": "queue",
+  "launch": {
+    "cwd": "/srv/archon/commerce-estate",
+    "workflowName": "refdesk-fulfill",
+    "inputs": {},
+    "isolation": { "kind": "default" }
+  },
+  "selector": {
+    "kind": "label.changed",
+    "actions": ["added"],
+    "repository": { "host": "github.com", "path": "acme/commerce-estate" },
+    "predicates": [
+      { "field": "label.name", "equals": "refdesk:factory-ready" },
+      { "field": "subject.kind", "equals": "issue" },
+      { "field": "label.actor.login", "in": ["acme-data-lead", "acme-analytics-eng"] }
+    ]
+  },
+  "inputMapping": { "issue": { "source": "field", "field": "subject.number" } },
+  "item": { "field": "subject.number", "prefix": "issue-" }
+}

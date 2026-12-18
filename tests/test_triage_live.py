@@ -1,0 +1,966 @@
+from __future__ import annotations
+
+import json
+import logging
+import re
+from dataclasses import replace
+from datetime import datetime, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from zipfile import ZipFile
+
+import jsonschema
+import pytest
+import sqlglot
+from google.api_core.exceptions import Forbidden, NotFound
+from google.cloud import bigquery
+from sqlglot import exp
+from sqlglot.executor import execute
+
+from refdesk.cli import main
+from refdesk.config import ColumnSpec, ConceptSpec, GatewayConfig, PolicyRule, TableSpec, TriageConfig, load_gateway_config
+from refdesk.triage import (
+    ColumnLocation,
+    FeedbackInput,
+    TelemetryEvidence,
+    classify_dataset_layer,
+    probe_bigquery_columns_live,
+    synthesize_ticket,
+)
+
+ROOT = Path(__file__).resolve().parents[1]
+ACME_CONFIG = ROOT / "examples/acme-commerce/gateway.yaml"
+NOW = datetime(2026, 12, 16, 12, tzinfo=timezone.utc)
+TARGET = TableSpec(
+    "curated.activity", "data-project", "curated", "activity",
+    contract_file="contracts/activity.odcs.yaml", columns=(ColumnSpec("request_count"),),
+)
+CONFIG = GatewayConfig(
+    "Test Refdesk", "billing-project", TARGET.project, "EU", TARGET.dataset,
+    allowed_datasets=((TARGET.project, TARGET.dataset),),
+    tables=(TARGET,),
+    triage=TriageConfig(max_bytes_billed_gib=10 / 1024, dataset_layers={"CuRaTeD": "staging"}),  # BigQuery's 10 MiB minimum
+)
+FEEDBACK = FeedbackInput(
+    feedback_id="fb_'example", kind="data_gap", urgency="normal",
+    summary="Need cache_hit_count for the activity report.",
+    missing_entity="cache_hit_count", related_tables=(TARGET.fq_name,), related_job_id="job_'example",
+)
+ROW = {
+    "timestamp": NOW, "feedback_id": FEEDBACK.feedback_id, "kind": FEEDBACK.kind,
+    "urgency": FEEDBACK.urgency, "summary": FEEDBACK.summary, "missing_entity": FEEDBACK.missing_entity,
+    "related_job_id": FEEDBACK.related_job_id, "related_tables": [TARGET.fq_name],
+    "client": FEEDBACK.client, "actor_id": None, "actor_groups": None, "stuck_metric": None,
+}
+COLUMN = {
+    "table_catalog": TARGET.project, "table_schema": TARGET.dataset, "table_name": TARGET.table,
+    "column_name": "cache_hit_count", "data_type": "INT64",
+}
+RECURRING_VIEW = "billing-project.mcp_telemetry.v_recurring_queries"
+JOBS_VIEW = "billing-project.region-eu.INFORMATION_SCHEMA.JOBS_BY_PROJECT"
+MISSING_JOB_SQL_ROLE = "Missing roles/bigquery.resourceViewer to read SQL text from INFORMATION_SCHEMA.JOBS_BY_PROJECT."
+
+
+def _candidate(fingerprint, *, client="shared", runs_28d=12, **metrics):
+    unset = dict.fromkeys(
+        ("actors_28d", "active_days_28d", "est_usd_28d", "p95_ms", "cache_hit_rate", "truncation_rate", "empty_rate"),
+    )
+    return {
+        "client": client, "sql_fingerprint": fingerprint, "runs_28d": runs_28d, "first_seen": NOW, "last_seen": NOW,
+        "sample_job_id": f"job_{fingerprint}", "referenced_tables": [TARGET.fq_name], **unset, **metrics,
+    }
+
+
+# A v_recurring_queries page in rank order: actors x active days, then cost, runs, client, fingerprint.
+CANDIDATES = [
+    _candidate("every_signal", actors_28d=3, active_days_28d=5, est_usd_28d=5.0, p95_ms=5001, cache_hit_rate=0.49,
+               truncation_rate=0.11, empty_rate=0.31),
+    _candidate("at_thresholds", actors_28d=5, active_days_28d=3, est_usd_28d=4.99, p95_ms=5000, cache_hit_rate=0.0,
+               truncation_rate=0.1, empty_rate=0.3),
+    _candidate("slow_unknown_cache", actors_28d=2, active_days_28d=7, p95_ms=9000),
+    _candidate("four_days", actors_28d=3, active_days_28d=4, p95_ms=9000, cache_hit_rate=0.5),
+    _candidate("more_runs", client="zeta", actors_28d=1, active_days_28d=9, runs_28d=13),
+    _candidate("tie_a", client="acme", actors_28d=1, active_days_28d=9),
+    _candidate("tie_b", client="acme", actors_28d=1, active_days_28d=9),
+    _candidate("tie_shared", actors_28d=1, active_days_28d=9),
+    _candidate("shared_connector_only", active_days_28d=28, est_usd_28d=50.0, runs_28d=400),
+]
+CANDIDATE_SIGNALS = {
+    "every_signal": ["high_adoption", "high_cost", "slow_uncached", "high_truncation", "high_empty_rate"],
+    "slow_unknown_cache": ["slow_uncached"],
+    "shared_connector_only": ["high_cost"],
+}
+
+
+class FakeBigQuery:
+    def __init__(self, *results):
+        self.results = iter(results)
+        self.calls = []
+        self.result_timeouts = []
+
+    def query(self, sql, *, job_config=None, timeout=None):
+        self.calls.append((sql, job_config, timeout))
+        rows = next(self.results)
+
+        def result(*, timeout=None):
+            self.result_timeouts.append(timeout)
+            if isinstance(rows, Exception):
+                raise rows
+            return iter(rows)
+
+        return SimpleNamespace(result=result)
+
+
+def _parameters(call, cap=10 * 2**20):
+    sql, config, timeout = call
+    assert isinstance(config, bigquery.QueryJobConfig)
+    assert config.maximum_bytes_billed == cap
+    assert int(config.job_timeout_ms) == 30_000
+    assert timeout == 30
+    params = {p.name: p for p in config.query_parameters}
+    assert params
+    assert all(f"@{name}" in sql for name in params)
+    return sql, params
+
+
+def _bigquery_select(sql, table):
+    """Parse `sql` as a single BigQuery SELECT that reads only `table`."""
+    (tree,) = sqlglot.parse(sql, read="bigquery")
+    assert isinstance(tree, exp.Select)
+    assert [".".join(part.name for part in ref.parts) for ref in tree.find_all(exp.Table)] == [table]
+    return tree
+
+
+def _execute_select(sql, params, table, rows):
+    """Run a captured BigQuery SELECT in memory, binding its scalar parameters."""
+    tree = _bigquery_select(sql, table).transform(
+        lambda node: exp.convert(params[node.name].value) if isinstance(node, exp.Parameter) else node,
+    )
+    for ref in list(tree.find_all(exp.Table)):
+        ref.replace(exp.to_table("source"))
+    result = execute(tree, tables={"source": list(rows)})
+    return [dict(zip(result.columns, values)) for values in result.rows]
+
+
+def test_feedback_inbox_and_lookup_bind_values_and_bound_time():
+    from refdesk.evidence import fetch_feedback_by_id, fetch_latest_feedback, list_feedback_inbox
+
+    bq = FakeBigQuery([ROW], [ROW], [ROW], [])
+    assert list_feedback_inbox(bq, CONFIG, days=8, limit=3) == [ROW]
+    assert fetch_latest_feedback(bq, CONFIG, days=7) == (FEEDBACK, NOW)
+    assert fetch_feedback_by_id(bq, CONFIG, FEEDBACK.feedback_id) == (FEEDBACK, NOW)
+    assert fetch_latest_feedback(bq, CONFIG) is None
+
+    for call in bq.calls:
+        sql, params = _parameters(call)
+        assert "`billing-project.mcp_feedback.v_feedback`" in sql
+        assert "timestamp >=" in sql
+        assert "ORDER BY timestamp DESC" in sql
+        assert FEEDBACK.feedback_id not in sql
+    assert {name: p.value for name, p in _parameters(bq.calls[0])[1].items()} == {"days": 8, "limit": 3}
+    assert _parameters(bq.calls[1])[1]["days"].value == 7
+    assert _parameters(bq.calls[2])[1]["feedback_id"].value == FEEDBACK.feedback_id
+    assert bq.result_timeouts == [30] * 4
+
+
+@pytest.mark.parametrize("lookup", ["list_feedback_inbox", "fetch_feedback_by_id", "fetch_latest_feedback"])
+def test_missing_feedback_view_explains_terraform_stage(lookup):
+    from refdesk import evidence
+
+    args = (FEEDBACK.feedback_id,) if lookup == "fetch_feedback_by_id" else ()
+    with pytest.raises(RuntimeError, match=r"mcp_feedback\.v_feedback.*Terraform Stage 3.*create_ri_views = true"):
+        getattr(evidence, lookup)(FakeBigQuery(NotFound("missing view")), CONFIG, *args)
+
+
+def test_telemetry_filters_and_aggregates_shared_actor_evidence():
+    from refdesk.evidence import fetch_telemetry_evidence
+
+    bq = FakeBigQuery([
+        {"actor_id": "", "client": "shared", "event": "query_rejected", "error_class": "missing_column",
+         "sql_fingerprint": "fingerprint", "policy_rule": "rule", "refused_sql": "SELECT cache_hit_count"},
+        {"actor_id": None, "client": "shared", "event": "query", "job_id": FEEDBACK.related_job_id,
+         "sql_fingerprint": "fingerprint"},
+        {"actor_id": "shared", "client": "another", "event": "query_error", "error_class": "syntax_error"},
+        {"actor_id": "shared", "client": "another", "event": "metric_lookup"},
+        {"actor_id": None, "client": None, "event": "table_inspect"},
+    ])
+    result = fetch_telemetry_evidence(bq, CONFIG, FEEDBACK, NOW, window_days=9)
+    assert result == TelemetryEvidence(
+        unique_actors=2, related_events_30d=5, failed_query_count=2,
+        error_classes=("missing_column", "syntax_error"), sql_fingerprints=("fingerprint",),
+        related_job_ids=(FEEDBACK.related_job_id,), policy_rules_hit=("rule",),
+        failed_sql_sample="SELECT cache_hit_count", actor_provenance="shared_connector",
+    )
+    sql, params = _parameters(bq.calls[0])
+    assert "timestamp >=" in sql and "TIMESTAMP_SUB(@fb_time, INTERVAL @window_days DAY)" in sql
+    assert "AND timestamp <= TIMESTAMP_ADD(@fb_time, INTERVAL 2 HOUR)" in sql
+    assert "AND event NOT IN ('request', 'request_received')" in sql
+    # Shared-connector feedback with specific anchors must NOT sweep unrelated chats via `client = @client`.
+    assert "client = @client" not in sql
+    assert "actor_id = @actor_id" not in sql
+    assert "job_id = @related_job_id" in sql
+    assert "UNNEST(referenced_tables)" in sql and "UNNEST(@related_tables)" in sql
+    assert "LOWER(table_name) IN UNNEST(@related_tables)" in sql
+    assert all(f"LOWER({field}) LIKE pat" in sql for field in ("metric_query", "table_name", "denied_resource"))
+    assert params["window_days"].value == 9
+    assert params["fb_time"].value == NOW
+    assert params["related_job_id"].value == FEEDBACK.related_job_id
+    assert TARGET.fq_name in params["related_tables"].values
+    assert TARGET.short_name in params["related_tables"].values
+    assert params["patterns"].values == [r"%cache\_hit\_count%"]
+    assert FEEDBACK.related_job_id not in sql
+    assert bq.result_timeouts == [30]
+
+    # Dotted `dataset.table.column` missing_entity yields only the leaf column token, not dataset/table prefixes.
+    from refdesk.triage import extract_search_tokens
+
+    dotted = FeedbackInput(
+        feedback_id="fb_dotted", kind="data_gap", urgency="normal", summary="Need cache hits",
+        missing_entity=f"{TARGET.short_name}.cache_hit_count",
+        related_tables=(TARGET.short_name,),
+    )
+    assert extract_search_tokens(dotted) == ["cache_hit_count"]
+
+    # When feedback has NO specific anchors, fall back to the shared-client +/-2h window.
+    unanchored = FeedbackInput(feedback_id="fb_unanchored", kind="frustration", urgency="low", summary="help", client="shared")
+    bq_fallback = FakeBigQuery([])
+    fetch_telemetry_evidence(bq_fallback, CONFIG, unanchored, NOW)
+    fb_sql, fb_params = _parameters(bq_fallback.calls[0])
+    assert "client = @client" in fb_sql and fb_params["client"].value == "shared"
+    assert "TIMESTAMP_SUB(@fb_time, INTERVAL 2 HOUR) AND TIMESTAMP_ADD(@fb_time, INTERVAL 2 HOUR)" in fb_sql
+
+    # When an individual actor_id is present, include actor_id +/-2h scoping.
+    named = FeedbackInput(
+        feedback_id="fb_named", kind="data_gap", urgency="normal", summary="Need cache_hit_count",
+        client="shared", actor_id="user_hash_1", related_tables=(TARGET.short_name,),
+    )
+    bq_actor = FakeBigQuery([])
+    fetch_telemetry_evidence(bq_actor, CONFIG, named, NOW)
+    actor_sql, actor_params = _parameters(bq_actor.calls[0])
+    assert "actor_id = @actor_id" in actor_sql and actor_params["actor_id"].value == "user_hash_1"
+    assert "client = @client" not in actor_sql
+
+
+@pytest.fixture
+def acme():
+    config = load_gateway_config(ACME_CONFIG)
+    return replace(config, default_groups=("group:default/analytics",))
+
+
+@pytest.mark.parametrize("qualifier,related_tables", [
+    ("curated_mart", ("curated_mart.orders_daily",)),
+    ("curated_mart", ()),
+    ("acme-analytics.curated_mart", ()),
+])
+def test_telemetry_correlates_same_actor_denials_to_feedback_target(acme, caplog, qualifier, related_tables):
+    from refdesk.evidence import fetch_telemetry_evidence
+    from refdesk.server import GatewayRuntime, ToolError, current_actor_id
+
+    customer_events = acme.find_table("staging.customer_events")
+    customer_events_with_email = replace(customer_events, columns=tuple(
+        replace(column, name="email_address") if column.name == "customer_email" else column
+        for column in customer_events.columns
+    ))
+    config = replace(acme, tables=tuple(
+        customer_events_with_email if table == customer_events else table for table in acme.tables
+    ))
+    actor = "analyst_hash"
+    token = current_actor_id.set(actor)
+    try:
+        runtime = GatewayRuntime(config, bq_client=object())
+        for query in ("SELECT email_address FROM staging.customer_events",
+                      "SELECT utm_campaign FROM curated_mart.orders_daily"):
+            with caplog.at_level(logging.INFO, logger="refdesk"), pytest.raises(ToolError):
+                runtime.run_query(query)
+    finally:
+        current_actor_id.reset(token)
+
+    denials = [json.loads(record.getMessage()) for record in caplog.records if record.name == "refdesk"]
+    assert [(row["event"], row["actor_id"], row["policy_rule"], row["denied_resource"]) for row in denials] == [
+        ("policy_denied", actor, "global.personal_data_restricted", "dataset:staging/customer_events.email_address"),
+        ("policy_denied", actor, "contract.uncontracted_column", "curated_mart.orders_daily.utm_campaign"),
+    ]
+    feedback = replace(FEEDBACK, actor_id=actor, related_job_id="", related_tables=related_tables,
+                       missing_entity=f"{qualifier}.orders_daily.utm_campaign")
+    bq = FakeBigQuery(denials)
+    evidence = fetch_telemetry_evidence(bq, config, feedback, NOW)
+    assert evidence.policy_rules_hit == ("contract.uncontracted_column",)
+    assert evidence.related_events_30d == evidence.unique_actors == 1
+    sql, params = _parameters(bq.calls[0], cap=2**30)
+    assert "actor_id = @actor_id" in sql and params["actor_id"].value == actor
+    assert "curated_mart.orders_daily" in params["related_tables"].values
+    ticket = synthesize_ticket(config=config, feedback=feedback, telemetry=evidence, warehouse_matches=[])
+    assert ticket.root_cause == "missing_source_data"
+
+
+@pytest.mark.parametrize("entity,tables,metric,job,resource,keep", [
+    ("curated_mart.orders_daily.utm_campaign", ("curated_mart.orders_daily",), "", "",
+     "dataset:commerce/orders_daily.secret_col", False),
+    ("curated_mart.orders_daily.utm_campaign", (), "", "",
+     "dataset:staging/customer_events.utm_campaign", False),
+    ("other_mart.orders_daily.utm_campaign", (), "", "",
+     "curated_mart.orders_daily.utm_campaign", False),
+    ("staging.customer_events.email_address", (), "", "", "dataset:staging/customer_events", True),
+    ("staging.customer_events.email_address", (), "", "", "dataset:staging/customer_events.*", True),
+    ("email_address", ("staging.customer_events",), "", "", "dataset:staging/customer_events.email_address", True),
+    ("customer_events", (), "", "", "dataset:staging/customer_events", True),
+    ("customer_events", (), "", "", "dataset:staging/customer_events.*", True),
+    ("staging.customer_events", (), "", "", "dataset:staging/customer_events.email_address", True),
+    ("staging.customer_events.email_address", (), "", "", "acme-analytics.staging.customer_events.email_address", True),
+    ("staging.customer_events.email_address", (), "", "", "archive.staging.customer_events.email_address", False),
+    ("archive.staging.customer_events.email_address", (), "", "", "staging.customer_events.email_address", False),
+    ("staging.customer_events.email_address", (), "", "", "staging.customer_events.customer_id", False),
+    ("staging.customer_events.email_address", (), "", "", "staging.customer_events.*", True),
+    ("staging.customer_events.email_address", (), "", "", "staging.customer_events", True),
+    ("staging.customer_events.email_address", (), "", "", "acme-analytics.staging.customer_events", True),
+    ("staging.customer_events.email_address", (), "", "",
+     "archive.staging.customer_events, acme-analytics.staging.customer_events", True),
+    ("staging.customer_events.email_address", (), "", "", "archive.staging.customer_events", False),
+    ("customer_events", (), "", "", "acme-analytics.staging.customer_events, archive.old.orders", True),
+    ("utm_campaign", ("uncontracted_table",), "", "", "curated_mart.uncontracted_table", True),
+    ("utm_campaign", ("curated_mart.orders_daily",), "", "related-job", "dataset:staging/customer_events.email_address", True),
+    ("", (), "Net Revenue", "", "Please show NET_REVENUE", True),
+    ("utm_campaign", ("curated_mart.orders_daily",), "", "", "Net Revenue", False),
+])
+def test_telemetry_denied_resource_matches_feedback_anchors(acme, entity, tables, metric, job, resource, keep):
+    from refdesk.evidence import fetch_telemetry_evidence
+
+    feedback = replace(FEEDBACK, summary="Help", actor_id="analyst_hash", missing_entity=entity,
+                       related_tables=tables, stuck_metric=metric, related_job_id=job)
+    denial = {"event": "policy_denied", "actor_id": feedback.actor_id, "job_id": job or None}
+    bq = FakeBigQuery([
+        dict(denial, denied_resource=resource, policy_rule="resource_policy"),
+        dict(denial, job_id="other-job", denied_resource="dataset:archive/obsolete_table", policy_rule="unrelated_policy"),
+        {"event": "query", "actor_id": feedback.actor_id, "denied_resource": ""},
+    ])
+    evidence = fetch_telemetry_evidence(bq, acme, feedback, NOW)
+    assert evidence.policy_rules_hit == (("resource_policy",) if keep else ())
+    assert evidence.related_events_30d == (2 if keep else 1)
+    ticket = synthesize_ticket(config=acme, feedback=feedback, telemetry=evidence, warehouse_matches=[])
+    assert (ticket.root_cause == "policy_restricted") is keep
+
+
+@pytest.mark.parametrize("entity,tables,query,resource,rule", [
+    ("", ("acme-analytics.curated_mart.new_table",), "SELECT * FROM curated_mart.new_table",
+     "curated_mart.new_table", "policy.default_deny"),
+    ("acme-analytics.curated_mart.new_table", (), "SELECT * FROM curated_mart.new_table",
+     "curated_mart.new_table", "policy.default_deny"),
+])
+def test_telemetry_correlates_undeclared_qualified_tables(acme, caplog, entity, tables, query, resource, rule):
+    from refdesk.evidence import fetch_telemetry_evidence
+    from refdesk.server import GatewayRuntime, ToolError
+
+    with caplog.at_level(logging.INFO, logger="refdesk"), pytest.raises(ToolError):
+        GatewayRuntime(acme, bq_client=object()).run_query(query)
+    (denial,) = [json.loads(record.getMessage()) for record in caplog.records if record.name == "refdesk"]
+    assert denial["denied_resource"] == resource
+    assert (denial.get("policy_rule") or "") == rule
+    feedback = replace(FEEDBACK, missing_entity=entity, related_tables=tables, related_job_id="")
+    bq = FakeBigQuery([denial])
+    evidence = fetch_telemetry_evidence(bq, acme, feedback, NOW)
+    assert evidence.related_events_30d == 1
+    assert evidence.policy_rules_hit == ((rule,) if rule else ())
+    sql, params = _parameters(bq.calls[0], cap=2**30)
+    assert "TRIM(denied) IN UNNEST(@related_tables)" in sql
+    assert resource in params["related_tables"].values
+
+
+def test_telemetry_correlates_qualified_feedback_to_outside_allowlist_list(acme):
+    from refdesk.evidence import fetch_telemetry_evidence
+    from refdesk.query_guard import DryRunFacts, QueryRejected, check_dry_run
+
+    facts = DryRunFacts(
+        statement_type="SELECT", referenced_tables=[("archive", "old", "orders"), ("other-proj", "raw", "events")],
+        referenced_routines=[], bytes_processed=0,
+    )
+    with pytest.raises(QueryRejected) as rejected:
+        check_dry_run(facts, acme)
+    denial = rejected.value
+    assert denial.denied_resource == "archive.old.orders, other-proj.raw.events"
+    row = {"event": "query_rejected", "error_class": denial.error_class, "denied_resource": denial.denied_resource}
+    feedback = replace(FEEDBACK, missing_entity="other-proj.raw.events", related_tables=(), related_job_id="")
+    evidence = fetch_telemetry_evidence(FakeBigQuery([row]), acme, feedback, NOW)
+    assert evidence.error_classes == ("outside_dataset",)
+    unrelated = replace(feedback, missing_entity="elsewhere.raw.events")
+    assert not fetch_telemetry_evidence(FakeBigQuery([row]), acme, unrelated, NOW).error_classes
+
+
+@pytest.mark.parametrize("entity,tables,summary", [
+    ("curated.orders_daily", (), "Please grant access"),
+    ("", ("acme-dwh.curated.orders_daily",), "Please grant access to orders_daily"),
+])
+def test_telemetry_correlates_standalone_column_denial_to_whole_table(caplog, entity, tables, summary):
+    from refdesk.evidence import fetch_telemetry_evidence
+    from refdesk.server import GatewayRuntime, ToolError
+
+    config = load_gateway_config(ROOT / "examples/standalone/gateway.yaml")
+    with caplog.at_level(logging.INFO, logger="refdesk"), pytest.raises(ToolError):
+        GatewayRuntime(config, bq_client=object()).run_query("SELECT buyer_email_hash FROM curated.orders_daily")
+    (denial,) = [json.loads(record.getMessage()) for record in caplog.records if record.name == "refdesk"]
+    assert denial["denied_resource"] == "curated.orders_daily.buyer_email_hash"
+    feedback = replace(FEEDBACK, summary=summary, missing_entity=entity, related_tables=tables, related_job_id="")
+    evidence = fetch_telemetry_evidence(FakeBigQuery([denial]), config, feedback, NOW)
+    assert evidence.policy_rules_hit == ("yaml.block_personal_data",)
+    other_column = replace(feedback, missing_entity="curated.orders_daily.net_revenue_eur")
+    assert not fetch_telemetry_evidence(FakeBigQuery([denial]), config, other_column, NOW).policy_rules_hit
+
+
+@pytest.mark.parametrize("tool,query,topic,rule", [
+    ("get_metric", "net revenue excl. VAT", "Net Revenue", "policy.metric_source_denied"),
+    ("get_concept", "show revenue, discounts excl. VAT", "Revenue Discounts", "policy.concept_source_denied"),
+])
+def test_telemetry_correlates_punctuated_semantic_denials(acme, caplog, tool, query, topic, rule):
+    from refdesk.evidence import fetch_telemetry_evidence
+    from refdesk.server import GatewayRuntime, ToolError
+
+    config = replace(acme, default_groups=("group:default/guest",), concepts=(
+        ConceptSpec("concept:commerce/net_revenue", "Show Revenue, Discounts Excl. VAT", "Revenue breakdown"),
+    ))
+    with caplog.at_level(logging.INFO, logger="refdesk"), pytest.raises(ToolError):
+        getattr(GatewayRuntime(config, bq_client=object()), tool)(query)
+    (denial,) = [json.loads(record.getMessage()) for record in caplog.records if record.name == "refdesk"]
+    assert (denial["denied_resource"], denial["policy_rule"]) == (query, rule)
+    feedback = replace(FEEDBACK, missing_entity="", stuck_metric=topic, related_tables=(), related_job_id="")
+    evidence = fetch_telemetry_evidence(FakeBigQuery([denial]), config, feedback, NOW)
+    assert evidence.policy_rules_hit == (rule,)
+    unrelated = replace(feedback, missing_entity="curated_mart.orders_daily.utm_campaign", stuck_metric="")
+    assert not fetch_telemetry_evidence(FakeBigQuery([denial]), config, unrelated, NOW).policy_rules_hit
+
+
+@pytest.mark.parametrize("actor", ["analyst_hash", ""])
+def test_telemetry_unanchored_denials_still_use_actor_or_client_window(acme, actor):
+    from refdesk.evidence import fetch_telemetry_evidence
+
+    feedback = FeedbackInput("fb_unanchored", "frustration", "low", "help", client="connector", actor_id=actor)
+    bq = FakeBigQuery([{"event": "policy_denied", "denied_resource": "dataset:staging/customer_events.email_address",
+                       "actor_id": actor, "client": feedback.client, "policy_rule": "resource_policy"}])
+    evidence = fetch_telemetry_evidence(bq, acme, feedback, NOW)
+    assert evidence.related_events_30d == 1 and evidence.policy_rules_hit == ("resource_policy",)
+    sql = bq.calls[0][0]
+    projected = sqlglot.parse_one(sql, read="bigquery").named_selects
+    assert "denied_resource" in projected
+    scope = "actor_id = @actor_id" if actor else "client = @client"
+    assert scope in sql
+    assert "TIMESTAMP_SUB(@fb_time, INTERVAL 2 HOUR) AND TIMESTAMP_ADD(@fb_time, INTERVAL 2 HOUR)" in sql
+
+
+def test_job_metadata_is_bounded_and_permission_is_best_effort():
+    from refdesk.evidence import fetch_job_metadata
+
+    ids = [FEEDBACK.related_job_id]
+    metadata = {"job_id": ids[0], "error_reason": "invalidQuery"}
+    bq = FakeBigQuery([metadata], Forbidden("project metadata denied"))
+    assert fetch_job_metadata(bq, CONFIG, [], window_days=2) == []
+    assert bq.calls == []
+    assert fetch_job_metadata(bq, CONFIG, ids, window_days=2) == [metadata]
+    assert fetch_job_metadata(bq, CONFIG, ids) == []
+    for call in bq.calls:
+        sql, params = _parameters(call)
+        assert "`billing-project.region-eu.INFORMATION_SCHEMA.JOBS_BY_PROJECT`" in sql
+        assert "creation_time >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @days DAY)" in sql
+        assert "job_id IN UNNEST(@job_ids)" in sql
+        assert ids[0] not in sql
+        assert params["job_ids"].values == ids
+    assert _parameters(bq.calls[0])[1]["days"].value == 2
+    assert bq.result_timeouts == [30, 30]
+
+
+def test_query_rows_passes_the_configured_triage_cap_unchanged():
+    from refdesk.evidence import query_rows
+
+    # A config built in code below 10 MiB is still passed through, so BigQuery refuses the job instead of
+    # the gateway silently raising the ceiling (config files cannot load such a value).
+    for gib, cap in ((0.001, int(0.001 * 2**30)), (10 / 1024, 10 * 2**20), (0.25, 2**28), (1.5, 3 * 2**29)):
+        bq = FakeBigQuery([])
+        query_rows(bq, replace(CONFIG, triage=TriageConfig(max_bytes_billed_gib=gib)), "SELECT 1", [])
+        assert bq.calls[0][1].maximum_bytes_billed == cap
+
+
+@pytest.mark.parametrize("count", [50, 51])
+def test_column_probe_parameterizes_escaped_like_and_reports_truncation(count):
+    bq = FakeBigQuery([COLUMN] * count)
+    config = replace(CONFIG, triage=TriageConfig(max_bytes_billed_gib=0.25))
+    matches, truncated = probe_bigquery_columns_live(bq, config, ["cache_hit_count", r"part%\_suffix"])
+    sql, params = _parameters(bq.calls[0], cap=2**28)
+    assert "`data-project.region-eu.INFORMATION_SCHEMA.COLUMNS`" in sql
+    assert "LIMIT 51" in sql
+    assert "UNNEST(@patterns)" in sql and "LOWER(column_name) LIKE pat" in sql
+    assert isinstance(params["patterns"], bigquery.ArrayQueryParameter)
+    assert params["patterns"].values == [r"%cache\_hit\_count%", r"%part\%\\\_suffix%"]
+    assert "cache_hit_count" not in sql
+    assert len(matches) == 50
+    assert truncated is (count > 50)
+    assert bq.result_timeouts == [30]
+
+
+def _ticket(matches=(), *, config=CONFIG, feedback=FEEDBACK, **kwargs):
+    ticket = synthesize_ticket(
+        config=config, feedback=feedback, telemetry=TelemetryEvidence(),
+        warehouse_matches=list(matches), **kwargs,
+    )
+    jsonschema.validate(ticket.to_dict(), json.loads((ROOT / "schemas/ticket.v1.schema.json").read_text()))
+    return ticket
+
+
+def test_existing_target_column_only_needs_contract_change_even_with_upstream_match():
+    target_column = ColumnLocation(TARGET.project, TARGET.dataset, TARGET.table, "cache_hit_count", "INT64", "staging")
+    upstream = replace(target_column, dataset="upstream", table="source", layer="curated")
+    ticket = _ticket([upstream, target_column])
+    assert ticket.root_cause == "unexposed_existing_column"
+    assert [(change["file"], change["action"]) for change in ticket.proposed_changes] == [
+        (TARGET.contract_file, f"Expose existing warehouse column cache_hit_count in ODCS contract {TARGET.contract_file}")
+    ]
+    assert TARGET.fq_name in ticket.acceptance_sql
+
+
+def test_declared_but_policy_denied_target_column_is_restricted():
+    config = replace(CONFIG, policies=(PolicyRule(
+        "blocked_column", "forbid", "column", column_names=("request_count",),
+    ),))
+    ticket = _ticket(
+        [ColumnLocation(TARGET.project, TARGET.dataset, TARGET.table, "request_count", "INT64", "curated")],
+        config=config, feedback=replace(FEEDBACK, missing_entity="request_count"),
+    )
+    assert ticket.root_cause == "policy_restricted"
+    assert "blocked_column" in ticket.title
+
+
+@pytest.mark.parametrize(("executed", "truncated", "notice"), [(False, False, "skipped"), (True, True, "truncated")])
+def test_incomplete_probe_cannot_claim_absence(executed, truncated, notice):
+    ticket = _ticket(probe_executed=executed, probe_truncated=truncated, actor_provenance="shared_connector")
+    assert ticket.root_cause == "unknown"
+    assert ticket.warehouse_reality["probe_skipped"] is (not executed)
+    assert ticket.warehouse_reality["probe_truncated"] is truncated
+    assert ticket.demand_evidence["actor_provenance"] == "shared_connector"
+    text = ticket.to_markdown()
+    assert notice in text
+    assert "verified absent" not in text
+    assert "No matching columns or tables found" not in text
+
+
+def test_dataset_layer_override_and_clean_room_tokens():
+    assert classify_dataset_layer("CURATED", CONFIG) == "staging"
+    assert classify_dataset_layer("curated", replace(CONFIG, triage=TriageConfig())) == "curated"
+    assert classify_dataset_layer("raw_events", CONFIG) == "raw"
+    assert classify_dataset_layer("events_stg", CONFIG) == "staging"
+    assert classify_dataset_layer("events", CONFIG) == "other"
+    source = (ROOT / "src/refdesk/triage.py").read_text()
+    assert all(term not in source for term in (
+        '"telemetry"', "searchconsole", "webmaster", "dataforseo", "observatory/definitions",
+    ))
+
+
+def _run(*args):
+    with pytest.raises(SystemExit) as exc:
+        main(list(args))
+    assert exc.value.code == 0
+
+
+def test_export_skill_cli_writes_group_filtered_zip(acme, monkeypatch, tmp_path):
+    marketing = "group:default/marketing"
+    deny_sessions = PolicyRule("deny_sessions", "forbid", "dataset", "dataset:commerce/web_sessions_daily", (marketing,))
+    config = replace(acme, policies=(*acme.policies, deny_sessions))
+    monkeypatch.setattr("refdesk.cli.load_gateway_config", lambda _: config)
+    zip_path = tmp_path / "skill.zip"
+    _run("export-skill", "--config", str(ACME_CONFIG),
+         "--groups", marketing, "--zip", str(zip_path))
+    with ZipFile(zip_path) as archive:
+        (name,) = archive.namelist()
+        assert name.endswith("/SKILL.md")
+        skill = archive.read(name).decode()
+    assert "orders_daily" in skill
+    assert "net_revenue" in skill
+    assert "conversion_rate" not in skill
+    assert "customer_events" not in skill
+
+
+def test_live_inbox_and_synthesis_cli_use_billing_location_and_job_metadata(monkeypatch, capsys, tmp_path):
+    bq = FakeBigQuery(
+        [ROW], [ROW], [ROW], [{"client": "shared", "event": "query", "job_id": FEEDBACK.related_job_id}],
+        [{"job_id": FEEDBACK.related_job_id, "error_reason": "invalidQuery"}], [COLUMN],
+    )
+    monkeypatch.setattr("refdesk.cli.load_gateway_config", lambda _: CONFIG)
+
+    def client(*, project, location):
+        assert (project, location) == (CONFIG.billing_project, CONFIG.location)
+        return bq
+
+    monkeypatch.setattr(bigquery, "Client", client)
+    _run("triage", "--config", "unused")
+    table = capsys.readouterr().out
+    assert "feedback_id" in table and FEEDBACK.feedback_id in table and FEEDBACK.summary in table
+    _run("triage", "--config", "unused", "--format", "json")
+    assert json.loads(capsys.readouterr().out)[0]["timestamp"] == NOW.isoformat()
+
+    output = tmp_path / "ticket.json"
+    _run("synth-ticket", "--config", "unused", "--latest", "--live-bq", "--format", "json", "--out", str(output))
+    ticket = json.loads(output.read_text())
+    assert ticket["feedback_ids"] == [FEEDBACK.feedback_id]
+    assert ticket["root_cause"] == "unexposed_existing_column"
+    assert ticket["demand_evidence"]["actor_provenance"] == "shared_connector"
+    assert ticket["demand_evidence"]["error_classes"] == ["invalidQuery"]
+    assert ticket["warehouse_reality"]["probe_skipped"] is False
+    assert len(bq.calls) == 6
+
+
+def test_offline_cli_skips_live_client_and_warehouse_probe(monkeypatch, capsys, tmp_path):
+    monkeypatch.setattr("refdesk.cli.load_gateway_config", lambda _: CONFIG)
+
+    def client(**kwargs):
+        pytest.fail("offline synthesis must not instantiate a BigQuery client")
+
+    monkeypatch.setattr(bigquery, "Client", client)
+    feedback = tmp_path / "feedback.json"
+    feedback.write_text(json.dumps({key: value for key, value in ROW.items() if value is not None and key != "timestamp"}))
+    _run("synth-ticket", "--config", "unused", "--feedback-json", str(feedback), "--format", "json")
+    ticket = json.loads(capsys.readouterr().out)
+    assert ticket["root_cause"] == "unknown"
+    assert ticket["warehouse_reality"]["probe_skipped"] is True
+
+
+def test_uncontracted_column_rejection_flows_to_an_expose_column_ticket(caplog):
+    """The guard's `uncontracted_column` rejection is demand for an existing column, not an access restriction."""
+    import logging
+
+    from refdesk.evidence import fetch_telemetry_evidence
+    from refdesk.server import GatewayRuntime, ToolError
+
+    # 1. The gateway rejects the column outside the contract and logs it as `policy_denied`.
+    with caplog.at_level(logging.INFO, logger="refdesk"), pytest.raises(ToolError, match="report_feedback"):
+        GatewayRuntime(CONFIG, bq_client=object()).run_query(f"SELECT cache_hit_count FROM {TARGET.short_name}")
+    (event,) = [json.loads(r.getMessage()) for r in caplog.records if r.name == "refdesk"]
+    assert (event["event"], event["policy_rule"]) == ("policy_denied", "contract.uncontracted_column")
+
+    # 2. The sink row comes back as live telemetry evidence (v_events columns).
+    row = {k: event.get(k) for k in ("event", "client", "actor_id", "job_id", "error_class", "sql_fingerprint", "policy_rule")}
+    evidence = fetch_telemetry_evidence(FakeBigQuery([dict(row, refused_sql=event.get("sql"))]), CONFIG, FEEDBACK, NOW)
+    assert evidence.policy_rules_hit == ("contract.uncontracted_column",)
+
+    # 3. With the column present on the target table, the ticket exposes it in the contract.
+    target_column = ColumnLocation(TARGET.project, TARGET.dataset, TARGET.table, "cache_hit_count", "INT64", "curated")
+    ticket = synthesize_ticket(config=CONFIG, feedback=FEEDBACK, telemetry=evidence, warehouse_matches=[target_column])
+    assert ticket.root_cause == "unexposed_existing_column"
+    assert ticket.title == f"Expose existing column `cache_hit_count` in `{TARGET.short_name}`"
+    assert [c["file"] for c in ticket.proposed_changes] == [TARGET.contract_file]
+
+    # An access rule hit still means a policy problem, and it is the rule the ticket names.
+    for rules in (("global.personal_data_restricted",), ("contract.uncontracted_column", "global.personal_data_restricted")):
+        restricted = synthesize_ticket(
+            config=CONFIG, feedback=FEEDBACK, telemetry=replace(evidence, policy_rules_hit=rules),
+            warehouse_matches=[target_column],
+        )
+        assert restricted.root_cause == "policy_restricted"
+        assert "`global.personal_data_restricted`" in restricted.title
+
+
+@pytest.mark.parametrize("on_target", [False, True])
+def test_uncontracted_probe_match_requires_privacy_and_grain_review(on_target):
+    config = replace(CONFIG, policies=(PolicyRule(
+        "classified_data", "forbid", "column", personal_data_ne_none=True,
+    ),))
+    row = COLUMN if on_target else dict(COLUMN, table_schema="upstream", table_name="source")
+    matches, truncated = probe_bigquery_columns_live(FakeBigQuery([row]), config, ["cache_hit_count"])
+    assert not truncated
+    assert [match.personal_data for match in matches] == ["unclassified"]
+    ticket = _ticket(matches, config=config)
+    assert ticket.root_cause == "unexposed_existing_column"
+    assert "WARNING: unclassified upstream column — verify PII/privacy status and aggregation grain before exposing" in ticket.to_markdown()
+    assert len(ticket.proposed_changes) == (1 if on_target else 2)
+
+
+def test_confirmed_privacy_classification_still_restricts_synthesis():
+    target = replace(TARGET, columns=(ColumnSpec("cache_hit_count", personal_data="pii"),))
+    config = replace(CONFIG, tables=(target,), policies=(PolicyRule(
+        "classified_data", "forbid", "column", personal_data_ne_none=True,
+    ),))
+    matches, _ = probe_bigquery_columns_live(FakeBigQuery([COLUMN]), config, ["cache_hit_count"])
+    assert matches[0].personal_data == "pii"
+    assert _ticket(matches, config=config).root_cause == "policy_restricted"
+
+
+def test_sanitize_untrusted_text_neutralizes_mentions_markup_and_controls():
+    from refdesk.triage import sanitize_untrusted_text
+
+    assert sanitize_untrusted_text("@channel @HERE @Every\x00one <script>\r\n\t```\x7f") == (
+        "@\u200bchannel @\u200bHERE @\u200bEveryone &lt;script&gt;\n\t``\u200b`"
+    )
+    assert "```" not in sanitize_untrusted_text("````````")
+    # Any `@` that can start a GitHub mention once Markdown renders, including after `_x_`, a closing
+    # backtick, a non-ASCII letter or an HTML entity; an email address is not a mention.
+    assert sanitize_untrusted_text("@octocat (@acme/data-eng) _x_@octocat `x`@octocat \u00e9@octocat &#64;octocat a@b.co") == (
+        "@\u200boctocat (@\u200bacme/data-eng) _x_@\u200boctocat `x`@\u200boctocat \u00e9@\u200boctocat "
+        "&amp;#64;octocat a@b.co"
+    )
+
+
+MENTION_PAYLOAD = "@octocat @acme/data-eng `x`@octocat _y_@octocat \u00e9@octocat &#64;octocat"
+BREAKOUT_PAYLOAD = "cache` [click](https://evil.example) @acme/data-eng `hit"
+
+
+def _rendered_markdown_text(markdown: str) -> str:
+    """The text GitHub renders as Markdown: outside fenced code blocks and inline code spans."""
+    rendered, fenced = [], False
+    for line in markdown.splitlines():
+        if line.startswith("```"):
+            fenced = not fenced
+        elif not fenced:
+            assert line.count("`") % 2 == 0, f"unclosed inline code span: {line!r}"
+            rendered.append("".join(line.split("`")[0::2]))
+    return "\n".join(rendered)
+
+
+def _assert_no_live_mentions_or_breakout(markdown: str) -> None:
+    rendered = _rendered_markdown_text(markdown)
+    assert re.search(r"(?<![A-Za-z0-9])@[A-Za-z0-9]", rendered) is None, rendered
+    assert "evil.example" not in rendered and "&#64;" not in rendered, rendered
+
+
+def test_markdown_neutralizes_github_mentions_and_inline_code_breakout():
+    fb = replace(FEEDBACK, summary=MENTION_PAYLOAD, goal=f"cc {MENTION_PAYLOAD}", missing_entity=BREAKOUT_PAYLOAD)
+    body = _ticket(feedback=fb).to_markdown()
+    _assert_no_live_mentions_or_breakout(body)
+    assert body.splitlines()[0] == (
+        "# [P2] Investigate ingestion for missing source field `cache [click](https://evil.example) @\u200bacme/data-eng hit`"
+    )
+    assert "- **Goal:** cc @\u200boctocat @\u200bacme/data-eng" in body
+    assert "> @\u200boctocat @\u200bacme/data-eng `x`@\u200boctocat" in body
+
+
+def test_markdown_sanitizes_feedback_in_heading_details_and_snippets():
+    payload = "@HERE <script>\n````\x1b"
+    fb = replace(FEEDBACK, summary=payload, missing_entity="@HERE <tag>\n````\x1b", impact="blocked", goal=payload)
+    ticket = _ticket(feedback=fb)
+    assert ticket.demand_evidence["impact"] == "blocked"
+    assert ticket.demand_evidence["goal"] == payload
+    body = ticket.to_markdown()
+    assert "@HERE" not in body and "<script>" not in body and "\x1b" not in body
+    assert "@\u200bHERE &lt;tag&gt;" in body.splitlines()[0]
+    assert "> @\u200bHERE &lt;script&gt;" in body
+    assert "- **Impact:** blocked" in body
+    assert "**Goal:** @\u200bHERE &lt;script&gt;" in body
+    assert "\n> ``\u200b``" in body
+    assert sum(line.startswith("```") for line in body.splitlines()) == 4
+
+
+def test_gap_summary_binds_window_limit_and_respects_byte_cap():
+    from refdesk.evidence import list_gap_summary
+
+    row = {"day": NOW.date(), "event": "metric_lookup", "requested_target": "sample_metric",
+           "error_class": None, "attempts": 4, "unique_actors": 2}
+    bq = FakeBigQuery([row])
+    config = replace(CONFIG, triage=TriageConfig(max_bytes_billed_gib=0.25))
+    assert list_gap_summary(bq, config, days=8, limit=3) == [row]
+    sql, params = _parameters(bq.calls[0], cap=2**28)
+    assert "`billing-project.mcp_telemetry.v_metric_and_table_gaps`" in sql
+    assert "INTERVAL @days DAY" in sql and "LIMIT @limit" in sql
+    assert {name: param.value for name, param in params.items()} == {"days": 8, "limit": 3}
+
+
+def test_missing_gap_view_has_an_actionable_error():
+    from refdesk.evidence import list_gap_summary
+
+    with pytest.raises(RuntimeError, match=r"v_metric_and_table_gaps.*create_ri_views"):
+        list_gap_summary(FakeBigQuery(NotFound("missing view")), CONFIG)
+
+
+def test_dashboard_candidates_rank_by_adoption_then_cost_and_flag_signals():
+    from refdesk.evidence import list_dashboard_candidates
+
+    bq = FakeBigQuery(CANDIDATES)
+    rows = list_dashboard_candidates(bq, replace(CONFIG, triage=TriageConfig(max_bytes_billed_gib=0.25)), limit=4)
+    (call,) = bq.calls
+    sql, params = _parameters(call, cap=2**28)
+    assert {name: param.value for name, param in params.items()} == {"limit": 4}
+    assert "INFORMATION_SCHEMA" not in sql
+    # The view returns rows in this order whatever order they are stored in, and only `limit` of them.
+    for limit in (4, len(CANDIDATES)):
+        bound = {"limit": bigquery.ScalarQueryParameter("limit", "INT64", limit)}
+        ranked = _execute_select(sql, bound, RECURRING_VIEW, reversed(CANDIDATES))
+        assert ranked == CANDIDATES[:limit]
+    assert rows == [dict(row, signals=CANDIDATE_SIGNALS.get(row["sql_fingerprint"], [])) for row in CANDIDATES]
+    assert all("sample_sql" not in row and "sql_note" not in row for row in rows)
+
+
+def test_missing_recurring_queries_view_explains_terraform_stage():
+    from refdesk.evidence import EvidenceUnavailable, list_dashboard_candidates
+
+    bq = FakeBigQuery(NotFound("missing view"))
+    with pytest.raises(
+        EvidenceUnavailable,
+        match=r"mcp_telemetry\.v_recurring_queries.*Terraform Stage 3.*create_ri_views = true.*telemetry and feedback sinks.*deploy-gcp\.mdx",
+    ):
+        list_dashboard_candidates(bq, CONFIG, include_sql=True)
+    assert len(bq.calls) == 1
+
+
+def test_job_sql_is_bound_truncated_and_forbidden_differs_from_no_match():
+    from refdesk.evidence import fetch_job_sql
+
+    bq = FakeBigQuery(
+        [{"job_id": "job_a", "query": "x" * 4001}, {"job_id": "job_b", "query": ""}, {"job_id": "job_c", "query": None}],
+        [], Forbidden("project metadata denied"),
+    )
+    assert fetch_job_sql(bq, CONFIG, []) == {}
+    assert bq.calls == []
+    assert fetch_job_sql(bq, CONFIG, ["job_a", "job_b", "job_c"], window_days=2) == {"job_a": "x" * 4000}
+    assert fetch_job_sql(bq, CONFIG, ["job_'d"]) == {}
+    assert fetch_job_sql(bq, CONFIG, ["job_'d"]) is None
+    for call in bq.calls:
+        sql, params = _parameters(call)
+        tree = _bigquery_select(sql, JOBS_VIEW)
+        assert [column.alias_or_name for column in tree.expressions] == ["job_id", "query"]
+        assert "LEFT(query, 4000) AS query" in sql
+        assert "creation_time >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @days DAY)" in sql
+        assert "job_id IN UNNEST(@job_ids)" in sql and "job_'d" not in sql
+    assert [{name: p.value if name == "days" else p.values for name, p in _parameters(call)[1].items()}
+            for call in bq.calls] == [
+        {"days": 2, "job_ids": ["job_a", "job_b", "job_c"]}, {"days": 30, "job_ids": ["job_'d"]},
+        {"days": 30, "job_ids": ["job_'d"]},
+    ]
+
+
+def test_dashboard_candidates_opt_in_sql_is_truncated_and_matched_per_sample_job():
+    from refdesk.evidence import list_dashboard_candidates
+
+    long_sql = "SELECT client FROM `curated.activity` WHERE note = '" + "x" * 5000 + "'"
+    shared_job = CANDIDATES[0]["sample_job_id"]
+    candidates = [
+        CANDIDATES[0],
+        dict(CANDIDATES[1], sample_job_id=shared_job),
+        dict(CANDIDATES[2], sample_job_id=None),
+        dict(CANDIDATES[3], sample_job_id=""),
+        CANDIDATES[4],
+        CANDIDATES[5],
+    ]
+    jobs = [{"job_id": shared_job, "query": long_sql}, {"job_id": CANDIDATES[4]["sample_job_id"], "query": ""}]
+    bq = FakeBigQuery(candidates, jobs)
+    rows = list_dashboard_candidates(bq, CONFIG, limit=6, include_sql=True)
+    assert len(bq.calls) == 2
+    _bigquery_select(_parameters(bq.calls[0])[0], RECURRING_VIEW)
+    sql, params = _parameters(bq.calls[1])
+    _bigquery_select(sql, JOBS_VIEW)
+    assert params["days"].value == 30
+    assert params["job_ids"].values == [shared_job, CANDIDATES[4]["sample_job_id"], CANDIDATES[5]["sample_job_id"]]
+    assert [row["sample_sql"] for row in rows] == [long_sql[:4000]] * 2 + [None] * 4
+    assert len(rows[0]["sample_sql"]) == 4000
+    assert all("sql_note" not in row for row in rows)
+    assert [row["signals"] for row in rows][:3] == [CANDIDATE_SIGNALS["every_signal"], [], ["slow_uncached"]]
+
+    # Without any sample job there is nothing to look up, so JOBS_BY_PROJECT is never queried.
+    for page in ([], [dict(CANDIDATES[0], sample_job_id=None)]):
+        bq = FakeBigQuery(page)
+        rows = list_dashboard_candidates(bq, CONFIG, include_sql=True)
+        assert len(bq.calls) == 1
+        assert [(row["sample_sql"], "sql_note" in row) for row in rows] == [(None, False)] * len(page)
+
+
+def test_dashboard_candidates_without_resource_viewer_keep_rows_and_explain_missing_sql():
+    from refdesk.evidence import list_dashboard_candidates
+
+    bq = FakeBigQuery(CANDIDATES[:3], Forbidden("project metadata denied"))
+    rows = list_dashboard_candidates(bq, CONFIG, include_sql=True)
+    assert len(bq.calls) == 2
+    assert [(row["sample_sql"], row["sql_note"]) for row in rows] == [(None, MISSING_JOB_SQL_ROLE)] * 3
+    assert [row["signals"] for row in rows] == [CANDIDATE_SIGNALS["every_signal"], [], ["slow_uncached"]]
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_github_issue_cli_uses_same_sanitized_payload_for_preview_and_creation(
+    dry_run, monkeypatch, capsys, tmp_path,
+):
+    import shlex
+    import subprocess
+    from unittest.mock import Mock
+
+    monkeypatch.setattr("refdesk.cli.load_gateway_config", lambda _: CONFIG)
+    run = Mock()
+    monkeypatch.setattr(subprocess, "run", run)
+    feedback = tmp_path / "feedback.json"
+    feedback.write_text(json.dumps({
+        "kind": "data_gap", "summary": "Need @channel <script>\n```\x00",
+        "missing_entity": "count @HERE <tag>\n```", "impact": "blocked", "goal": "Review @everyone",
+    }))
+    _run("synth-ticket", "--config", "unused", "--feedback-json", str(feedback),
+         "--create-github-issue", "--repo", "owner/repo", *(["--dry-run"] if dry_run else []))
+    if dry_run:
+        run.assert_not_called()
+        command, body = capsys.readouterr().out.split("\n", 1)
+        argv = shlex.split(command)
+    else:
+        (argv,), kwargs = run.call_args
+        body = kwargs.pop("input")
+        assert kwargs == {"text": True, "check": True}
+    assert argv[:3] == ["gh", "issue", "create"]
+    assert argv[3:5] == ["--repo", "owner/repo"]
+    assert argv[-2:] == ["--body-file", "-"]
+    title = argv[argv.index("--title") + 1]
+    assert "@\u200bHERE &lt;tag&gt;" in title and "\n" not in title
+    assert "@\u200bchannel &lt;script&gt;" in body
+    assert "- **Impact:** blocked" in body and "Review @\u200beveryone" in body
+    assert "\x00" not in body
+
+
+def test_github_issue_cli_neutralizes_mentions_and_inline_code_breakout(monkeypatch, capsys, tmp_path):
+    import shlex
+
+    monkeypatch.setattr("refdesk.cli.load_gateway_config", lambda _: CONFIG)
+    feedback = tmp_path / "feedback.json"
+    feedback.write_text(json.dumps({
+        "kind": "data_gap", "summary": MENTION_PAYLOAD, "goal": f"cc {MENTION_PAYLOAD}", "missing_entity": BREAKOUT_PAYLOAD,
+    }))
+    _run("synth-ticket", "--config", "unused", "--feedback-json", str(feedback), "--create-github-issue", "--dry-run")
+    command, body = capsys.readouterr().out.split("\n", 1)
+    argv = shlex.split(command)
+    title = argv[argv.index("--title") + 1]
+    assert title == "Verify warehouse availability of `cache [click](https://evil.example) @\u200bacme/data-eng hit`"
+    _assert_no_live_mentions_or_breakout(title)
+    _assert_no_live_mentions_or_breakout(body)
+    assert "- **Goal:** cc @\u200boctocat @\u200bacme/data-eng" in body
+
+
+def test_github_issue_cli_never_publishes_failed_sql_sample(monkeypatch, capsys, tmp_path):
+    sentinel = "sentinel-literal-4242@example.com"
+    sample = f"SELECT request_count FROM `{TARGET.fq_name}` WHERE email = '{sentinel}'"
+    monkeypatch.setattr("refdesk.cli.load_gateway_config", lambda _: CONFIG)
+    monkeypatch.setattr(bigquery, "Client", lambda **_: FakeBigQuery([dict(COLUMN, column_name="request_count")]))
+    feedback = tmp_path / "feedback.json"
+    feedback.write_text(json.dumps({
+        "kind": "data_gap", "summary": "request_count looks wrong", "missing_entity": "request_count",
+        "related_tables": [TARGET.fq_name], "telemetry": {"failed_sql_sample": sample, "error_classes": ["invalidQuery"]},
+    }))
+    args = ("synth-ticket", "--config", "unused", "--feedback-json", str(feedback), "--live-bq")
+
+    # A local ticket keeps the refused SQL as the acceptance query of a schema/skill ambiguity...
+    _run(*args, "--format", "json")
+    local = json.loads(capsys.readouterr().out)
+    assert local["root_cause"] == "schema_or_skill_ambiguity"
+    assert local["acceptance_sql"] == sample
+
+    # ...but a GitHub issue (preview, created body and --out copy) never carries its literals.
+    out = tmp_path / "issue.md"
+    _run(*args, "--create-github-issue", "--dry-run", "--out", str(out))
+    published = capsys.readouterr().out
+    assert "# [P2] Clarify schema / agent instructions on `curated.activity` for `request_count`" in published
+    assert f"SELECT * FROM `{TARGET.fq_name}` LIMIT 10" in published
+    assert sentinel not in published and sentinel not in out.read_text()
+
+
+def test_dashboard_candidates_distinguish_quota_403_from_missing_resource_viewer():
+    from refdesk.evidence import list_dashboard_candidates
+
+    quota_err = Forbidden(
+        "Exceeded rate limits: too many jobs",
+        errors=[{"reason": "quotaExceeded", "message": "Exceeded rate limits"}],
+    )
+    rows = list_dashboard_candidates(FakeBigQuery([CANDIDATES[0]], quota_err), CONFIG, include_sql=True)
+    assert rows[0]["sample_sql"] is None
+    assert "quotaExceeded" in rows[0]["sql_note"]
+    assert "roles/bigquery.resourceViewer" not in rows[0]["sql_note"]
+
+    denied_err = Forbidden(
+        "Access Denied",
+        errors=[{"reason": "accessDenied", "message": "User does not have bigquery.jobs.listAll"}],
+    )
+    rows_denied = list_dashboard_candidates(FakeBigQuery([CANDIDATES[0]], denied_err), CONFIG, include_sql=True)
+    assert rows_denied[0]["sample_sql"] is None
+    assert "roles/bigquery.resourceViewer" in rows_denied[0]["sql_note"]

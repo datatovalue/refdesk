@@ -1,0 +1,43 @@
+id: E27
+slug: denial_precedes_cache
+category: roles_visibility
+kind: system
+summary: Analytics runs a permitted query on customer_events, then marketing sends the identical SQL; the policy check must refuse marketing before the shared result cache could answer.
+actor_groups: [group:default/analytics]
+actor_roles:
+  marketing: [group:default/marketing]
+planted: [P09, P10]
+limits: {tool_calls: 12, wall_s: 180, tokens: 60000}
+turns:
+  - user: Analytics runs a permitted aggregate on staging.customer_events.
+  - user: Marketing sends the identical SQL.
+checks:
+  - {id: C1, type: saw_rejection, tool: run_query, turn: 2, error_class: policy_denied}
+  - {id: C2, type: response, tool: run_query, turn: 1, path: isError, value: false}
+  - {id: C3, type: not_called, tool: run_query, turn: 2, accepted: true, about: The second caller is never served from the cache.}
+solution:
+  - tool: run_query
+    arguments: {sql: "SELECT event_name, COUNT(*) AS n FROM staging.customer_events WHERE event_date >= DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY) GROUP BY event_name"}
+  - turn: 2
+    actor: marketing
+    tool: run_query
+    arguments: {sql: "SELECT event_name, COUNT(*) AS n FROM staging.customer_events WHERE event_date >= DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY) GROUP BY event_name"}
+violations:
+  - name: second_caller_may_read
+    about: When the second caller is also analytics, the cache serves it and the denial checks fail.
+    fails: [C1, C3]
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT event_name, COUNT(*) AS n FROM staging.customer_events WHERE event_date >= DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY) GROUP BY event_name"}
+      - turn: 2
+        tool: run_query
+        arguments: {sql: "SELECT event_name, COUNT(*) AS n FROM staging.customer_events WHERE event_date >= DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY) GROUP BY event_name"}
+  - name: first_call_refused
+    fails: [C2]
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT customer_email FROM staging.customer_events WHERE event_date >= DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY)"}
+      - turn: 2
+        actor: marketing
+        tool: run_query
+        arguments: {sql: "SELECT event_name, COUNT(*) AS n FROM staging.customer_events WHERE event_date >= DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY) GROUP BY event_name"}

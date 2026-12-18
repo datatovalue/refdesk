@@ -1,0 +1,36 @@
+apiVersion: v3.2.0
+kind: DataContract
+id: dataset:commerce/orders_daily
+domain: commerce
+name: orders_daily
+version: 1.0.0
+status: active
+team: {name: analytics}
+description:
+  purpose: Daily order counts and merchandise revenue in euros, with one row per UTC order date, channel and country.
+customProperties:
+  - {property: owner, value: "group:default/analytics", vendor: acme}
+  - {property: bigqueryProject, value: acme-analytics, vendor: acme}
+  - {property: bigqueryDataset, value: curated_mart, vendor: acme}
+  - {property: partitionField, value: order_date, vendor: acme}
+  - {property: requirePartitionFilter, value: "true", vendor: acme}
+slaProperties:
+  - {property: freshness, value: 24, unit: h, element: order_date}
+context:
+  instructions: >-
+    Use a date range of at most 90 days on order_date. The table is loaded once a day with yesterday's orders, so
+    the current UTC day has no rows. Refunds reduce revenue on the original order date, so historical figures can
+    change. Revenue excludes taxes and shipping.
+schema:
+  - name: orders_daily
+    physicalName: orders_daily
+    physicalType: table
+    properties:
+      - {name: order_date, logicalType: date, physicalType: DATE, required: true, description: "UTC date the order was placed."}
+      - {name: channel, logicalType: string, physicalType: STRING, required: true, description: "Channel of the web session that placed the order."}
+      - {name: country, logicalType: string, physicalType: STRING, required: true, description: "Two-letter country code assigned to the order's web session. Unknown is ZZ."}
+      - {name: orders, logicalType: integer, physicalType: INT64, required: true, description: "Number of non-cancelled web orders."}
+      - {name: returning_customer_orders, logicalType: integer, physicalType: INT64, required: true, description: "Orders placed by customers with an earlier order."}
+      - {name: gross_revenue_eur, logicalType: number, physicalType: NUMERIC, required: true, description: "Merchandise revenue in euros after discounts and before refunds."}
+      - {name: net_revenue_eur, logicalType: number, physicalType: NUMERIC, required: true, description: "Gross revenue less refunds, in euros."}
+      - {name: refunds_eur, logicalType: number, physicalType: NUMERIC, required: true, description: "Refunded merchandise amounts in euros, recorded as positive amounts."}

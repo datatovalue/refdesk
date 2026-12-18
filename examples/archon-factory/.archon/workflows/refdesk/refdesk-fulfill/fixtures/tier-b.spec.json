@@ -1,0 +1,47 @@
+{
+  "change_type": "none",
+  "cluster_key": "dc_6609ca85fa83d89a",
+  "demand": {
+    "blocked_count_28d": 1,
+    "demand_score": 31.0,
+    "denial_count_28d": 0,
+    "distinct_actors_28d": 1,
+    "est_usd_28d": 0.0,
+    "feedback_count_28d": 1,
+    "first_seen": "",
+    "last_seen": "",
+    "max_urgency": "high",
+    "runs_28d": 0,
+    "shared_clients_28d": 0
+  },
+  "demand_type": "entity",
+  "feedback_ids": [
+    "fb_cac4e9037251d8b6"
+  ],
+  "owner": "",
+  "priority": "P1",
+  "refdesk_spec_version": 1,
+  "risk_tier": "tier_b_human",
+  "root_cause": "unknown",
+  "schema_facts": {
+    "columns": [],
+    "probed": false,
+    "truncated": false
+  },
+  "target": {
+    "column": "",
+    "files": [],
+    "metric": "",
+    "path_base": "estate_root",
+    "related_tables": [],
+    "sample_job_id": "",
+    "sql_fingerprint": "",
+    "table": ""
+  },
+  "tier_reasons": [
+    "demand_type_not_eligible"
+  ],
+  "verification": [
+    "human_review"
+  ]
+}

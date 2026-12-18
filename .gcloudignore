@@ -1,0 +1,13 @@
+.git/
+.venv/
+.pytest_cache/
+__pycache__/
+site/node_modules/
+site/dist/
+examples/cloudflare-oauth-worker/node_modules/
+terraform/.terraform/
+terraform/*.tfvars
+terraform/backend_override.tf
+*.tfstate
+*.tfstate.*
+evals/

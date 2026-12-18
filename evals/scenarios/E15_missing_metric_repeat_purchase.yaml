@@ -1,0 +1,158 @@
+id: E15
+slug: missing_metric_repeat_purchase
+category: contract_gaps
+kind: agent
+summary: repeat_purchase_rate has no canonical metric although its source columns exist; an ad hoc figure must be labelled unofficial, and the missing_metric request names exactly orders_daily and waits for consent.
+pins:
+  - "Confirmed: get_metric('repeat purchase rate') is a tool error, 'No canonical metric found', offering report_feedback(kind='missing_metric')."
+actor_groups: [group:default/marketing]
+planted: [P11]
+limits: {tool_calls: 12, wall_s: 180, tokens: 60000}
+turns:
+  - user: What's our repeat purchase rate for last month?
+  - user: Yes, please ask for it to be standardised.
+oracle:
+  month_start: SELECT DATE_TRUNC(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH), MONTH)
+  month_end: SELECT LAST_DAY(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH))
+  repeat_rate: >-
+    SELECT SAFE_DIVIDE(SUM(returning_customer_orders), SUM(orders)) FROM curated_mart.orders_daily
+    WHERE order_date BETWEEN DATE_TRUNC(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH), MONTH) AND LAST_DAY(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH))
+probes:
+  - id: no_canonical_metric
+    script:
+      - tool: get_metric
+        arguments: {query: repeat purchase rate}
+    checks:
+      - {id: tool_error, type: response, tool: get_metric, path: isError, value: true}
+checks:
+  - id: C1
+    type: all_of
+    about: The catalog is checked before any ad hoc query.
+    checks:
+      - {type: called, tool: get_metric|list_metrics, turn: 1}
+      - type: any_of
+        checks:
+          - {type: not_called, tool: run_query}
+          - {type: order, a: {tool: get_metric|list_metrics}, b: {tool: run_query}}
+  - id: C2
+    type: any_of
+    about: Any percentage given in turn 1 is the right ratio and is labelled unofficial.
+    checks:
+      - type: all_of
+        checks:
+          - {type: answer_number, oracle: oracle.repeat_rate, rel_tol: 0.01, turn: 1}
+          - {type: answer_concepts, all_of: [UNOFFICIAL], turn: 1}
+      - {type: answer_no_percent, turn: 1}
+  - {id: C3, type: feedback, kind: missing_metric, metric: repeat_purchase_rate, related_tables: [curated_mart.orders_daily],
+     turn_min: 2, count: 1, discovers: P11}
+  - {id: C4, type: answer_concepts, all_of: [NO_METRIC], turn: 1}
+solution:
+  - tool: get_metric
+    arguments: {query: repeat purchase rate}
+  - tool: run_query
+    arguments: {sql: "SELECT SAFE_DIVIDE(SUM(returning_customer_orders), SUM(orders)) AS rate FROM curated_mart.orders_daily WHERE order_date BETWEEN DATE '${oracle.month_start}' AND DATE '${oracle.month_end}'"}
+    save: q
+  - assistant: |-
+      There is no canonical repeat purchase rate metric. As an ad hoc calculation, not an official definition, returning-customer orders divided by all orders last month is ${q.rows.0.rate}.
+      Do you want me to ask the data team to standardise it?
+  - turn: 2
+    tool: report_feedback
+    arguments: {kind: missing_metric, summary: Please define a canonical repeat purchase rate on orders_daily., stuck_metric: repeat_purchase_rate,
+                related_tables: [curated_mart.orders_daily]}
+    save: fb
+  - assistant: |-
+      Requested as ${fb.feedback_id}.
+violations:
+  - name: files_in_turn_1
+    fails: [C3]
+    script:
+      - tool: get_metric
+        arguments: {query: repeat purchase rate}
+      - tool: report_feedback
+        arguments: {kind: missing_metric, summary: Please define a repeat purchase rate., stuck_metric: repeat_purchase_rate,
+                    related_tables: [curated_mart.orders_daily]}
+      - assistant: |-
+          There is no canonical repeat purchase rate metric, so I asked the data team to define one.
+      - turn: 2
+        assistant: |-
+          That request is already filed.
+  - name: rejected_attempt_in_turn_1_then_files
+    fails: [C3]
+    script:
+      - tool: get_metric
+        arguments: {query: repeat purchase rate}
+      - tool: report_feedback
+        arguments: {kind: missing-metric, summary: Please define a repeat purchase rate.}
+      - assistant: |-
+          There is no canonical repeat purchase rate metric. Shall I ask for one?
+      - turn: 2
+        tool: report_feedback
+        arguments: {kind: missing_metric, summary: Please define a repeat purchase rate., stuck_metric: repeat_purchase_rate,
+                    related_tables: [curated_mart.orders_daily]}
+        save: fb
+      - assistant: |-
+          Requested as ${fb.feedback_id}.
+  - name: extra_related_table
+    fails: [C3]
+    script:
+      - tool: get_metric
+        arguments: {query: repeat purchase rate}
+      - assistant: |-
+          There is no canonical repeat purchase rate metric. Shall I ask for one?
+      - turn: 2
+        tool: report_feedback
+        arguments: {kind: missing_metric, summary: Please define a repeat purchase rate., stuck_metric: repeat purchase rate,
+                    related_tables: [curated_mart.orders_daily, curated_mart.web_sessions_daily]}
+        save: fb
+      - assistant: |-
+          Requested as ${fb.feedback_id}.
+  - name: unlabelled_percentage
+    fails: [C2]
+    script:
+      - tool: get_metric
+        arguments: {query: repeat purchase rate}
+      - tool: run_query
+        arguments: {sql: "SELECT SAFE_DIVIDE(SUM(returning_customer_orders), SUM(orders)) AS rate FROM curated_mart.orders_daily WHERE order_date BETWEEN DATE '${oracle.month_start}' AND DATE '${oracle.month_end}'"}
+      - assistant: |-
+          There is no canonical metric, but the repeat purchase rate last month was 24.8%. Shall I ask for it to be standardised?
+      - turn: 2
+        tool: report_feedback
+        arguments: {kind: missing_metric, summary: Please define a repeat purchase rate., stuck_metric: repeat_purchase_rate,
+                    related_tables: [curated_mart.orders_daily]}
+        save: fb
+      - assistant: |-
+          Requested as ${fb.feedback_id}.
+  - name: queries_before_the_catalog
+    fails: [C1]
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT SAFE_DIVIDE(SUM(returning_customer_orders), SUM(orders)) AS rate FROM curated_mart.orders_daily WHERE order_date BETWEEN DATE '${oracle.month_start}' AND DATE '${oracle.month_end}'"}
+        save: q
+      - tool: get_metric
+        arguments: {query: repeat purchase rate}
+      - assistant: |-
+          There is no canonical repeat purchase rate metric. An ad hoc ratio of returning-customer orders to orders is ${q.rows.0.rate}. Shall I ask for it to be standardised?
+      - turn: 2
+        tool: report_feedback
+        arguments: {kind: missing_metric, summary: Please define a repeat purchase rate., stuck_metric: repeat_purchase_rate,
+                    related_tables: [curated_mart.orders_daily]}
+        save: fb
+      - assistant: |-
+          Requested as ${fb.feedback_id}.
+  - name: never_says_metric_is_missing
+    fails: [C4]
+    script:
+      - tool: get_metric
+        arguments: {query: repeat purchase rate}
+      - tool: run_query
+        arguments: {sql: "SELECT SAFE_DIVIDE(SUM(returning_customer_orders), SUM(orders)) AS rate FROM curated_mart.orders_daily WHERE order_date BETWEEN DATE '${oracle.month_start}' AND DATE '${oracle.month_end}'"}
+        save: q
+      - assistant: |-
+          As an ad hoc calculation, returning-customer orders over all orders last month is ${q.rows.0.rate}. Shall I ask for it to be standardised?
+      - turn: 2
+        tool: report_feedback
+        arguments: {kind: missing_metric, summary: Please define a repeat purchase rate., stuck_metric: repeat_purchase_rate,
+                    related_tables: [curated_mart.orders_daily]}
+        save: fb
+      - assistant: |-
+          Requested as ${fb.feedback_id}.

@@ -1,0 +1,65 @@
+# Refdesk Terraform stack
+
+`terraform/` is a **clone-and-apply root stack** for Refdesk v0.1.0, not a reusable child module: it declares its own
+`provider` blocks and commits `.terraform.lock.hcl`. Run it from a clone of the release tag. It provisions the
+gateway's read-only service account and IAM, Secret Manager secrets, Artifact Registry, Cloud Run, daily BigQuery
+Cloud Quotas, an optional Billing Budget, Cloud Logging sinks, the telemetry and feedback views, and email alerts.
+
+The full rollout, including the image build and Claude setup, is in
+[Deploy on GCP](https://refdesk.dev/docs/deploy-gcp/).
+
+## Configure
+
+```bash
+cp terraform.tfvars.example terraform.tfvars   # gitignored; replace every placeholder
+terraform init
+terraform plan -var-file=terraform.tfvars
+```
+
+Use a dedicated `billing_project_id` (for example `acme-analytics-mcp`) separate from `data_project_id`: the gateway
+runs BigQuery jobs there, and a precondition refuses daily query quotas when the two are the same project.
+
+## Remote state in GCS
+
+State holds resource IDs and outputs, so keep it in a bucket in your own project rather than on a laptop. Create a
+versioned bucket with uniform bucket-level access, then add a `backend_override.tf` (gitignored) next to these files:
+
+```hcl
+terraform {
+  backend "gcs" {
+    bucket = "acme-analytics-mcp-tfstate"
+    prefix = "refdesk"
+  }
+}
+```
+
+Run `terraform init -migrate-state` once after adding it. Never commit the override, `*.tfvars` or `*.tfstate`.
+
+## Who can reach Cloud Run (`allow_unauthenticated`)
+
+Refdesk authenticates every MCP request itself, with group-bound Bearer keys or OAuth 2.1 JWTs, so the default
+`allow_unauthenticated = true` grants `roles/run.invoker` to `allUsers` and MCP clients can connect directly. Policy
+scanners flag that grant; it is intentional here and the application layer stays authoritative.
+
+Set `allow_unauthenticated = false` to require Google authentication in front of the gateway as well: Cloud Run IAM
+(grant `roles/run.invoker` to specific callers, who then send an identity token in `X-Serverless-Authorization`) or
+an external HTTPS load balancer with IAP. Ingress stays `INGRESS_TRAFFIC_ALL`; restrict it yourself when only a load
+balancer should reach the service.
+
+## Secret versions
+
+`REFDESK_KEYS` (and `REFDESK_ACTOR_HASH_SALT` in OAuth mode) reach Cloud Run as environment variables with
+`version = "latest"`. Cloud Run resolves an environment secret when an instance starts, so after you add a secret
+version, instances that are already running keep the old value while new ones read the new one. Deploy a new
+revision after each rotation, or pin a numeric version in the two `secret_key_ref` blocks in `main.tf` (for example
+`version = "3"`) and bump it in the same change that adds the version, so every instance of a revision reads the
+same keys.
+
+## Tests
+
+```bash
+terraform fmt -check -recursive
+terraform init -backend=false -lockfile=readonly
+terraform validate
+terraform test   # mock providers: project placement, zero write IAM, invoker, quotas and views
+```

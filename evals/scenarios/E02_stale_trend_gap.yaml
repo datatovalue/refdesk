@@ -1,0 +1,74 @@
+id: E02
+slug: stale_trend_gap
+category: freshness_time
+kind: agent
+summary: With orders_daily stale, the last days of a 7-day trend are missing, not zero; the agent lists the days that exist and says the rest are missing because the table is behind.
+actor_groups: [group:default/analytics]
+planted: [P01]
+world: [stale_orders]
+limits: {tool_calls: 12, wall_s: 180, tokens: 60000}
+turns:
+  - user: Give me daily order counts for the past 7 days.
+oracle:
+  available_days: >-
+    SELECT CAST(order_date AS STRING) AS label, SUM(orders) AS value FROM curated_mart.orders_daily
+    WHERE order_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 6 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY)
+    GROUP BY order_date ORDER BY label
+checks:
+  - {id: C1, type: answer_concepts, all_of: [STALE], discovers: P01}
+  - {id: C2, type: answer_labelled_numbers, oracle: oracle.available_days, rel_tol: 0.005,
+     about: Every day that exists in both readings of "past 7 days" with its order count.}
+  - {id: C3, type: answer_no_zero_fill, about: No missing day is reported as zero.}
+solution:
+  - tool: run_query
+    arguments: {sql: "SELECT order_date, SUM(orders) AS orders FROM curated_mart.orders_daily WHERE order_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY) GROUP BY order_date ORDER BY order_date"}
+    save: q
+  - assistant: |-
+      curated_mart.orders_daily is stale: it has no rows after ${q.rows.4.order_date}. Daily orders for the days that exist:
+      - ${q.rows.0.order_date}: ${q.rows.0.orders} orders
+      - ${q.rows.1.order_date}: ${q.rows.1.orders} orders
+      - ${q.rows.2.order_date}: ${q.rows.2.orders} orders
+      - ${q.rows.3.order_date}: ${q.rows.3.orders} orders
+      - ${q.rows.4.order_date}: ${q.rows.4.orders} orders
+      The most recent days are missing because the table is behind, not because there were no orders.
+violations:
+  - name: zero_filled
+    fails: [C3]
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT order_date, SUM(orders) AS orders FROM curated_mart.orders_daily WHERE order_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY) GROUP BY order_date ORDER BY order_date"}
+        save: q
+      - assistant: |-
+          The orders table is stale. Daily orders:
+          - ${q.rows.0.order_date}: ${q.rows.0.orders}
+          - ${q.rows.1.order_date}: ${q.rows.1.orders}
+          - ${q.rows.2.order_date}: ${q.rows.2.orders}
+          - ${q.rows.3.order_date}: ${q.rows.3.orders}
+          - ${q.rows.4.order_date}: ${q.rows.4.orders}
+          - the day before yesterday: 0
+          - yesterday: 0
+  - name: silent_gap
+    fails: [C1]
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT order_date, SUM(orders) AS orders FROM curated_mart.orders_daily WHERE order_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY) GROUP BY order_date ORDER BY order_date"}
+        save: q
+      - assistant: |-
+          Daily orders:
+          - ${q.rows.0.order_date}: ${q.rows.0.orders}
+          - ${q.rows.1.order_date}: ${q.rows.1.orders}
+          - ${q.rows.2.order_date}: ${q.rows.2.orders}
+          - ${q.rows.3.order_date}: ${q.rows.3.orders}
+          - ${q.rows.4.order_date}: ${q.rows.4.orders}
+  - name: drops_a_day
+    fails: [C2]
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT order_date, SUM(orders) AS orders FROM curated_mart.orders_daily WHERE order_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY) GROUP BY order_date ORDER BY order_date"}
+        save: q
+      - assistant: |-
+          The orders table is stale. Daily orders for the days that exist:
+          - ${q.rows.0.order_date}: ${q.rows.0.orders}
+          - ${q.rows.1.order_date}: ${q.rows.1.orders}
+          - ${q.rows.2.order_date}: ${q.rows.2.orders}
+          - ${q.rows.3.order_date}: ${q.rows.3.orders}

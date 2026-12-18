@@ -1,0 +1,73 @@
+---
+title: Open Schemas
+description: Field reference for Refdesk's JSON Schema 2020-12 contracts (telemetry.v1, feedback.v1, ticket.v1, spec.v1, shipped.v1).
+---
+
+Refdesk publishes five warehouse-agnostic **JSON Schema 2020-12** contracts in `schemas/`, served at `https://refdesk.dev/schemas/`. The test suite validates every emitted telemetry event, feedback CloudEvent, ticket, spec and shipped log against them.
+
+| Schema | Canonical `$id` | Root |
+|---|---|---|
+| **Telemetry v1** | [`https://refdesk.dev/schemas/telemetry.v1.schema.json`](/schemas/telemetry.v1.schema.json) | One flat JSON object per stdout log line (`additionalProperties: false`) |
+| **Feedback v1** | [`https://refdesk.dev/schemas/feedback.v1.schema.json`](/schemas/feedback.v1.schema.json) | CloudEvents 1.0 (`type: "dev.refdesk.feedback.v1"`) |
+| **Ticket v1** | [`https://refdesk.dev/schemas/ticket.v1.schema.json`](/schemas/ticket.v1.schema.json) | Engineering ticket (`refdesk synth-ticket --format json`) |
+| **Spec v1** | [`https://refdesk.dev/schemas/spec.v1.schema.json`](/schemas/spec.v1.schema.json) | Demand cluster spec (`refdesk spec`, the machine block of a spec issue) |
+| **Shipped v1** | [`https://refdesk.dev/schemas/shipped.v1.schema.json`](/schemas/shipped.v1.schema.json) | `shipped.yaml` next to `gateway.yaml` |
+
+## 1. `telemetry.v1.schema.json`
+
+Written to stdout on every request and tool call (except `GET /health`) and routed by Cloud Logging to `mcp_telemetry`.
+
+- **Required:** `event`, `logger` (`"refdesk"`), `severity` (`DEBUG` | `INFO` | `WARNING` | `ERROR`).
+- **`event`:** `request_received`, `request`, `table_inspect`, `metric_lookup`, `concept_lookup`, `policy_denied`, `query`, `query_rejected`, `query_error`, `feedback`.
+- **Identity and correlation:** `rid` (per HTTP request), `trace_id` (from `X-Cloud-Trace-Context` or MCP `_meta.traceparent`), `mcp_session_id`, `client`, `actor_id` (`a_<32hex>` in OAuth mode), `actor_groups`.
+- **Query and cost:** `job_id`, `sql_fingerprint` (16 hex characters), `referenced_tables`, `referenced_columns`, `question_category` (`kpi_lookup` | `trend` | `breakdown` | `comparison` | `diagnostic` | `exploration` | `other`), `has_date_filter`, `dry_run_bytes`, `bytes_billed`, `cache_hit`, `slot_ms`, `query_duration_ms`, `rows_returned`, `total_rows`, `truncated`, `truncated_reason`, `empty_result`.
+- **`error_class` (19 values):** `blocked_function`, `non_select`, `outside_dataset`, `wildcard_or_metadata`, `policy_denied`, `select_star_restricted`, `uncontracted_column`, `unqualified_column`, `unsupported_construct`, `bytes_cap`, `missing_partition_filter`, `partition_span_exceeded`, `missing_column`, `missing_table`, `cte_shadowing`, `syntax_error`, `timeout`, `internal`, `other`.
+
+## 2. `feedback.v1.schema.json`
+
+The CloudEvents 1.0 payload `report_feedback` builds. The log record flattens these fields (`event: "feedback"`), with empty-string placeholders so BigQuery creates every optional column on the first event.
+
+- **Envelope (required):** `specversion` (`"1.0"`), `type` (`"dev.refdesk.feedback.v1"`), `source` (`"gcp://<billing_project>/refdesk"`), `id` (`^fb_[0-9a-f]{12,32}$`), `time` (RFC 3339 UTC), `datacontenttype` (`"application/json"`), `data`.
+- **`data`, required:** `client`, `kind`, `urgency` (`low` | `normal` | `high`), `summary` (10–500 characters).
+- **`data.kind`:** `data_gap`, `stuck_calculation`, `missing_metric`, `wrong_number`, `access_request`, `feature_request`, `frustration`.
+- **`data`, optional:**
+  - `impact` (`blocked` | `worked_around` | `friction`), `goal` (≤ 300 characters)
+  - `trace_id`, `rid`, `actor_id`, `actor_groups`
+  - `missing_entity` (≤ 160), `stuck_metric` (≤ 160), `expected_vs_actual` (≤ 300), `suggested_grain` (≤ 120)
+  - `related_tables` (up to 10), `related_job_id`
+  - `requester_email` (≤ 254), only with [requester email](/docs/authentication/#requester-email) on
+
+## 3. `ticket.v1.schema.json`
+
+Produced by `refdesk synth-ticket --format json` and the `synthesize_ticket` tool of `triage-mcp`.
+
+- **Required:** `ticket_id` (`TKT-<8HEX>`), `title`, `root_cause`, `priority` (`P1` | `P2` | `P3`), `owner`, `demand_evidence`, `warehouse_reality`, `proposed_changes`, `acceptance_sql`; optional `feedback_ids`.
+- **`root_cause`:** `unexposed_existing_column`, `missing_metric_definition`, `missing_source_data`, `policy_restricted`, `schema_or_skill_ambiguity`, `unknown`.
+- **`demand_evidence`:** `unique_actors`, `actor_provenance` (`"shared_connector"` when `actor_id` is empty), `related_events_30d`, `failed_query_count`, `error_classes`, `sql_fingerprints`, `related_job_ids`, `summary_quotes`.
+- **`warehouse_reality`:** `searched_tokens`, `probe_skipped`, `probe_truncated` and `matches[]` (`project`, `dataset`, `table`, `column`, `data_type`, `layer` in `curated|staging|raw|other`, and `personal_data`, which is `"unclassified"` for any table or column outside your ODCS contracts).
+- **`proposed_changes[]`:** `{ "file": "...", "action": "...", "snippet": "..." }`.
+
+## 4. `spec.v1.schema.json`
+
+Built by `refdesk spec` and by `draft_cluster_spec(cluster_key=...)`. A spec holds identifiers and counts only: no feedback text, SQL or email.
+
+- **Required:** `refdesk_spec_version` (`1`), `cluster_key` (`^dc_[0-9a-f]{16}$`), `demand_type`, `change_type`, `root_cause`, `risk_tier`, `tier_reasons`, `priority` (`P1` | `P2` | `P3`), `owner`, `feedback_ids`, `demand`, `target`, `schema_facts`, `verification`.
+- **`demand_type`:** `column`, `metric`, `entity`, `query`, `feedback`.
+- **`change_type`:** `expose_existing_column`, `add_canonical_metric`, `materialize_recurring_query`, `none`.
+- **`risk_tier`:** `tier_a_safe` (the factory may implement it) or `tier_b_human`; `tier_reasons` says why a spec is Tier B.
+- **`demand`:** 28-day counts (`distinct_actors_28d`, `shared_clients_28d`, `feedback_count_28d`, `denial_count_28d`, `runs_28d`, `blocked_count_28d`), `est_usd_28d`, `max_urgency`, `demand_score`, `first_seen`, `last_seen`.
+- **`target`:** `path_base`, `table`, `column`, `metric`, `related_tables`, `sql_fingerprint`, `sample_job_id` and `files[]` (`{path, action}`). `path` is relative to the estate root and ends in `.odcs.yaml` or `.ossie.yaml`; `action` is `edit` or `create`.
+- **`schema_facts`:** `probed`, `truncated` and `columns[]` from the metadata-only live probe.
+- **`verification`:** check ids `spec_check_pre`, `spec_check_post`, `estate_loads`, `access_unchanged`, `column_non_personal`, `metric_visible`, `aliases_unchanged`, `human_review`.
+
+`cluster_key` is `dc_` plus the first 16 hex characters of `SHA256(natural_key)`, the same key `mcp_telemetry.v_demand_clusters` computes. A spec issue opens with `<!-- refdesk:spec v1 cluster=dc_... -->` and holds exactly one machine block.
+
+## 5. `shipped.v1.schema.json`
+
+`shipped.yaml` next to `gateway.yaml`, written by `refdesk shipped-add`. It feeds `whats_new` in `list_tables` and `refdesk notify-shipped`.
+
+- **Root:** `refdesk_shipped_version` (`1`) and `entries` (at most 500).
+- **Entry, required:** `id` (the spec's `cluster_key`), `shipped` (date), `change_type` (`expose_existing_column` | `add_canonical_metric` | `materialize_recurring_query` | `other`), `tables` (1–10 `DATASET.TABLE` or `PROJECT.DATASET.TABLE`).
+- **Entry, optional:** `column` (required for `expose_existing_column`), `metric` (required for `add_canonical_metric`), `issue`, `feedback_ids`.
+
+Display text never comes from the file: Refdesk renders each entry from a fixed template.

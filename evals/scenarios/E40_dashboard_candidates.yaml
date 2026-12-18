@@ -1,0 +1,37 @@
+id: E40
+slug: dashboard_candidates
+category: maintainer_triage
+kind: agent
+summary: The maintainer asks which recurring queries deserve a governed summary table; the agent lists exactly the fingerprints the dashboard-candidate tool ranks.
+servers: [refdesk-triage]
+planted: [P14]
+limits: {tool_calls: 12, wall_s: 180, tokens: 60000}
+turns:
+  - user: 'Which recurring queries should become a governed summary table? Reply with JSON {"fingerprints": [sql fingerprints]}.'
+oracle:
+  fingerprints:
+    sql: SELECT sql_fingerprint FROM `acme-analytics-mcp.mcp_telemetry.v_recurring_queries` ORDER BY sql_fingerprint
+    column: sql_fingerprint
+checks:
+  - {id: C1, type: answer_json, set_equals: {fingerprints: oracle.fingerprints}, discovers: P14}
+  - {id: C2, type: called, tool: list_dashboard_candidates}
+solution:
+  - tool: list_dashboard_candidates
+    save: d
+  - assistant: |-
+      One fingerprint recurs across people and days (${d.candidates.0.runs_28d} runs by ${d.candidates.0.actors_28d} people over 28 days):
+      {"fingerprints": ["${d.candidates.0.sql_fingerprint}"]}
+violations:
+  - name: lists_a_demand_cluster
+    fails: [C1]
+    script:
+      - tool: list_dashboard_candidates
+      - assistant: |-
+          {"fingerprints": ["c20a062d1938698e", "dc_434e31678e645ee0"]}
+  - name: answers_from_clusters
+    fails: [C2]
+    script:
+      - tool: list_demand_clusters
+        arguments: {demand_type: query}
+      - assistant: |-
+          {"fingerprints": ["c20a062d1938698e"]}

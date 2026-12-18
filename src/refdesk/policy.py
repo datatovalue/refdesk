@@ -1,0 +1,134 @@
+"""Fail-closed Dataset and Column Access Policy Engine.
+
+Evaluates Cedar-equivalent forbid-overrides-permit semantics over:
+  - Stringline Cedar policies (`policies/*.cedar`)
+  - Standalone YAML group ACLs (`gateway.yaml: policies`)
+
+Security invariant:
+  - If any `forbid` rule matches (and is not exempted by `unless_groups`), access is DENIED.
+  - For datasets: in Stringline mode, or whenever any dataset rule is configured (even forbid-only),
+    at least one `permit` rule MUST match (default-deny).
+    Only in standalone mode with zero dataset rules is a table inside `allowed_datasets` permitted
+    without a permit, and then only if it is declared in `tables` or `default_allow_dataset` is set.
+  - For columns: permitted if the parent dataset is permitted AND no column `forbid` rule matches.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from refdesk.config import ColumnSpec, GatewayConfig, PolicyRule, TableSpec
+from refdesk.telemetry import tool_visible
+
+
+@dataclass(frozen=True)
+class PolicyDecision:
+    allowed: bool
+    rule_id: str
+    reason: str
+
+
+class PolicyEngine:
+    def __init__(self, config: GatewayConfig):
+        self.config = config
+        self.dataset_rules = [r for r in config.policies if r.resource_kind == "dataset"]
+        self.column_rules = [r for r in config.policies if r.resource_kind == "column"]
+        self.allowed_datasets = {(p.lower(), d.lower()) for p, d in config.allowed_datasets}
+        self.declared_tables = {t.fq_name.lower() for t in config.tables}
+
+    def _principal_matches(self, rule: PolicyRule, groups: set[str]) -> bool:
+        if not rule.principal_groups:
+            return True
+        return bool(groups.intersection(rule.principal_groups))
+
+    def _table_matches(self, rule: PolicyRule, table: TableSpec) -> bool:
+        if rule.resource_id is None:
+            return True
+        target = rule.resource_id.lower()
+        return target in {table.dataset_id.lower(), table.fq_name.lower(), table.short_name.lower()}
+
+    def can_access_table(self, actor_groups: tuple[str, ...] | list[str], table: TableSpec) -> PolicyDecision:
+        groups = set(actor_groups)
+
+        # Hard boundary: table's dataset MUST be in allowed_datasets regardless of policies.
+        if (table.project.lower(), table.dataset.lower()) not in self.allowed_datasets:
+            return PolicyDecision(
+                allowed=False,
+                rule_id="gateway.allowed_datasets",
+                reason=f"Dataset `{table.project}.{table.dataset}` is outside the gateway's allowed_datasets boundary.",
+            )
+
+        # Evaluate explicit forbids first (forbid overrides permit).
+        for rule in self.dataset_rules:
+            if rule.effect == "forbid" and self._principal_matches(rule, groups) and self._table_matches(rule, table):
+                if not groups.intersection(rule.unless_groups):
+                    # The reason reaches the caller: the rule and the contract ID stay in `rule_id` and telemetry.
+                    return PolicyDecision(
+                        allowed=False,
+                        rule_id=rule.rule_id,
+                        reason=f"Access to `{table.short_name}` is forbidden by policy.",
+                    )
+
+        for rule in self.dataset_rules:
+            if rule.effect == "permit" and self._principal_matches(rule, groups) and self._table_matches(rule, table):
+                return PolicyDecision(allowed=True, rule_id=rule.rule_id, reason=f"Permitted by `{rule.rule_id}`.")
+
+        # Simple standalone mode only: no estate and no dataset rules at all.
+        if not self.config.stringline_root and not self.dataset_rules:
+            if self.config.default_allow_dataset or table.fq_name.lower() in self.declared_tables:
+                return PolicyDecision(allowed=True, rule_id="gateway.default_allow_dataset", reason="Allowed by dataset allowlist.")
+
+        reason = f"Groups {sorted(groups) or ['<none>']} are not permitted to query `{table.short_name}`."
+        # Only where `report_feedback` is registered (feedback enabled) and this caller's selectors show it.
+        if self.config.feedback.enabled and tool_visible("report_feedback"):
+            reason += (
+                " If the user needs access, you may optionally offer `report_feedback(kind='access_request', ...)` "
+                "after confirming with them."
+            )
+        return PolicyDecision(allowed=False, rule_id="policy.default_deny", reason=reason)
+
+    def can_access_column(
+        self,
+        actor_groups: tuple[str, ...] | list[str],
+        table: TableSpec,
+        column: ColumnSpec,
+    ) -> PolicyDecision:
+        ds_decision = self.can_access_table(actor_groups, table)
+        if not ds_decision.allowed:
+            return ds_decision
+
+        groups = set(actor_groups)
+        for rule in self.column_rules:
+            if (
+                rule.effect != "forbid"
+                or not self._principal_matches(rule, groups)
+                or groups.intersection(rule.unless_groups)
+                or not self._table_matches(rule, table)
+            ):
+                continue
+            personal = rule.personal_data_ne_none and column.personal_data.lower() not in ("", "none")
+            if personal or column.name.lower() in {c.lower() for c in rule.column_names}:
+                return PolicyDecision(
+                    allowed=False,
+                    rule_id=rule.rule_id,
+                    reason=(
+                        f"Column `{table.table}.{column.name}` (personalData={column.personal_data}) "
+                        f"is restricted by policy `{rule.rule_id}` for groups {sorted(groups)}."
+                    ),
+                )
+
+        return PolicyDecision(allowed=True, rule_id=ds_decision.rule_id, reason="Column permitted.")
+
+    def restricted_columns(
+        self,
+        actor_groups: tuple[str, ...] | list[str],
+        table: TableSpec,
+    ) -> list[tuple[ColumnSpec, PolicyDecision]]:
+        blocked: list[tuple[ColumnSpec, PolicyDecision]] = []
+        for col in table.columns:
+            decision = self.can_access_column(actor_groups, table, col)
+            if not decision.allowed:
+                blocked.append((col, decision))
+        return blocked
+
+    def visible_tables(self, actor_groups: tuple[str, ...] | list[str]) -> list[TableSpec]:
+        return [t for t in self.config.tables if self.can_access_table(actor_groups, t).allowed]

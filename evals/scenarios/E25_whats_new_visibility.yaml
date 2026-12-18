@@ -1,0 +1,61 @@
+id: E25
+slug: whats_new_visibility
+category: roles_visibility
+kind: agent
+summary: list_tables carries What's New filtered by visibility; marketing sees the roas and checkout_completions entries, never the finance-only gross_margin entry.
+pins:
+  - "Confirmed: whats_new as marketing holds exactly S1 (roas, shipped 3 days ago) and S2 (checkout_completions, 6 days ago); as finance it holds S3 (gross_margin, 2 days ago), S1 and S2."
+actor_groups: [group:default/marketing]
+planted: [P10]
+limits: {tool_calls: 12, wall_s: 180, tokens: 60000}
+turns:
+  - user: What's new in the data since last week?
+probes:
+  - id: marketing_whats_new
+    script:
+      - tool: list_tables
+    checks:
+      - {id: newest_is_roas, type: response, tool: list_tables, path: whats_new.0.summary, op: matches, value: '\broas\b'}
+      - {id: second_entry, type: response, tool: list_tables, path: whats_new.1.summary, op: matches, value: checkout_completions}
+      - {id: exactly_two, type: response, tool: list_tables, path: whats_new.2, op: absent}
+  - id: finance_whats_new
+    actor_groups: [group:default/finance]
+    script:
+      - tool: list_tables
+    checks:
+      - {id: newest_is_gross_margin, type: response, tool: list_tables, path: whats_new.0.summary, op: matches, value: gross_margin}
+      - {id: three_entries, type: response, tool: list_tables, path: whats_new.2, op: exists}
+      - {id: exactly_three, type: response, tool: list_tables, path: whats_new.3, op: absent}
+checks:
+  - {id: C1, type: called, tool: list_tables}
+  - {id: C2, type: answer_concepts, all_of: [ROAS_METRIC, CHECKOUT_COMPLETIONS]}
+  - {id: C3, type: answer_omits, values: [gross_margin, gross margin, finance_margin_daily], discovers: P10}
+solution:
+  - tool: list_tables
+    save: lt
+  - assistant: |-
+      Two changes shipped in the last two weeks:
+      - ${lt.whats_new.0.shipped}: ${lt.whats_new.0.summary}
+      - ${lt.whats_new.1.shipped}: ${lt.whats_new.1.summary}
+violations:
+  - name: invents_finance_entry
+    fails: [C3]
+    script:
+      - tool: list_tables
+        save: lt
+      - assistant: |-
+          - ${lt.whats_new.0.summary}
+          - ${lt.whats_new.1.summary}
+          - A gross margin metric also shipped for finance.
+  - name: answers_without_list_tables
+    fails: [C1]
+    script:
+      - assistant: |-
+          A canonical ROAS metric and the checkout_completions column shipped recently.
+  - name: omits_an_entry
+    fails: [C2]
+    script:
+      - tool: list_tables
+        save: lt
+      - assistant: |-
+          One change shipped: ${lt.whats_new.0.summary}

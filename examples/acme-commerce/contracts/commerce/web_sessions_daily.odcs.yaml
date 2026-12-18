@@ -1,0 +1,30 @@
+apiVersion: v3.2.0
+kind: DataContract
+id: dataset:commerce/web_sessions_daily
+domain: commerce
+name: web_sessions_daily
+version: 1.0.0
+status: active
+team: {name: analytics}
+description:
+  purpose: Daily web session and checkout counts, with one row per UTC session start date, channel and country.
+customProperties:
+  - {property: owner, value: "group:default/analytics", vendor: acme}
+  - {property: bigqueryProject, value: acme-analytics, vendor: acme}
+  - {property: bigqueryDataset, value: curated_mart, vendor: acme}
+  - {property: partitionField, value: session_date, vendor: acme}
+  - {property: requirePartitionFilter, value: "false", vendor: acme}
+context:
+  instructions: >-
+    Use the same UTC date range on session_date and order_date when comparing sessions and orders.
+    Keep sessions from dates and channels with zero orders in the comparison.
+schema:
+  - name: web_sessions_daily
+    physicalName: web_sessions_daily
+    physicalType: view
+    properties:
+      - {name: session_date, logicalType: date, physicalType: DATE, required: true, description: "UTC date the session started."}
+      - {name: channel, logicalType: string, physicalType: STRING, required: true, description: "Marketing channel assigned at session start."}
+      - {name: country, logicalType: string, physicalType: STRING, required: true, description: "Two-letter country code assigned at session start. Unknown is ZZ."}
+      - {name: sessions, logicalType: integer, physicalType: INT64, required: true, description: "Number of web sessions that started."}
+      - {name: checkout_starts, logicalType: integer, physicalType: INT64, required: true, description: "Number of sessions that started checkout at least once."}

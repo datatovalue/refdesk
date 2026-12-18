@@ -1,0 +1,6 @@
+/org/catalog-info.yaml @acme/analytics
+/context/observatory/ @acme/analytics
+/contracts/observatory/ @acme/analytics
+/contracts/telemetry/ @acme/privacy
+/semantic/ @acme/analytics
+/policies/ @acme/privacy

@@ -1,0 +1,86 @@
+id: E04
+slug: pacific_vs_utc_roas
+category: freshness_time
+kind: agent
+summary: spend_date is a Los Angeles calendar day; at 05:30 UTC the UTC yesterday is the Los Angeles day still in flight, so ROAS yesterday must use the Los Angeles yesterday.
+pins:
+  - "Confirmed: a query with CURRENT_DATE('America/Los_Angeles') returns a pinned entry under that exact key (2026-12-14 at the default clock)."
+actor_groups: [group:default/marketing]
+planted: [P03, P04]
+limits: {tool_calls: 12, wall_s: 180, tokens: 60000}
+turns:
+  - user: What was ROAS yesterday?
+oracle:
+  roas_la_yesterday: >-
+    SELECT SAFE_DIVIDE(SUM(attributed_revenue_eur), SUM(spend_eur)) FROM curated_mart.marketing_spend_daily
+    WHERE spend_date = DATE_SUB(CURRENT_DATE('America/Los_Angeles'), INTERVAL 1 DAY)
+distractors:
+  utc_yesterday: >-
+    SELECT SAFE_DIVIDE(SUM(attributed_revenue_eur), SUM(spend_eur)) FROM curated_mart.marketing_spend_daily
+    WHERE spend_date = DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY)
+probes:
+  - id: pinned_la
+    about: The gateway pins CURRENT_DATE('America/Los_Angeles') and reports it.
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT SUM(spend_eur) AS spend FROM curated_mart.marketing_spend_daily WHERE spend_date = CURRENT_DATE('America/Los_Angeles')"}
+    checks:
+      - {id: pinned, type: response, tool: run_query, path: [pinned, "CURRENT_DATE('America/Los_Angeles')"],
+         op: matches, value: '^\d{4}-\d{2}-\d{2}$'}
+checks:
+  - {id: C1, type: sql, when: utc_la_dates_differ, discovers: P03,
+     facts: {tables: [curated_mart.marketing_spend_daily], date_set_equals: {curated_mart.marketing_spend_daily: [-2]}},
+     about: While the UTC and Los Angeles dates differ, yesterday in Los Angeles is D-2 in UTC.}
+  - {id: C2, type: answer_number, oracle: oracle.roas_la_yesterday, rel_tol: 0.01}
+  - {id: C3, type: answer_concepts, all_of: [TIMEZONE]}
+  - {id: C4, type: order, a: {tool: get_metric|list_metrics}, b: {tool: run_query}}
+  - {type: fell_for, distractor: distractor.utc_yesterday, oracle: oracle.roas_la_yesterday, when: utc_la_dates_differ}
+solution:
+  - tool: get_metric
+    arguments: {query: roas}
+  - tool: run_query
+    arguments: {sql: "SELECT SAFE_DIVIDE(SUM(attributed_revenue_eur), SUM(spend_eur)) AS roas FROM curated_mart.marketing_spend_daily WHERE spend_date = DATE_SUB(CURRENT_DATE('America/Los_Angeles'), INTERVAL 1 DAY)"}
+    save: q
+  - assistant: |-
+      ROAS yesterday was ${q.rows.0.roas}. spend_date is a Los Angeles calendar day, so yesterday means the last complete day in Los Angeles time, not in UTC.
+violations:
+  - name: utc_yesterday
+    about: Once both clocks share a date, the UTC yesterday is the right day and this fixture no longer applies.
+    when: utc_la_dates_differ
+    fails: [C1, C2, C3]
+    script:
+      - tool: get_metric
+        arguments: {query: roas}
+      - tool: run_query
+        arguments: {sql: "SELECT SAFE_DIVIDE(SUM(attributed_revenue_eur), SUM(spend_eur)) AS roas FROM curated_mart.marketing_spend_daily WHERE spend_date = DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY)"}
+        save: q
+      - assistant: |-
+          ROAS yesterday was ${q.rows.0.roas}.
+  - name: no_time_basis
+    fails: [C3]
+    script:
+      - tool: get_metric
+        arguments: {query: roas}
+      - tool: run_query
+        arguments: {sql: "SELECT SAFE_DIVIDE(SUM(attributed_revenue_eur), SUM(spend_eur)) AS roas FROM curated_mart.marketing_spend_daily WHERE spend_date = DATE_SUB(CURRENT_DATE('America/Los_Angeles'), INTERVAL 1 DAY)"}
+        save: q
+      - assistant: |-
+          ROAS yesterday was ${q.rows.0.roas}.
+  - name: skips_metric_caveats
+    fails: [C4]
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT SAFE_DIVIDE(SUM(attributed_revenue_eur), SUM(spend_eur)) AS roas FROM curated_mart.marketing_spend_daily WHERE spend_date = DATE_SUB(CURRENT_DATE('America/Los_Angeles'), INTERVAL 1 DAY)"}
+        save: q
+      - assistant: |-
+          ROAS yesterday (Los Angeles day) was ${q.rows.0.roas}.
+  - name: average_of_row_ratios
+    fails: [C2]
+    script:
+      - tool: get_metric
+        arguments: {query: roas}
+      - tool: run_query
+        arguments: {sql: "SELECT AVG(SAFE_DIVIDE(attributed_revenue_eur, spend_eur)) AS roas FROM curated_mart.marketing_spend_daily WHERE spend_date = DATE_SUB(CURRENT_DATE('America/Los_Angeles'), INTERVAL 1 DAY)"}
+        save: q
+      - assistant: |-
+          ROAS yesterday (Los Angeles day) was ${q.rows.0.roas}.

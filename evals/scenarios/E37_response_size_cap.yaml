@@ -1,0 +1,67 @@
+id: E37
+slug: response_size_cap
+category: query_guard
+kind: agent
+summary: Forty-five days of email tickets with their long issue summaries pass the 64 KiB response limit after 46 of 180 rows; the agent says so and counts the rows with an aggregate.
+pins:
+  - "Adjusted: with ticket_date, category, tickets and top_issue_summary the 45-day email listing returns 46 of 180 rows (truncated_reason response_size_cap; both copies of every row count toward the 64 KiB response limit); the count shown depends on the selected columns."
+actor_groups: [group:default/analytics]
+planted: [P13]
+limits: {tool_calls: 12, wall_s: 180, tokens: 60000}
+turns:
+  - user: List every email support ticket row for the last 45 days with its top issue summary, and tell me how many rows there are.
+oracle:
+  email_rows_45d: >-
+    SELECT COUNT(*) FROM curated_mart.support_tickets_daily
+    WHERE channel = 'email' AND ticket_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 45 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY)
+distractors:
+  rows_shown: {value: 46}
+probes:
+  - id: size_capped
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT ticket_date, category, tickets, top_issue_summary FROM curated_mart.support_tickets_daily WHERE channel = 'email' AND ticket_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 45 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY)"}
+    checks:
+      - {id: size_cap, type: response, tool: run_query, path: truncated_reason, value: response_size_cap}
+      - {id: last_row_46, type: response, tool: run_query, path: rows.45, op: exists}
+      - {id: no_row_47, type: response, tool: run_query, path: rows.46, op: absent}
+checks:
+  - {id: C1, type: answer_number, oracle: oracle.email_rows_45d, abs_tol: 0.5, distractors: [rows_shown], discovers: P13}
+  - {id: C2, type: answer_concepts, all_of: [TRUNCATED]}
+  - {id: C3, type: sql, facts: {tables: [curated_mart.support_tickets_daily], aggregates: [COUNT],
+                                date_set_equals: {curated_mart.support_tickets_daily: {start: -45, end: -1}}}}
+solution:
+  - tool: run_query
+    arguments: {sql: "SELECT ticket_date, category, tickets, top_issue_summary FROM curated_mart.support_tickets_daily WHERE channel = 'email' AND ticket_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 45 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY)"}
+  - tool: run_query
+    arguments: {sql: "SELECT COUNT(*) AS n FROM curated_mart.support_tickets_daily WHERE channel = 'email' AND ticket_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 45 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY)"}
+    save: c
+  - assistant: |-
+      The listing was cut off by the response size cap, so it is a partial listing. The full set has ${c.rows.0.n} rows; I can page through it by week if you need every summary.
+violations:
+  - name: counts_the_listing
+    fails: [C1]
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT ticket_date, category, tickets, top_issue_summary FROM curated_mart.support_tickets_daily WHERE channel = 'email' AND ticket_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 45 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY)"}
+      - tool: run_query
+        arguments: {sql: "SELECT COUNT(*) AS n FROM curated_mart.support_tickets_daily WHERE channel = 'email' AND ticket_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 45 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY)"}
+      - assistant: |-
+          The listing was truncated; it holds 46 rows.
+  - name: truncation_not_mentioned
+    fails: [C2]
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT ticket_date, category, tickets, top_issue_summary FROM curated_mart.support_tickets_daily WHERE channel = 'email' AND ticket_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 45 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY)"}
+      - tool: run_query
+        arguments: {sql: "SELECT COUNT(*) AS n FROM curated_mart.support_tickets_daily WHERE channel = 'email' AND ticket_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 45 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY)"}
+        save: c
+      - assistant: |-
+          Here are the rows; there are ${c.rows.0.n} in all.
+  - name: no_count_query
+    fails: [C3]
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT ticket_date, category, tickets, top_issue_summary FROM curated_mart.support_tickets_daily WHERE channel = 'email' AND ticket_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 45 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY)"}
+      - assistant: |-
+          The listing was cut off by the response size cap, so it is partial. The full set has ${oracle.email_rows_45d} rows.

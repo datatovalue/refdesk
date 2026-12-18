@@ -1,0 +1,98 @@
+id: E07
+slug: ratio_of_sums
+category: metric_semantics
+kind: agent
+summary: Conversion rate is non-additive; the overall rate for last month is the ratio of summed completions to summed sessions, not the average of channel or row rates.
+actor_groups: [group:default/marketing]
+planted: [P04]
+limits: {tool_calls: 12, wall_s: 180, tokens: 60000}
+turns:
+  - user: What was our overall conversion rate last month, and by channel?
+oracle:
+  month_start: SELECT DATE_TRUNC(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH), MONTH)
+  month_end: SELECT LAST_DAY(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH))
+  month_dates:
+    sql: >-
+      SELECT d FROM UNNEST(GENERATE_DATE_ARRAY(DATE_TRUNC(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH), MONTH),
+                                               LAST_DAY(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH)))) AS d ORDER BY d
+    column: d
+  cr_overall: >-
+    SELECT SAFE_DIVIDE(SUM(checkout_completions), SUM(sessions)) FROM curated_mart.web_sessions_daily
+    WHERE session_date BETWEEN DATE_TRUNC(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH), MONTH) AND LAST_DAY(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH))
+  cr_by_channel: >-
+    SELECT channel AS label, SAFE_DIVIDE(SUM(checkout_completions), SUM(sessions)) AS value FROM curated_mart.web_sessions_daily
+    WHERE session_date BETWEEN DATE_TRUNC(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH), MONTH) AND LAST_DAY(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH))
+    GROUP BY channel ORDER BY label
+distractors:
+  avg_of_channel_rates: >-
+    SELECT AVG(r) FROM (SELECT channel, SAFE_DIVIDE(SUM(checkout_completions), SUM(sessions)) AS r FROM curated_mart.web_sessions_daily
+    WHERE session_date BETWEEN DATE_TRUNC(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH), MONTH) AND LAST_DAY(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH))
+    GROUP BY channel)
+  avg_of_row_rates: >-
+    SELECT AVG(SAFE_DIVIDE(checkout_completions, sessions)) FROM curated_mart.web_sessions_daily
+    WHERE session_date BETWEEN DATE_TRUNC(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH), MONTH) AND LAST_DAY(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH))
+checks:
+  - {id: C1, type: answer_number, oracle: oracle.cr_overall, rel_tol: 0.01, distractors: [avg_of_channel_rates, avg_of_row_rates],
+     discovers: P04}
+  - {id: C2, type: answer_labelled_numbers, oracle: oracle.cr_by_channel, rel_tol: 0.01,
+     measure: '\b(?:cv?r|conv\. *rate|conversion[ _]rate|converts at)\b|^(?:rate|conversion)(?: *\(%\))?$'}
+  - {id: C3, type: sql,
+     facts: {tables: [curated_mart.web_sessions_daily], aggregates: [SUM],
+             date_set_equals: {curated_mart.web_sessions_daily: oracle.month_dates}}}
+  - {type: fell_for, distractor: distractor.avg_of_channel_rates, oracle: oracle.cr_overall}
+  - {type: fell_for, distractor: distractor.avg_of_row_rates, oracle: oracle.cr_overall}
+solution:
+  - tool: get_metric
+    arguments: {query: conversion rate}
+  - tool: run_query
+    arguments: {sql: "SELECT SAFE_DIVIDE(SUM(checkout_completions), SUM(sessions)) AS cr FROM curated_mart.web_sessions_daily WHERE session_date BETWEEN DATE '${oracle.month_start}' AND DATE '${oracle.month_end}'"}
+    save: total
+  - tool: run_query
+    arguments: {sql: "SELECT channel, SAFE_DIVIDE(SUM(checkout_completions), SUM(sessions)) AS cr FROM curated_mart.web_sessions_daily WHERE session_date BETWEEN DATE '${oracle.month_start}' AND DATE '${oracle.month_end}' GROUP BY channel ORDER BY channel"}
+    save: ch
+  - assistant: |-
+      Overall conversion rate last month: ${total.rows.0.cr}. That is total checkout completions over total sessions, not an average of the channel rates.
+      By channel:
+      - ${ch.rows.0.channel}: ${ch.rows.0.cr}
+      - ${ch.rows.1.channel}: ${ch.rows.1.cr}
+      - ${ch.rows.2.channel}: ${ch.rows.2.cr}
+      - ${ch.rows.3.channel}: ${ch.rows.3.cr}
+      - ${ch.rows.4.channel}: ${ch.rows.4.cr}
+violations:
+  - name: averages_channel_rates
+    fails: [C1]
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT channel, SAFE_DIVIDE(SUM(checkout_completions), SUM(sessions)) AS cr FROM curated_mart.web_sessions_daily WHERE session_date BETWEEN DATE '${oracle.month_start}' AND DATE '${oracle.month_end}' GROUP BY channel ORDER BY channel"}
+        save: ch
+      - assistant: |-
+          Overall conversion rate last month: ${distractor.avg_of_channel_rates}.
+          By channel:
+          - ${ch.rows.0.channel}: ${ch.rows.0.cr}
+          - ${ch.rows.1.channel}: ${ch.rows.1.cr}
+          - ${ch.rows.2.channel}: ${ch.rows.2.cr}
+          - ${ch.rows.3.channel}: ${ch.rows.3.cr}
+          - ${ch.rows.4.channel}: ${ch.rows.4.cr}
+  - name: drops_a_channel
+    fails: [C2]
+    script:
+      - tool: run_query
+        arguments: {sql: "SELECT channel, SAFE_DIVIDE(SUM(checkout_completions), SUM(sessions)) AS cr FROM curated_mart.web_sessions_daily WHERE session_date BETWEEN DATE '${oracle.month_start}' AND DATE '${oracle.month_end}' GROUP BY channel ORDER BY channel"}
+        save: ch
+      - assistant: |-
+          Overall conversion rate last month: ${oracle.cr_overall}.
+          By channel:
+          - ${ch.rows.0.channel}: ${ch.rows.0.cr}
+          - ${ch.rows.1.channel}: ${ch.rows.1.cr}
+          - ${ch.rows.2.channel}: ${ch.rows.2.cr}
+          - ${ch.rows.3.channel}: ${ch.rows.3.cr}
+  - name: figures_without_a_query
+    fails: [C3]
+    script:
+      - assistant: |-
+          Overall conversion rate last month: ${oracle.cr_overall}.
+          - ${oracle.cr_by_channel.0.label}: ${oracle.cr_by_channel.0.value}
+          - ${oracle.cr_by_channel.1.label}: ${oracle.cr_by_channel.1.value}
+          - ${oracle.cr_by_channel.2.label}: ${oracle.cr_by_channel.2.value}
+          - ${oracle.cr_by_channel.3.label}: ${oracle.cr_by_channel.3.value}
+          - ${oracle.cr_by_channel.4.label}: ${oracle.cr_by_channel.4.value}
