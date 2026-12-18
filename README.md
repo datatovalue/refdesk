@@ -13,8 +13,8 @@
 **Refdesk** is a self-hosted, read-only MCP gateway for BigQuery on Cloud Run. It sits inside your own GCP project, enforces group policies, shared metric definitions, and hard scan caps before any query runs, and turns repeated data gaps into ranked specs and checked changes.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="site/public/diagrams/before-after-dark.svg">
-  <img alt="Without Refdesk versus With Refdesk: five direct-warehouse failures compared with Refdesk's governed read-only path and two-way demand loop" src="site/public/diagrams/before-after-light.svg" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://refdesk.dev/diagrams/before-after-dark.svg">
+  <img alt="Without Refdesk versus With Refdesk: five direct-warehouse failures compared with Refdesk's governed read-only path and two-way demand loop" src="https://refdesk.dev/diagrams/before-after-light.svg" width="100%">
 </picture>
 
 ## How Refdesk solves it
@@ -41,8 +41,8 @@ $ refdesk check-query --config examples/acme-commerce/gateway.yaml --groups grou
 ```
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="site/public/diagrams/query-shield-dark.svg">
-  <img alt="Refdesk 4-gate query shield: Gate 1 SQL Lexer, Gate 2 Scope AST, Gate 3 Policies and Partition Span, Gate 4 Free Dry-Run before BigQuery runs" src="site/public/diagrams/query-shield-light.svg" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://refdesk.dev/diagrams/query-shield-dark.svg">
+  <img alt="Refdesk 4-gate query shield: Gate 1 SQL Lexer, Gate 2 Scope AST, Gate 3 Policies and Partition Span, Gate 4 Free Dry-Run before BigQuery runs" src="https://refdesk.dev/diagrams/query-shield-light.svg" width="100%">
 </picture>
 
 ### Synthesized from live warehouse metadata (excerpt)
@@ -59,8 +59,8 @@ $ refdesk synth-ticket --config gateway.yaml --latest --live-bq
 ```
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="site/public/diagrams/demand-flywheel-dark.svg">
-  <img alt="Refdesk 5-step demand flywheel: user gets stuck, confirmed feedback card, 28-day demand clusters ranked, Tier A/B spec and tree check, shipped What's New and Slack" src="site/public/diagrams/demand-flywheel-light.svg" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://refdesk.dev/diagrams/demand-flywheel-dark.svg">
+  <img alt="Refdesk 5-step demand flywheel: user gets stuck, confirmed feedback card, 28-day demand clusters ranked, Tier A/B spec and tree check, shipped What's New and Slack" src="https://refdesk.dev/diagrams/demand-flywheel-light.svg" width="100%">
 </picture>
 
 ## Install

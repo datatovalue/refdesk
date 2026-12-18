@@ -275,14 +275,6 @@
   margin: 0;
 }
 
-.rf-pillar-card code {
-  font-family: var(--rf-mono);
-  font-size: 0.85em;
-  background: var(--rf-surface-muted);
-  padding: 0.1em 0.3em;
-  border-radius: 3px;
-}
-
 .rf-pillar-link {
   font-family: var(--rf-mono);
   font-size: 0.75rem;

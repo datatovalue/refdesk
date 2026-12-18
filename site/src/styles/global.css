@@ -292,7 +292,6 @@ section p + table {
 }
 
 /* Shared diagrams & 6-pillars grid */
-.diagram,
 .rf-diagram {
   margin: 20px 0 0;
   border: 1px solid var(--rf-border);
@@ -301,13 +300,11 @@ section p + table {
   max-width: 100%;
   overflow: hidden;
 }
-.diagram-scroll,
 .rf-diagram-scroll {
   overflow-x: auto;
   -webkit-overflow-scrolling: touch;
   padding: 12px;
 }
-.diagram-scroll svg,
 .rf-diagram-scroll svg {
   display: block;
   width: 100%;
@@ -322,48 +319,6 @@ section p + table {
   line-height: 1.5;
   color: var(--rf-ink-muted);
   background: var(--rf-surface-muted);
-}
-
-/* Problem breakdown strip on landing page */
-.problem-list {
-  display: grid;
-  gap: 10px;
-  margin-top: 18px;
-  list-style: none;
-  padding: 0;
-}
-@media (min-width: 640px) {
-  .problem-list {
-    grid-template-columns: repeat(2, 1fr);
-  }
-}
-@media (min-width: 880px) {
-  .problem-list {
-    grid-template-columns: repeat(5, 1fr);
-  }
-}
-.problem-list li {
-  background: var(--rf-fail-bg);
-  border: 1px solid var(--rf-fail-border);
-  border-radius: 6px;
-  padding: 12px 13px;
-  font-size: 0.84375rem;
-  line-height: 1.45;
-  color: var(--rf-ink-muted);
-}
-.problem-list strong {
-  display: block;
-  color: var(--rf-ink);
-  font-size: 0.875rem;
-  font-weight: 650;
-  margin-bottom: 4px;
-}
-.problem-num {
-  font-family: var(--rf-mono);
-  font-size: 0.75rem;
-  font-weight: 600;
-  color: var(--rf-fail);
-  margin-right: 4px;
 }
 
 /* 6-Pillars numbered grid */
@@ -443,29 +398,6 @@ section p + table {
 }
 .rf-pillar-link:hover {
   text-decoration: underline;
-}
-
-/* Pillars */
-.pillars {
-  display: grid;
-  gap: 16px;
-  margin-top: 24px;
-}
-@media (min-width: 760px) {
-  .pillars {
-    grid-template-columns: repeat(3, 1fr);
-  }
-}
-.pillars li {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  padding: 18px;
-  font-size: 0.9375rem;
-  color: var(--ink-muted);
-}
-.pillars h3 {
-  color: var(--ink);
 }
 
 /* Table */
