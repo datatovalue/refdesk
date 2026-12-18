@@ -40,7 +40,7 @@ jobs:
             exit 1
           fi
           echo "Clean-room guard: clean."
-      - uses: astral-sh/setup-uv@61cb8a9741eeb8a550a1b8544337180c0fc8476b # v7.2.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - run: uv venv --python 3.12 .venv
       - run: uv pip install --python .venv/bin/python -e ".[dev,eval]"
       - run: .venv/bin/ruff check src tests evals
