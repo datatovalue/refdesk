@@ -1,23 +1,27 @@
 # Refdesk
 
-[refdesk.dev](https://refdesk.dev) · [Documentation](https://refdesk.dev/docs/) · [JSON Schemas](https://refdesk.dev/docs/schemas/) · MIT License · BigQuery + Cloud Run + Terraform
+**Read-only MCP server for BigQuery. Self-hosted, MIT.**
 
-**The problem:** Business users are mega data-hungry. Connect Claude, Cursor, ChatGPT, or an IDE agent straight to your warehouse and five things break fast:
+[refdesk.dev](https://refdesk.dev) · [Documentation](https://refdesk.dev/docs/) · [JSON Schemas](https://refdesk.dev/docs/schemas/) · BigQuery + Cloud Run + Terraform
 
-1. **Runaway cloud bills** — unguarded full-table scans wreck BigQuery costs.
-2. **Accidental PII & sensitive data leaks** — raw customer fields and staging data slip into answers.
-3. **Different numbers every chat** — the AI invents slightly different formulas for revenue, margin, or churn each time.
-4. **Zero visibility into who queries what** — no audit trail of usage, popular questions, or spend.
-5. **Silent dead ends** — no idea where people get stuck, what is missing, or why they gave up.
+Self-serve analytics that tells you what to build next.
 
-**Refdesk** is a self-hosted, read-only MCP gateway for BigQuery on Cloud Run. It sits inside your own GCP project, enforces group policies, shared metric definitions, and hard scan caps before any query runs, and turns repeated data gaps into ranked specs and checked changes.
+Refdesk lets your teams query BigQuery from Claude, Cursor or any MCP client, on your metric SQL and inside the column, personal-data and cost limits you define. Every query passes four gates before it runs, and the gateway's service account holds zero BigQuery write roles. Refused queries and user-confirmed feedback land in BigQuery inside your own GCP project, where Refdesk ranks 28 days of demand, checks it against live column metadata and drafts the spec. A person reviews and merges.
+
+```text
+acme-analytics · one day · example data
+
+✓ 142 queries answered          ≈ $0.19   61 metric lookups · 31 GiB billed
+✕   3 refused before they ran     $0.00   customer_email (personalData) · 4.2 TiB scan · SELECT *
+▸   1 spec drafted for review  4 actors   expose discount_code in orders_daily · spec-check pass
+```
+
+## How it works
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://refdesk.dev/diagrams/before-after-dark.svg">
   <img alt="Without Refdesk versus With Refdesk: five direct-warehouse failures compared with Refdesk's governed read-only path and two-way demand loop" src="https://refdesk.dev/diagrams/before-after-light.svg" width="100%">
 </picture>
-
-## How Refdesk solves it
 
 1. **Control & Safety** — Read-only gateway with Cedar or YAML group and column policies, `personalData` PII blocks, OAuth 2.1 / Bearer auth, and zero BigQuery write IAM.
 2. **Shared Definitions & Business Logic** — One source of truth for metrics, concepts, and contracts ([Stringline](https://github.com/datatovalue/stringline) ODCS / Apache Ossie / OKF or standalone YAML, plus `export-skill --zip`) so every chat calculates the same number.
