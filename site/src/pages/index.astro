@@ -11,6 +11,7 @@ const tag = `v${version}`;
 const gatewayYaml = `bigquery:
   billing_project: "acme-refdesk"
   data_project: "acme-dwh"
+  default_dataset: "curated"
   allowed_datasets: ["acme-dwh.curated"]
   limits: {max_bytes_billed_gib: 10, max_rows: 1000, query_timeout_s: 60}
 
@@ -225,7 +226,7 @@ const schemas = [
             <div class="install-chip">
               <code class="m">pip install refdesk</code>
               <code class="d">uv tool install refdesk=={version}</code>
-              <button type="button" class="copy-btn" aria-label="Copy install command">
+              <button type="button" class="copy-btn" aria-label="Copy install command" hidden>
                 <svg class="copy-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
                   <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
@@ -261,7 +262,7 @@ const schemas = [
       <section id="pillars" aria-labelledby="pillars-h">
         <div class="wrap">
           <p class="kicker">Six integrated parts</p>
-          <h2 id="pillars-h">Safety, shared logic, telemetry, and triage in one server.</h2>
+          <h2 id="pillars-h">Safety, shared logic, telemetry, and triage in one package.</h2>
           <SixPillarsGrid />
         </div>
       </section>
@@ -422,23 +423,38 @@ uv pip install --python .venv/bin/python -e ".[dev]"
         const btn = chip?.querySelector(".copy-btn");
         const state = btn?.querySelector(".copy-state");
         if (!chip || !btn || !state) return;
+        btn.hidden = false;
         let timer = 0;
         btn.addEventListener("click", async () => {
           const code = Array.from(chip.querySelectorAll("code")).find(
             (el) => getComputedStyle(el).display !== "none"
           );
           const cmd = code?.textContent?.trim();
-          if (!cmd || !navigator.clipboard?.writeText) return;
-          try {
-            await navigator.clipboard.writeText(cmd);
-            btn.dataset.copied = "true";
-            state.textContent = "Copied";
-            window.clearTimeout(timer);
-            timer = window.setTimeout(() => {
-              delete btn.dataset.copied;
-              state.textContent = "";
-            }, 1600);
-          } catch {}
+          if (!cmd) return;
+          let copied = false;
+          if (navigator.clipboard?.writeText) {
+            try {
+              await navigator.clipboard.writeText(cmd);
+              copied = true;
+            } catch {}
+          }
+          if (!copied && code) {
+            const range = document.createRange();
+            range.selectNodeContents(code);
+            const sel = window.getSelection();
+            sel?.removeAllRanges();
+            sel?.addRange(range);
+            try {
+              copied = document.execCommand("copy");
+            } catch {}
+          }
+          btn.dataset.copied = copied ? "true" : "false";
+          state.textContent = copied ? "Copied" : "Selected";
+          window.clearTimeout(timer);
+          timer = window.setTimeout(() => {
+            delete btn.dataset.copied;
+            state.textContent = "";
+          }, 1600);
         });
       })();
     </script>
