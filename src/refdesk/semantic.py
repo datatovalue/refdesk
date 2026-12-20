@@ -1,11 +1,12 @@
 """Semantic Layer Engine — ensures every AI query uses the exact same definitions & calculations.
 
-Feeds Claude / MCP clients through four reinforcing channels from one source of truth
+Feeds Claude / MCP clients through five reinforcing channels from one source of truth
 (Stringline Ossie + OKF + ODCS, or standalone YAML):
   1. MCP server.instructions (auto-injected on connect; generic, never lists metrics)
   2. Dedicated read-only semantic tools (`list_metrics`, `get_metric`, `get_concept`)
   3. MCP Resources (`metric://...`, `concept://...`, `guide://agent-skill`)
   4. Generated Claude `SKILL.md` export (`refdesk export-skill`, or a `<slug>/SKILL.md` zip)
+  5. A skill served over MCP (SEP-2640 `skill://<slug>/SKILL.md` + `references/*.md`, `build_skill_bundle`)
 
 When caller groups are passed, metrics, tables and concepts are filtered by the PolicyEngine so a
 caller never learns about a metric whose source tables (or referenced restricted columns) it
@@ -19,10 +20,12 @@ import os
 import re
 import tempfile
 import zipfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import sqlglot
+from mcp.extensions.skills.catalog import SkillCatalog, SkillDefinition
+from mcp.extensions.skills.types import ListSkillsResult, is_skill_name
 from sqlglot import exp
 from sqlglot.errors import SqlglotError
 from sqlglot.optimizer.scope import Scope, traverse_scope, walk_in_scope
@@ -48,6 +51,16 @@ _SKILL_NAME_MAX = 64
 _SKILL_DESCRIPTION_MAX = 1024
 _SKILL_RESERVED_WORDS = ("claude", "anthropic")
 _SKILL_FALLBACK_NAME = "refdesk-warehouse"
+# A served skill (SEP-2640) within the limits Claude enforces; `check_skill_bundle` checks them once at startup.
+SKILL_LIST_MAX_BYTES = 512 * 1024          # one `skills/list` result
+SKILL_MD_MAX_BYTES = 1_000_000             # one SKILL.md
+SKILL_FRONTMATTER_MAX_BYTES = 32 * 1024    # the frontmatter as JSON
+# Each references/*.md file stops whole entries short of this, with a tail saying how many are left out.
+SKILL_REFERENCE_MAX_BYTES = 32 * 1024
+_SKILL_RESERVED_NAMES = ("anthropic-skills",)
+_SKILL_ENTRY_CHARS = 200                   # one name-and-description line in a references/*.md file
+# The tools a served skill's workflow is about: a caller who sees none of them is served no skill.
+SKILL_WORKFLOW_TOOLS = frozenset({"list_tables", "describe_table", "list_metrics", "get_metric", "get_concept", "run_query"})
 
 
 def _parse_metric_expr(sql: str) -> exp.Expr | None:
@@ -121,6 +134,93 @@ def _single_line(text: str, limit: int) -> str:
     if len(text) > limit:
         text = text[: limit - 3].rstrip() + "..."
     return text
+
+
+def _frontmatter_value(text: str, limit: int) -> str:
+    """Single-line frontmatter text, truncated to `limit`, that passes Claude's own skill checks: printable, without
+    `<`, `>`, `&` or a `---` run. The SDK quotes every value YAML could misread. Whitespace (line separators included)
+    becomes one space and other unprintable characters (U+FEFF, zero-width ones) are dropped before spaces collapse,
+    and dashes collapse last, so the result is stable: applying this again changes nothing."""
+    text = "".join(
+        " " if ch.isspace() else ch
+        for ch in (text or "").replace("&", " and ")
+        if ch.isspace() or (ch.isprintable() and ch not in "<>")
+    )
+    text = " ".join(text.split())
+    if len(text) > limit:
+        text = text[: limit - 3].rstrip() + "..."
+    return re.sub(r"-{3,}", "-", text)
+
+
+def check_skill_frontmatter(name: str, description: str) -> dict:
+    """Raise ValueError unless a served skill's `name` and `description` meet Claude's skill rules and read back
+    unchanged through the SDK's own frontmatter writer and YAML 1.2 parser; returns the parsed frontmatter."""
+    if not is_skill_name(name) or name in _SKILL_RESERVED_NAMES or any(w in name for w in _SKILL_RESERVED_WORDS):
+        raise ValueError(f"Skill name {name!r} is not a 1-64 character lowercase slug free of reserved words.")
+    if not 1 <= len(description) <= _SKILL_DESCRIPTION_MAX or description != _frontmatter_value(
+        description, _SKILL_DESCRIPTION_MAX
+    ):
+        raise ValueError("Skill description must be 1-1024 printable characters on one line, without <, >, & or ---.")
+    skill = next(iter(SkillCatalog(SkillDefinition(name=name, description=description, instructions="-")).skills.values()))
+    if skill.frontmatter != {"name": name, "description": description}:
+        raise ValueError("Skill frontmatter does not read back as written.")
+    if len(json.dumps(skill.frontmatter, ensure_ascii=False).encode("utf-8")) > SKILL_FRONTMATTER_MAX_BYTES:
+        raise ValueError(f"Skill frontmatter exceeds {SKILL_FRONTMATTER_MAX_BYTES} bytes.")
+    return skill.frontmatter
+
+
+def _one_line(text: str, limit: int = _SKILL_ENTRY_CHARS) -> str:
+    """Printable single-line text, truncated to `limit`."""
+    text = "".join(ch for ch in " ".join((text or "").split()) if ch.isprintable())
+    return text if len(text) <= limit else text[: limit - 3].rstrip() + "..."
+
+
+def _reference_file(title: str, entries: list[str], noun: str, rest_tool: str | None) -> str:
+    """A references/*.md file: `title`, then whole `entries` lines while the file stays within
+    SKILL_REFERENCE_MAX_BYTES. When some do not fit, a tail says how many are left out and, when `rest_tool` is
+    visible to the caller, which tool lists them. The tail is sized for the longest count first, so the cut is
+    deterministic."""
+    head = f"# {title}\n\n"
+
+    def tail(left: int) -> str:
+        return f"\n{left} more {noun} not listed here." + (f" Call `{rest_tool}` for the rest." if rest_tool else "") + "\n"
+
+    def size(text: str) -> int:
+        return len(text.encode("utf-8"))
+
+    if size(head + "".join(f"{entry}\n" for entry in entries)) <= SKILL_REFERENCE_MAX_BYTES:
+        return head + "".join(f"{entry}\n" for entry in entries)
+    used, kept = size(head) + size(tail(len(entries))), []
+    for entry in entries:
+        if used + size(entry) + 1 > SKILL_REFERENCE_MAX_BYTES:
+            break
+        used += size(entry) + 1
+        kept.append(f"{entry}\n")
+    return head + "".join(kept) + tail(len(entries) - len(kept))
+
+
+def _skill_workflow(can: Callable[..., bool], offer_feedback: bool) -> list[str]:
+    """The numbered workflow of a skill, one step per tool the caller can see (`can`)."""
+    steps = [
+        (
+            can("get_metric"),
+            "**Check canonical metrics first:** Call `get_metric(query)` before calculating any KPI. Use its exact `canonical_sql`.",
+        ),
+        (
+            can("list_tables", "describe_table"),
+            "**Inspect approved tables:** Call `list_tables` and `describe_table(table)` before querying.",
+        ),
+        (
+            can("run_query"),
+            "**Run bounded SQL:** Call `run_query(sql, question_category=...)` with explicit columns (avoid `SELECT *`) and date/partition filters.",
+        ),
+        (
+            True,
+            "**Report gaps & friction:** When data or a metric definition is missing, or a calculation is ambiguous, explain the gap"
+            + (" and offer to run `report_feedback(...)`." if offer_feedback else " to the user."),
+        ),
+    ]
+    return [f"{number}. {text}" for number, text in enumerate((text for shown, text in steps if shown), 1)]
 
 
 class SemanticEngine:
@@ -620,11 +720,7 @@ class SemanticEngine:
             "> Auto-generated by `refdesk` from the canonical semantic layer & data contracts. Do not hand-edit.",
             "",
             "## Workflow",
-            "1. **Check canonical metrics first:** Call `get_metric(query)` before calculating any KPI. Use its exact `canonical_sql`.",
-            "2. **Inspect approved tables:** Call `list_tables` and `describe_table(table)` before querying.",
-            "3. **Run bounded SQL:** Call `run_query(sql, question_category=...)` with explicit columns (avoid `SELECT *`) and date/partition filters.",
-            "4. **Report gaps & friction:** When data or a metric definition is missing, or a calculation is ambiguous, explain the gap"
-            + (" and offer to run `report_feedback(...)`." if self.config.feedback.enabled else " to the user."),
+            *_skill_workflow(lambda *tools: True, self.config.feedback.enabled),
             "",
             "## Canonical Metrics",
             "",
@@ -678,3 +774,156 @@ class SemanticEngine:
                 os.unlink(tmp)
             raise
         return target
+
+    # -- skill served over MCP (SEP-2640) -------------------------------
+    @property
+    def skill_name(self) -> str:
+        return _skill_slug(self.config.server_name)
+
+    def skill_description(self) -> str:
+        """The served skill's description: the same for every caller, so a listing names nothing a caller's groups may
+        not see."""
+        server_name = " ".join(self.config.server_name.split())
+        return _frontmatter_value(
+            f"Governed, read-only BigQuery analytics through {server_name}: canonical metric definitions, approved "
+            "tables and query rules. Use whenever the user asks for metrics, KPIs or data from this warehouse.",
+            _SKILL_DESCRIPTION_MAX,
+        )
+
+    def _discovery_granted(self, groups: tuple[str, ...]) -> bool:
+        """Discovery mode (no declared tables): whether `list_tables` could list a table for `groups`. It applies the
+        policy check `list_tables` applies to each discovered table, to each allowed dataset without a table name, so
+        no BigQuery call is needed. A grant that names single tables does not match it, so such a caller gets no
+        skill: the check fails closed, never open."""
+        return any(
+            self.policy_engine.can_access_table(
+                groups, TableSpec(dataset_id=f"{dataset}.", project=project, dataset=dataset, table="")
+            ).allowed
+            for project, dataset in self.config.allowed_datasets
+        )
+
+    def build_skill_bundle(
+        self, actor_groups: ActorGroups | None = None, visible_tools: frozenset[str] | None = None,
+    ) -> SkillDefinition | None:
+        """The warehouse skill served over MCP to callers with `actor_groups` (None: everything inside
+        `allowed_datasets`) who see `visible_tools` (None: every tool this configuration registers); None when there
+        is nothing to serve them.
+
+        SKILL.md holds the workflow and governance rules for the visible tools only. `references/` lists the visible
+        metrics, tables and concepts by name and one-line description from the configuration (no SQL, no columns, no
+        live BigQuery metadata), each file only when a visible tool works with what it lists. The name and description
+        are the same for every caller, and nothing depends on the time, the version or iteration order, so every replica
+        serves the same bytes to the same groups and selectors.
+
+        No skill when the caller sees no workflow tool, or (with groups) may use no table and no metric: with declared
+        tables when it sees none of them, in discovery mode when no allowed dataset grants it (`_discovery_granted`).
+        """
+        def can(*tools: str) -> bool:
+            return visible_tools is None or all(tool in visible_tools for tool in tools)
+
+        if visible_tools is not None and not SKILL_WORKFLOW_TOOLS & visible_tools:
+            return None
+        if actor_groups is None:
+            allowed = {(p.lower(), d.lower()) for p, d in self.config.allowed_datasets}
+            metrics = list(self.config.metrics)
+            tables = [t for t in self.config.tables if (t.project.lower(), t.dataset.lower()) in allowed]
+            concepts = list(self.config.concepts)
+        else:
+            groups = tuple(actor_groups)
+            metrics = self._candidates(groups)
+            tables = self.policy_engine.visible_tables(groups)
+            if not (metrics or (tables if self.config.tables else self._discovery_granted(groups))):
+                return None
+            concepts = self._concepts_for(metrics)
+
+        files: dict[str, str] = {}
+        references: list[str] = []
+        if metrics and (can("get_metric") or can("list_metrics")):
+            ordered = sorted(metrics, key=lambda m: (m.metric_id.lower(), m.metric_id))
+            files["references/metrics.md"] = _reference_file(
+                "Metrics",
+                [_reference_entry(m.name, m.display_name, m.description) for m in ordered],
+                "metrics", "list_metrics" if can("list_metrics") else None,
+            )
+            references.append(f"- [Metrics](references/metrics.md): {len(metrics)} governed metric(s) you may use.")
+        if tables and any(can(tool) for tool in ("list_tables", "describe_table", "run_query")):
+            ordered_tables = sorted(tables, key=lambda t: (t.fq_name.lower(), t.fq_name))
+            files["references/tables.md"] = _reference_file(
+                "Tables",
+                [_reference_entry(t.short_name, "", t.description) for t in ordered_tables],
+                "tables", "list_tables" if can("list_tables") else None,
+            )
+            references.append(f"- [Tables](references/tables.md): {len(tables)} approved table(s) you may query.")
+        if concepts and can("get_concept"):
+            ordered_concepts = sorted(concepts, key=lambda c: (c.concept_id.lower(), c.concept_id))
+            files["references/concepts.md"] = _reference_file(
+                "Concepts",
+                [_reference_entry(c.concept_id, c.title, c.description) for c in ordered_concepts],
+                "concepts", None,
+            )
+            references.append(f"- [Concepts](references/concepts.md): {len(concepts)} business concept(s).")
+
+        offer_feedback = self.config.feedback.enabled and can("report_feedback")
+        rules = [
+            *(
+                ["Use a metric's `canonical_sql` exactly and never invent a formula when a canonical metric exists. "
+                 "If `get_metric` reports `ambiguous: true`, ask the user which metric they mean."]
+                if can("get_metric") else []
+            ),
+            *(
+                ["Obey each table's `instructions`, timezone, partition filter and aggregation rules, and the "
+                 "`estate_notes` from `list_tables`."]
+                if can("list_tables", "describe_table") else []
+            ),
+            *(
+                ["Filter on partition or date columns. Compute totals and rates in SQL, never from returned rows."]
+                if can("run_query") else []
+            ),
+            "The gateway enforces access for your groups: what it does not show you is missing or restricted, so say "
+            "so instead of guessing.",
+            *(
+                ["Call `report_feedback` only after the user approves, and never put personal data, secrets or result "
+                 "rows in it."]
+                if offer_feedback else []
+            ),
+        ]
+        body = [
+            f"# {_one_line(self.config.server_name, 256)}",
+            "",
+            "Governed, read-only BigQuery access, generated by refdesk from the semantic layer and data contracts. It "
+            "lists only what your access groups may use; the tools stay the source of truth.",
+            "",
+            "## Workflow",
+            *_skill_workflow(can, offer_feedback),
+            "",
+            "## Rules",
+            *(f"- {rule}" for rule in rules),
+        ]
+        if references:
+            body += ["", "## References", *references]
+        return SkillDefinition(
+            name=self.skill_name, description=self.skill_description(), instructions="\n".join(body), files=files,
+        )
+
+    def check_skill_bundle(self) -> None:
+        """Raise ValueError unless the served skill meets Claude's limits: its name and description (the same for every
+        caller), and the size of SKILL.md and of a `skills/list` result for a caller who may use everything, which
+        bound those of every narrower caller."""
+        check_skill_frontmatter(self.skill_name, self.skill_description())
+        bundle = self.build_skill_bundle()
+        assert bundle is not None  # no groups and no selectors: always a skill
+        catalog = SkillCatalog(bundle)
+        if len(catalog.files[f"{bundle.name}/SKILL.md"].encode("utf-8")) > SKILL_MD_MAX_BYTES:
+            raise ValueError(f"The served SKILL.md exceeds {SKILL_MD_MAX_BYTES} bytes.")
+        listing = ListSkillsResult(skills=list(catalog.skills.values())).model_dump_json(by_alias=True)
+        if len(listing.encode("utf-8")) > SKILL_LIST_MAX_BYTES:
+            raise ValueError(f"The skills/list result exceeds {SKILL_LIST_MAX_BYTES} bytes.")
+
+
+def _reference_entry(name: str, label: str, description: str) -> str:
+    """One references/*.md line: an identifier the tools accept, its display label when it differs, and a one-line
+    description."""
+    name = _one_line(name, 256).replace("`", "")
+    label = _one_line(label, 120)
+    text = ": ".join(part for part in (label if label != name else "", _one_line(description)) if part)
+    return f"- `{name}`" + (f" — {text}" if text else "")

@@ -15,13 +15,17 @@ Exposes:
     - guide://agent-skill
     - metric://{name}
     - concept://{name}
+  Skills over MCP (SEP-2640, `io.modelcontextprotocol/skills`):
+    - skill://<slug>/SKILL.md and its references/*.md, scoped to each caller's groups and selectors
   MCP Prompts:
     - analyze_metric
 """
+import asyncio
 import dataclasses
 import functools
 import hashlib
 import json
+import logging
 import os
 import threading
 import time
@@ -35,6 +39,8 @@ from typing import Annotated, Any, Literal
 from google.api_core import exceptions as gexc
 from google.auth import exceptions as gauth_exc
 from google.cloud import bigquery
+from mcp.extensions.skills.catalog import SkillCatalog
+from mcp.extensions.skills.server import Skills
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ResourceError, ToolError
 from mcp.server.transport_security import TransportSecuritySettings
@@ -157,6 +163,9 @@ _TABLE_METADATA_RETRY = bigquery.DEFAULT_RETRY.with_deadline(TABLE_METADATA_TIME
 # How long a singleflight follower waits beyond `query_timeout_s` for the leader's dry run, job, result paging and
 # freshness lookups.
 FOLLOWER_WAIT_MARGIN_S = 30.0
+# Served skill catalogs kept per instance, one per distinct (policy-relevant groups, visible tools).
+MAX_SKILL_CATALOG_CACHE = 64
+_skills_log = logging.getLogger("refdesk.skills")
 
 
 @dataclass(frozen=True)
@@ -381,11 +390,16 @@ class GatewayRuntime:
         self._bq = bq_client
         self._bq_lock = threading.Lock()  # client construction can be slow (ADC lookup); keep it off `_lock`
         self._metadata_ttl_s = metadata_ttl_s
-        self._lock = threading.Lock()     # guards the four structures below
+        self._lock = threading.Lock()     # guards the five structures below
         self._table_meta_cache: dict[str, tuple[float, dict[str, Any]]] = {}
         self._result_cache: OrderedDict[str, _CacheEntry] = OrderedDict()  # LRU order: oldest first
         self._result_cache_bytes = 0
         self._inflight: dict[str, Future] = {}
+        self._skill_catalogs: OrderedDict[tuple[tuple[str, ...], frozenset[str]], SkillCatalog] = OrderedDict()
+        # The only groups any policy decision reads; others cannot change a skill, so they stay out of its cache key.
+        self._policy_groups = frozenset(
+            group for rule in config.policies for group in (*rule.principal_groups, *rule.unless_groups)
+        )
 
     @property
     def bq(self) -> bigquery.Client:
@@ -459,6 +473,34 @@ class GatewayRuntime:
 
     def _groups(self) -> tuple[str, ...]:
         return current_actor_groups.get() or self.config.default_groups
+
+    def _skill_key(self, groups: tuple[str, ...], visible: frozenset[str]) -> tuple[tuple[str, ...], frozenset[str]]:
+        return tuple(sorted(set(groups) & self._policy_groups)), frozenset(visible)
+
+    def cached_skill_catalog(self, groups: tuple[str, ...], visible: frozenset[str]) -> SkillCatalog | None:
+        """The skill catalog already built for these groups and visible tools (marked most recently used), else None."""
+        key = self._skill_key(groups, visible)
+        with self._lock:
+            catalog = self._skill_catalogs.get(key)
+            if catalog is not None:
+                self._skill_catalogs.move_to_end(key)
+            return catalog
+
+    def skill_catalog(self, groups: tuple[str, ...], visible: frozenset[str]) -> SkillCatalog:
+        """The skills served to a caller with `groups` who sees `visible` tools: the cached catalog, else one built from
+        the policy-relevant groups alone (so every caller sharing a cache key gets the same bytes) and cached, keeping at
+        most MAX_SKILL_CATALOG_CACHE. Raises whatever building the skill raises."""
+        if (catalog := self.cached_skill_catalog(groups, visible)) is not None:
+            return catalog
+        key = self._skill_key(groups, visible)
+        bundle = self.semantic.build_skill_bundle(actor_groups=key[0], visible_tools=key[1])
+        catalog = SkillCatalog() if bundle is None else SkillCatalog(bundle)
+        with self._lock:
+            self._skill_catalogs[key] = catalog
+            self._skill_catalogs.move_to_end(key)
+            while len(self._skill_catalogs) > MAX_SKILL_CATALOG_CACHE:
+                self._skill_catalogs.popitem(last=False)
+        return catalog
 
     def _feedback_offered(self) -> bool:
         """Whether a message to this caller may offer `report_feedback`: it is registered (feedback enabled) and the
@@ -1332,9 +1374,25 @@ def create_mcp_server(config: GatewayConfig, bq_client: Any | None = None, *, cu
     rt = GatewayRuntime(config, bq_client=bq_client)
     signer = cursor_signer or CursorSigner.ephemeral()
     instructions = rt.semantic.build_server_instructions()  # for a caller who sees every tool
+    rt.semantic.check_skill_bundle()  # a skill Claude would refuse fails the boot, not a request
+
+    async def skill_catalog(ctx: Any) -> SkillCatalog:
+        """The skills this request may see (Skills over MCP), for `skills/*`, `resources/list` and `skill://` reads.
+        A miss is built on a worker thread. Any failure is logged and serves no skill, so `resources/list` keeps
+        answering with the other resources."""
+        try:
+            groups, visible = rt._groups(), visible_tools(tool_names)
+            catalog = rt.cached_skill_catalog(groups, visible)
+            return catalog if catalog is not None else await asyncio.to_thread(rt.skill_catalog, groups, visible)
+        except Exception:
+            _skills_log.exception("Building the skill catalog failed; serving no skills for this request.")
+            return SkillCatalog()
 
     # subscriptions=False: no subscriptions/listen stream that would hold Cloud Run requests open.
-    mcp = MCPServer(name=config.server_name, instructions=instructions, subscriptions=False)
+    mcp = MCPServer(
+        name=config.server_name, instructions=instructions, subscriptions=False,
+        extensions=[Skills(get_catalog=skill_catalog)],
+    )
     reserve = rt.stamp_reserve = stamp_reserve(mcp)
 
     def listing_page(

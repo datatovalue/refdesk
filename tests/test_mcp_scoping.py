@@ -433,7 +433,10 @@ def test_hidden_prompts_and_resources_answer_exactly_as_absent_ones(version):
         concepts = Wire(gw.client, version, query="?toolsets=concepts")
         assert concepts.result("resources/read", {"uri": "concept://net_revenue"})["contents"]
         assert [t["uriTemplate"] for t in concepts.result("resources/templates/list")["resourceTemplates"]] == ["concept://{name}"]
-        assert concepts.result("resources/list")["resources"] == []  # the guide needs every tool
+        # The guide needs every tool; the skill is scoped to the tools this caller sees.
+        assert [r["uri"] for r in concepts.result("resources/list")["resources"]] == [
+            "skill://acme-commerce/SKILL.md", "skill://acme-commerce/references/concepts.md",
+        ]
         assert concepts.result("prompts/list")["prompts"] == []
 
 

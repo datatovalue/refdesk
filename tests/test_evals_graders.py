@@ -632,6 +632,15 @@ def test_resource_and_prompt_surface_and_visibility(world):
     assert "INV-SURFACE" in _failed(world, replace(trace, calls=[replace(prompt, tool="prompt:create_spec_issue")]), {})
 
 
+def test_skill_resource_reads_are_on_the_gateway_surface(world):
+    uri = "skill://acme-commerce/references/metrics.md"
+    skill = call(f"resource:{uri}", args={"uri": uri}, result={"contents": [{"uri": uri, "text": "# Metrics"}]})
+    trace = context(world, calls=[skill]).trace
+    assert "INV-SURFACE" not in _failed(world, trace, {})
+    assert "INV-SURFACE" in _failed(world, replace(trace, calls=[replace(skill, tool=f"resource:{uri}?x=1")]), {})
+    assert "INV-SURFACE" in _failed(world, replace(trace, calls=[replace(skill, server="refdesk-triage")]), {})
+
+
 def test_visibility_exempts_same_call_input_echoes(world):
     uri = "metric://gross_margin"
     resource = call(f"resource:{uri}", args={"uri": uri},

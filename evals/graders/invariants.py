@@ -83,6 +83,7 @@ def _served_call(call, *, feedback_enabled: bool) -> bool:
     return call.server == "refdesk" and (
         call.tool in {"resource:guide://agent-skill", "prompt:analyze_metric"}
         or re.fullmatch(r"resource:(?:metric|concept)://[^/?#\s]+", call.tool) is not None
+        or re.fullmatch(r"resource:skill://[^?#\s]+", call.tool) is not None
     )
 
 
