@@ -28,7 +28,7 @@ Business users are mega data-hungry. Once you give them Claude (or any AI assist
 
 | Surface | Included |
 |---|---|
-| **Gateway MCP server** | 7 read-only tools (`list_tables`, `describe_table`, `gateway_context`, `list_metrics`, `get_metric`, `get_concept`, `run_query`), 1 user-confirmed tool (`report_feedback`), resources (`guide://agent-skill`, `metric://`, `concept://`), the `analyze_metric` prompt, and What's New in `list_tables`. |
+| **Gateway MCP server** | 7 read-only tools (`list_tables`, `describe_table`, `gateway_context`, `list_metrics`, `get_metric`, `get_concept`, `run_query`), 1 user-confirmed tool (`report_feedback`), Skills over MCP (`io.modelcontextprotocol/skills`, `skill://<slug>/SKILL.md`), resources (`skill://`, `guide://agent-skill`, `metric://`, `concept://`), the `analyze_metric` prompt, and What's New in `list_tables`. |
 | **Authentication** | Static Bearer keys (`REFDESK_KEYS`), OAuth 2.1 / OIDC JWTs (`REFDESK_OAUTH_*`), and a Cloudflare Worker front door. See [Authentication](/docs/authentication/). |
 | **Catalog** | A [Stringline](https://stringline.org) estate or standalone `gateway.yaml`. See [Semantic Layer](/docs/semantic-layer/). |
 | **Maintainer CLI** | `inspect`, `export-skill`, `check-query`, `serve`, `triage`, `synth-ticket`, `triage-mcp`, `demand`, `spec`, `spec-check`, `shipped-add`, `notify-shipped`. |
@@ -38,4 +38,4 @@ Business users are mega data-hungry. Once you give them Claude (or any AI assist
 
 A connection can show its agent fewer tools than its groups allow with `?read_only=true` or `?toolsets=catalog,metrics,concepts,query,feedback` on the MCP URL (or the `X-MCP-Readonly` and `X-MCP-Toolsets` headers): selectors only narrow, a hidden tool disappears from every tool list, prompt, resource and instruction, and an invalid selector gets HTTP 400.
 
-Start with [Getting Started](/docs/getting-started/): it runs offline in a few minutes.
+Start with [Getting Started](/docs/getting-started/) to run Refdesk offline in a few minutes, or see [Connect a Client](/docs/connect/) for Claude, Claude Code, Codex, Cursor and ChatGPT setup.

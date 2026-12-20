@@ -65,15 +65,26 @@ Before a metric appears in `list_metrics`, `get_metric`, MCP resources or `expor
 
 ## Delivering context to clients
 
-Some clients, including `claude.ai` custom connectors, ignore `server.instructions`, so Refdesk delivers rules through four channels:
+Some clients, including `claude.ai` custom connectors, ignore `server.instructions`, so Refdesk delivers rules through five channels:
 
 1. **Tool results:** `list_tables` returns `estate_notes` (`server.instructions` or `instructions_file`) with the approved tables; `describe_table` returns contract columns and `uncontracted_column_count` when physical columns sit outside the contract.
 2. **Semantic tools:** `list_metrics` (names, synonyms and source tables only: it returns no SQL), `get_metric(query)` (the canonical SQL to use exactly) and `get_concept(query)`.
-3. **Resources and prompts:** `guide://agent-skill`, `metric://{name}`, `concept://{name}` and the `analyze_metric` prompt.
-4. **Claude skill:** `export-skill` builds a group-scoped `SKILL.md` or `.zip` for Claude Projects and Claude for Teams:
+3. **Resources and prompts:** `skill://<slug>/SKILL.md`, `guide://agent-skill`, `metric://{name}`, `concept://{name}` and the `analyze_metric` prompt.
+4. **Skills over MCP (`io.modelcontextprotocol/skills`, SEP-2640):** served dynamically per connection from the caller's groups and tool selectors (see below).
+5. **Offline Claude skill export:** `export-skill` builds a group-scoped `SKILL.md` or `.zip` for environments where Skills over MCP is unavailable or disabled:
 
 ```bash
 refdesk export-skill --config gateway.yaml \
   --groups group:default/analytics \
   --zip acme-analytics-skill.zip
 ```
+
+### Skills over MCP (`io.modelcontextprotocol/skills`)
+
+Refdesk declares `io.modelcontextprotocol/skills` (`directoryRead: true`) on `server/discover` and `initialize`, answering `skills/list`, `skills/get`, `resources/directory/read`, `resources/list` and `resources/read` with `cacheScope: "private"` (`ttlMs: 0`) on MCP `2026-07-28`.
+
+- **Skill layout:** one warehouse skill at `skill://<slug>/SKILL.md` (where `<slug>` is the lowercase hyphenated `server.name`), plus progressive-disclosure files under `references/`:
+  - `SKILL.md` holds the workflow and governance rules for the tools visible on that connection (for example omitting `report_feedback` under `?read_only=true`).
+  - `references/metrics.md`, `references/tables.md` and `references/concepts.md` list visible entries by identifier and one-line description from configuration only (capped at 32 KiB per file, with a deterministic tail naming `list_metrics` or `list_tables` when entries are omitted). They omit canonical SQL, column lists, versions, timestamps and live BigQuery metadata, so agents still call `get_metric` and `describe_table` and SHA-256 digests stay identical across stateless Cloud Run replicas.
+- **Group and selector scoping:** each `references/*.md` file is included only when non-empty and a matching tool is visible (`get_metric` or `list_metrics` for `metrics.md`; `list_tables`, `describe_table` or `run_query` for `tables.md`; `get_concept` for `concepts.md`). A zero-grant caller (no workflow tool visible, or no permitted table and no visible metric) receives `skills: []` and `-32602` on `skills/get` or `resources/read`.
+- **Backward compatibility:** `guide://agent-skill` (served when no selector narrows the tool surface) and `refdesk export-skill` (`--out` and `--zip`) remain unchanged for clients and compliance setups that do not load MCP skills. See [Connect a Client](/docs/connect/).

@@ -67,7 +67,18 @@ Every check fails closed:
 
 ## Cloudflare Worker front door
 
-When your MCP client expects an OAuth 2.1 authorization server, put `examples/cloudflare-oauth-worker/` in front of Refdesk. People sign in with Google Workspace or a single Microsoft Entra ID tenant. For each `POST /mcp`, the Worker re-checks the user's tenant and groups, signs a 60-second ES256 JWT, and forwards only the MCP headers. Google and Entra tokens never reach Refdesk. The Worker's README covers identity provider setup, settings, key generation, deployment and revocation.
+When your MCP client expects an OAuth 2.1 authorization server, put `examples/cloudflare-oauth-worker/` in front of Refdesk. People sign in with Google Workspace or a single Microsoft Entra ID tenant. For each `POST /mcp`, the Worker re-checks the user's tenant and groups, signs a 60-second ES256 JWT, and forwards only the MCP headers. Google and Entra tokens never reach Refdesk. The Worker's README covers identity provider setup, settings, key generation, deployment and revocation; see [Connect a Client](/docs/connect/) for per-client configuration.
+
+### Client registration: CIMD and DCR
+
+The Worker supports two OAuth client registration paths simultaneously:
+
+- **Client ID Metadata Documents (CIMD)**, the MCP `2026-07-28` default, where a client's `client_id` is an `https://` URL serving its metadata JSON. The Worker fetches that document (no redirects, 5 KiB cap, 10-second timeout), verifies `client_id` matches the URL, restricts redirects to its declared URIs, and keeps no last-good fallback in `OAUTH_KV` (`clientIdMetadataDocumentFallback: false`, failing closed with a 400 error page when a metadata fetch fails after the per-location cache expires). On the **consent page**, the Worker displays `clientDomain` (the host serving the metadata document, HTML-escaped and capped at 253 characters) beside the client's self-asserted name.
+- **Dynamic Client Registration (DCR)** at `/register`, kept active as a fallback for clients that do not use CIMD.
+
+CIMD requires Cloudflare's `global_fetch_strictly_public` compatibility flag, which `examples/cloudflare-oauth-worker/wrangler.jsonc` sets. The Worker enables CIMD only when the running environment reports that flag; without it, metadata advertises `client_id_metadata_document_supported: false`, a URL `client_id` gets `invalid_client`, and DCR continues to work.
+
+`global_fetch_strictly_public` controls same-zone routing rather than IP blocking and applies to every global `fetch()` in the Worker, including the proxy call to `REFDESK_ORIGIN`. A fetch to a proxied hostname on the Worker's own zone goes back out through Cloudflare's public front door (WAF, Access and Worker routes apply, and can loop back to the Worker). The example uses a separate origin hostname, so it is unaffected; if `REFDESK_ORIGIN` is a proxied hostname on the Worker's own zone, test `POST /mcp` on a deployed Worker, because local `workerd` (`wrangler dev`) ignores the flag and cannot exercise same-zone routing.
 
 Set `REFRESH_TOKEN_TTL_SECONDS` on the Worker to configure the refresh window from code exchange. It defaults to seven days when unset or empty. Use a quoted string in `wrangler.jsonc`. Use `"0"` to disable refresh or a whole number of seconds from `"3660"` to `"2592000"` (30 days). Changes to the Worker's group mappings apply on every MCP request and refresh.
 

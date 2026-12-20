@@ -35,7 +35,7 @@ uv pip install --python .venv/bin/python -e ".[dev]"
 .venv/bin/refdesk inspect --config examples/standalone/gateway.yaml
 ```
 
-Export a companion Claude skill as Markdown or as an uploadable `.zip` holding `<slug>/SKILL.md`:
+Export a companion Claude skill as Markdown or as an uploadable `.zip` holding `<slug>/SKILL.md` (when running over HTTP, Refdesk also serves a group- and selector-scoped `skill://<slug>/SKILL.md` natively via `io.modelcontextprotocol/skills`):
 
 ```bash
 .venv/bin/refdesk export-skill --config examples/standalone/gateway.yaml --out SKILL.md
@@ -93,4 +93,6 @@ REFDESK_KEY='local-example-key' \
 
 `--with-data` adds an allowed query, a `policy_denied` rejection and a `report_feedback` event. Its defaults target the synthetic `examples/acme-commerce` estate: a bounded count on `curated_mart.orders_daily` and a read of the restricted `staging.customer_events.customer_email` column, so the key needs `group:default/analytics` (for example `REFDESK_KEYS='{"local": {"key": "local-example-key", "groups": ["group:default/analytics"]}}'`). For your own estate, set `REFDESK_SMOKE_SQL` (an allowed query), `REFDESK_SMOKE_PII_SQL` (a query that `global.personal_data_restricted` denies) and `REFDESK_SMOKE_TABLE` (the table named in the feedback record).
 
-Next: [Deploy on GCP](/docs/deploy-gcp/).
+Once connected from an MCP client, ask it to call `gateway_context` to confirm your resolved groups, visible toolsets and query caps.
+
+Next: [Connect a Client](/docs/connect/) or [Deploy on GCP](/docs/deploy-gcp/).
