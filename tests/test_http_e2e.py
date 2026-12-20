@@ -46,6 +46,7 @@ GROUPS_BY_CLIENT = {"claude_editorial": ["group:default/editorial"], "claude_ana
 EXPECTED_TOOLS = {
     "list_tables": True,
     "describe_table": True,
+    "gateway_context": True,
     "list_metrics": True,
     "get_metric": True,
     "get_concept": True,
@@ -194,7 +195,7 @@ def test_oauth_groups_reach_mcp_policy_and_pseudonymous_telemetry(make_gateway, 
     assert subject not in json.dumps(events)
 
 
-def test_tools_list_has_exactly_seven_tools_with_hints_and_no_asker(make_gateway):
+def test_tools_list_has_exactly_eight_tools_with_hints_and_no_asker(make_gateway):
     tools = make_gateway().rpc("tools/list")["tools"]
     assert {t["name"] for t in tools} == set(EXPECTED_TOOLS)
     assert len(tools) == len(EXPECTED_TOOLS)

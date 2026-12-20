@@ -49,13 +49,16 @@ KEYS_JSON = json.dumps({
 })
 # The specification, spelled out here rather than read back from the code under test.
 TOOLSETS = {
-    "catalog": ("list_tables", "describe_table"),
+    "catalog": ("list_tables", "describe_table", "gateway_context"),
     "metrics": ("list_metrics", "get_metric"),
     "concepts": ("get_concept",),
     "query": ("run_query",),
     "feedback": ("report_feedback",),
 }
-ALL_TOOLS = ("list_tables", "describe_table", "list_metrics", "get_metric", "get_concept", "run_query", "report_feedback")
+ALL_TOOLS = (
+    "list_tables", "describe_table", "gateway_context", "list_metrics", "get_metric", "get_concept", "run_query",
+    "report_feedback",
+)
 READ_ONLY_TOOLS = ALL_TOOLS[:-1]
 INVALID_SELECTOR = {
     "error": "invalid_selector",
@@ -782,7 +785,7 @@ def test_concurrent_requests_with_other_selectors_never_share_visibility(version
     assert [("report_feedback" in hint) for hint in hints] == offers
     assert names == [
         list(ALL_TOOLS), list(READ_ONLY_TOOLS), ["run_query"], ["run_query", "report_feedback"],
-        ["list_tables", "describe_table", "run_query"],
+        [*TOOLSETS["catalog"], "run_query"],
     ]
 
 

@@ -369,6 +369,21 @@ class RunQueryOutput(_Output):
     cached_at_utc: str | None = None
 
 
+class GatewayContextOutput(_Output):
+    """How this connection is set up, for troubleshooting. Never an actor ID, a config digest or an email."""
+
+    server_name: str
+    client: str
+    auth: Literal["oauth", "api_key"]
+    actor_groups: list[str]
+    visible_toolsets: list[str]
+    location: str
+    max_bytes_billed_gib: float
+    max_rows: int
+    max_partition_span_days: int | None
+    feedback_enabled: bool
+
+
 class ReportFeedbackOutput(_Output):
     status: str
     feedback_id: str
@@ -504,6 +519,24 @@ class GatewayRuntime:
             while len(self._skill_catalogs) > MAX_SKILL_CATALOG_CACHE:
                 self._skill_catalogs.popitem(last=False)
         return catalog
+
+    def gateway_context(self, visible: frozenset[str]) -> dict[str, Any]:
+        """The connection as this caller sees it: who the gateway takes it for and the limits its queries meet. The
+        toolsets are those with a tool in `visible`, so a hidden toolset is never named."""
+        limits = self.config.limits
+        return {
+            "server_name": self.config.server_name,
+            "client": sanitize_control_and_bidi(current_client.get()),
+            # A verified OAuth token always yields a pseudonymous actor ID; a static key never does.
+            "auth": "oauth" if current_actor_id.get() else "api_key",
+            "actor_groups": list(self._groups()),
+            "visible_toolsets": [name for name, tools in GATEWAY_TOOLSETS.items() if visible.intersection(tools)],
+            "location": self.config.location,
+            "max_bytes_billed_gib": limits.dry_run_cap / 2**30,  # the cap a query's dry run must stay under
+            "max_rows": limits.max_rows,
+            "max_partition_span_days": limits.max_partition_span_days,
+            "feedback_enabled": self._feedback_offered(),
+        }
 
     def _feedback_offered(self) -> bool:
         """Whether a message to this caller may offer `report_feedback`: it is registered (feedback enabled) and the
@@ -1489,6 +1522,18 @@ def create_mcp_server(config: GatewayConfig, bq_client: Any | None = None, *, cu
             )
 
         return listing_page("describe_table", cursor, {"table": table}, discover)
+
+    @mcp.tool(
+        title="Gateway context",
+        annotations=_tool_annotations(read_only=True),
+        description=(
+            "Show how this connection is set up: server, client, sign-in type, your access groups, visible toolsets, "
+            "BigQuery location, and byte and row caps. Only when the user asks to troubleshoot the connection, never as "
+            "a first step."
+        ),
+    )
+    def gateway_context() -> Annotated[CallToolResult, GatewayContextOutput]:
+        return tool_result(rt.gateway_context(visible_tools(tool_names)))
 
     @mcp.tool(
         title="List metrics",

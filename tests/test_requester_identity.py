@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from contextlib import contextmanager
 from dataclasses import replace
@@ -417,3 +418,92 @@ def test_requester_identity_defaults_to_hashed():
     assert FeedbackConfig().requester_identity == "hashed"
     assert load_gateway_config(ROOT / "examples" / "acme-commerce" / "gateway.yaml").feedback.requester_identity == "hashed"
     assert load_gateway_config(OBS_CONFIG).feedback.requester_identity == "email"
+
+
+# ---------------------------------------------------------------------------
+# gateway_context: the connection as the caller sees it, never who they are
+# ---------------------------------------------------------------------------
+
+ALL_TOOLSETS = ["catalog", "metrics", "concepts", "query", "feedback"]
+
+
+def _gateway_context(client: TestClient, credential: str, query: str = "") -> tuple[dict, str]:
+    """The structured result of a gateway_context call, and the raw HTTP body it came in."""
+    headers = dict(MCP_HEADERS, Authorization=f"Bearer {credential}")
+    response = client.post(f"/mcp{query}", headers=headers, json={
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "gateway_context", "arguments": {}},
+    })
+    assert response.status_code == 200, response.text
+    result = response.json()["result"]
+    assert result["isError"] is False, result
+    return result["structuredContent"], response.text
+
+
+def _expected_context(cfg, **fields) -> dict:
+    return {
+        "server_name": cfg.server_name, "location": cfg.location,
+        "max_bytes_billed_gib": cfg.limits.dry_run_cap / 2**30, "max_rows": cfg.limits.max_rows,
+        "max_partition_span_days": cfg.limits.max_partition_span_days, **fields,
+    }
+
+
+@pytest.mark.parametrize("caller", CALLERS)
+@pytest.mark.parametrize("mode", ["hashed", "email"])
+def test_gateway_context_describes_the_connection_without_actor_id_digest_or_email(gateway, caplog, idp_key, mode, caller):
+    cfg = _config(mode)
+    context, raw = _gateway_context(gateway(mode), _credential(idp_key, CALLERS[caller]))
+    oauth = CALLERS[caller] is not None
+    assert context == _expected_context(
+        cfg, client="oauth" if oauth else "static", auth="oauth" if oauth else "api_key",
+        actor_groups=[GROUP] if oauth else list(cfg.default_groups), visible_toolsets=ALL_TOOLSETS, feedback_enabled=True,
+    )
+    actor_ids = {json.loads(line).get("actor_id") for line in _emitted(caplog)} - {None, ""}
+    assert actor_ids if oauth else not actor_ids  # the request log saw the caller's pseudonymous ID ...
+    for secret in (*actor_ids, cfg.config_digest, cfg.config_digest[:12], EMAIL, RECORDED, "subject-1"):
+        assert secret not in raw  # ... and the tool returned none of it
+    assert not re.search(r"[0-9a-f]{12}", raw)
+
+
+@pytest.mark.parametrize(("query", "toolsets"), [
+    ("?toolsets=catalog", ["catalog"]),
+    ("?toolsets=catalog,query", ["catalog", "query"]),
+    ("?read_only=true", ALL_TOOLSETS[:-1]),
+    ("?toolsets=catalog,feedback&read_only=true", ["catalog"]),
+])
+def test_gateway_context_names_only_the_visible_toolsets_and_offers_feedback_only_when_visible(gateway, query, toolsets):
+    context, _ = _gateway_context(gateway("hashed"), STATIC_KEY, query)
+    assert (context["visible_toolsets"], context["feedback_enabled"]) == (toolsets, False)
+
+
+def test_gateway_context_with_feedback_disabled_names_no_feedback_toolset(gateway):
+    cfg = _config("hashed")
+    off = replace(cfg, feedback=replace(cfg.feedback, enabled=False))
+    app, _ = build_asgi_app(off, bq_client=FakeBQClient(), keys_json=json.dumps({"static": STATIC_KEY}))
+    with TestClient(app) as client:
+        context, _ = _gateway_context(client, STATIC_KEY)
+    assert (context["visible_toolsets"], context["feedback_enabled"]) == (ALL_TOOLSETS[:-1], False)
+
+
+def test_gateway_context_cleans_the_client_name(gateway):
+    hostile = "static\u202e\x1b[31m\U000e0041"
+    app, _ = build_asgi_app(_config("hashed"), bq_client=FakeBQClient(), keys_json=json.dumps({hostile: STATIC_KEY}))
+    with TestClient(app) as client:
+        context, _ = _gateway_context(client, STATIC_KEY)
+    assert context["client"] == "static"
+
+
+def test_gateway_context_is_hidden_with_its_toolset(gateway):
+    headers = dict(MCP_HEADERS, Authorization=f"Bearer {STATIC_KEY}")
+    response = gateway("hashed").post("/mcp?toolsets=metrics", headers=headers, json={
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "gateway_context", "arguments": {}},
+    })
+    assert response.json()["error"] == {"code": -32602, "message": "Unknown tool: gateway_context"}
+
+
+def test_gateway_context_description_is_short_and_names_no_other_tool_or_toolset():
+    mcp, _ = create_mcp_server(_config("hashed"), bq_client=FakeBQClient())
+    (tool,) = [t for t in mcp._tool_manager.list_tools() if t.name == "gateway_context"]
+    assert len(tool.description) < 250 and tool.annotations.read_only_hint is True
+    others = {t.name for t in mcp._tool_manager.list_tools()} - {"gateway_context"}
+    named = set(re.findall(r"\b[a-z_]+\b", tool.description)) & (others | set(ALL_TOOLSETS[1:]))
+    assert not named, named

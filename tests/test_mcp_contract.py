@@ -64,7 +64,10 @@ GATEWAY_PROFILES = {
     "email_identity": replace(ACME, shipped=(), feedback=replace(ACME.feedback, requester_identity="email")),
     "shipped": ACME,
 }
-GATEWAY_TOOLS = ("list_tables", "describe_table", "list_metrics", "get_metric", "get_concept", "run_query", "report_feedback")
+GATEWAY_TOOLS = (
+    "list_tables", "describe_table", "gateway_context", "list_metrics", "get_metric", "get_concept", "run_query",
+    "report_feedback",
+)
 TRIAGE_TOOLS = (
     "list_feedback_inbox", "get_gap_summary", "synthesize_ticket", "list_dashboard_candidates", "list_demand_clusters",
     "draft_cluster_spec", "preview_spec_issue", "create_spec_issue",
@@ -78,6 +81,7 @@ CLUSTER_KEY = "dc_9debc099bbbb0ce2"  # the cluster tests/triage_stdio_launcher.p
 VALID_ARGS = {
     "list_tables": {},
     "describe_table": {"table": "orders_daily"},
+    "gateway_context": {},
     "list_metrics": {},
     "get_metric": {"query": "net_revenue"},
     "get_concept": {"query": "net_revenue"},
@@ -97,7 +101,8 @@ VALID_ARGS = {
 GATEWAY_KEY = "test-key-acme-contract-0123456789"
 GATEWAY_KEYS_JSON = json.dumps({"acme": {"key": GATEWAY_KEY, "groups": ["group:default/marketing"]}})
 RUNTIME_ENTRYPOINTS = (
-    "list_tables", "describe_table", "list_metrics", "get_metric", "get_concept", "run_query", "report_feedback",
+    "list_tables", "describe_table", "gateway_context", "list_metrics", "get_metric", "get_concept", "run_query",
+    "report_feedback",
 )
 LAUNCHER = Path(__file__).with_name("triage_stdio_launcher.py")
 MODERN_META = {"io.modelcontextprotocol/protocolVersion": MODERN, "io.modelcontextprotocol/clientCapabilities": {}}

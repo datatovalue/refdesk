@@ -205,7 +205,7 @@ def test_mcp_server_registers_tools_with_correct_readonly_annotations():
     cfg = load_gateway_config(OBS_CONFIG)
     mcp, _ = create_mcp_server(cfg, bq_client=FakeBQClient())
     by_name = {t.name: t for t in mcp._tool_manager.list_tools()}
-    assert set(by_name) == {"list_tables", "describe_table", "list_metrics", "get_metric", "get_concept", "run_query", "report_feedback"}
+    assert set(by_name) == {*READ_ONLY_TOOLS, "report_feedback"}
     assert by_name["run_query"].annotations.read_only_hint is True
     assert by_name["get_metric"].annotations.read_only_hint is True
     assert by_name["report_feedback"].annotations.read_only_hint is False
@@ -787,7 +787,9 @@ ACME_CONFIG = ROOT / "examples" / "acme-commerce" / "gateway.yaml"
 REQUEST_FQ = "acme-observatory.obs_curated.request_activity_daily"
 TELEMETRY_SCHEMA = json.loads((SCHEMAS_DIR / "telemetry.v1.schema.json").read_text(encoding="utf-8"))
 NOW = datetime(2026, 12, 17, 12, 0, tzinfo=timezone.utc)
-READ_ONLY_TOOLS = {"list_tables", "describe_table", "list_metrics", "get_metric", "get_concept", "run_query"}
+READ_ONLY_TOOLS = {
+    "list_tables", "describe_table", "gateway_context", "list_metrics", "get_metric", "get_concept", "run_query",
+}
 
 
 def _ref(project: str, dataset: str, table: str) -> SimpleNamespace:

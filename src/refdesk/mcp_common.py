@@ -355,7 +355,7 @@ def _only_cursor_errors(tool: Tool, exc: ValidationError) -> bool:
 
 # The gateway's toolsets in the order the invalid-selector answer lists them. Every gateway tool is in exactly one.
 GATEWAY_TOOLSETS: Mapping[str, tuple[str, ...]] = MappingProxyType({
-    "catalog": ("list_tables", "describe_table"),
+    "catalog": ("list_tables", "describe_table", "gateway_context"),
     "metrics": ("list_metrics", "get_metric"),
     "concepts": ("get_concept",),
     "query": ("run_query",),
