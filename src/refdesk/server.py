@@ -1537,12 +1537,12 @@ def create_mcp_server(config: GatewayConfig, bq_client: Any | None = None, *, cu
         return listing_page("describe_table", cursor, {"table": table}, discover)
 
     @mcp.tool(
-        title="Gateway context",
+        title="Connection diagnostics",
         annotations=_tool_annotations(read_only=True),
         description=(
-            "Show how this connection is set up: server, client, sign-in type, your access groups, visible toolsets, "
-            "BigQuery location, and byte and row caps. Only when the user asks to troubleshoot the connection, never as "
-            "a first step."
+            "Troubleshoot this connection: show server, client, sign-in type, your access groups, visible toolsets, "
+            "BigQuery location, and byte and row caps. Only when the user asks to debug a connection or limit problem, "
+            "never for data questions."
         ),
     )
     def gateway_context() -> Annotated[CallToolResult, GatewayContextOutput]:
