@@ -69,23 +69,23 @@ $ refdesk synth-ticket --config gateway.yaml --latest --live-bq
 
 ## Install
 
-Refdesk 0.1.0 is on PyPI. Install the CLI with [uv](https://docs.astral.sh/uv/) (or `pip install refdesk==0.1.0`):
+Refdesk 0.2.0 is on PyPI. Install the CLI with [uv](https://docs.astral.sh/uv/) (or `pip install refdesk==0.2.0`):
 
 ```bash
-uv tool install refdesk==0.1.0
+uv tool install refdesk==0.2.0
 refdesk --version
 # or run it once without installing
-uvx refdesk@0.1.0 --help
+uvx refdesk@0.2.0 --help
 ```
 
-For a strict production lock, install from a fully hashed requirements file (`refdesk==0.1.0 --hash=sha256:<digest>` and every dependency, for example from `uv pip compile --generate-hashes`) with `pip install --require-hashes -r requirements.txt`. To install from source, use the Git tag: `uv tool install --from git+https://github.com/datatovalue/refdesk@v0.1.0 refdesk`.
+For a strict production lock, install from a fully hashed requirements file (`refdesk==0.2.0 --hash=sha256:<digest>` and every dependency, for example from `uv pip compile --generate-hashes`) with `pip install --require-hashes -r requirements.txt`. To install from source, use the Git tag: `uv tool install --from git+https://github.com/datatovalue/refdesk@v0.2.0 refdesk`.
 
 ## Quickstart
 
 Clone the tag to run the bundled examples and tests:
 
 ```bash
-git clone --branch v0.1.0 https://github.com/datatovalue/refdesk && cd refdesk
+git clone --branch v0.2.0 https://github.com/datatovalue/refdesk && cd refdesk
 uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python -e ".[dev]"
 .venv/bin/pytest -q
