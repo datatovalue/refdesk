@@ -89,7 +89,7 @@ _MIN_TEXT_ROOM = len(_CLIPPED_MARK) + 12  # the mark plus one character at its l
 # Source), then tag characters (invisible instructions; they also drop the subdivision of a tag-sequence flag emoji).
 # ZWSP, ZWNJ and ZWJ stay: emoji and Indic text need ZWJ, and triage inserts ZWSP on purpose.
 _ANSI_ESCAPE = re.compile(
-    r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)"
+    r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|(?:\x1b\]|\x9d)[^\x07\x1b\x9c\x9d]*(?:\x07|\x1b\\|\x9c)"
 )
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 _BIDI_CONTROL = re.compile("[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")

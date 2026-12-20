@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import random
 import re
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -67,6 +68,16 @@ def test_escape_sequences_are_removed_before_their_controls_so_no_parameters_are
     assert sanitize_control_and_bidi("\x1b[1;31m\x1b]2;x\x07ok") == "ok"
     # An unterminated OSC loses only its introducer.
     assert sanitize_control_and_bidi("\x1b]8;;payload") == "]8;;payload"
+
+
+def test_unterminated_osc_sequences_scale_linearly():
+    """Repeated unterminated C1/7-bit OSC introducers must not trigger quadratic regex rescanning."""
+    for prefix in ("\x9d", "\x1b]"):
+        t0 = time.perf_counter()
+        out = sanitize_control_and_bidi(prefix * 20_000 + "ok")
+        elapsed = time.perf_counter() - t0
+        assert out.endswith("ok") and "\x9d" not in out and "\x1b" not in out
+        assert elapsed < 0.25, f"{prefix!r} * 20_000 took {elapsed:.3f}s (quadratic backtracking)"
 
 
 @pytest.mark.parametrize("text", [

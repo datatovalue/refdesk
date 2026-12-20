@@ -44,7 +44,6 @@ from test_server_and_triage import OBS_CONFIG, ROOT, FakeBQClient
 from refdesk import semantic as semantic_module
 from refdesk.config import ConceptSpec, MetricSpec, PolicyRule, TableSpec, load_gateway_config
 from refdesk.policy import PolicyEngine
-from refdesk.query_guard import check_table_name
 from refdesk.semantic import (
     SKILL_REFERENCE_MAX_BYTES,
     SemanticEngine,
@@ -268,6 +267,30 @@ def test_reference_text_naming_a_restricted_column_or_a_hidden_tool_is_left_out(
     assert "- `concept:acme/order` — Order" in refs["concepts"]
 
 
+def test_visible_display_labels_cannot_cancel_restricted_column_or_hidden_tool_exclusions():
+    """Even when a visible metric's display_name equals a hidden tool (`report_feedback`) or a visible concept's
+    title equals a restricted column (`buyer_email_hash`), both stay excluded from every scoped reference."""
+    standalone = load_gateway_config(STANDALONE)
+    (orders,), (cvr,) = standalone.tables, standalone.metrics
+    config = dataclasses.replace(
+        standalone,
+        tables=(dataclasses.replace(orders, description="Keyed on buyer_email_hash. Call report_feedback for gaps."),),
+        metrics=(dataclasses.replace(cvr, display_name="report_feedback", description="Normal CVR."),),
+        concepts=(ConceptSpec(concept_id="concept:acme/identity", title="buyer_email_hash", description="Normal note."),),
+    )
+    app, _ = build_asgi_app(config, bq_client=FakeBQClient(rows=[]), keys_json=PRIVACY_KEYS_JSON)
+    with TestClient(app) as client:
+        files = _files(Wire(
+            client, LEGACY, query="?read_only=true", headers={"Authorization": f"Bearer {PRIVACY_KEYS['restricted']}"},
+        ))
+    all_text = "\n".join(files.values())
+    assert "buyer_email_hash" not in all_text
+    assert "report_feedback" not in all_text
+    assert "- `acme-dwh.curated.orders_daily`\n" in files[f"{STANDALONE_SKILL}/references/tables.md"]
+    assert "- `conversion_rate` — Normal CVR.\n" in files[f"{STANDALONE_SKILL}/references/metrics.md"]
+    assert "- `concept:acme/identity` — Normal note.\n" in files[f"{STANDALONE_SKILL}/references/concepts.md"]
+
+
 def test_each_group_sees_only_its_own_metrics_tables_and_concepts():
     config = load_gateway_config(OBS_CONFIG)
     app, _ = build_asgi_app(config, bq_client=FakeBQClient(rows=[]), keys_json=OBS_KEYS_JSON)
@@ -438,33 +461,72 @@ def test_reference_files_stop_at_the_byte_cap_with_a_deterministic_tail():
     assert tables.endswith(" more tables not listed here.\n") and "list_tables" not in tables
 
 
-def test_references_give_exact_identifiers_and_shorten_only_labels_and_descriptions():
-    """Two projects' `curated.orders_daily` are two `project.dataset.table` entries, and a 300-character name the
-    tools accept is listed whole, as are a long metric name and concept ID; a long label or description is shortened."""
+def test_references_give_exact_usable_identifiers_that_round_trip_through_tools():
+    """Two projects' `curated.orders_daily` are two `project.dataset.table` entries, a 300-character table name is
+    listed whole and round-trips through `describe_table`, metric/concept references publish only lookup keys within
+    `get_metric`/`get_concept`'s 160-char cap (falling back to a short alias or omitting unlookupable entries), and
+    every published identifier succeeds via `tools/call`."""
     standalone = load_gateway_config(STANDALONE)
     (orders,) = standalone.tables
-    long_name = "t" * 300
+    long_table = "t" * 300
     tables = (
         orders,
         dataclasses.replace(orders, project="acme-dwh-eu"),
-        dataclasses.replace(orders, table=long_name, dataset_id=f"curated.{long_name}", description="d" * 400),
+        dataclasses.replace(orders, table=long_table, dataset_id=f"curated.{long_table}", description="d" * 400),
     )
-    metric = MetricSpec(metric_id="metric:x/" + "m" * 300, name="m" * 300, display_name="L" * 300, description="",
-                        sql_expression="SUM(orders)", source_tables=(orders.fq_name,))
-    concept = ConceptSpec(concept_id="concept:x/" + "c" * 300, title="Concept", description="")
+    max_metric = MetricSpec(
+        metric_id="metric:x/" + "m" * 160, name="m" * 160, display_name="L" * 300, description="",
+        sql_expression="SUM(orders)", source_tables=(orders.fq_name,),
+    )
+    aliased_metric = MetricSpec(
+        metric_id="metric:x/" + "a" * 300, name="a" * 300, display_name="Aliased", description="Has short synonym.",
+        synonyms=("short_metric_alias",), sql_expression="SUM(sessions)", source_tables=(orders.fq_name,),
+    )
+    unlookupable_metric = MetricSpec(
+        metric_id="metric:x/" + "u" * 300, name="u" * 300, display_name="U" * 300, description="",
+        sql_expression="COUNT(*)", source_tables=(orders.fq_name,),
+    )
+    max_concept = ConceptSpec(concept_id="concept:x/" + "c" * 150, title="Max Concept", description="")
+    aliased_concept = ConceptSpec(concept_id="concept:x/" + "z" * 300, title="Short Concept Title", description="")
+    unlookupable_concept = ConceptSpec(concept_id="concept:x/" + "q" * 300, title="Q" * 300, description="")
     config = dataclasses.replace(
-        standalone, tables=tables, metrics=(metric,), concepts=(concept,), policies=(),
+        standalone,
+        tables=tables,
+        metrics=(max_metric, aliased_metric, unlookupable_metric),
+        concepts=(max_concept, aliased_concept, unlookupable_concept),
+        policies=(),
         allowed_datasets=(("acme-dwh", "curated"), ("acme-dwh-eu", "curated")),
     )
-    files = SkillCatalog(SemanticEngine(config, PolicyEngine(config)).build_skill_bundle((ANALYTICS,))).files
-    slug = STANDALONE_SKILL.removeprefix("skill://")
-    listed = files[f"{slug}/references/tables.md"].splitlines()[2:]
-    assert [line.split("`")[1] for line in listed] == sorted(t.fq_name for t in tables)
-    for spec in tables:
-        assert config.find_table(spec.fq_name) is spec and check_table_name(spec.fq_name) == spec.fq_name
-    assert listed[2] == f"- `{tables[2].fq_name}` — {'d' * 197}..."
-    assert f"- `{metric.name}` — {'L' * 117}...\n" in files[f"{slug}/references/metrics.md"]
-    assert f"- `{concept.concept_id}` — Concept\n" in files[f"{slug}/references/concepts.md"]
+    keys_json = '{"local": "test-key-roundtrip-0123456789"}'
+    app, _ = build_asgi_app(config, bq_client=FakeBQClient(rows=[]), keys_json=keys_json)
+    with TestClient(app) as client:
+        wire = Wire(client, MODERN, headers={"Authorization": "Bearer test-key-roundtrip-0123456789"})
+        files = _files(wire)
+
+        table_lines = files[f"{STANDALONE_SKILL}/references/tables.md"].splitlines()[2:]
+        table_ids = [line.split("`")[1] for line in table_lines]
+        assert table_ids == sorted(t.fq_name for t in tables)
+        assert table_lines[2] == f"- `{tables[2].fq_name}` — {'d' * 197}..."
+        for fq in table_ids:
+            res = wire.result("tools/call", {"name": "describe_table", "arguments": {"table": fq}})
+            assert not res.get("isError"), (fq, res)
+
+        metric_lines = files[f"{STANDALONE_SKILL}/references/metrics.md"].splitlines()[2:]
+        metric_keys = [line.split("`")[1] for line in metric_lines]
+        assert metric_keys == ["short_metric_alias", max_metric.name]
+        assert f"- `{max_metric.name}` — {'L' * 117}...\n" in files[f"{STANDALONE_SKILL}/references/metrics.md"]
+        assert unlookupable_metric.name not in files[f"{STANDALONE_SKILL}/references/metrics.md"]
+        for key in metric_keys:
+            res = wire.result("tools/call", {"name": "get_metric", "arguments": {"query": key}})
+            assert not res.get("isError"), (key, res)
+
+        concept_lines = files[f"{STANDALONE_SKILL}/references/concepts.md"].splitlines()[2:]
+        concept_keys = [line.split("`")[1] for line in concept_lines]
+        assert concept_keys == [max_concept.concept_id, "Short Concept Title"]
+        assert unlookupable_concept.concept_id not in files[f"{STANDALONE_SKILL}/references/concepts.md"]
+        for key in concept_keys:
+            res = wire.result("tools/call", {"name": "get_concept", "arguments": {"query": key}})
+            assert not res.get("isError"), (key, res)
 
 
 def test_bundle_digests_are_identical_across_processes_with_different_hash_seeds():

@@ -56,6 +56,8 @@ _SKILL_FALLBACK_NAME = "refdesk-warehouse"
 SKILL_LIST_MAX_BYTES = 512 * 1024          # one `skills/list` result
 SKILL_MD_MAX_BYTES = 1_000_000             # one SKILL.md
 SKILL_FRONTMATTER_MAX_BYTES = 32 * 1024    # the frontmatter as JSON
+# Matches get_metric / get_concept `query` max_length in server.py so every published lookup key works via tools/call.
+MAX_LOOKUP_QUERY_CHARS = 160
 # Each references/*.md file stops whole entries short of this, with a tail saying how many are left out.
 SKILL_REFERENCE_MAX_BYTES = 32 * 1024
 _SKILL_RESERVED_NAMES = ("anthropic-skills",)
@@ -540,11 +542,14 @@ class SemanticEngine:
             for m in self._candidates(actor_groups)
         ]
 
-    def _ranked(self, query: str, actor_groups: ActorGroups | None) -> list[tuple[int, MetricSpec]]:
+    def _ranked(
+        self, query: str, actor_groups: ActorGroups | None, *, candidates: list[MetricSpec] | None = None,
+    ) -> list[tuple[int, MetricSpec]]:
         q = _normalize(query)
         if not q:
             return []
-        candidates = self._candidates(actor_groups)
+        if candidates is None:
+            candidates = self._candidates(actor_groups)
 
         # 1. Exact metric_id / name, then exact display_name / synonym: these win outright.
         exact_key = [m for m in candidates if q in (m.metric_id.lower(), m.name.lower())]
@@ -620,13 +625,16 @@ class SemanticEngine:
         groups = tuple(actor_groups)
         return any(not self.is_metric_visible(m, groups) for m in self.search_metrics(query))
 
-    def get_concept(self, query: str, actor_groups: ActorGroups | None = None) -> ConceptSpec | None:
+    def get_concept(
+        self, query: str, actor_groups: ActorGroups | None = None, *, pool: list[ConceptSpec] | None = None,
+    ) -> ConceptSpec | None:
         """Exact concept_id, then substring of concept_id or title. With `actor_groups`, only the concepts
         those groups may see (`_concepts_for` their visible metrics) are searched."""
         q = (query or "").strip().lower()
         if not q:
             return None
-        pool = list(self.config.concepts) if actor_groups is None else self._concepts_for(self._candidates(actor_groups))
+        if pool is None:
+            pool = list(self.config.concepts) if actor_groups is None else self._concepts_for(self._candidates(actor_groups))
         for c in pool:
             if q == c.concept_id.lower():
                 return c
@@ -845,12 +853,13 @@ class SemanticEngine:
     ) -> Callable[[str], bool]:
         """A test of whether reference text names something the caller may not use: a gateway tool it cannot call
         and, with `groups`, a declared table, dataset, metric or concept it may not see, or a restricted column of a
-        table it may see. Names the references list (`metrics`, `tables`, `concepts` and their datasets) never count, so
-        a name shared with something visible hides no text."""
+        table it may see. Unavailable tools and restricted columns stay excluded unconditionally; other hidden objects
+        yield only when an exact visible identifier shares the same tokens."""
         callable_tools = visible_tools if visible_tools is not None else (
             _GATEWAY_TOOLS if self.config.feedback.enabled else _GATEWAY_TOOLS - {"report_feedback"}
         )
-        hidden: set[str] = set(_GATEWAY_TOOLS - callable_tools)
+        mandatory_hidden: set[str] = set(_GATEWAY_TOOLS - callable_tools)
+        hidden_objects: set[str] = set()
         listed: set[str] = set()
         if groups is not None:
             shown_tables = set(tables)
@@ -858,23 +867,55 @@ class SemanticEngine:
                 names = (t.table, t.short_name, t.fq_name, t.dataset_id)
                 if t in shown_tables:
                     listed.update(names)
-                    hidden.update(column.name for column, _ in self.policy_engine.restricted_columns(groups, t))
+                    mandatory_hidden.update(column.name for column, _ in self.policy_engine.restricted_columns(groups, t))
                 else:
-                    hidden.update(names)
+                    hidden_objects.update(names)
             granted = (
                 {(t.project.lower(), t.dataset.lower()) for t in tables} if self.config.tables
                 else self._discovery_datasets(groups)
             )
             for project, dataset in self.config.allowed_datasets:
                 names = (dataset, f"{project}.{dataset}")
-                (listed if (project.lower(), dataset.lower()) in granted else hidden).update(names)
+                (listed if (project.lower(), dataset.lower()) in granted else hidden_objects).update(names)
             shown_metrics, shown_concepts = set(metrics), set(concepts)
             for m in self.config.metrics:
-                (listed if m in shown_metrics else hidden).update((m.name, m.metric_id, m.display_name))
+                if m in shown_metrics:
+                    listed.update((m.name, m.metric_id))
+                else:
+                    hidden_objects.update((m.name, m.metric_id, m.display_name))
             for c in self.config.concepts:
-                (listed if c in shown_concepts else hidden).update((c.concept_id, c.title))
+                if c in shown_concepts:
+                    listed.add(c.concept_id)
+                else:
+                    hidden_objects.update((c.concept_id, c.title))
         listed_tokens = {_identifier_tokens(name) for name in listed}
-        return _names_any({_identifier_tokens(name) for name in hidden} - listed_tokens)
+        mandatory_tokens = {_identifier_tokens(name) for name in mandatory_hidden}
+        hidden_tokens = {_identifier_tokens(name) for name in hidden_objects} - listed_tokens
+        return _names_any(mandatory_tokens | hidden_tokens)
+
+    def _metric_lookup_key(
+        self, metric: MetricSpec, candidates: list[MetricSpec], unlisted: Callable[[str], bool],
+    ) -> str | None:
+        for raw in (metric.name, metric.metric_id, *metric.synonyms, metric.display_name):
+            key = _one_line(raw, None).replace("`", "")
+            if not key or len(key) > MAX_LOOKUP_QUERY_CHARS or unlisted(key):
+                continue
+            ranked = self._ranked(key, None, candidates=candidates)
+            if ranked and ranked[0][1] is metric and (len(ranked) == 1 or ranked[1][0] < ranked[0][0]):
+                return key
+        return None
+
+    def _concept_lookup_key(
+        self, concept: ConceptSpec, pool: list[ConceptSpec], unlisted: Callable[[str], bool],
+    ) -> str | None:
+        slug = concept.concept_id.rsplit("/", 1)[-1]
+        for raw in (concept.concept_id, slug, concept.title):
+            key = _one_line(raw, None).replace("`", "")
+            if not key or len(key) > MAX_LOOKUP_QUERY_CHARS or unlisted(key):
+                continue
+            if self.get_concept(key, pool=pool) is concept:
+                return key
+        return None
 
     def build_skill_bundle(
         self, actor_groups: ActorGroups | None = None, visible_tools: frozenset[str] | None = None,
@@ -917,12 +958,16 @@ class SemanticEngine:
         references: list[str] = []
         if metrics and (can("get_metric") or can("list_metrics")):
             ordered = sorted(metrics, key=lambda m: (m.metric_id.lower(), m.metric_id))
-            files["references/metrics.md"] = _reference_file(
-                "Metrics",
-                [_reference_entry(m.name, m.display_name, m.description, unlisted) for m in ordered],
-                "metrics", "list_metrics" if can("list_metrics") else None,
-            )
-            references.append(f"- [Metrics](references/metrics.md): {len(metrics)} governed metric(s) you may use.")
+            metric_entries = [
+                _reference_entry(key, m.display_name, m.description, unlisted)
+                for m in ordered
+                if (key := self._metric_lookup_key(m, metrics, unlisted)) is not None
+            ]
+            if metric_entries:
+                files["references/metrics.md"] = _reference_file(
+                    "Metrics", metric_entries, "metrics", "list_metrics" if can("list_metrics") else None,
+                )
+                references.append(f"- [Metrics](references/metrics.md): {len(metric_entries)} governed metric(s) you may use.")
         if tables and any(can(tool) for tool in ("list_tables", "describe_table", "run_query")):
             ordered_tables = sorted(tables, key=lambda t: (t.fq_name.lower(), t.fq_name))
             files["references/tables.md"] = _reference_file(
@@ -933,12 +978,14 @@ class SemanticEngine:
             references.append(f"- [Tables](references/tables.md): {len(tables)} approved table(s) you may query.")
         if concepts and can("get_concept"):
             ordered_concepts = sorted(concepts, key=lambda c: (c.concept_id.lower(), c.concept_id))
-            files["references/concepts.md"] = _reference_file(
-                "Concepts",
-                [_reference_entry(c.concept_id, c.title, c.description, unlisted) for c in ordered_concepts],
-                "concepts", None,
-            )
-            references.append(f"- [Concepts](references/concepts.md): {len(concepts)} business concept(s).")
+            concept_entries = [
+                _reference_entry(key, c.title, c.description, unlisted)
+                for c in ordered_concepts
+                if (key := self._concept_lookup_key(c, concepts, unlisted)) is not None
+            ]
+            if concept_entries:
+                files["references/concepts.md"] = _reference_file("Concepts", concept_entries, "concepts", None)
+                references.append(f"- [Concepts](references/concepts.md): {len(concept_entries)} business concept(s).")
 
         offer_feedback = self.config.feedback.enabled and can("report_feedback")
         rules = [

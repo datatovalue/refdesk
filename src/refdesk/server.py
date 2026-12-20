@@ -100,7 +100,7 @@ from refdesk.query_guard import (
     pin_current_date,
     sql_fingerprint,
 )
-from refdesk.semantic import SemanticEngine
+from refdesk.semantic import MAX_LOOKUP_QUERY_CHARS, SemanticEngine
 from refdesk.shipped import ShippedEntry, entry_visible, render_entry_summary, visible_entries
 from refdesk.telemetry import (
     RequestLog,
@@ -1578,7 +1578,7 @@ def create_mcp_server(config: GatewayConfig, bq_client: Any | None = None, *, cu
         ),
     )
     def get_metric(
-        query: Annotated[str, Field(min_length=1, max_length=160, description="Metric name or synonym.")],
+        query: Annotated[str, Field(min_length=1, max_length=MAX_LOOKUP_QUERY_CHARS, description="Metric name or synonym.")],
     ) -> Annotated[CallToolResult, GetMetricOutput]:
         return tool_result(rt.get_metric(query))
 
@@ -1591,7 +1591,7 @@ def create_mcp_server(config: GatewayConfig, bq_client: Any | None = None, *, cu
         ),
     )
     def get_concept(
-        query: Annotated[str, Field(min_length=1, max_length=160, description="Business term or concept ID.")],
+        query: Annotated[str, Field(min_length=1, max_length=MAX_LOOKUP_QUERY_CHARS, description="Business term or concept ID.")],
     ) -> Annotated[CallToolResult, GetConceptOutput]:
         return tool_result(rt.get_concept(query))
 
