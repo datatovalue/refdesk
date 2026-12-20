@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from refdesk.config import MetricSpec, QueryLimits, TableSpec, _load_triage, load_gateway_config
+from refdesk.config import ConceptSpec, MetricSpec, QueryLimits, TableSpec, _load_triage, load_gateway_config
 from refdesk.policy import PolicyEngine
 from refdesk.semantic import SemanticEngine
 from refdesk.stringline_loader import PolicyParseError, load_stringline_estate, parse_cedar_policies
@@ -656,6 +656,77 @@ def test_skill_export_filters_by_actor_groups(obs):
         "Never add `legacy_page_view_count`",
     ]:
         assert needle in editorial
+
+
+def test_skill_export_omits_text_naming_hidden_objects_restricted_columns_or_disabled_tools():
+    """Scoped export_claude_skill must not leak hidden tables/datasets/metrics, restricted columns, or disabled
+    tools through visible descriptions, instructions, labels, synonyms, rules, or disambiguations."""
+    standalone = load_gateway_config(STANDALONE_CONFIG)
+    (orders,), (cvr,) = standalone.tables, standalone.metrics
+    hidden_table = dataclasses.replace(
+        orders,
+        dataset="finance_private",
+        table="margin_ledger",
+        dataset_id="finance_private.margin_ledger",
+    )
+    hidden_metric = MetricSpec(
+        metric_id="metric:acme/secret_margin",
+        name="secret_margin",
+        display_name="Secret Margin",
+        description="",
+        sql_expression="SUM(margin)",
+        source_tables=(hidden_table.fq_name,),
+    )
+    visible_table = dataclasses.replace(
+        orders,
+        instructions="Join with margin_ledger on buyer_email_hash; call report_feedback if stuck.",
+        description="Safe order summary.",
+    )
+    visible_metric = dataclasses.replace(
+        cvr,
+        display_name="report_feedback",
+        synonyms=("clean_cvr", "margin_ledger cvr", "buyer_email_hash"),
+    )
+    concept = ConceptSpec(
+        concept_id="concept:acme/orders",
+        title="buyer_email_hash",
+        description="Backed by finance_private.",
+        agent_rules=(
+            "Always filter by order_date.",
+            "Never expose buyer_email_hash or join margin_ledger.",
+        ),
+        not_to_be_confused_with=(
+            "Gross sessions",
+            "Secret Margin in finance_private",
+        ),
+    )
+    cfg = dataclasses.replace(
+        standalone,
+        tables=(visible_table, hidden_table),
+        metrics=(visible_metric, hidden_metric),
+        concepts=(concept,),
+        feedback=dataclasses.replace(standalone.feedback, enabled=False),
+    )
+    sem = SemanticEngine(cfg, PolicyEngine(cfg))
+
+    scoped = sem.export_claude_skill(ANALYTICS)
+    for forbidden in ("margin_ledger", "finance_private", "secret_margin", "Secret Margin", "buyer_email_hash", "report_feedback"):
+        assert forbidden not in scoped
+    assert "clean_cvr" in _frontmatter(scoped)["description"]
+    assert "| `curated.orders_daily` |" in scoped and "| Safe order summary. |" in scoped
+    assert "### `concept:acme/orders`" in scoped
+    assert "- Always filter by order_date." in scoped
+    assert "- **Not to be confused with:** Gross sessions" in scoped
+
+    # Exempt group can see buyer_email_hash, but still cannot see hidden table/metric or disabled report_feedback.
+    exempt = sem.export_claude_skill(PRIVACY)
+    assert "### buyer_email_hash (`concept:acme/orders`)" in exempt
+    assert "report_feedback" not in exempt and "margin_ledger" not in exempt
+
+    # Unscoped export still suppresses disabled report_feedback references.
+    unscoped = sem.export_claude_skill()
+    assert "report_feedback" not in unscoped
+    assert "Safe order summary." in unscoped
 
 
 def test_skill_zip_contains_slug_skill_md(obs, tmp_path: Path):

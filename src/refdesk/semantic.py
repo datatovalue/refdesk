@@ -722,21 +722,22 @@ class SemanticEngine:
         With `actor_groups`, only metrics, tables and concepts those groups may use are included;
         without, everything inside `allowed_datasets` is.
         """
-        if actor_groups is None:
+        groups = None if actor_groups is None else tuple(actor_groups)
+        if groups is None:
             allowed = {(p.lower(), d.lower()) for p, d in self.config.allowed_datasets}
             metrics = list(self.config.metrics)
             tables = [t for t in self.config.tables if (t.project.lower(), t.dataset.lower()) in allowed]
             concepts = list(self.config.concepts)
             datasets = [d for _, d in self.config.allowed_datasets]
         else:
-            groups = tuple(actor_groups)
             metrics = self._candidates(groups)
             tables = self.policy_engine.visible_tables(groups)
             concepts = self._concepts_for(metrics)
             datasets = list(dict.fromkeys(t.dataset for t in tables))
+        unlisted = self._unlisted_names(groups, None, metrics, tables, concepts)
 
         server_name = " ".join(self.config.server_name.split())
-        synonyms = ", ".join(sorted({s for m in metrics for s in m.synonyms})[:15])
+        synonyms = ", ".join(sorted({s for m in metrics for s in m.synonyms if not unlisted(s)})[:15])
         description = _single_line(
             f"Governed BigQuery analytics through `{server_name}`. "
             f"Use whenever the user asks for metrics or data from {', '.join(datasets) or 'the approved datasets'}"
@@ -765,26 +766,32 @@ class SemanticEngine:
         ]
         for m in metrics:
             sql_one_line = " ".join(m.sql_expression.split()).replace("|", "\\|")
+            display = "" if unlisted(m.display_name) else m.display_name.replace("\n", " ").replace("|", "\\|")
+            m_synonyms = ", ".join(s.replace("\n", " ").replace("|", "\\|") for s in m.synonyms if not unlisted(s))
             out.append(
-                f"| `{m.metric_id}` | {m.display_name} | {', '.join(m.synonyms)} | {', '.join(m.source_tables)} | `{sql_one_line}` |"
+                f"| `{m.metric_id}` | {display} | {m_synonyms} | {', '.join(m.source_tables)} | `{sql_one_line}` |"
             )
 
         out.extend(["", "## Approved Tables", "", "| Table | Type | Partition | Instructions |", "|---|---|---|---|"])
         for t in tables:
             part = f"`{t.partition_field}`" + (" (required)" if t.require_partition_filter else "") if t.partition_field else "—"
-            instr = (t.instructions or t.description).replace("\n", " ").replace("|", "\\|")
+            instr = next((text for text in (t.instructions, t.description) if text and not unlisted(text)), "")
+            instr = instr.replace("\n", " ").replace("|", "\\|")
             out.append(f"| `{t.short_name}` | {t.physical_type} | {part} | {instr} |")
 
         if concepts:
             out.extend(["", "## Business Concepts & Agent Rules", ""])
             for c in concepts:
-                out.append(f"### {c.title} (`{c.concept_id}`)")
-                if c.description:
+                heading = f"### {c.title} (`{c.concept_id}`)" if c.title and not unlisted(c.title) else f"### `{c.concept_id}`"
+                out.append(heading)
+                if c.description and not unlisted(c.description):
                     out.append(c.description)
                 for rule in c.agent_rules:
-                    out.append(f"- {rule}")
-                if c.not_to_be_confused_with:
-                    out.append("- **Not to be confused with:** " + "; ".join(c.not_to_be_confused_with))
+                    if not unlisted(rule):
+                        out.append(f"- {rule}")
+                disambig = [item for item in c.not_to_be_confused_with if not unlisted(item)]
+                if disambig:
+                    out.append("- **Not to be confused with:** " + "; ".join(disambig))
                 out.append("")
 
         return "\n".join(out).rstrip() + "\n"
@@ -865,7 +872,7 @@ class SemanticEngine:
         if groups is not None:
             shown_tables = set(tables)
             for t in self.config.tables:
-                names = (t.table, t.short_name, t.fq_name, t.dataset_id)
+                names = (t.table, t.short_name, t.fq_name, t.dataset_id, t.dataset, f"{t.project}.{t.dataset}")
                 if t in shown_tables:
                     listed.update(names)
                     mandatory_hidden.update(column.name for column, _ in self.policy_engine.restricted_columns(groups, t))
