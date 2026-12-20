@@ -20,7 +20,7 @@ import os
 import re
 import tempfile
 import zipfile
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 
 import sqlglot
@@ -31,6 +31,7 @@ from sqlglot.errors import SqlglotError
 from sqlglot.optimizer.scope import Scope, traverse_scope, walk_in_scope
 
 from refdesk.config import ConceptSpec, GatewayConfig, MetricSpec, TableSpec
+from refdesk.mcp_common import GATEWAY_TOOLSETS
 from refdesk.policy import PolicyEngine
 from refdesk.query_guard import _using_sides
 
@@ -61,6 +62,8 @@ _SKILL_RESERVED_NAMES = ("anthropic-skills",)
 _SKILL_ENTRY_CHARS = 200                   # one name-and-description line in a references/*.md file
 # The tools a served skill's workflow is about: a caller who sees none of them is served no skill.
 SKILL_WORKFLOW_TOOLS = frozenset({"list_tables", "describe_table", "list_metrics", "get_metric", "get_concept", "run_query"})
+_GATEWAY_TOOLS = frozenset(tool for tools in GATEWAY_TOOLSETS.values() for tool in tools)
+_IDENTIFIER_TOKEN = re.compile(r"[a-z0-9_]+")
 
 
 def _parse_metric_expr(sql: str) -> exp.Expr | None:
@@ -169,10 +172,33 @@ def check_skill_frontmatter(name: str, description: str) -> dict:
     return skill.frontmatter
 
 
-def _one_line(text: str, limit: int = _SKILL_ENTRY_CHARS) -> str:
-    """Printable single-line text, truncated to `limit`."""
+def _one_line(text: str, limit: int | None = _SKILL_ENTRY_CHARS) -> str:
+    """Printable single-line text, truncated to `limit` (None: never truncated)."""
     text = "".join(ch for ch in " ".join((text or "").split()) if ch.isprintable())
-    return text if len(text) <= limit else text[: limit - 3].rstrip() + "..."
+    return text if limit is None or len(text) <= limit else text[: limit - 3].rstrip() + "..."
+
+
+def _identifier_tokens(text: str) -> tuple[str, ...]:
+    return tuple(_IDENTIFIER_TOKEN.findall((text or "").lower()))
+
+
+def _names_any(terms: Iterable[tuple[str, ...]]) -> Callable[[str], bool]:
+    """A test of whether a text names any of `terms` (from `_identifier_tokens`): case-insensitively and on identifier
+    boundaries, where a term's tokens appear consecutively among the text's, whatever separates them. `orders` matches
+    `Orders.` but not `orders_daily`; `staging.customer_events` also matches `staging customer_events`."""
+    by_first: dict[str, set[tuple[str, ...]]] = {}
+    for term in terms:
+        if term:
+            by_first.setdefault(term[0], set()).add(term)
+
+    def names(text: str) -> bool:
+        tokens = _identifier_tokens(text)
+        return any(
+            tokens[start : start + len(term)] == term
+            for start, token in enumerate(tokens) for term in by_first.get(token, ())
+        )
+
+    return names
 
 
 def _reference_file(title: str, entries: list[str], noun: str, rest_tool: str | None) -> str:
@@ -791,17 +817,64 @@ class SemanticEngine:
             _SKILL_DESCRIPTION_MAX,
         )
 
-    def _discovery_granted(self, groups: tuple[str, ...]) -> bool:
-        """Discovery mode (no declared tables): whether `list_tables` could list a table for `groups`. It applies the
-        policy check `list_tables` applies to each discovered table, to each allowed dataset without a table name, so
-        no BigQuery call is needed. A grant that names single tables does not match it, so such a caller gets no
-        skill: the check fails closed, never open."""
-        return any(
-            self.policy_engine.can_access_table(
-                groups, TableSpec(dataset_id=f"{dataset}.", project=project, dataset=dataset, table="")
-            ).allowed
-            for project, dataset in self.config.allowed_datasets
+    def _discovery_datasets(self, groups: tuple[str, ...]) -> set[tuple[str, str]]:
+        """Discovery mode (no declared tables): the allowed datasets, as lowercase (project, dataset), in which
+        `list_tables` could list a table for `groups`, from the configuration alone (no BigQuery call). It applies the
+        policy check `list_tables` applies to each discovered table to two kinds of stand-in: each allowed dataset
+        without a table name (a grant on every table there), and each table an explicit dataset `permit` names inside
+        an allowed dataset, built as `list_tables` would build it were BigQuery to list it, so a matching `forbid`
+        still wins."""
+        allowed = {(project.lower(), dataset.lower()): (project, dataset) for project, dataset in self.config.allowed_datasets}
+        candidates = [TableSpec(dataset_id=f"{d}.", project=p, dataset=d, table="") for p, d in allowed.values()]
+        for rule in self.policy_engine.dataset_rules:
+            parts = (rule.resource_id or "").split(".") if rule.effect == "permit" else []
+            if len(parts) not in (2, 3) or not all(parts):
+                continue  # a wildcard (covered above), a single name or a Stringline ID never names a discovered table
+            *project, dataset, table = parts  # `dataset.table` matches that dataset in every allowed project
+            for (p_key, d_key), (p, d) in allowed.items():
+                if d_key == dataset.lower() and (not project or project[0].lower() == p_key):
+                    candidates.append(TableSpec(dataset_id=f"{d}.{table}", project=p, dataset=d, table=table))
+        return {
+            (spec.project.lower(), spec.dataset.lower())
+            for spec in candidates if self.policy_engine.can_access_table(groups, spec).allowed
+        }
+
+    def _unlisted_names(
+        self, groups: tuple[str, ...] | None, visible_tools: frozenset[str] | None,
+        metrics: list[MetricSpec], tables: list[TableSpec], concepts: list[ConceptSpec],
+    ) -> Callable[[str], bool]:
+        """A test of whether reference text names something the caller may not use: a gateway tool it cannot call
+        and, with `groups`, a declared table, dataset, metric or concept it may not see, or a restricted column of a
+        table it may see. Names the references list (`metrics`, `tables`, `concepts` and their datasets) never count, so
+        a name shared with something visible hides no text."""
+        callable_tools = visible_tools if visible_tools is not None else (
+            _GATEWAY_TOOLS if self.config.feedback.enabled else _GATEWAY_TOOLS - {"report_feedback"}
         )
+        hidden: set[str] = set(_GATEWAY_TOOLS - callable_tools)
+        listed: set[str] = set()
+        if groups is not None:
+            shown_tables = set(tables)
+            for t in self.config.tables:
+                names = (t.table, t.short_name, t.fq_name, t.dataset_id)
+                if t in shown_tables:
+                    listed.update(names)
+                    hidden.update(column.name for column, _ in self.policy_engine.restricted_columns(groups, t))
+                else:
+                    hidden.update(names)
+            granted = (
+                {(t.project.lower(), t.dataset.lower()) for t in tables} if self.config.tables
+                else self._discovery_datasets(groups)
+            )
+            for project, dataset in self.config.allowed_datasets:
+                names = (dataset, f"{project}.{dataset}")
+                (listed if (project.lower(), dataset.lower()) in granted else hidden).update(names)
+            shown_metrics, shown_concepts = set(metrics), set(concepts)
+            for m in self.config.metrics:
+                (listed if m in shown_metrics else hidden).update((m.name, m.metric_id, m.display_name))
+            for c in self.config.concepts:
+                (listed if c in shown_concepts else hidden).update((c.concept_id, c.title))
+        listed_tokens = {_identifier_tokens(name) for name in listed}
+        return _names_any({_identifier_tokens(name) for name in hidden} - listed_tokens)
 
     def build_skill_bundle(
         self, actor_groups: ActorGroups | None = None, visible_tools: frozenset[str] | None = None,
@@ -811,31 +884,34 @@ class SemanticEngine:
         is nothing to serve them.
 
         SKILL.md holds the workflow and governance rules for the visible tools only. `references/` lists the visible
-        metrics, tables and concepts by name and one-line description from the configuration (no SQL, no columns, no
-        live BigQuery metadata), each file only when a visible tool works with what it lists. The name and description
-        are the same for every caller, and nothing depends on the time, the version or iteration order, so every replica
-        serves the same bytes to the same groups and selectors.
+        metrics, tables and concepts by their exact lookup identifier (metric name, `project.dataset.table`, concept
+        ID; never shortened) with a one-line label and description from the configuration (no SQL, no columns, no live
+        BigQuery metadata), each file only when a visible tool works with what it lists. A label or description that
+        names something the caller may not use (`_unlisted_names`) is left out. The name and description are the same
+        for every caller, and nothing depends on the time, the version or iteration order, so every replica serves the
+        same bytes to the same groups and selectors.
 
         No skill when the caller sees no workflow tool, or (with groups) may use no table and no metric: with declared
-        tables when it sees none of them, in discovery mode when no allowed dataset grants it (`_discovery_granted`).
+        tables when it sees none of them, in discovery mode when no allowed dataset grants it (`_discovery_datasets`).
         """
         def can(*tools: str) -> bool:
             return visible_tools is None or all(tool in visible_tools for tool in tools)
 
         if visible_tools is not None and not SKILL_WORKFLOW_TOOLS & visible_tools:
             return None
-        if actor_groups is None:
+        groups = None if actor_groups is None else tuple(actor_groups)
+        if groups is None:
             allowed = {(p.lower(), d.lower()) for p, d in self.config.allowed_datasets}
             metrics = list(self.config.metrics)
             tables = [t for t in self.config.tables if (t.project.lower(), t.dataset.lower()) in allowed]
             concepts = list(self.config.concepts)
         else:
-            groups = tuple(actor_groups)
             metrics = self._candidates(groups)
             tables = self.policy_engine.visible_tables(groups)
-            if not (metrics or (tables if self.config.tables else self._discovery_granted(groups))):
+            if not (metrics or (tables if self.config.tables else self._discovery_datasets(groups))):
                 return None
             concepts = self._concepts_for(metrics)
+        unlisted = self._unlisted_names(groups, visible_tools, metrics, tables, concepts)
 
         files: dict[str, str] = {}
         references: list[str] = []
@@ -843,7 +919,7 @@ class SemanticEngine:
             ordered = sorted(metrics, key=lambda m: (m.metric_id.lower(), m.metric_id))
             files["references/metrics.md"] = _reference_file(
                 "Metrics",
-                [_reference_entry(m.name, m.display_name, m.description) for m in ordered],
+                [_reference_entry(m.name, m.display_name, m.description, unlisted) for m in ordered],
                 "metrics", "list_metrics" if can("list_metrics") else None,
             )
             references.append(f"- [Metrics](references/metrics.md): {len(metrics)} governed metric(s) you may use.")
@@ -851,7 +927,7 @@ class SemanticEngine:
             ordered_tables = sorted(tables, key=lambda t: (t.fq_name.lower(), t.fq_name))
             files["references/tables.md"] = _reference_file(
                 "Tables",
-                [_reference_entry(t.short_name, "", t.description) for t in ordered_tables],
+                [_reference_entry(t.fq_name, "", t.description, unlisted) for t in ordered_tables],
                 "tables", "list_tables" if can("list_tables") else None,
             )
             references.append(f"- [Tables](references/tables.md): {len(tables)} approved table(s) you may query.")
@@ -859,7 +935,7 @@ class SemanticEngine:
             ordered_concepts = sorted(concepts, key=lambda c: (c.concept_id.lower(), c.concept_id))
             files["references/concepts.md"] = _reference_file(
                 "Concepts",
-                [_reference_entry(c.concept_id, c.title, c.description) for c in ordered_concepts],
+                [_reference_entry(c.concept_id, c.title, c.description, unlisted) for c in ordered_concepts],
                 "concepts", None,
             )
             references.append(f"- [Concepts](references/concepts.md): {len(concepts)} business concept(s).")
@@ -921,10 +997,15 @@ class SemanticEngine:
             raise ValueError(f"The skills/list result exceeds {SKILL_LIST_MAX_BYTES} bytes.")
 
 
-def _reference_entry(name: str, label: str, description: str) -> str:
-    """One references/*.md line: an identifier the tools accept, its display label when it differs, and a one-line
-    description."""
-    name = _one_line(name, 256).replace("`", "")
-    label = _one_line(label, 120)
-    text = ": ".join(part for part in (label if label != name else "", _one_line(description)) if part)
+def _reference_entry(name: str, label: str, description: str, unlisted: Callable[[str], bool]) -> str:
+    """One references/*.md line: the exact identifier the tools accept (never shortened; the file's byte cap drops whole
+    entries instead), its display label when it differs, and a one-line description. Only the label and description
+    are shortened, and each is left out when it, or its shortened form, names something `unlisted`."""
+    def shown(text: str, limit: int) -> str:
+        short = _one_line(text, limit)
+        return "" if unlisted(text) or unlisted(short) else short
+
+    name = _one_line(name, None).replace("`", "")
+    label = shown(label, 120)
+    text = ": ".join(part for part in (label if label != name else "", shown(description, _SKILL_ENTRY_CHARS)) if part)
     return f"- `{name}`" + (f" — {text}" if text else "")

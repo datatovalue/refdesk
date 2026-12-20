@@ -296,6 +296,19 @@ function clientMetadataError(headers?: Headers): Response {
   return errorPage(400, "This app's client metadata could not be loaded. Start again from your app.", headers);
 }
 
+/**
+ * What the pinned provider (1.4.2) throws, as a plain Error, when completeAuthorization finds that the client's current
+ * registration no longer lists the redirect URI the sign-in started with: a Client ID Metadata Document refetched
+ * after its operator rotated `redirect_uris` while the user was at the identity provider, or a client that is gone.
+ */
+const CLIENT_REGISTRATION_CHANGED = "Invalid redirect URI. The redirect URI provided does not match any registered URI for this client.";
+
+/** Whether completeAuthorization refused the sign-in because the client's registration changed since it started. */
+function clientRegistrationChanged(error: unknown): boolean {
+  return error instanceof AuthorizationError ||
+    (error instanceof Error && error.constructor === Error && error.message === CLIENT_REGISTRATION_CHANGED);
+}
+
 function consentPage(details: ConsentDescription, handle: string, config: Config): string {
   const { idp } = config;
   const name = escapeHtml(truncate(details.clientName, 100));
@@ -528,6 +541,11 @@ async function finishSignIn(request: Request, oauth: OAuthHelpers, config: Confi
     }));
   } catch (error) {
     if (error instanceof CimdFetchError) return clientMetadataError(headers);
+    if (clientRegistrationChanged(error)) {
+      // No grant was issued. Anything else (a KV outage, a provider bug) is rethrown and logged as a Worker error.
+      console.warn("OAuth client registration changed during sign-in:", error instanceof Error ? error.message : "unknown error");
+      return errorPage(400, "This app's registration changed while you were signing in. Start again from your app.", headers);
+    }
     throw error;
   }
   headers.set("Location", redirectTo);

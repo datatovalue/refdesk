@@ -44,6 +44,7 @@ from test_server_and_triage import OBS_CONFIG, ROOT, FakeBQClient
 from refdesk import semantic as semantic_module
 from refdesk.config import ConceptSpec, MetricSpec, PolicyRule, TableSpec, load_gateway_config
 from refdesk.policy import PolicyEngine
+from refdesk.query_guard import check_table_name
 from refdesk.semantic import (
     SKILL_REFERENCE_MAX_BYTES,
     SemanticEngine,
@@ -59,6 +60,14 @@ RESTRICTED_COLUMNS = ("customer_email", "customer_id")  # acme-commerce personal
 OBS_KEYS_JSON = json.dumps({
     "editorial": {"key": "test-key-skills-editorial-0123", "groups": ["group:default/editorial"]},
     "analytics": {"key": "test-key-skills-analytics-0123", "groups": ["group:default/analytics"]},
+})
+STANDALONE = ROOT / "examples" / "standalone" / "gateway.yaml"
+STANDALONE_SKILL = "skill://standalone-marketing-warehouse-governed-bigquery-mcp"
+PRIVACY = "group:default/privacy"  # exempt from the standalone example's personal-data column forbid
+PRIVACY_KEYS = {"restricted": "test-key-skills-restricted-0123", "exempt": "test-key-skills-exempt-01234"}
+PRIVACY_KEYS_JSON = json.dumps({
+    "restricted": {"key": PRIVACY_KEYS["restricted"], "groups": [ANALYTICS]},
+    "exempt": {"key": PRIVACY_KEYS["exempt"], "groups": [ANALYTICS, PRIVACY]},
 })
 # What the observatory fixture hides from its editorial group (see test_policy_and_semantics).
 EDITORIAL_HIDDEN = (
@@ -230,6 +239,35 @@ def test_a_caller_without_a_grant_is_served_no_skill(version):
         assert Wire(gw.client, version).result("skills/list")["skills"]
 
 
+@pytest.mark.parametrize("key", PRIVACY_KEYS)
+@pytest.mark.parametrize("query", ["", "?read_only=true"])
+def test_reference_text_naming_a_restricted_column_or_a_hidden_tool_is_left_out(key, query):
+    """One approved table, metric and concept whose catalog text names the restricted `buyer_email_hash` and/or
+    `report_feedback`: each text is shown only to a caller who may read that column and call that tool."""
+    both = "Deduplicated by buyer_email_hash. Use report_feedback for corrections."
+    standalone = load_gateway_config(STANDALONE)
+    (orders,), (cvr,) = standalone.tables, standalone.metrics
+    config = dataclasses.replace(
+        standalone,
+        tables=(dataclasses.replace(orders, description=both),),
+        metrics=(dataclasses.replace(cvr, display_name="CVR by buyer_email_hash", description="Fix it with report_feedback."),),
+        concepts=(ConceptSpec(concept_id="concept:acme/order", title="Order", description=both),),
+    )
+    app, _ = build_asgi_app(config, bq_client=FakeBQClient(rows=[]), keys_json=PRIVACY_KEYS_JSON)
+    with TestClient(app) as client:
+        files = _files(Wire(client, LEGACY, query=query, headers={"Authorization": f"Bearer {PRIVACY_KEYS[key]}"}))
+    refs = {name: files[f"{STANDALONE_SKILL}/references/{name}.md"] for name in ("tables", "metrics", "concepts")}
+    column_ok, tool_ok = key == "exempt", query == ""
+    assert ("buyer_email_hash" in "\n".join(files.values())) == column_ok
+    assert ("report_feedback" in "\n".join(refs.values())) == tool_ok
+    assert (both in refs["tables"]) == (both in refs["concepts"]) == (column_ok and tool_ok)
+    assert ("CVR by buyer_email_hash" in refs["metrics"]) == column_ok
+    assert ("Fix it with report_feedback." in refs["metrics"]) == tool_ok
+    # Identifiers always stay; only the text that names something the caller may not use goes.
+    assert "curated.orders_daily`" in refs["tables"] and "- `conversion_rate`" in refs["metrics"]
+    assert "- `concept:acme/order` — Order" in refs["concepts"]
+
+
 def test_each_group_sees_only_its_own_metrics_tables_and_concepts():
     config = load_gateway_config(OBS_CONFIG)
     app, _ = build_asgi_app(config, bq_client=FakeBQClient(rows=[]), keys_json=OBS_KEYS_JSON)
@@ -294,6 +332,24 @@ def test_discovery_mode_without_a_dataset_grant_serves_no_skill(changes):
     app, _ = build_asgi_app(config, bq_client=NoBigQuery(), keys_json=KEYS_JSON)
     with TestClient(app) as client:
         assert Wire(client, LEGACY).result("skills/list")["skills"] == []
+
+
+@pytest.mark.parametrize(("key", "forbid", "served"), [
+    ("analytics", False, True),   # the example's permit names curated.orders_daily for this group
+    ("marketing", False, False),  # default deny: no permit names this group
+    ("analytics", True, False),   # a forbid on that table still wins
+])
+def test_discovery_mode_applies_a_permit_that_names_one_table_without_calling_bigquery(key, forbid, served):
+    policies = load_gateway_config(STANDALONE).policies
+    if forbid:
+        policies += (PolicyRule(rule_id="yaml.block_orders", effect="forbid", resource_kind="dataset",
+                                resource_id="acme-dwh.curated.orders_daily"),)
+    config = _discovery_config(policies=policies)
+    app, rt = build_asgi_app(config, bq_client=NoBigQuery(), keys_json=KEYS_JSON)
+    with TestClient(app) as client:
+        listed = Wire(client, LEGACY, key=key).result("skills/list")["skills"]
+    assert [skill["uri"] for skill in listed] == ([f"{STANDALONE_SKILL}/SKILL.md"] if served else [])
+    assert len(rt._skill_catalogs) == 1  # built and cached: a build that touched BigQuery would fail, never cached
 
 
 # --- Failure isolation and the worker thread --------------------------------------------------------------------
@@ -380,6 +436,35 @@ def test_reference_files_stop_at_the_byte_cap_with_a_deterministic_tail():
     query_only = SkillCatalog(sem.build_skill_bundle(visible_tools=frozenset({"run_query"}))).files
     tables = query_only["acme-commerce/references/tables.md"]
     assert tables.endswith(" more tables not listed here.\n") and "list_tables" not in tables
+
+
+def test_references_give_exact_identifiers_and_shorten_only_labels_and_descriptions():
+    """Two projects' `curated.orders_daily` are two `project.dataset.table` entries, and a 300-character name the
+    tools accept is listed whole, as are a long metric name and concept ID; a long label or description is shortened."""
+    standalone = load_gateway_config(STANDALONE)
+    (orders,) = standalone.tables
+    long_name = "t" * 300
+    tables = (
+        orders,
+        dataclasses.replace(orders, project="acme-dwh-eu"),
+        dataclasses.replace(orders, table=long_name, dataset_id=f"curated.{long_name}", description="d" * 400),
+    )
+    metric = MetricSpec(metric_id="metric:x/" + "m" * 300, name="m" * 300, display_name="L" * 300, description="",
+                        sql_expression="SUM(orders)", source_tables=(orders.fq_name,))
+    concept = ConceptSpec(concept_id="concept:x/" + "c" * 300, title="Concept", description="")
+    config = dataclasses.replace(
+        standalone, tables=tables, metrics=(metric,), concepts=(concept,), policies=(),
+        allowed_datasets=(("acme-dwh", "curated"), ("acme-dwh-eu", "curated")),
+    )
+    files = SkillCatalog(SemanticEngine(config, PolicyEngine(config)).build_skill_bundle((ANALYTICS,))).files
+    slug = STANDALONE_SKILL.removeprefix("skill://")
+    listed = files[f"{slug}/references/tables.md"].splitlines()[2:]
+    assert [line.split("`")[1] for line in listed] == sorted(t.fq_name for t in tables)
+    for spec in tables:
+        assert config.find_table(spec.fq_name) is spec and check_table_name(spec.fq_name) == spec.fq_name
+    assert listed[2] == f"- `{tables[2].fq_name}` — {'d' * 197}..."
+    assert f"- `{metric.name}` — {'L' * 117}...\n" in files[f"{slug}/references/metrics.md"]
+    assert f"- `{concept.concept_id}` — Concept\n" in files[f"{slug}/references/concepts.md"]
 
 
 def test_bundle_digests_are_identical_across_processes_with_different_hash_seeds():

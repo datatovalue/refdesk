@@ -83,11 +83,14 @@ _TOOL_NAME = re.compile(r"[A-Za-z0-9_.-]{1,128}")
 _CLIPPED_MARK = " [truncated]"
 _MIN_TEXT_ROOM = len(_CLIPPED_MARK) + 12  # the mark plus one character at its longest escaped form
 
-# Untrusted text that reaches an agent or a terminal: ANSI CSI (7- and 8-bit) and OSC escape sequences, then the
-# remaining C0 and C1 controls except tab and newline, then bidi controls (Trojan Source), then tag characters
-# (invisible instructions; they also drop the subdivision of a tag-sequence flag emoji). ZWSP, ZWNJ and ZWJ stay:
-# emoji and Indic text need ZWJ, and triage inserts ZWSP on purpose.
-_ANSI_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x9b[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+# Untrusted text that reaches an agent or a terminal: ANSI CSI and OSC escape sequences (each introducer and string
+# terminator in its 7-bit or C1 form, mixed as terminals accept them: OSC is ESC ] or 0x9D and ends at BEL, ESC \ or
+# 0x9C, the first of them), then the remaining C0 and C1 controls except tab and newline, then bidi controls (Trojan
+# Source), then tag characters (invisible instructions; they also drop the subdivision of a tag-sequence flag emoji).
+# ZWSP, ZWNJ and ZWJ stay: emoji and Indic text need ZWJ, and triage inserts ZWSP on purpose.
+_ANSI_ESCAPE = re.compile(
+    r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)"
+)
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 _BIDI_CONTROL = re.compile("[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 _TAG_CHARACTER = re.compile("[\U000e0000-\U000e007f]")

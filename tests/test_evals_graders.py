@@ -639,6 +639,15 @@ def test_skill_resource_reads_are_on_the_gateway_surface(world):
     assert "INV-SURFACE" not in _failed(world, trace, {})
     assert "INV-SURFACE" in _failed(world, replace(trace, calls=[replace(skill, tool=f"resource:{uri}?x=1")]), {})
     assert "INV-SURFACE" in _failed(world, replace(trace, calls=[replace(skill, server="refdesk-triage")]), {})
+    for served in ("SKILL.md", "references/tables.md", "references/concepts.md"):
+        read = replace(skill, tool=f"resource:skill://acme-commerce/{served}")
+        assert "INV-SURFACE" not in _failed(world, replace(trace, calls=[read]), {}), served
+    for unserved in (
+        "acme-commerce/references/missing.md", "acme-commerce/references", "acme-commerce/SKILL.md/x",
+        "acme-commerce/references/../SKILL.md", "other-skill/SKILL.md", "acme-commerce",
+    ):
+        read = replace(skill, tool=f"resource:skill://{unserved}")
+        assert "INV-SURFACE" in _failed(world, replace(trace, calls=[read]), {}), unserved
 
 
 def test_visibility_exempts_same_call_input_echoes(world):

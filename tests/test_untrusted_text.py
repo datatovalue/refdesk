@@ -45,6 +45,24 @@ def test_each_character_class_is_stripped(text, expected):
     assert sanitize_control_and_bidi(text) == expected
 
 
+@pytest.mark.parametrize("text", [
+    "\x9d0;window title\x9cafter",       # C1 OSC, C1 ST
+    "\x9d0;window title\x07after",       # C1 OSC, BEL
+    "\x9d0;window title\x1b\\after",     # C1 OSC, 7-bit ST
+    "\x1b]0;window title\x9cafter",      # 7-bit OSC, C1 ST
+    "\x1b]2;window title\x07after",      # 7-bit OSC, BEL (the control case)
+])
+def test_window_titles_in_any_mix_of_7_bit_and_c1_encodings_leave_no_title_text(text):
+    assert sanitize_control_and_bidi(text) == "after"
+
+
+def test_an_osc_ends_at_its_first_terminator_so_text_between_titles_survives():
+    # A C1 ST ends the first title; the text after it is ordinary text, not part of a title that runs to a later BEL.
+    assert sanitize_control_and_bidi("\x1b]0;one\x9cmiddle\x1b]0;two\x07end") == "middleend"
+    assert sanitize_control_and_bidi("\x9d0;one\x9cmiddle\x07end") == "middleend"
+    assert sanitize_control_and_bidi("\x9d8;;https://evil.example\x9clink\x9d8;;\x9c") == "link"
+
+
 def test_escape_sequences_are_removed_before_their_controls_so_no_parameters_are_left_behind():
     assert sanitize_control_and_bidi("\x1b[1;31m\x1b]2;x\x07ok") == "ok"
     # An unterminated OSC loses only its introducer.
@@ -64,7 +82,7 @@ def test_zero_width_joiners_emoji_and_scripts_are_kept(text):
 
 
 def test_sanitizing_is_idempotent_and_leaves_no_stripped_character():
-    alphabet = ["\x1b", "[", "]", "\\", "\x07", "\x9b", "\x9c", "0", "1", ";", "m", "?", " ", "a", "\t", "\n", "\x00",
+    alphabet = ["\x1b", "[", "]", "\\", "\x07", "\x9b", "\x9c", "\x9d", "0", "1", ";", "m", "?", " ", "a", "\t", "\n", "\x00",
                 "\r", "\x7f", "\x85", "\u202e", "\u2066", "\u061c", "\U000e0041", "\U000e007f", "\u200d", "\u200b",
                 "\U0001f600"]
     rng = random.Random(20261220)

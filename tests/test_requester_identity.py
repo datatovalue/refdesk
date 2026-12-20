@@ -442,7 +442,8 @@ def _gateway_context(client: TestClient, credential: str, query: str = "") -> tu
 def _expected_context(cfg, **fields) -> dict:
     return {
         "server_name": cfg.server_name, "location": cfg.location,
-        "max_bytes_billed_gib": cfg.limits.dry_run_cap / 2**30, "max_rows": cfg.limits.max_rows,
+        "max_bytes_billed_gib": cfg.limits.max_bytes_billed / 2**30, "dry_run_cap_gib": cfg.limits.dry_run_cap / 2**30,
+        "max_rows": cfg.limits.max_rows,
         "max_partition_span_days": cfg.limits.max_partition_span_days, **fields,
     }
 
@@ -490,6 +491,38 @@ def test_gateway_context_cleans_the_client_name(gateway):
     with TestClient(app) as client:
         context, _ = _gateway_context(client, STATIC_KEY)
     assert context["client"] == "static"
+
+
+@pytest.mark.parametrize("mode", ["hashed", "email"])
+def test_gateway_context_returns_no_email_address_from_email_shaped_labels(gateway, monkeypatch, idp_key, mode):
+    """Operator labels may be email-shaped: a static key named after a person, a group mapped to a Google group, an OAuth
+    client name, the server name. Each address is replaced in both result representations, for both sign-in types."""
+    analyst, team = "analyst@acme.example", "data-team@acme.example"
+    monkeypatch.setenv("REFDESK_OAUTH_CLIENT_NAME", analyst)
+    monkeypatch.setenv("REFDESK_OAUTH_GROUP_MAP", json.dumps({"data-team": team, GROUP: GROUP}))
+    cfg = replace(_config(mode), server_name=f"Acme warehouse (owner {team})")
+    keys = json.dumps({analyst: {"key": STATIC_KEY, "groups": [team, GROUP]}})
+    app, _ = build_asgi_app(cfg, bq_client=FakeBQClient(), keys_json=keys)
+    oauth = _credential(idp_key, {"groups": ["data-team", GROUP], "email": EMAIL, "email_verified": True})
+    with TestClient(app) as client:
+        for credential, auth in ((STATIC_KEY, "api_key"), (oauth, "oauth")):
+            context, raw = _gateway_context(client, credential)
+            for address in (analyst, team, EMAIL, RECORDED):
+                assert address not in raw
+            assert "@" not in raw
+            assert context == _expected_context(
+                cfg, server_name="[redacted]", client="[redacted]", auth=auth,
+                actor_groups=["[redacted]", GROUP], visible_toolsets=ALL_TOOLSETS, feedback_enabled=True,
+            )
+
+
+def test_gateway_context_reports_the_billing_cap_and_the_dry_run_cap_separately(gateway):
+    cfg = _config("hashed")
+    split = replace(cfg, limits=replace(cfg.limits, max_bytes_billed=10 * 2**30, max_dry_run_bytes=2**30))
+    app, _ = build_asgi_app(split, bq_client=FakeBQClient(), keys_json=json.dumps({"static": STATIC_KEY}))
+    with TestClient(app) as client:
+        context, _ = _gateway_context(client, STATIC_KEY)
+    assert (context["max_bytes_billed_gib"], context["dry_run_cap_gib"]) == (10.0, 1.0)
 
 
 def test_gateway_context_is_hidden_with_its_toolset(gateway):

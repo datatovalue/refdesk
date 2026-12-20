@@ -27,6 +27,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import threading
 import time
 from collections import OrderedDict
@@ -138,6 +139,10 @@ OVERSIZE_HINTS = {
 # are fitted: every caller's own fields can only add bytes to what the shared rows were fitted against.
 _CALLER_FIELDS = ("pinned", "stale", "served_from", "cached_at_utc", "cache_hit", "bytes_billed")
 MAX_LOGGED_NAME_CHARS = 256         # telemetry.v1 maxLength of `table`, `denied_resource` and referenced names
+# Anything shaped like an email address (`local@domain`, whatever the characters): `gateway_context` returns
+# operator-chosen labels (a static key named after a person, a Google group) but never an address.
+_EMAIL_SHAPED = re.compile(r"[^\s@]@[^\s@]")
+_REDACTED = "[redacted]"
 VIEW_METADATA_NOTE = (
     "BigQuery views do not expose row counts or data refresh timestamps in catalog metadata; run_query returns "
     "data_as_of_utc when base-table metadata is accessible (avoid running a separate freshness query unless "
@@ -370,7 +375,7 @@ class RunQueryOutput(_Output):
 
 
 class GatewayContextOutput(_Output):
-    """How this connection is set up, for troubleshooting. Never an actor ID, a config digest or an email."""
+    """How this connection is set up, for troubleshooting. Never an actor ID, a config digest or an email address."""
 
     server_name: str
     client: str
@@ -379,6 +384,7 @@ class GatewayContextOutput(_Output):
     visible_toolsets: list[str]
     location: str
     max_bytes_billed_gib: float
+    dry_run_cap_gib: float
     max_rows: int
     max_partition_span_days: int | None
     feedback_enabled: bool
@@ -522,17 +528,24 @@ class GatewayRuntime:
 
     def gateway_context(self, visible: frozenset[str]) -> dict[str, Any]:
         """The connection as this caller sees it: who the gateway takes it for and the limits its queries meet. The
-        toolsets are those with a tool in `visible`, so a hidden toolset is never named."""
+        toolsets are those with a tool in `visible`, so a hidden toolset is never named. Every label is cleaned of
+        controls, and one with anything shaped like an email address in it is replaced with `[redacted]`, so no
+        configuration makes it return an address."""
+        def label(text: str) -> str:
+            text = sanitize_control_and_bidi(text)
+            return _REDACTED if _EMAIL_SHAPED.search(text) else text
+
         limits = self.config.limits
         return {
-            "server_name": self.config.server_name,
-            "client": sanitize_control_and_bidi(current_client.get()),
+            "server_name": label(self.config.server_name),
+            "client": label(current_client.get()),
             # A verified OAuth token always yields a pseudonymous actor ID; a static key never does.
             "auth": "oauth" if current_actor_id.get() else "api_key",
-            "actor_groups": list(self._groups()),
+            "actor_groups": [label(group) for group in self._groups()],
             "visible_toolsets": [name for name, tools in GATEWAY_TOOLSETS.items() if visible.intersection(tools)],
-            "location": self.config.location,
-            "max_bytes_billed_gib": limits.dry_run_cap / 2**30,  # the cap a query's dry run must stay under
+            "location": label(self.config.location),
+            "max_bytes_billed_gib": limits.max_bytes_billed / 2**30,  # every job's maximum_bytes_billed
+            "dry_run_cap_gib": limits.dry_run_cap / 2**30,  # the estimate a query's dry run must stay under
             "max_rows": limits.max_rows,
             "max_partition_span_days": limits.max_partition_span_days,
             "feedback_enabled": self._feedback_offered(),

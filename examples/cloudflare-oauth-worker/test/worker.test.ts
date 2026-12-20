@@ -127,6 +127,8 @@ class FakeNetwork {
   cimdRequests = 0;
   /** The metadata document answers 503 once it has been fetched this many times. */
   cimdServedBeforeOutage = Infinity;
+  /** What the metadata document currently says: its operator may revise it between fetches. */
+  cimdDocument: Record<string, unknown> = CIMD_DOCUMENT;
 
   issueCode(upstream: URL, claims: Record<string, unknown> = {}, sign: (claims: Record<string, unknown>) => Promise<string> = signIdToken) {
     const code = `code-${crypto.randomUUID()}`;
@@ -162,7 +164,7 @@ class FakeNetwork {
     if (url === CIMD_CLIENT) {
       this.cimdRequests += 1;
       if (this.cimdRequests > this.cimdServedBeforeOutage) return new Response("unavailable", { status: 503 });
-      return Response.json(CIMD_DOCUMENT);
+      return Response.json(this.cimdDocument);
     }
     if (url.startsWith(`${REFDESK}/`)) {
       if (this.refdeskDown) throw new TypeError("connection refused");
@@ -1411,6 +1413,44 @@ describe("Client ID Metadata Documents", () => {
     const response = await callback(env, browser, { code: network.issueCode(upstream), state: upstream.searchParams.get("state") ?? "" });
     await expectCimdError(response);
     expect(response.headers.getSetCookie()).toEqual([expect.stringMatching(/^__Host-oauth-upstream-[0-9a-f]{16}=;.*Max-Age=0/)]);
+    expect(env.kv.keys("grant:")).toEqual([]);
+  });
+
+  /** Consent and approve as the CIMD client; returns the browser and the identity provider URL it was sent to. */
+  async function startCimdSignIn(env: Env) {
+    const browser = new Browser();
+    const { handle } = await openCimdConsent(env, browser);
+    return { browser, upstream: new URL((await submit(env, browser, handle)).headers.get("Location") ?? "") };
+  }
+
+  it("answers redirect URIs rotated during sign-in with a restart page, clears the sign-in cookie and issues no grant", async () => {
+    strictlyPublic();
+    const env = makeEnv();
+    const { browser, upstream } = await startCimdSignIn(env);
+    const fetched = network.cimdRequests;
+    // The operator rotates the redirect URI while the user is at the identity provider; the document still validates.
+    network.cimdDocument = { ...CIMD_DOCUMENT, redirect_uris: ["https://client.example/rotated-callback"] };
+    const response = await callback(env, browser, { code: network.issueCode(upstream), state: upstream.searchParams.get("state") ?? "" });
+    expect(network.cimdRequests).toBeGreaterThan(fetched); // completeAuthorization read the revised document
+    expect(response.status).toBe(400);
+    expect(response.headers.get("Location")).toBeNull();
+    expect(response.headers.get("Cache-Control")).toBe("no-store");
+    expect(await response.text()).toBe("This app's registration changed while you were signing in. Start again from your app.\n");
+    expect(response.headers.getSetCookie()).toEqual([expect.stringMatching(/^__Host-oauth-upstream-[0-9a-f]{16}=;.*Max-Age=0/)]);
+    expect(browser.cookies.size).toBe(0);
+    expect(env.kv.keys("grant:")).toEqual([]);
+    expect(console.warn).toHaveBeenCalledWith("OAuth client registration changed during sign-in:", expect.stringContaining("Invalid redirect URI"));
+  });
+
+  it("rethrows any other completeAuthorization failure, so it stays a distinct Worker error", async () => {
+    strictlyPublic();
+    const env = makeEnv();
+    const { browser, upstream } = await startCimdSignIn(env);
+    vi.spyOn(env.OAUTH_PROVIDER, "completeAuthorization").mockRejectedValueOnce(new Error("KV unavailable"));
+    await expect(
+      callback(env, browser, { code: network.issueCode(upstream), state: upstream.searchParams.get("state") ?? "" }),
+    ).rejects.toThrow("KV unavailable");
+    expect(console.warn).not.toHaveBeenCalledWith("OAuth client registration changed during sign-in:", expect.anything());
     expect(env.kv.keys("grant:")).toEqual([]);
   });
 
