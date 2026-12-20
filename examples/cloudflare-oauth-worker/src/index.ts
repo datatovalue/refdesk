@@ -291,10 +291,32 @@ function errorPage(status: number, message: string, headers = new Headers()): Re
   return new Response(`${message}\n`, { status, headers });
 }
 
+/** A Client ID Metadata Document that could not be fetched or validated; the provider logs which one and why. */
+function clientMetadataError(headers?: Headers): Response {
+  return errorPage(400, "This app's client metadata could not be loaded. Start again from your app.", headers);
+}
+
+/**
+ * What the pinned provider (1.4.2) throws, as a plain Error, when completeAuthorization finds that the client's current
+ * registration no longer lists the redirect URI the sign-in started with: a Client ID Metadata Document refetched
+ * after its operator rotated `redirect_uris` while the user was at the identity provider, or a client that is gone.
+ */
+const CLIENT_REGISTRATION_CHANGED = "Invalid redirect URI. The redirect URI provided does not match any registered URI for this client.";
+
+/** Whether completeAuthorization refused the sign-in because the client's registration changed since it started. */
+function clientRegistrationChanged(error: unknown): boolean {
+  return error instanceof AuthorizationError ||
+    (error instanceof Error && error.constructor === Error && error.message === CLIENT_REGISTRATION_CHANGED);
+}
+
 function consentPage(details: ConsentDescription, handle: string, config: Config): string {
   const { idp } = config;
   const name = escapeHtml(truncate(details.clientName, 100));
   const host = escapeHtml(truncate(details.redirectHost, 253));
+  // A Client ID Metadata Document client's ID is an https URL on a domain it controls; its name is still self-asserted.
+  const source = details.clientDomain
+    ? ` Its details come from <strong>${escapeHtml(truncate(details.clientDomain, 253))}</strong>.`
+    : "";
   const signIn = idp.name === "google" ? `your ${escapeHtml(idp.hd)} Google Workspace account` : "your Microsoft Entra ID account";
   const receives = config.forwardRequesterEmail
     ? "Refdesk receives your account ID, access groups and verified email address. Your email may be recorded with feedback you choose to send."
@@ -309,7 +331,7 @@ function consentPage(details: ConsentDescription, handle: string, config: Config
 <title>Connect to Refdesk</title>
 <style>body{font:16px/1.5 system-ui,sans-serif;max-width:34rem;margin:3rem auto;padding:0 1rem}button{font:inherit;padding:.5rem 1rem;margin-right:.5rem}</style>
 <h1>Allow ${name} to use Refdesk as you?</h1>
-<p>Its name is not verified. Access will be sent to <strong>${host}</strong>.</p>
+<p>Its name is not verified.${source} Access will be sent to <strong>${host}</strong>.</p>
 ${loopback}<p>You will sign in with ${signIn}. ${receives}</p>
 <form method="post" action="/authorize">
 <input type="hidden" name="handle" value="${escapeHtml(handle)}">
@@ -326,10 +348,18 @@ async function showConsent(request: Request, oauth: OAuthHelpers, config: Config
   } catch (error) {
     // Redirect only to a validated client redirect URI; render everything else here.
     if (error instanceof AuthorizationError && error.redirectTo) return Response.redirect(error.redirectTo, 302);
-    if (error instanceof AuthorizationError || error instanceof CimdFetchError) return errorPage(400, "This authorization request is invalid.");
+    if (error instanceof CimdFetchError) return clientMetadataError();
+    if (error instanceof AuthorizationError) return errorPage(400, "This authorization request is invalid.");
     throw error;
   }
-  const details = await oauth.describeConsent(authRequest);
+  let details: ConsentDescription;
+  try {
+    // Without the Cache API (or on a miss) the provider fetches the document again here.
+    details = await oauth.describeConsent(authRequest);
+  } catch (error) {
+    if (error instanceof CimdFetchError) return clientMetadataError();
+    throw error;
+  }
   const consent = await oauth.beginConsent(authRequest);
   consent.headers.set("Content-Type", "text/html; charset=utf-8");
   consent.headers.set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'");
@@ -370,6 +400,7 @@ async function submitConsent(request: Request, oauth: OAuthHelpers, config: Conf
     headers.set("Location", authorize.href);
     return new Response(null, { status: 303, headers });
   } catch (error) {
+    if (error instanceof CimdFetchError) return clientMetadataError();
     if (error instanceof AuthorizationError) return errorPage(400, "This consent page expired, was already used, or was opened in another browser. Start again from your app.");
     throw error;
   }
@@ -499,13 +530,24 @@ async function finishSignIn(request: Request, oauth: OAuthHelpers, config: Confi
     console.warn("OIDC sign-in denied:", grant);
     return errorPage(403, "This account is not allowed to use Refdesk. Ask your administrator for access.", headers);
   }
-  const { redirectTo } = await oauth.completeAuthorization({
-    request: authRequest,
-    userId: encodeURIComponent(grant.sub), // The provider reserves ':' in user IDs.
-    metadata: { idp: config.idp.name },
-    scope: authRequest.scope,
-    props: grant,
-  });
+  let redirectTo: string;
+  try {
+    ({ redirectTo } = await oauth.completeAuthorization({
+      request: authRequest,
+      userId: encodeURIComponent(grant.sub), // The provider reserves ':' in user IDs.
+      metadata: { idp: config.idp.name },
+      scope: authRequest.scope,
+      props: grant,
+    }));
+  } catch (error) {
+    if (error instanceof CimdFetchError) return clientMetadataError(headers);
+    if (clientRegistrationChanged(error)) {
+      // No grant was issued. Anything else (a KV outage, a provider bug) is rethrown and logged as a Worker error.
+      console.warn("OAuth client registration changed during sign-in:", error instanceof Error ? error.message : "unknown error");
+      return errorPage(400, "This app's registration changed while you were signing in. Start again from your app.", headers);
+    }
+    throw error;
+  }
   headers.set("Location", redirectTo);
   return new Response(null, { status: 302, headers });
 }
@@ -636,6 +678,15 @@ async function routeDefault(request: Request, env: Env, config: Config): Promise
   return new Response(null, { status: 404 });
 }
 
+/**
+ * Whether this deployment sets the `global_fetch_strictly_public` compatibility flag (wrangler.jsonc). The provider
+ * fetches Client ID Metadata Documents only with it and otherwise throws a plain Error at every URL client_id, so CIMD
+ * stays off without it: such a client is then unknown (`invalid_client`) and the metadata says it is unsupported.
+ */
+function fetchesStrictlyPublic(): boolean {
+  return typeof Cloudflare !== "undefined" && Cloudflare.compatibilityFlags?.global_fetch_strictly_public === true;
+}
+
 function createProvider(config: Config): OAuthProvider<Env> {
   return new OAuthProvider<Env>({
     apiRoute: MCP_PATH,
@@ -643,7 +694,11 @@ function createProvider(config: Config): OAuthProvider<Env> {
     defaultHandler: { fetch: (request, env) => routeDefault(request, env, config) },
     authorizeEndpoint: "/authorize",
     tokenEndpoint: "/token",
-    clientRegistrationEndpoint: "/register",
+    clientRegistrationEndpoint: "/register", // Dynamic Client Registration stays for clients without CIMD.
+    clientIdMetadataDocumentEnabled: fetchesStrictlyPublic(),
+    // No last-good copy in OAUTH_KV: once the provider's per-location cache of a document lapses, an outage at its
+    // host blocks that client's sign-ins and refreshes until the host is back.
+    clientIdMetadataDocumentFallback: false,
     scopesSupported: [MCP_SCOPE],
     requiredScopes: [MCP_SCOPE],
     resourceMetadata: { resource: config.resource, authorization_servers: [config.issuer] },

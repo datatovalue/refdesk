@@ -64,7 +64,10 @@ GATEWAY_PROFILES = {
     "email_identity": replace(ACME, shipped=(), feedback=replace(ACME.feedback, requester_identity="email")),
     "shipped": ACME,
 }
-GATEWAY_TOOLS = ("list_tables", "describe_table", "list_metrics", "get_metric", "get_concept", "run_query", "report_feedback")
+GATEWAY_TOOLS = (
+    "list_tables", "describe_table", "gateway_context", "list_metrics", "get_metric", "get_concept", "run_query",
+    "report_feedback",
+)
 TRIAGE_TOOLS = (
     "list_feedback_inbox", "get_gap_summary", "synthesize_ticket", "list_dashboard_candidates", "list_demand_clusters",
     "draft_cluster_spec", "preview_spec_issue", "create_spec_issue",
@@ -78,6 +81,7 @@ CLUSTER_KEY = "dc_9debc099bbbb0ce2"  # the cluster tests/triage_stdio_launcher.p
 VALID_ARGS = {
     "list_tables": {},
     "describe_table": {"table": "orders_daily"},
+    "gateway_context": {},
     "list_metrics": {},
     "get_metric": {"query": "net_revenue"},
     "get_concept": {"query": "net_revenue"},
@@ -97,7 +101,8 @@ VALID_ARGS = {
 GATEWAY_KEY = "test-key-acme-contract-0123456789"
 GATEWAY_KEYS_JSON = json.dumps({"acme": {"key": GATEWAY_KEY, "groups": ["group:default/marketing"]}})
 RUNTIME_ENTRYPOINTS = (
-    "list_tables", "describe_table", "list_metrics", "get_metric", "get_concept", "run_query", "report_feedback",
+    "list_tables", "describe_table", "gateway_context", "list_metrics", "get_metric", "get_concept", "run_query",
+    "report_feedback",
 )
 LAUNCHER = Path(__file__).with_name("triage_stdio_launcher.py")
 MODERN_META = {"io.modelcontextprotocol/protocolVersion": MODERN, "io.modelcontextprotocol/clientCapabilities": {}}
@@ -552,7 +557,7 @@ def test_unknown_and_hidden_tools_get_one_uniform_protocol_error(surface):
             }, (name, reply.raw)
             assert SENTINEL.encode() not in reply.raw
             if isinstance(surface.wire, HttpWire):
-                assert reply.status == (200 if surface.version == LEGACY else 400)
+                assert reply.status == 200  # a JSON-RPC error, not a transport failure, on both versions
             assert surface.backend_calls() == before, name
 
 
@@ -1101,7 +1106,10 @@ def test_dashboard_candidates_with_long_worst_case_sql_page_cleanly(monkeypatch,
     with _wire(_triage_app(), version) as wire:
         pages = _pages(wire, "list_dashboard_candidates", {"limit": 100, "include_sql": True}, "candidates")
     assert len(pages) > 5
-    assert [row for page in pages for row in page["candidates"]] == rows
+    # Sample SQL is untrusted free text, so its NULs are stripped before paging; everything else comes back whole.
+    assert [row for page in pages for row in page["candidates"]] == [
+        {**row, "sample_sql": sql.replace("\x00", "")} for row in rows
+    ]
 
 
 def test_an_empty_triage_listing_is_an_empty_list_without_a_cursor(monkeypatch):

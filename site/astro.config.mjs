@@ -44,6 +44,7 @@ export default defineConfig({
           items: [
             { label: "Overview", slug: "docs" },
             { label: "Getting Started", slug: "docs/getting-started" },
+            { label: "Connect a Client", slug: "docs/connect" },
             { label: "Architecture", slug: "docs/architecture" },
           ],
         },

@@ -557,7 +557,7 @@ def test_cli_version_flag_prints_the_package_version(capsys, flag):
     with pytest.raises(SystemExit) as exc:
         main([flag])
     assert exc.value.code == 0
-    assert capsys.readouterr().out == f"refdesk {__version__}\n" == "refdesk 0.1.0\n"
+    assert capsys.readouterr().out == f"refdesk {__version__}\n" == "refdesk 0.2.0\n"
 
 
 def test_docs_site_ships_crawl_share_and_not_found_settings():
@@ -580,6 +580,14 @@ def test_docs_site_ships_crawl_share_and_not_found_settings():
         assert tag in landing
     astro = (site / "astro.config.mjs").read_text(encoding="utf-8")
     assert "disable404Route: true" in astro and "https://refdesk.dev/og.png" in astro
+    assert '"docs/connect"' in astro and (site / "src" / "content" / "docs" / "docs" / "connect.mdx").is_file()
+    llms = (site / "src" / "pages" / "llms.txt.ts").read_text(encoding="utf-8")
+    assert 'getCollection("docs")' in llms and '"https://refdesk.dev"' in llms
+    for doc_file in (site / "src" / "content" / "docs" / "docs").glob("*.mdx"):
+        slug = "docs" if doc_file.stem == "index" else f"docs/{doc_file.stem}"
+        assert f'"{slug}"' in llms, slug
+    for schema in ("telemetry", "feedback", "ticket", "spec", "shipped"):
+        assert f'"{schema}.v1.schema.json"' in llms, schema
 
 
 def test_dockerfile_pins_its_base_and_runs_as_a_dedicated_user():

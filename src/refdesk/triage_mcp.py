@@ -36,6 +36,7 @@ from refdesk.mcp_common import (
     error_result,
     oversize_text,
     page,
+    sanitize_control_and_bidi,
     stamp_reserve,
     tool_result,
 )
@@ -46,6 +47,34 @@ from refdesk.query_guard import jsonable
 Days = Annotated[int, Field(ge=1, le=365, description="Look-back window in days.")]
 Limit = Annotated[int, Field(ge=1, le=100)]
 _CACHE_MAX_ENTRIES = 128
+
+
+# The free-text columns of each paged listing: feedback wording, requested names, client names and sample SQL, cleaned
+# by sanitize_control_and_bidi before paging. IDs and keys pass through untouched, so follow-up lookups still match.
+_FREE_TEXT_FIELDS: dict[str, tuple[str, ...]] = {
+    "list_feedback_inbox": ("summary",),
+    "get_gap_summary": ("requested_target",),
+    "list_dashboard_candidates": ("client", "sample_sql"),
+    "list_demand_clusters": ("target", "sample_summary"),
+}
+
+
+def _clean_text_fields(row: dict[str, Any], fields: Sequence[str]) -> dict[str, Any]:
+    """A copy of `row` with its string `fields` cleaned of escapes, controls, bidi and tag characters."""
+    return {**row, **{name: sanitize_control_and_bidi(row[name]) for name in fields if isinstance(row.get(name), str)}}
+
+
+def _clean_ticket(ticket: dict[str, Any]) -> dict[str, Any]:
+    """A ticket dict with the feedback wording and the text built from it cleaned; its IDs are untouched."""
+    demand = ticket["demand_evidence"]
+    return {
+        **_clean_text_fields(ticket, ("title", "acceptance_sql")),
+        "demand_evidence": {
+            **_clean_text_fields(demand, ("impact", "goal")),
+            "summary_quotes": [sanitize_control_and_bidi(quote) for quote in demand.get("summary_quotes", [])],
+        },
+        "proposed_changes": [_clean_text_fields(change, ("action", "snippet")) for change in ticket["proposed_changes"]],
+    }
 
 
 ClusterKey = Annotated[str, Field(pattern=r"^dc_[0-9a-f]{16}$", description="Cluster key from demand triage.")]
@@ -264,7 +293,9 @@ def create_triage_mcp_server(
                     raise CursorError()
                 stored = True
             else:
-                snapshot_id, start, rows, stored = snapshots.new_id(), 0, fetch(), False
+                fields = _FREE_TEXT_FIELDS[tool]
+                snapshot_id, start, stored = snapshots.new_id(), 0, False
+                rows = [_clean_text_fields(row, fields) for row in fetch()]
 
             def make_cursor(end: int) -> str:
                 return encode_cursor(signer, tool=tool, binding=binding, position={"s": snapshot_id, "o": end})
@@ -340,7 +371,7 @@ def create_triage_mcp_server(
     ) -> Annotated[CallToolResult, SynthesizeTicketOutput]:
         def _inbox_ticket() -> dict[str, Any]:
             ticket = evidence.synthesize_from_inbox(bq, config, feedback_id=feedback_id or None, live_bq=live_bq)
-            return {"ticket": ticket.to_dict(), "markdown": ticket.to_markdown()}
+            return {"ticket": _clean_ticket(ticket.to_dict()), "markdown": ticket.to_markdown()}
 
         return tool_result(_cached(("synthesize_ticket", feedback_id, live_bq), _inbox_ticket))
 

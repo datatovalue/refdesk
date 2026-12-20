@@ -263,7 +263,7 @@ def test_archon_readme_pins_archon_and_splits_trust():
     assert "Require branches to be up to date before merging" in readme
     assert "It does not force" not in readme
     # The publisher holds the write credential, so it installs only hash-pinned files; the Archon user uses PyPI.
-    assert "`refdesk==0.1.0 --hash=sha256:<digest>`" in readme and "uv tool install refdesk==0.1.0" in readme
+    assert "`refdesk==0.2.0 --hash=sha256:<digest>`" in readme and "uv tool install refdesk==0.2.0" in readme
     assert "sudo /opt/refdesk-publisher/venv/bin/pip install --require-hashes -r requirements.txt" in readme
 
 
@@ -281,7 +281,7 @@ def test_github_required_check_is_read_only_and_pinned():
     assert uses and all(PINNED.match(u) for u in uses)
     runs = "\n".join(step.get("run", "") for step in job["steps"])
     assert "${{" not in runs
-    assert 'pip install --disable-pip-version-check "refdesk==0.1.0"' in runs and "--stage post" in runs
+    assert 'pip install --disable-pip-version-check "refdesk==0.2.0"' in runs and "--stage post" in runs
     assert "git+" not in runs
 
 
@@ -1057,7 +1057,7 @@ def test_notify_shipped_workflow_is_least_privilege_and_pinned():
         assert uses and all(PINNED.match(u) for u in uses), uses
         runs = "\n".join(step.get("run", "") for step in steps)
         assert "${{" not in runs
-        assert 'pip" install --disable-pip-version-check "refdesk==0.1.0"' in runs and "notify-shipped" in runs
+        assert 'pip" install --disable-pip-version-check "refdesk==0.2.0"' in runs and "notify-shipped" in runs
         assert "git+" not in runs
     assert "--slack-webhook-env SLACK_WEBHOOK_URL" in text and "--dm-requesters" in text
     assert "v_feedback_requesters" in text

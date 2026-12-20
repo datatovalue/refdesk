@@ -1,0 +1,132 @@
+---
+title: Connect a Client
+description: Connect Claude.ai, Claude Team and Enterprise, Claude Code, Codex, Cursor, and ChatGPT to Refdesk, verify with gateway_context, and check client support.
+---
+
+Replace `https://mcp.acme.example/mcp` below with your Cloudflare Worker front-door URL (for per-user OAuth 2.1) or your Cloud Run endpoint (`https://<service>-<project-number>.<region>.run.app/mcp` with a static Bearer key from `REFDESK_KEYS`). See [Authentication](/docs/authentication/) for server setup.
+
+## Verify your connection in 5 seconds
+
+Once connected, run one prompt to confirm your identity mode, resolved access groups, visible toolsets, BigQuery location and query limits:
+
+```text
+Call gateway_context on refdesk and show my access groups, visible toolsets, BigQuery location, and query limits.
+```
+
+`gateway_context` is read-only and returns `server_name`, sanitized `client`, `auth` (`"oauth"` or `"api_key"`), `actor_groups`, `visible_toolsets`, `location`, `max_bytes_billed_gib` (every job's billing cap, `limits.max_bytes_billed`), `dry_run_cap_gib` (the most a query's dry-run estimate may be, `max_dry_run_bytes` when set), `max_rows`, `max_partition_span_days`, and `feedback_enabled`. It never returns `actor_id`, `config_digest`, or an email address: a server name, client name, or group that contains anything shaped like one (such as a static key named `analyst@acme.example` or a Google group) comes back as `[redacted]`.
+
+> **Metrics-only connectors (`?toolsets=metrics`).** `gateway_context` belongs to the `catalog` toolset, so `?toolsets=metrics` (or `X-MCP-Toolsets: metrics`) hides it. Verify a metrics-only connector with `list_metrics` instead:
+>
+> ```text
+> Call list_metrics on refdesk and list the governed metrics visible to this connection.
+> ```
+
+## Claude.ai and Claude Team / Enterprise
+
+### 1. Add the custom web connector
+
+- **Team / Enterprise (admin-provisioned):** open **Organization settings → Connectors**, add a **Custom** **Web** connector, and enter `https://mcp.acme.example/mcp`. Team members then sign in individually on first use.
+- **Pro / Max / Ultra (personal) or static Bearer key:** add a custom web connector pointing to your Worker URL (OAuth) or to Cloud Run with a dedicated Bearer token from `REFDESK_KEYS` (one connector and token per access group, such as `claude_editorial` and `claude_analytics`).
+
+### 2. OAuth CIMD default and DCR fallback
+
+When fronted by `examples/cloudflare-oauth-worker/` deployed with `"compatibility_flags": ["global_fetch_strictly_public"]`, the Worker advertises both:
+
+- **Client ID Metadata Documents (CIMD)** (`client_id_metadata_document_supported: true`), which Anthropic documents as Claude's default OAuth client mode for custom web connectors.
+- **Dynamic Client Registration (DCR)** at `/register`, kept active as a fallback if an admin selects automatic registration or connects a non-CIMD client.
+
+If `global_fetch_strictly_public` is absent on the running Worker, CIMD turns off (`client_id_metadata_document_supported: false`) and DCR (`/register`) continues to work. See [Cloudflare Worker front door](/docs/authentication/#cloudflare-worker-front-door) for same-zone `REFDESK_ORIGIN` routing notes.
+
+### 3. Enable Skills over MCP (`io.modelcontextprotocol/skills`)
+
+Refdesk serves a group- and selector-scoped warehouse skill at `skill://<slug>/SKILL.md` (with `references/metrics.md`, `references/tables.md`, and `references/concepts.md`) over MCP `2026-07-28`.
+
+Per Anthropic's connector documentation ([Skills over MCP](https://claude.com/docs/connectors/building/skills) and [Claude Code MCP](https://code.claude.com/docs/en/mcp.md)):
+
+- Team and Enterprise Owners enable **Organization settings → Connectors → Skills over MCP** (requires **Plugins and skills** enabled; Enterprise custom roles also require the **Skills over MCP** role permission) and keep **Skills from this connector** on for the Refdesk connector.
+- Anthropic documents MCP skills turning **on by default for Team and Enterprise plans on January 21, 2027**, except for organizations with HIPAA, Zero Data Retention (ZDR), or CMEK compliance settings.
+- After a connector first serves `2026-07-28`, Anthropic notes skill discovery on `claude.ai` can take up to a day to propagate. For immediate rollout, or for organizations that keep Skills over MCP off, export and upload the group-scoped zip manually (`refdesk export-skill --config gateway.yaml --groups group:default/analytics --zip acme-analytics-skill.zip`).
+
+### 4. Dual-connector pattern for dashboards and Data Artifacts
+
+You can register two connectors against the same Refdesk service without deploying extra infrastructure:
+
+| Connector display name | MCP URL | Purpose |
+|---|---|---|
+| `Acme Analytics` | `https://mcp.acme.example/mcp` | Interactive chat: 7 read-only tools plus user-confirmed `report_feedback`. |
+| `Acme Dashboards` | `https://mcp.acme.example/mcp?read_only=true` | Pure read-only surface for shared dashboards and Claude Data Artifacts (`report_feedback` hidden from tools, prompts, instructions, and `SKILL.md`). |
+
+We suggest connector display names of letters, numbers, and spaces only. This is a precaution, not a documented rule: Anthropic's [Claude Data](https://support.claude.com/en/articles/17454700-get-started-with-claude-data) article does not state a naming restriction, and whether punctuation affects how live Artifacts match the connector's tools is unverified.
+
+## Claude Code
+
+Commands below match `claude 2.1.337` (`claude mcp add --help`, checked `2026-12-20`):
+
+```bash
+# Per-user OAuth 2.1 (Cloudflare Worker front door)
+claude mcp add --transport http refdesk https://mcp.acme.example/mcp
+
+# Static Bearer key (Cloud Run or local refdesk serve)
+claude mcp add --transport http refdesk https://mcp.acme.example/mcp \
+  --header "Authorization: Bearer <token>"
+```
+
+- Run `/mcp` inside Claude Code to complete the OAuth browser flow, check connection status, or select **Reconnect** after catalog changes.
+- **Skills over MCP:** Per the [Claude Code changelog](https://code.claude.com/docs/en/changelog.md) (GA in `v2.1.353`, `2026-12-18`; direct HTTP servers supported from `v2.1.331+`), the served warehouse skill is namespaced under the server name as `/refdesk:<slug>` (for example `/refdesk:acme-analytics`, where `<slug>` is the lowercase hyphenated `server.name`). Anthropic documents that MCP skills do not load in headless `claude -p`, GitHub Actions, or custom `ANTHROPIC_BASE_URL` proxy setups.
+
+## Codex
+
+Commands below match `codex-cli 0.179.0` (`codex mcp add --help`, checked `2026-12-20`):
+
+```bash
+# Per-user OAuth 2.1 (auto-negotiates CIMD or DCR; pass --oauth-client-registration cimd|dcr to pin)
+codex mcp add refdesk --url https://mcp.acme.example/mcp
+
+# Static Bearer key read from an environment variable
+export REFDESK_KEY="<token>"
+codex mcp add refdesk --url https://mcp.acme.example/mcp \
+  --bearer-token-env-var REFDESK_KEY
+```
+
+## Cursor
+
+Add Refdesk to `.cursor/mcp.json` in your repository (or `~/.cursor/mcp.json` globally), following Cursor's published MCP configuration format (live verification untested against Refdesk `v0.2`; see matrix below). Reference the key through an environment variable, never as a literal:
+
+```json
+{
+  "mcpServers": {
+    "refdesk": {
+      "url": "https://mcp.acme.example/mcp",
+      "headers": {
+        "Authorization": "Bearer ${env:REFDESK_KEY}"
+      }
+    }
+  }
+}
+```
+
+Set `REFDESK_KEY` in the environment Cursor starts from (your shell profile or a secrets manager), outside version control. Never commit a key into `.cursor/mcp.json`: a project file reaches everyone with access to the repository, and the key grants its group's warehouse access.
+
+For per-user OAuth 2.1 behind `examples/cloudflare-oauth-worker/`, omit `"headers"` so Cursor receives `401` with `WWW-Authenticate` and discovers `/.well-known/oauth-protected-resource`. For a read-only IDE connection, append `?read_only=true` to `"url"`.
+
+## ChatGPT
+
+To connect ChatGPT's custom MCP connector (following OpenAI's published custom MCP setup; live verification untested against Refdesk `v0.2`):
+
+1. Deploy `examples/cloudflare-oauth-worker/` in front of Cloud Run so the gateway exposes OAuth 2.1 discovery and Dynamic Client Registration (`/register`).
+2. Add a custom MCP connector in ChatGPT pointing to `https://mcp.acme.example/mcp` (or `https://mcp.acme.example/mcp?read_only=true` for read-only access).
+3. Complete the Google Workspace or Microsoft Entra ID consent flow when prompted. The Worker keeps `/register` (DCR) active alongside CIMD so non-CIMD OAuth clients can register dynamically.
+
+## Client support matrix
+
+Refdesk's server and OAuth Worker behaviors are verified by automated wire tests in CI (`mcp==2.4.0` ASGI suite for MCP `2025-06-18` and `2026-07-28`, and Vitest against `@cloudflare/workers-oauth-provider@1.4.2`, `2026-12-20`). Claude.ai (Web / Team) and Claude Desktop cells below also reflect a live end-to-end verification against a deployed `v0.2` Cloud Run + Cloudflare OAuth Worker gateway (`2026-12-20`); other live interactive client sessions remain marked `untested` until run end-to-end.
+
+| Capability | Claude.ai (Web / Team / Enterprise) | Claude Code | Codex | Cursor | ChatGPT |
+|---|---|---|---|---|---|
+| **Streamable HTTP (`POST /mcp`)** | Verified live on `v0.2` (`2026-12-20`, MCP `2026-07-28` on Claude.ai Web and Claude Desktop: `server/discover`, `tools/list`, `tools/call`, `resources/list`, `resources/read`) | CLI flag `--transport http` verified (`Claude Code 2.1.337`, `2026-12-20`); live session untested | CLI flag `--url` verified (`codex-cli 0.179.0`, `2026-12-20`); live session untested | Documented (`.cursor/mcp.json` `url`); untested | Documented (custom MCP URL); untested |
+| **OAuth 2.1 (CIMD / DCR)** | Worker CIMD discovery (`client_id_metadata_document_supported: true`) and live OAuth bearer calls verified (`2026-12-20`); fresh CIMD/DCR registration verified in Vitest | OAuth CLI flags verified (`Claude Code 2.1.337`, `2026-12-20`); live CIMD/DCR handshake untested | `--oauth-client-registration auto\|cimd\|dcr` verified (`codex-cli 0.179.0`, `2026-12-20`); live handshake untested | Untested (use static Bearer key or test OAuth in your Cursor release) | DCR (`/register`) documented by OpenAI; live handshake against Worker untested |
+| **Skills over MCP (`io.modelcontextprotocol/skills`, SEP-2640)** | Verified live on `v0.2` (`2026-12-20`): Claude.ai and Claude Desktop discover `skill://<slug>/SKILL.md` and `references/*.md` via `resources/list` and read them via `resources/read` (separate Skills UI rollout per [Claude skills docs](https://claude.com/docs/connectors/building/skills)) | Documented GA in `v2.1.353` ([changelog](https://code.claude.com/docs/en/changelog.md), `2026-12-18`; direct HTTP `v2.1.331+`); live `/refdesk:<slug>` load untested | Untested (not listed in `codex-cli 0.179.0` CLI help, `2026-12-20`) | Untested | Untested |
+| **`server.instructions`** | Ignored by custom web connectors (Refdesk repeats rules in `list_tables.estate_notes` and served `skill://` resources) | Untested (`Claude Code 2.1.337`, `2026-12-20`) | Untested (`codex-cli 0.179.0`, `2026-12-20`) | Untested | Untested |
+| **`report_feedback` confirmation** | Client responsibility, subject to permission settings (Claude docs describe a prompt for non-read-only tools); no server-side enforcement yet | Client responsibility, subject to the permission mode (`readOnlyHint` shown); no server-side enforcement yet (untested live on `2.1.337`) | Client responsibility, subject to permission settings; no server-side enforcement yet (untested on `codex-cli 0.179.0`) | Client responsibility, subject to permission settings; no server-side enforcement yet (untested) | Client responsibility, subject to permission settings; no server-side enforcement yet (untested) |
+| **Resources (`skill://`, `metric://`, `concept://`)** | `skill://` `SKILL.md` and `references/*.md` listing and reads verified live on `v0.2` (`2026-12-20`); direct `metric://` / `concept://` reads untested (use `get_metric` / `get_concept`) | `@`-mentions and `resources/read` documented ([Claude Code MCP](https://code.claude.com/docs/en/mcp.md), `2026-12-18`); untested live on `2.1.337` | Untested on `codex-cli 0.179.0` (use `get_metric` / `get_concept` tools) | Untested (use `get_metric` / `get_concept` tools) | Untested (use `get_metric` / `get_concept` tools) |
+| **Data Artifacts** | Documented ([Claude Data](https://support.claude.com/en/articles/17454700-get-started-with-claude-data)); dual-connector `?read_only=true` pattern untested live on `v0.2` | Not applicable (CLI / IDE client; verified `2.1.337`, `2026-12-20`) | Not applicable (CLI / app client; verified `0.179.0`, `2026-12-20`) | Not applicable (IDE client; untested) | Not applicable (Claude.ai feature; untested) |

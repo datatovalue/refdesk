@@ -49,13 +49,16 @@ KEYS_JSON = json.dumps({
 })
 # The specification, spelled out here rather than read back from the code under test.
 TOOLSETS = {
-    "catalog": ("list_tables", "describe_table"),
+    "catalog": ("list_tables", "describe_table", "gateway_context"),
     "metrics": ("list_metrics", "get_metric"),
     "concepts": ("get_concept",),
     "query": ("run_query",),
     "feedback": ("report_feedback",),
 }
-ALL_TOOLS = ("list_tables", "describe_table", "list_metrics", "get_metric", "get_concept", "run_query", "report_feedback")
+ALL_TOOLS = (
+    "list_tables", "describe_table", "gateway_context", "list_metrics", "get_metric", "get_concept", "run_query",
+    "report_feedback",
+)
 READ_ONLY_TOOLS = ALL_TOOLS[:-1]
 INVALID_SELECTOR = {
     "error": "invalid_selector",
@@ -433,7 +436,10 @@ def test_hidden_prompts_and_resources_answer_exactly_as_absent_ones(version):
         concepts = Wire(gw.client, version, query="?toolsets=concepts")
         assert concepts.result("resources/read", {"uri": "concept://net_revenue"})["contents"]
         assert [t["uriTemplate"] for t in concepts.result("resources/templates/list")["resourceTemplates"]] == ["concept://{name}"]
-        assert concepts.result("resources/list")["resources"] == []  # the guide needs every tool
+        # The guide needs every tool; the skill is scoped to the tools this caller sees.
+        assert [r["uri"] for r in concepts.result("resources/list")["resources"]] == [
+            "skill://acme-commerce/SKILL.md", "skill://acme-commerce/references/concepts.md",
+        ]
         assert concepts.result("prompts/list")["prompts"] == []
 
 
@@ -680,7 +686,7 @@ def test_a_hidden_tool_call_is_unknown_before_validation_cache_feedback_or_bigqu
             before = len(events)
             reply = wire.call(tool, arguments)
             assert reply.message == {"jsonrpc": "2.0", "id": wire.next_id, "error": {"code": -32602, "message": f"Unknown tool: {tool}"}}
-            assert reply.status == (200 if version == LEGACY else 400)
+            assert reply.status == 200  # a JSON-RPC error, not a transport failure, on both versions
             assert [e["event"] for e in events[before:] if e["event"] not in ("request_received", "request")] == []
         assert (bq.executed_sql, bq.get_table_calls) == ([], [])
         assert (dict(gw.rt._result_cache), gw.rt._inflight) == ({}, {})
@@ -779,7 +785,7 @@ def test_concurrent_requests_with_other_selectors_never_share_visibility(version
     assert [("report_feedback" in hint) for hint in hints] == offers
     assert names == [
         list(ALL_TOOLS), list(READ_ONLY_TOOLS), ["run_query"], ["run_query", "report_feedback"],
-        ["list_tables", "describe_table", "run_query"],
+        [*TOOLSETS["catalog"], "run_query"],
     ]
 
 

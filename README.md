@@ -24,7 +24,7 @@ acme-analytics · one day · example data
 </picture>
 
 1. **Control & Safety** — Read-only gateway with Cedar or YAML group and column policies, `personalData` PII blocks, OAuth 2.1 / Bearer auth, and zero BigQuery write IAM.
-2. **Shared Definitions & Business Logic** — One source of truth for metrics, concepts, and contracts ([Stringline](https://github.com/datatovalue/stringline) ODCS / Apache Ossie / OKF or standalone YAML, plus `export-skill --zip`) so every chat calculates the same number.
+2. **Shared Definitions & Business Logic** — One source of truth for metrics, concepts, and contracts ([Stringline](https://github.com/datatovalue/stringline) ODCS / Apache Ossie / OKF or standalone YAML, served via Skills over MCP `io.modelcontextprotocol/skills` or `export-skill --zip`) so every chat calculates the same number.
 3. **Cost Minimization** — Free BigQuery dry-run byte caps, `maximum_bytes_billed`, `max_partition_span_days` rules, row and 64 KiB response caps, and daily per-user or project Cloud Quotas before a query runs.
 4. **Usage Telemetry** — Structured JSON logs routed via Cloud Logging sinks into your own BigQuery project (`mcp_telemetry`), showing who queries what, what fails, and what costs money.
 5. **Frictionless Feedback** — One user-confirmed `report_feedback` card (`readOnlyHint=False`) right where someone gets stuck, blocking PII and pasted row dumps with zero external relay.
@@ -69,23 +69,23 @@ $ refdesk synth-ticket --config gateway.yaml --latest --live-bq
 
 ## Install
 
-Refdesk 0.1.0 is on PyPI. Install the CLI with [uv](https://docs.astral.sh/uv/) (or `pip install refdesk==0.1.0`):
+Refdesk 0.2.0 is on PyPI. Install the CLI with [uv](https://docs.astral.sh/uv/) (or `pip install refdesk==0.2.0`):
 
 ```bash
-uv tool install refdesk==0.1.0
+uv tool install refdesk==0.2.0
 refdesk --version
 # or run it once without installing
-uvx refdesk@0.1.0 --help
+uvx refdesk@0.2.0 --help
 ```
 
-For a strict production lock, install from a fully hashed requirements file (`refdesk==0.1.0 --hash=sha256:<digest>` and every dependency, for example from `uv pip compile --generate-hashes`) with `pip install --require-hashes -r requirements.txt`. To install from source, use the Git tag: `uv tool install --from git+https://github.com/datatovalue/refdesk@v0.1.0 refdesk`.
+For a strict production lock, install from a fully hashed requirements file (`refdesk==0.2.0 --hash=sha256:<digest>` and every dependency, for example from `uv pip compile --generate-hashes`) with `pip install --require-hashes -r requirements.txt`. To install from source, use the Git tag: `uv tool install --from git+https://github.com/datatovalue/refdesk@v0.2.0 refdesk`.
 
 ## Quickstart
 
 Clone the tag to run the bundled examples and tests:
 
 ```bash
-git clone --branch v0.1.0 https://github.com/datatovalue/refdesk && cd refdesk
+git clone --branch v0.2.0 https://github.com/datatovalue/refdesk && cd refdesk
 uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python -e ".[dev]"
 .venv/bin/pytest -q
@@ -127,7 +127,7 @@ Only `tier_a_safe` specs may be implemented automatically, and only after a main
 
 ## Layout
 
-Setup, authentication, deployment and schema guides: **[refdesk.dev/docs](https://refdesk.dev/docs/)**.
+Setup, [client connection guides](https://refdesk.dev/docs/connect/) (including one-prompt `gateway_context` verification), authentication, deployment and schema guides: **[refdesk.dev/docs](https://refdesk.dev/docs/)**.
 
 - `src/refdesk/` — MCP gateway, Stringline loader, policy engine, SQL guard, triage and demand CLI, `triage-mcp`
 - `schemas/` — JSON Schema 2020-12 contracts (`telemetry.v1`, `feedback.v1`, `ticket.v1`, `spec.v1`, `shipped.v1`)

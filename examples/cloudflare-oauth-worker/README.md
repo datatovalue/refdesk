@@ -13,9 +13,12 @@ Built on [`@cloudflare/workers-oauth-provider`](https://github.com/cloudflare/wo
 ## How sign-in works
 
 1. The MCP client calls `https://mcp.acme.example/mcp`, gets a `401`, reads the
-   protected resource metadata, registers itself at `/register`, and opens `/authorize`.
+   protected resource metadata, identifies itself with a
+   [client metadata document or registers at `/register`](#client-registration-cimd-and-dcr),
+   and opens `/authorize`.
 2. The Worker shows a consent page naming the client and the host that will receive
-   access. The client's name is self-asserted, so the page says it is not verified.
+   access. The client's name is self-asserted, so the page says it is not verified. For a
+   CIMD client it also shows the domain its metadata document comes from.
    Nothing is sent to the identity provider until the user selects **Continue**.
 3. On **Continue**, the Worker creates a random `state`, OIDC `nonce` and PKCE verifier,
    stores them encrypted in `OAUTH_KV` for 10 minutes, binds them to the browser with
@@ -45,15 +48,36 @@ Built on [`@cloudflare/workers-oauth-provider`](https://github.com/cloudflare/wo
 Subjects are `google:<sub>` or `entra:<oid>`. Refdesk stores only a salted hash of the
 issuer and subject.
 
-### Client registration: DCR, not CIMD
+### Client registration: CIMD and DCR
 
-The example registers clients with Dynamic Client Registration at `/register`. MCP
-2026-07-28 deprecates DCR for new implementations in favour of Client ID Metadata
-Documents (CIMD). `@cloudflare/workers-oauth-provider` supports CIMD behind
-`clientIdMetadataDocumentEnabled: true`, which makes the Worker fetch URLs that clients
-supply. If you enable it, also add `"compatibility_flags": ["global_fetch_strictly_public"]`
-to `wrangler.jsonc`, so those fetches reach only the public internet and never an origin
-behind your own zone.
+Clients register in one of two ways:
+
+- **Client ID Metadata Documents (CIMD)**, the MCP 2026-07-28 default. The client's
+  `client_id` is an `https://` URL that serves its metadata. The Worker fetches that
+  document (no redirects, 5 KiB, 10-second timeout), checks that its `client_id`
+  matches the URL, and only accepts the redirect URIs it lists. The consent page shows the
+  document's domain beside the client's self-asserted name. The provider caches a valid
+  document per Cloudflare location for as long as its `Cache-Control` allows. The Worker
+  keeps no last-good copy in `OAUTH_KV` (`clientIdMetadataDocumentFallback: false`), so
+  once that cache lapses, an outage at the document's host blocks that client's sign-ins
+  and refreshes. If the document cannot be fetched or is invalid, the user gets a plain
+  error page.
+- **Dynamic Client Registration (DCR)** at `/register`, for clients without CIMD.
+
+CIMD needs the `global_fetch_strictly_public` compatibility flag, which `wrangler.jsonc`
+sets. The Worker turns CIMD on only when the running Worker reports that flag. Without
+it, a URL `client_id` gets `invalid_client` and the authorization server metadata says
+`client_id_metadata_document_supported: false`; DCR keeps working.
+
+The flag is a routing setting, not an IP blocklist. It makes **every** `fetch()` from
+this Worker go out as a request from the public internet, including the proxy to
+`REFDESK_ORIGIN`. A request to a hostname on the Worker's own zone goes back through
+Cloudflare's front door: your WAF, Access and Worker routes apply, and it can loop back
+to this Worker. Without the flag, such a request goes straight to the zone's origin. The
+example serves Refdesk from a different zone, so it is unaffected. **If `REFDESK_ORIGIN`
+is a proxied hostname on this Worker's zone**, test `POST /mcp` on a deployed Worker
+before you rely on it. Local `wrangler dev` does not route through Cloudflare's front
+door, so it cannot show this.
 
 ## Narrow the tools per connection
 

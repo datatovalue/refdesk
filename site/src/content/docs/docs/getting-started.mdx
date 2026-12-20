@@ -7,21 +7,21 @@ Once installed, catalog inspection, skill export and local policy checks run com
 
 ## 1. Install and run tests
 
-Requires Python 3.11+. Install the CLI from PyPI with [`uv`](https://docs.astral.sh/uv/) (or `pip install refdesk==0.1.0`):
+Requires Python 3.11+. Install the CLI from PyPI with [`uv`](https://docs.astral.sh/uv/) (or `pip install refdesk==0.2.0`):
 
 ```bash
-uv tool install refdesk==0.1.0
+uv tool install refdesk==0.2.0
 refdesk --version
 # or run it once without installing
-uvx refdesk@0.1.0 --help
+uvx refdesk@0.2.0 --help
 ```
 
-For a strict production lock, install from a fully hashed requirements file (`refdesk==0.1.0 --hash=sha256:<digest>` and every dependency, for example from `uv pip compile --generate-hashes`) with `pip install --require-hashes -r requirements.txt`. To install from source, use the Git tag: `uv tool install --from git+https://github.com/datatovalue/refdesk@v0.1.0 refdesk`.
+For a strict production lock, install from a fully hashed requirements file (`refdesk==0.2.0 --hash=sha256:<digest>` and every dependency, for example from `uv pip compile --generate-hashes`) with `pip install --require-hashes -r requirements.txt`. To install from source, use the Git tag: `uv tool install --from git+https://github.com/datatovalue/refdesk@v0.2.0 refdesk`.
 
 The commands below use the bundled examples, so clone the tag and install it with its test dependencies:
 
 ```bash
-git clone --branch v0.1.0 https://github.com/datatovalue/refdesk && cd refdesk
+git clone --branch v0.2.0 https://github.com/datatovalue/refdesk && cd refdesk
 uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python -e ".[dev]"
 .venv/bin/pytest -q
@@ -35,7 +35,7 @@ uv pip install --python .venv/bin/python -e ".[dev]"
 .venv/bin/refdesk inspect --config examples/standalone/gateway.yaml
 ```
 
-Export a companion Claude skill as Markdown or as an uploadable `.zip` holding `<slug>/SKILL.md`:
+Export a companion Claude skill as Markdown or as an uploadable `.zip` holding `<slug>/SKILL.md` (when running over HTTP, Refdesk also serves a group- and selector-scoped `skill://<slug>/SKILL.md` natively via `io.modelcontextprotocol/skills`):
 
 ```bash
 .venv/bin/refdesk export-skill --config examples/standalone/gateway.yaml --out SKILL.md
@@ -93,4 +93,6 @@ REFDESK_KEY='local-example-key' \
 
 `--with-data` adds an allowed query, a `policy_denied` rejection and a `report_feedback` event. Its defaults target the synthetic `examples/acme-commerce` estate: a bounded count on `curated_mart.orders_daily` and a read of the restricted `staging.customer_events.customer_email` column, so the key needs `group:default/analytics` (for example `REFDESK_KEYS='{"local": {"key": "local-example-key", "groups": ["group:default/analytics"]}}'`). For your own estate, set `REFDESK_SMOKE_SQL` (an allowed query), `REFDESK_SMOKE_PII_SQL` (a query that `global.personal_data_restricted` denies) and `REFDESK_SMOKE_TABLE` (the table named in the feedback record).
 
-Next: [Deploy on GCP](/docs/deploy-gcp/).
+Once connected from an MCP client, ask it to call `gateway_context` to confirm your resolved groups, visible toolsets and query caps.
+
+Next: [Connect a Client](/docs/connect/) or [Deploy on GCP](/docs/deploy-gcp/).

@@ -1,5 +1,5 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import OAuthProvider from "@cloudflare/workers-oauth-provider";
+import OAuthProvider, { CimdFetchError } from "@cloudflare/workers-oauth-provider";
 import { SignJWT, base64url, createLocalJWKSet, exportJWK, generateKeyPair, importJWK, jwtVerify } from "jose";
 import type { JWK } from "jose";
 import worker from "../src/index";
@@ -29,6 +29,10 @@ const ENTRA = {
 const ANALYTICS = ["group:default/analytics", "group:default/privacy"];
 const EDITORIAL = ["group:default/editorial"];
 const ALICE = "alice@acme.example";
+// A Client ID Metadata Document client: its client_id is the URL of its metadata.
+const CIMD_CLIENT = "https://app.example/oauth/client.json";
+const CIMD_DOCUMENT = { client_id: CIMD_CLIENT, client_name: "Example CIMD app", redirect_uris: [CLIENT_REDIRECT], token_endpoint_auth_method: "none" };
+const CIMD_ERROR = "This app's client metadata could not be loaded. Start again from your app.\n";
 
 let idpPrivateKey: CryptoKey;
 let idpPublicJwk: JWK;
@@ -120,6 +124,11 @@ class FakeNetwork {
   refdeskRedirect = false;
   tokenRedirect = false;
   tokenRequests: Captured[] = [];
+  cimdRequests = 0;
+  /** The metadata document answers 503 once it has been fetched this many times. */
+  cimdServedBeforeOutage = Infinity;
+  /** What the metadata document currently says: its operator may revise it between fetches. */
+  cimdDocument: Record<string, unknown> = CIMD_DOCUMENT;
 
   issueCode(upstream: URL, claims: Record<string, unknown> = {}, sign: (claims: Record<string, unknown>) => Promise<string> = signIdToken) {
     const code = `code-${crypto.randomUUID()}`;
@@ -151,6 +160,11 @@ class FakeNetwork {
         (await s256(form.get("code_verifier") ?? "")) === pending.codeChallenge;
       if (!valid) return Response.json({ error: "invalid_grant" }, { status: 400 });
       return Response.json({ access_token: "upstream-access-token", token_type: "Bearer", id_token: await pending.idToken() });
+    }
+    if (url === CIMD_CLIENT) {
+      this.cimdRequests += 1;
+      if (this.cimdRequests > this.cimdServedBeforeOutage) return new Response("unavailable", { status: 503 });
+      return Response.json(this.cimdDocument);
     }
     if (url.startsWith(`${REFDESK}/`)) {
       if (this.refdeskDown) throw new TypeError("connection refused");
@@ -1318,5 +1332,149 @@ describe("configuration", () => {
     const logged = JSON.stringify(vi.mocked(console.error).mock.calls);
     expect(logged).not.toContain(OIDC_CLIENT_SECRET);
     expect(logged).not.toContain(String(workerPrivateJwk.d));
+  });
+});
+
+describe("Client ID Metadata Documents", () => {
+  const strictlyPublic = () => vi.stubGlobal("Cloudflare", { compatibilityFlags: { global_fetch_strictly_public: true } });
+
+  async function openCimdConsent(env: Env, browser: Browser) {
+    const verifier = base64url.encode(crypto.getRandomValues(new Uint8Array(32)));
+    const response = await call(env, `/authorize?${await authorizeQuery(CIMD_CLIENT, verifier)}`, {}, browser);
+    const html = await response.text();
+    return { response, html, handle: /name="handle" value="([^"]+)"/.exec(html)?.[1] ?? "", clientId: CIMD_CLIENT, verifier };
+  }
+
+  async function expectCimdError(response: Response, body?: string) {
+    expect(response.status).toBe(400);
+    expect(response.headers.get("Location")).toBeNull();
+    expect(response.headers.get("Cache-Control")).toBe("no-store");
+    expect(body ?? await response.text()).toBe(CIMD_ERROR);
+  }
+
+  it("is advertised beside dynamic registration when the strictly-public fetch flag is set", async () => {
+    strictlyPublic();
+    const metadata = await (await call(makeEnv(), "/.well-known/oauth-authorization-server")).json();
+    expect(metadata).toMatchObject({ client_id_metadata_document_supported: true, registration_endpoint: `${ORIGIN}/register` });
+  });
+
+  it("shows the document's domain at consent and signs the user in, keeping no copy in KV", async () => {
+    strictlyPublic();
+    const env = makeEnv();
+    const browser = new Browser();
+    const consent = await openCimdConsent(env, browser);
+    expect(consent.response.status).toBe(200);
+    expect(consent.html).toContain("<h1>Allow Example CIMD app to use Refdesk as you?</h1>");
+    expect(consent.html).toContain(
+      "<p>Its name is not verified. Its details come from <strong>app.example</strong>. Access will be sent to <strong>client.example</strong>.</p>",
+    );
+    const approved = await submit(env, browser, consent.handle);
+    expect(approved.status).toBe(303);
+    const upstream = new URL(approved.headers.get("Location") ?? "");
+    const response = await callback(env, browser, { code: network.issueCode(upstream), state: upstream.searchParams.get("state") ?? "" });
+    const { access_token } = await accessToken(env, { ...consent, response });
+    expect((await postMcp(env, access_token)).status).toBe(200);
+    expect(network.cimdRequests).toBeGreaterThan(0);
+    expect(env.kv.keys("cimd:")).toEqual([]);
+  });
+
+  it("answers a document that cannot be fetched with the clean error page at parseAuthRequest", async () => {
+    strictlyPublic();
+    network.cimdServedBeforeOutage = 0;
+    const { response, html } = await openCimdConsent(makeEnv(), new Browser());
+    expect(network.cimdRequests).toBe(1);
+    await expectCimdError(response, html);
+  });
+
+  it("answers a document that fails when describeConsent fetches it again with the clean error page", async () => {
+    strictlyPublic();
+    network.cimdServedBeforeOutage = 1; // parseAuthRequest gets it; Node has no Cache API, so describeConsent refetches
+    const { response, html } = await openCimdConsent(makeEnv(), new Browser());
+    expect(network.cimdRequests).toBe(2);
+    await expectCimdError(response, html);
+  });
+
+  it("answers a CimdFetchError from approveConsent with the clean error page", async () => {
+    strictlyPublic();
+    const env = makeEnv();
+    const browser = new Browser();
+    const { handle } = await openCimdConsent(env, browser);
+    vi.spyOn(env.OAUTH_PROVIDER, "approveConsent").mockRejectedValueOnce(new CimdFetchError(CIMD_CLIENT, new Error("HTTP 503")));
+    await expectCimdError(await submit(env, browser, handle));
+  });
+
+  it("answers a document that fails at completeAuthorization with the clean error page and issues no grant", async () => {
+    strictlyPublic();
+    const env = makeEnv();
+    const browser = new Browser();
+    const { handle } = await openCimdConsent(env, browser);
+    const upstream = new URL((await submit(env, browser, handle)).headers.get("Location") ?? "");
+    network.cimdServedBeforeOutage = network.cimdRequests;
+    const response = await callback(env, browser, { code: network.issueCode(upstream), state: upstream.searchParams.get("state") ?? "" });
+    await expectCimdError(response);
+    expect(response.headers.getSetCookie()).toEqual([expect.stringMatching(/^__Host-oauth-upstream-[0-9a-f]{16}=;.*Max-Age=0/)]);
+    expect(env.kv.keys("grant:")).toEqual([]);
+  });
+
+  /** Consent and approve as the CIMD client; returns the browser and the identity provider URL it was sent to. */
+  async function startCimdSignIn(env: Env) {
+    const browser = new Browser();
+    const { handle } = await openCimdConsent(env, browser);
+    return { browser, upstream: new URL((await submit(env, browser, handle)).headers.get("Location") ?? "") };
+  }
+
+  it("answers redirect URIs rotated during sign-in with a restart page, clears the sign-in cookie and issues no grant", async () => {
+    strictlyPublic();
+    const env = makeEnv();
+    const { browser, upstream } = await startCimdSignIn(env);
+    const fetched = network.cimdRequests;
+    // The operator rotates the redirect URI while the user is at the identity provider; the document still validates.
+    network.cimdDocument = { ...CIMD_DOCUMENT, redirect_uris: ["https://client.example/rotated-callback"] };
+    const response = await callback(env, browser, { code: network.issueCode(upstream), state: upstream.searchParams.get("state") ?? "" });
+    expect(network.cimdRequests).toBeGreaterThan(fetched); // completeAuthorization read the revised document
+    expect(response.status).toBe(400);
+    expect(response.headers.get("Location")).toBeNull();
+    expect(response.headers.get("Cache-Control")).toBe("no-store");
+    expect(await response.text()).toBe("This app's registration changed while you were signing in. Start again from your app.\n");
+    expect(response.headers.getSetCookie()).toEqual([expect.stringMatching(/^__Host-oauth-upstream-[0-9a-f]{16}=;.*Max-Age=0/)]);
+    expect(browser.cookies.size).toBe(0);
+    expect(env.kv.keys("grant:")).toEqual([]);
+    expect(console.warn).toHaveBeenCalledWith("OAuth client registration changed during sign-in:", expect.stringContaining("Invalid redirect URI"));
+  });
+
+  it("rethrows any other completeAuthorization failure, so it stays a distinct Worker error", async () => {
+    strictlyPublic();
+    const env = makeEnv();
+    const { browser, upstream } = await startCimdSignIn(env);
+    vi.spyOn(env.OAUTH_PROVIDER, "completeAuthorization").mockRejectedValueOnce(new Error("KV unavailable"));
+    await expect(
+      callback(env, browser, { code: network.issueCode(upstream), state: upstream.searchParams.get("state") ?? "" }),
+    ).rejects.toThrow("KV unavailable");
+    expect(console.warn).not.toHaveBeenCalledWith("OAuth client registration changed during sign-in:", expect.anything());
+    expect(env.kv.keys("grant:")).toEqual([]);
+  });
+
+  it("is off without the flag: metadata says so and a URL client_id is an unknown client", async () => {
+    const env = makeEnv();
+    const metadata = await (await call(env, "/.well-known/oauth-authorization-server")).json();
+    expect(metadata).toMatchObject({ client_id_metadata_document_supported: false, registration_endpoint: `${ORIGIN}/register` });
+    const consent = await call(env, `/authorize?${await authorizeQuery(CIMD_CLIENT, "verifier")}`);
+    expect(consent.status).toBe(400);
+    expect(await consent.text()).toBe("This authorization request is invalid.\n");
+    const token = await call(env, "/token", {
+      method: "POST",
+      body: new URLSearchParams({ grant_type: "authorization_code", code: "x", redirect_uri: CLIENT_REDIRECT, client_id: CIMD_CLIENT, code_verifier: "v" }),
+    });
+    expect(token.status).toBe(401);
+    expect(await token.json()).toMatchObject({ error: "invalid_client" });
+    expect(network.cimdRequests).toBe(0);
+  });
+
+  it("leaves dynamic registration unchanged with the flag set", async () => {
+    strictlyPublic();
+    const env = makeEnv();
+    const { access_token } = await accessToken(env, await signIn(env));
+    expect((await postMcp(env, access_token)).status).toBe(200);
+    expect(network.cimdRequests).toBe(0);
   });
 });
