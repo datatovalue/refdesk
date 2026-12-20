@@ -737,7 +737,17 @@ class SemanticEngine:
         unlisted = self._unlisted_names(groups, None, metrics, tables, concepts)
 
         server_name = " ".join(self.config.server_name.split())
-        synonyms = ", ".join(sorted({s for m in metrics for s in m.synonyms if not unlisted(s)})[:15])
+        base_description = _single_line(
+            f"Governed BigQuery analytics through `{server_name}`. "
+            f"Use whenever the user asks for metrics or data from {', '.join(datasets) or 'the approved datasets'}.",
+            _SKILL_DESCRIPTION_MAX,
+        )
+        safe_synonyms = [
+            clean
+            for s in sorted({s for m in metrics for s in m.synonyms})
+            if not unlisted(s) and (clean := _single_line(s, _SKILL_DESCRIPTION_MAX)) and not unlisted(clean)
+        ][:15]
+        synonyms = ", ".join(safe_synonyms)
         description = _single_line(
             f"Governed BigQuery analytics through `{server_name}`. "
             f"Use whenever the user asks for metrics or data from {', '.join(datasets) or 'the approved datasets'}"
@@ -745,6 +755,14 @@ class SemanticEngine:
             + ".",
             _SKILL_DESCRIPTION_MAX,
         )
+        if unlisted(description):
+            description = base_description
+            if unlisted(description):
+                description = _single_line(
+                    f"Governed BigQuery analytics through `{server_name}`.", _SKILL_DESCRIPTION_MAX
+                )
+                if unlisted(description):
+                    description = "Governed BigQuery analytics."
 
         out = [
             "---",
@@ -869,33 +887,37 @@ class SemanticEngine:
         mandatory_hidden: set[str] = set(_GATEWAY_TOOLS - callable_tools)
         hidden_objects: set[str] = set()
         listed: set[str] = set()
-        if groups is not None:
-            shown_tables = set(tables)
-            for t in self.config.tables:
-                names = (t.table, t.short_name, t.fq_name, t.dataset_id, t.dataset, f"{t.project}.{t.dataset}")
-                if t in shown_tables:
-                    listed.update(names)
+        shown_tables = set(tables)
+        for t in self.config.tables:
+            names = (t.table, t.short_name, t.fq_name, t.dataset_id, t.dataset, f"{t.project}.{t.dataset}")
+            if t in shown_tables:
+                listed.update(names)
+                if groups is not None:
                     mandatory_hidden.update(column.name for column, _ in self.policy_engine.restricted_columns(groups, t))
-                else:
-                    hidden_objects.update(names)
-            granted = (
+            else:
+                hidden_objects.update(names)
+        granted = (
+            {(p.lower(), d.lower()) for p, d in self.config.allowed_datasets}
+            if groups is None
+            else (
                 {(t.project.lower(), t.dataset.lower()) for t in tables} if self.config.tables
                 else self._discovery_datasets(groups)
             )
-            for project, dataset in self.config.allowed_datasets:
-                names = (dataset, f"{project}.{dataset}")
-                (listed if (project.lower(), dataset.lower()) in granted else hidden_objects).update(names)
-            shown_metrics, shown_concepts = set(metrics), set(concepts)
-            for m in self.config.metrics:
-                if m in shown_metrics:
-                    listed.update((m.name, m.metric_id))
-                else:
-                    hidden_objects.update((m.name, m.metric_id, m.display_name))
-            for c in self.config.concepts:
-                if c in shown_concepts:
-                    listed.add(c.concept_id)
-                else:
-                    hidden_objects.update((c.concept_id, c.title))
+        )
+        for project, dataset in self.config.allowed_datasets:
+            names = (dataset, f"{project}.{dataset}")
+            (listed if (project.lower(), dataset.lower()) in granted else hidden_objects).update(names)
+        shown_metrics, shown_concepts = set(metrics), set(concepts)
+        for m in self.config.metrics:
+            if m in shown_metrics:
+                listed.update((m.name, m.metric_id))
+            else:
+                hidden_objects.update((m.name, m.metric_id, m.display_name))
+        for c in self.config.concepts:
+            if c in shown_concepts:
+                listed.add(c.concept_id)
+            else:
+                hidden_objects.update((c.concept_id, c.title))
         listed_tokens = {_identifier_tokens(name) for name in listed}
         mandatory_tokens = {_identifier_tokens(name) for name in mandatory_hidden}
         hidden_tokens = {_identifier_tokens(name) for name in hidden_objects} - listed_tokens

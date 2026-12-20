@@ -723,10 +723,37 @@ def test_skill_export_omits_text_naming_hidden_objects_restricted_columns_or_dis
     assert "### buyer_email_hash (`concept:acme/orders`)" in exempt
     assert "report_feedback" not in exempt and "margin_ledger" not in exempt
 
-    # Unscoped export still suppresses disabled report_feedback references.
-    unscoped = sem.export_claude_skill()
+    # Unscoped export suppresses disabled report_feedback AND declared datasets/tables outside allowed_datasets
+    # even when rejecting instructions would otherwise fall back to description.
+    unscoped_table = dataclasses.replace(
+        orders,
+        instructions="Call report_feedback if stuck.",
+        description="Upstream lives in finance_private.margin_ledger.",
+    )
+    unscoped_cfg = dataclasses.replace(cfg, tables=(unscoped_table, hidden_table), metrics=(visible_metric,))
+    unscoped = SemanticEngine(unscoped_cfg, PolicyEngine(unscoped_cfg)).export_claude_skill()
     assert "report_feedback" not in unscoped
-    assert "Safe order summary." in unscoped
+    assert "finance_private" not in unscoped and "margin_ledger" not in unscoped
+    assert "| `curated.orders_daily` | table | `order_date` (required) |  |" in unscoped
+
+    # Frontmatter synonym filtering must hold AFTER _single_line character removal AND 1024-char truncation.
+    prefix = (
+        f"Governed BigQuery analytics through `{' '.join(standalone.server_name.split())}`. "
+        "Use whenever the user asks for metrics or data from curated (including "
+    )
+    # Build a padding synonym so truncation lands right after `buyer_email_hash` inside `buyer_email_hash_suffix`.
+    pad_len = 1024 - 3 - len(prefix) - len(", buyer_email_hash")
+    pad_synonym = "a" * pad_len
+    trunc_metric = dataclasses.replace(
+        cvr,
+        synonyms=(pad_synonym, "buyer_email_<>hash", "buyer_email_hash_suffix"),
+    )
+    trunc_cfg = dataclasses.replace(standalone, metrics=(trunc_metric,))
+    trunc_md = SemanticEngine(trunc_cfg, PolicyEngine(trunc_cfg)).export_claude_skill(ANALYTICS)
+    trunc_desc = _frontmatter(trunc_md)["description"]
+    assert "buyer_email_hash" not in trunc_desc
+    assert len(trunc_desc) <= 1024
+    assert trunc_desc.endswith("from curated.")
 
 
 def test_skill_zip_contains_slug_skill_md(obs, tmp_path: Path):
