@@ -2,6 +2,9 @@
   "name": "acme-refdesk-oauth",
   "main": "src/index.ts",
   "compatibility_date": "2026-12-01",
+  // Enables Client ID Metadata Documents (src/index.ts reads it at runtime). It routes every fetch() this Worker makes,
+  // the proxy to REFDESK_ORIGIN included, as a public request: see README, "Client registration".
+  "compatibility_flags": ["global_fetch_strictly_public"],
   // Tokens are bound to REFDESK_AUDIENCE, so serve only the custom domain.
   "workers_dev": false,
   "preview_urls": false,
