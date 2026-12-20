@@ -552,7 +552,7 @@ def test_unknown_and_hidden_tools_get_one_uniform_protocol_error(surface):
             }, (name, reply.raw)
             assert SENTINEL.encode() not in reply.raw
             if isinstance(surface.wire, HttpWire):
-                assert reply.status == (200 if surface.version == LEGACY else 400)
+                assert reply.status == 200  # a JSON-RPC error, not a transport failure, on both versions
             assert surface.backend_calls() == before, name
 
 

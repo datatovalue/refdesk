@@ -680,7 +680,7 @@ def test_a_hidden_tool_call_is_unknown_before_validation_cache_feedback_or_bigqu
             before = len(events)
             reply = wire.call(tool, arguments)
             assert reply.message == {"jsonrpc": "2.0", "id": wire.next_id, "error": {"code": -32602, "message": f"Unknown tool: {tool}"}}
-            assert reply.status == (200 if version == LEGACY else 400)
+            assert reply.status == 200  # a JSON-RPC error, not a transport failure, on both versions
             assert [e["event"] for e in events[before:] if e["event"] not in ("request_received", "request")] == []
         assert (bq.executed_sql, bq.get_table_calls) == ([], [])
         assert (dict(gw.rt._result_cache), gw.rt._inflight) == ({}, {})

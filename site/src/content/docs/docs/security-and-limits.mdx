@@ -93,7 +93,7 @@ Both MCP servers check every tool call's raw `arguments` before the tool, the re
 
 Every tool error result, these refusals and errors a tool raises alike, is at most 2 KiB: the serialized `CallToolResult` (the JSON-RPC `result` object), measured as compact JSON with non-ASCII characters escaped. Longer error text is cut and ends with ` [truncated]`; when the result does not fit, any `_meta` other than the `io.modelcontextprotocol/serverInfo` stamp is dropped before the text. The JSON-RPC wrapper and the caller's own request `id` come on top of the 2 KiB.
 
-A tool name the server does not list, whether it does not exist or is not registered under this configuration (`report_feedback` with feedback disabled, `create_spec_issue` without `--enable-issue-writes`), gets the same JSON-RPC error: code `-32602`, message `Unknown tool: <name>` (`Unknown tool` when the name is not 1–128 letters, digits, `_`, `.` or `-`), no `data`. Over HTTP that response has status 200 at protocol version 2025-06-18 and 400 at 2026-07-28.
+A tool name the server does not list, whether it does not exist or is not registered under this configuration (`report_feedback` with feedback disabled, `create_spec_issue` without `--enable-issue-writes`), gets the same JSON-RPC error: code `-32602`, message `Unknown tool: <name>` (`Unknown tool` when the name is not 1–128 letters, digits, `_`, `.` or `-`), no `data`. Over HTTP that response has status 200 at both protocol versions, 2025-06-18 and 2026-07-28.
 
 ## Tool results
 

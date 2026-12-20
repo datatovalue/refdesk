@@ -22,7 +22,7 @@ classifiers = [
     "Topic :: Database",
 ]
 dependencies = [
-    "mcp>=2.3.0,<2.4",  # MCPServer.middleware is provisional; refdesk.mcp_common relies on its 2.3 behaviour
+    "mcp[skills]>=2.4.0,<2.5",  # MCPServer.middleware and mcp.extensions.skills are provisional; refdesk relies on their 2.4 behaviour
     "google-cloud-bigquery>=3.25",
     "sqlglot>=30.35,<31",
     "pyyaml>=6.0",
