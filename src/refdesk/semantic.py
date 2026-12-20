@@ -20,6 +20,7 @@ import os
 import re
 import tempfile
 import zipfile
+from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 
@@ -894,11 +895,27 @@ class SemanticEngine:
         return _names_any(mandatory_tokens | hidden_tokens)
 
     def _metric_lookup_key(
-        self, metric: MetricSpec, candidates: list[MetricSpec], unlisted: Callable[[str], bool],
+        self,
+        metric: MetricSpec,
+        candidates: list[MetricSpec],
+        exact_keys: dict[str, list[MetricSpec]],
+        exact_aliases: dict[str, list[MetricSpec]],
+        unlisted: Callable[[str], bool],
     ) -> str | None:
         for raw in (metric.name, metric.metric_id, *metric.synonyms, metric.display_name):
             key = _one_line(raw, None).replace("`", "")
-            if not key or len(key) > MAX_LOOKUP_QUERY_CHARS or unlisted(key):
+            q = _normalize(key)
+            if not q or len(key) > MAX_LOOKUP_QUERY_CHARS or unlisted(key):
+                continue
+            key_hits = exact_keys.get(q)
+            if key_hits:
+                if len(key_hits) == 1 and key_hits[0] is metric:
+                    return key
+                continue
+            alias_hits = exact_aliases.get(q)
+            if alias_hits:
+                if len(alias_hits) == 1 and alias_hits[0] is metric:
+                    return key
                 continue
             ranked = self._ranked(key, None, candidates=candidates)
             if ranked and ranked[0][1] is metric and (len(ranked) == 1 or ranked[1][0] < ranked[0][0]):
@@ -906,14 +923,25 @@ class SemanticEngine:
         return None
 
     def _concept_lookup_key(
-        self, concept: ConceptSpec, pool: list[ConceptSpec], unlisted: Callable[[str], bool],
+        self,
+        concept: ConceptSpec,
+        pool: list[ConceptSpec],
+        exact_counts: Counter[str],
+        unlisted: Callable[[str], bool],
     ) -> str | None:
         slug = concept.concept_id.rsplit("/", 1)[-1]
         for raw in (concept.concept_id, slug, concept.title):
             key = _one_line(raw, None).replace("`", "")
-            if not key or len(key) > MAX_LOOKUP_QUERY_CHARS or unlisted(key):
+            q = key.strip().lower()
+            if not q or len(key) > MAX_LOOKUP_QUERY_CHARS or unlisted(key):
                 continue
-            if self.get_concept(key, pool=pool) is concept:
+            exact_hits = exact_counts.get(q, 0)
+            if exact_hits:
+                if exact_hits == 1 and concept.concept_id.lower() == q:
+                    return key
+                continue
+            matched = [c for c in pool if q in c.concept_id.lower() or q in c.title.lower()]
+            if len(matched) == 1 and matched[0] is concept:
                 return key
         return None
 
@@ -958,10 +986,17 @@ class SemanticEngine:
         references: list[str] = []
         if metrics and (can("get_metric") or can("list_metrics")):
             ordered = sorted(metrics, key=lambda m: (m.metric_id.lower(), m.metric_id))
+            exact_keys: dict[str, list[MetricSpec]] = defaultdict(list)
+            exact_aliases: dict[str, list[MetricSpec]] = defaultdict(list)
+            for m in metrics:
+                for k in {m.metric_id.lower(), m.name.lower()} - {""}:
+                    exact_keys[k].append(m)
+                for alias in {_normalize(m.display_name), *(_normalize(s) for s in m.synonyms)} - {""}:
+                    exact_aliases[alias].append(m)
             metric_entries = [
                 _reference_entry(key, m.display_name, m.description, unlisted)
                 for m in ordered
-                if (key := self._metric_lookup_key(m, metrics, unlisted)) is not None
+                if (key := self._metric_lookup_key(m, metrics, exact_keys, exact_aliases, unlisted)) is not None
             ]
             if metric_entries:
                 files["references/metrics.md"] = _reference_file(
@@ -978,10 +1013,11 @@ class SemanticEngine:
             references.append(f"- [Tables](references/tables.md): {len(tables)} approved table(s) you may query.")
         if concepts and can("get_concept"):
             ordered_concepts = sorted(concepts, key=lambda c: (c.concept_id.lower(), c.concept_id))
+            exact_concept_counts = Counter(c.concept_id.lower() for c in concepts)
             concept_entries = [
                 _reference_entry(key, c.title, c.description, unlisted)
                 for c in ordered_concepts
-                if (key := self._concept_lookup_key(c, concepts, unlisted)) is not None
+                if (key := self._concept_lookup_key(c, concepts, exact_concept_counts, unlisted)) is not None
             ]
             if concept_entries:
                 files["references/concepts.md"] = _reference_file("Concepts", concept_entries, "concepts", None)

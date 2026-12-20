@@ -17,6 +17,7 @@ import logging
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import anyio
@@ -463,9 +464,10 @@ def test_reference_files_stop_at_the_byte_cap_with_a_deterministic_tail():
 
 def test_references_give_exact_usable_identifiers_that_round_trip_through_tools():
     """Two projects' `curated.orders_daily` are two `project.dataset.table` entries, a 300-character table name is
-    listed whole and round-trips through `describe_table`, metric/concept references publish only lookup keys within
-    `get_metric`/`get_concept`'s 160-char cap (falling back to a short alias or omitting unlookupable entries), and
-    every published identifier succeeds via `tools/call`."""
+    listed whole and round-trips through `describe_table`, metric/concept references publish only unambiguous lookup
+    keys within `get_metric`/`get_concept`'s 160-char cap (falling back to unique aliases/IDs and omitting ambiguous
+    or unlookupable entries regardless of order), and every published identifier resolves to its exact object via
+    `tools/call`."""
     standalone = load_gateway_config(STANDALONE)
     (orders,) = standalone.tables
     long_table = "t" * 300
@@ -482,51 +484,96 @@ def test_references_give_exact_usable_identifiers_that_round_trip_through_tools(
         metric_id="metric:x/" + "a" * 300, name="a" * 300, display_name="Aliased", description="Has short synonym.",
         synonyms=("short_metric_alias",), sql_expression="SUM(sessions)", source_tables=(orders.fq_name,),
     )
+    shared_metric_a = MetricSpec(
+        metric_id="metric:x/shared_a", name="shared_metric", display_name="Shared A", description="",
+        sql_expression="SUM(orders)", source_tables=(orders.fq_name,),
+    )
+    shared_metric_b = MetricSpec(
+        metric_id="metric:x/shared_b", name="shared_metric", display_name="Shared B", description="",
+        sql_expression="SUM(sessions)", source_tables=(orders.fq_name,),
+    )
     unlookupable_metric = MetricSpec(
         metric_id="metric:x/" + "u" * 300, name="u" * 300, display_name="U" * 300, description="",
         sql_expression="COUNT(*)", source_tables=(orders.fq_name,),
     )
     max_concept = ConceptSpec(concept_id="concept:x/" + "c" * 150, title="Max Concept", description="")
     aliased_concept = ConceptSpec(concept_id="concept:x/" + "z" * 300, title="Short Concept Title", description="")
+    dup_concept_a = ConceptSpec(concept_id="concept:x/" + "d" * 180, title="Orders", description="")
+    dup_concept_b = ConceptSpec(concept_id="concept:x/" + "e" * 180, title="Orders", description="")
     unlookupable_concept = ConceptSpec(concept_id="concept:x/" + "q" * 300, title="Q" * 300, description="")
-    config = dataclasses.replace(
-        standalone,
-        tables=tables,
-        metrics=(max_metric, aliased_metric, unlookupable_metric),
-        concepts=(max_concept, aliased_concept, unlookupable_concept),
-        policies=(),
-        allowed_datasets=(("acme-dwh", "curated"), ("acme-dwh-eu", "curated")),
-    )
     keys_json = '{"local": "test-key-roundtrip-0123456789"}'
-    app, _ = build_asgi_app(config, bq_client=FakeBQClient(rows=[]), keys_json=keys_json)
-    with TestClient(app) as client:
-        wire = Wire(client, MODERN, headers={"Authorization": "Bearer test-key-roundtrip-0123456789"})
-        files = _files(wire)
 
-        table_lines = files[f"{STANDALONE_SKILL}/references/tables.md"].splitlines()[2:]
-        table_ids = [line.split("`")[1] for line in table_lines]
-        assert table_ids == sorted(t.fq_name for t in tables)
-        assert table_lines[2] == f"- `{tables[2].fq_name}` — {'d' * 197}..."
-        for fq in table_ids:
-            res = wire.result("tools/call", {"name": "describe_table", "arguments": {"table": fq}})
-            assert not res.get("isError"), (fq, res)
+    for concept_pair in ((dup_concept_a, dup_concept_b), (dup_concept_b, dup_concept_a)):
+        config = dataclasses.replace(
+            standalone,
+            tables=tables,
+            metrics=(max_metric, aliased_metric, shared_metric_a, shared_metric_b, unlookupable_metric),
+            concepts=(max_concept, aliased_concept, *concept_pair, unlookupable_concept),
+            policies=(),
+            allowed_datasets=(("acme-dwh", "curated"), ("acme-dwh-eu", "curated")),
+        )
+        app, _ = build_asgi_app(config, bq_client=FakeBQClient(rows=[]), keys_json=keys_json)
+        with TestClient(app) as client:
+            wire = Wire(client, MODERN, headers={"Authorization": "Bearer test-key-roundtrip-0123456789"})
+            files = _files(wire)
 
-        metric_lines = files[f"{STANDALONE_SKILL}/references/metrics.md"].splitlines()[2:]
-        metric_keys = [line.split("`")[1] for line in metric_lines]
-        assert metric_keys == ["short_metric_alias", max_metric.name]
-        assert f"- `{max_metric.name}` — {'L' * 117}...\n" in files[f"{STANDALONE_SKILL}/references/metrics.md"]
-        assert unlookupable_metric.name not in files[f"{STANDALONE_SKILL}/references/metrics.md"]
-        for key in metric_keys:
-            res = wire.result("tools/call", {"name": "get_metric", "arguments": {"query": key}})
-            assert not res.get("isError"), (key, res)
+            table_lines = files[f"{STANDALONE_SKILL}/references/tables.md"].splitlines()[2:]
+            table_ids = [line.split("`")[1] for line in table_lines]
+            assert table_ids == sorted(t.fq_name for t in tables)
+            assert table_lines[2] == f"- `{tables[2].fq_name}` — {'d' * 197}..."
+            for fq in table_ids:
+                res = wire.result("tools/call", {"name": "describe_table", "arguments": {"table": fq}})
+                assert not res.get("isError") and res["structuredContent"]["fq_name"] == fq, (fq, res)
 
-        concept_lines = files[f"{STANDALONE_SKILL}/references/concepts.md"].splitlines()[2:]
-        concept_keys = [line.split("`")[1] for line in concept_lines]
-        assert concept_keys == [max_concept.concept_id, "Short Concept Title"]
-        assert unlookupable_concept.concept_id not in files[f"{STANDALONE_SKILL}/references/concepts.md"]
-        for key in concept_keys:
-            res = wire.result("tools/call", {"name": "get_concept", "arguments": {"query": key}})
-            assert not res.get("isError"), (key, res)
+            metric_lines = files[f"{STANDALONE_SKILL}/references/metrics.md"].splitlines()[2:]
+            metric_keys = [line.split("`")[1] for line in metric_lines]
+            expected_metrics = {
+                "short_metric_alias": aliased_metric.metric_id,
+                max_metric.name: max_metric.metric_id,
+                shared_metric_a.metric_id: shared_metric_a.metric_id,
+                shared_metric_b.metric_id: shared_metric_b.metric_id,
+            }
+            assert metric_keys == list(expected_metrics)
+            assert f"- `{max_metric.name}` — {'L' * 117}...\n" in files[f"{STANDALONE_SKILL}/references/metrics.md"]
+            assert unlookupable_metric.name not in files[f"{STANDALONE_SKILL}/references/metrics.md"]
+            for key, expected_id in expected_metrics.items():
+                res = wire.result("tools/call", {"name": "get_metric", "arguments": {"query": key}})
+                body = res["structuredContent"]
+                assert not res.get("isError") and not body["ambiguous"] and body["metric_id"] == expected_id, (key, res)
+
+            concept_lines = files[f"{STANDALONE_SKILL}/references/concepts.md"].splitlines()[2:]
+            concept_keys = [line.split("`")[1] for line in concept_lines]
+            expected_concepts = {
+                max_concept.concept_id: max_concept.concept_id,
+                "Short Concept Title": aliased_concept.concept_id,
+            }
+            assert concept_keys == list(expected_concepts)
+            assert "Orders" not in files[f"{STANDALONE_SKILL}/references/concepts.md"]
+            assert unlookupable_concept.concept_id not in files[f"{STANDALONE_SKILL}/references/concepts.md"]
+            for key, expected_id in expected_concepts.items():
+                res = wire.result("tools/call", {"name": "get_concept", "arguments": {"query": key}})
+                body = res["structuredContent"]
+                assert not res.get("isError") and body["concept_id"] == expected_id, (key, res)
+
+
+def test_building_metric_references_scales_linearly():
+    """Ordinary unique metric names resolve via a precomputed index in linear time, not an O(n^2) scan."""
+    standalone = load_gateway_config(STANDALONE)
+    (orders,) = standalone.tables
+    metrics = tuple(
+        MetricSpec(
+            metric_id=f"metric:x/m{i}", name=f"metric_{i}", display_name=f"Metric {i}",
+            description="Metric description.", sql_expression="COUNT(*)", source_tables=(orders.fq_name,),
+        )
+        for i in range(4_000)
+    )
+    config = dataclasses.replace(standalone, metrics=metrics, policies=())
+    engine = SemanticEngine(config, PolicyEngine(config))
+    t0 = time.perf_counter()
+    bundle = engine.build_skill_bundle()
+    elapsed = time.perf_counter() - t0
+    assert bundle is not None and f"{bundle.name}/references/metrics.md" in SkillCatalog(bundle).files
+    assert elapsed < 0.25, f"build_skill_bundle(4000 metrics) took {elapsed:.3f}s (quadratic scan)"
 
 
 def test_bundle_digests_are_identical_across_processes_with_different_hash_seeds():
