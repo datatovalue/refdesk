@@ -1101,7 +1101,10 @@ def test_dashboard_candidates_with_long_worst_case_sql_page_cleanly(monkeypatch,
     with _wire(_triage_app(), version) as wire:
         pages = _pages(wire, "list_dashboard_candidates", {"limit": 100, "include_sql": True}, "candidates")
     assert len(pages) > 5
-    assert [row for page in pages for row in page["candidates"]] == rows
+    # Sample SQL is untrusted free text, so its NULs are stripped before paging; everything else comes back whole.
+    assert [row for page in pages for row in page["candidates"]] == [
+        {**row, "sample_sql": sql.replace("\x00", "")} for row in rows
+    ]
 
 
 def test_an_empty_triage_listing_is_an_empty_list_without_a_cursor(monkeypatch):

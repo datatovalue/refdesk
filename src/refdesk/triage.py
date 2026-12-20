@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from refdesk.config import ColumnSpec, GatewayConfig, TableSpec
+from refdesk.mcp_common import sanitize_control_and_bidi
 
 _UNKNOWN_PRIVACY = "unclassified"
 _PRIVACY_REVIEW = "WARNING: unclassified upstream column — verify PII/privacy status and aggregation grain before exposing"
@@ -14,13 +15,14 @@ _UNCONFIRMED_PRIVACY = ("", "none", _UNKNOWN_PRIVACY)
 
 
 def _neutralize_untrusted_text(text: str) -> str:
-    text = re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", "", text)
+    text = sanitize_control_and_bidi(text)
     text = re.sub(r"@(?=(?:channel|here|everyone)\b)", "@\u200b", text, flags=re.IGNORECASE)
     return re.sub(r"``(?=`)", "``\u200b", text)
 
 
 def sanitize_untrusted_text(text: str) -> str:
-    """Neutralize control characters, GitHub @user and @org/team mentions, code fences, raw HTML and entities."""
+    """Neutralize terminal escapes, control, bidi and tag characters, GitHub @user and @org/team mentions, code
+    fences, raw HTML and entities."""
     # Escaping `&` first keeps an entity such as `&#64;` from rendering as a live `@`.
     text = _neutralize_untrusted_text(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     # An `@` not glued to an ASCII letter or digit can start a mention once Markdown renders: after `_x_`, a

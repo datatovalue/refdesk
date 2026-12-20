@@ -83,6 +83,25 @@ _TOOL_NAME = re.compile(r"[A-Za-z0-9_.-]{1,128}")
 _CLIPPED_MARK = " [truncated]"
 _MIN_TEXT_ROOM = len(_CLIPPED_MARK) + 12  # the mark plus one character at its longest escaped form
 
+# Untrusted text that reaches an agent or a terminal: ANSI CSI (7- and 8-bit) and OSC escape sequences, then the
+# remaining C0 and C1 controls except tab and newline, then bidi controls (Trojan Source), then tag characters
+# (invisible instructions; they also drop the subdivision of a tag-sequence flag emoji). ZWSP, ZWNJ and ZWJ stay:
+# emoji and Indic text need ZWJ, and triage inserts ZWSP on purpose.
+_ANSI_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x9b[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+_BIDI_CONTROL = re.compile("[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+_TAG_CHARACTER = re.compile("[\U000e0000-\U000e007f]")
+
+
+def sanitize_control_and_bidi(text: str) -> str:
+    """`text` without terminal escape sequences, control characters (tab and newline stay), bidi controls or tag
+    characters. Idempotent: once the controls are gone, nothing left can form a sequence again. Never applied to
+    `run_query` cells, which must come back exactly as stored."""
+    text = _ANSI_ESCAPE.sub("", text)
+    text = _CONTROL.sub("", text)
+    text = _BIDI_CONTROL.sub("", text)
+    return _TAG_CHARACTER.sub("", text)
+
 
 class StrictArgModelBase(ArgModelBase):
     """Tool arguments: no unknown keys, no type coercion, and no caller input in validation messages."""
