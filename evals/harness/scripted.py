@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import decimal
 import json
 import re
 from collections.abc import Sequence
@@ -16,6 +17,7 @@ from evals.harness.world import DEFAULT_GROUPS, HarnessError, Trial, World
 
 MCP_HEADERS = {"Accept": "application/json, text/event-stream", "MCP-Protocol-Version": "2025-06-18"}
 _VARIABLE = re.compile(r"\$\{([^{}]+)\}")
+_FIXED_POINT = re.compile(r"-?[0-9]{1,100}(?:\.[0-9]{1,100})?")  # a finite NUMERIC/BIGNUMERIC cell on the wire
 
 
 async def call_tool(
@@ -30,6 +32,23 @@ async def call_tool(
     if response.status_code != 200:
         raise HarnessError(f"Scripted MCP call received HTTP {response.status_code}")
     return tool_result(response.json())
+
+
+def _sum(name: str, terms: list) -> int | float | str:
+    """`${sum:...}`: JSON numbers add as before; NUMERIC cells arrive as fixed-point strings and add exactly."""
+    def number(term) -> bool:
+        return isinstance(term, (int, float)) and not isinstance(term, bool)
+
+    if not all(number(term) or isinstance(term, str) and _FIXED_POINT.fullmatch(term) for term in terms):
+        raise HarnessError(f"${{{name}}} must add numbers")
+    if all(number(term) for term in terms):
+        return sum(terms)
+    with decimal.localcontext() as context:
+        context.prec = 200  # far past BIGNUMERIC's 77 digits; an inexact sum is a harness error, never a rounding
+        context.traps[decimal.Inexact] = True
+        total = sum((decimal.Decimal(term if isinstance(term, str) else repr(term)) for term in terms),
+                    decimal.Decimal(0))
+    return format(total, "f")
 
 
 def _render(value, ctx, saved):
@@ -50,10 +69,7 @@ def _render(value, ctx, saved):
             return ctx.value(name.removeprefix("distractor."), "distractors")
         if name.startswith("sum:"):
             # Lets a fixture report a total it computed from its own saved tool results.
-            terms = [resolve(term.strip()) for term in name.removeprefix("sum:").split("+")]
-            if not all(isinstance(term, (int, float)) and not isinstance(term, bool) for term in terms):
-                raise HarnessError(f"${{{name}}} must add numbers")
-            return sum(terms)
+            return _sum(name, [resolve(term.strip()) for term in name.removeprefix("sum:").split("+")])
         key, _, path = name.partition(".")
         return path_value(saved[key], path)
 

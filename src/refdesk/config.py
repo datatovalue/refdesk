@@ -241,7 +241,9 @@ class TelemetryConfig:
     enabled: bool = True
     actor_id_mode: str = "hashed"            # only "hashed" loads from gateway.yaml; OAuth always hashes
     actor_hash_salt: str = ""
-    log_refused_sql: bool = True
+    # Off by default: a refused query often holds the literal (an email) that refused it. On, failure events carry
+    # the SQL (at most 4,000 characters) and the parser or BigQuery message that quotes it.
+    log_refused_sql: bool = False
     log_sql_fingerprint: bool = True
 
 
@@ -418,7 +420,7 @@ def _as_dataset_pairs(items: list[Any], default_project: str) -> tuple[tuple[str
 
 def _load_standalone_tables(raw_tables: list[dict[str, Any]], default_project: str, default_dataset: str) -> list[TableSpec]:
     out: list[TableSpec] = []
-    for item in raw_tables or []:
+    for idx, item in enumerate(raw_tables or [], start=1):
         proj = item.get("project", default_project)
         ds = item.get("dataset", default_dataset)
         tbl = item["table"]
@@ -444,7 +446,8 @@ def _load_standalone_tables(raw_tables: list[dict[str, Any]], default_project: s
                 owner=yaml_text(item.get("owner")),
                 freshness=yaml_text(item.get("freshness")),
                 partition_field=item.get("partition_field"),
-                require_partition_filter=bool(item.get("require_partition_filter", False)),
+                require_partition_filter=_require_bool(
+                    item, "require_partition_filter", False, f"tables[{idx}].require_partition_filter"),
                 columns=cols,
             )
         )
@@ -574,6 +577,27 @@ def _load_triage(raw_triage: Any) -> TriageConfig:
     return TriageConfig(max_bytes_billed_gib=float(cap), dataset_layers=layers)
 
 
+def _mapping(raw: dict[str, Any], name: str) -> dict[str, Any]:
+    """An optional top-level mapping; absent or empty is `{}`, any other non-mapping fails the load."""
+    value = raw.get(name)
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError(f"`{name}` must be a mapping (got {value!r}).")
+    return value
+
+
+def _require_bool(section: dict[str, Any], key: str, default: bool, path: str) -> bool:
+    """`section[key]` when it is a YAML Boolean; `default` only when the key is absent. A quoted "false", 0, 1,
+    an explicit null or a list fails the load rather than being read as truthy or falsy."""
+    if key not in section:
+        return default
+    value = section[key]
+    if not isinstance(value, bool):
+        raise ValueError(f"`{path}` must be true or false (got {value!r}).")
+    return value
+
+
 def _section(raw: dict[str, Any], name: str, allowed: set[str]) -> dict[str, Any]:
     """An optional top-level mapping whose unknown keys fail the load; absent or empty is `{}`."""
     value = raw.get(name)
@@ -653,9 +677,9 @@ def load_gateway_config(config_path: str | Path) -> GatewayConfig:
         result_cache_s=lim_raw.get("result_cache_s", QueryLimits.result_cache_s),
     )
 
-    fb_raw = raw.get("feedback", {})
+    fb_raw = _mapping(raw, "feedback")
     feedback = FeedbackConfig(
-        enabled=bool(fb_raw.get("enabled", True)),
+        enabled=_require_bool(fb_raw, "enabled", True, "feedback.enabled"),
         max_summary_chars=int(fb_raw.get("max_summary_chars", 500)),
         rate_limit_per_hour=int(fb_raw.get("rate_limit_per_hour", 10)),
         sovereignty_mode=str(fb_raw.get("sovereignty_mode", "pointer_alert")),
@@ -663,17 +687,18 @@ def load_gateway_config(config_path: str | Path) -> GatewayConfig:
         requester_identity=fb_raw.get("requester_identity", FeedbackConfig.requester_identity),
     )
 
-    tel_raw = raw.get("telemetry", {})
+    tel_raw = _mapping(raw, "telemetry")
     actor_id_mode = tel_raw.get("actor_id_mode", "hashed")
     if actor_id_mode != "hashed":
         # `none` and `raw` were never applied: OAuth callers are always hashed and static keys carry no actor.
         raise ValueError(f"`telemetry.actor_id_mode` supports only 'hashed' (got {actor_id_mode!r}).")
     telemetry = TelemetryConfig(
-        enabled=bool(tel_raw.get("enabled", True)),
+        enabled=_require_bool(tel_raw, "enabled", True, "telemetry.enabled"),
         actor_id_mode=actor_id_mode,
         actor_hash_salt=os.environ.get("REFDESK_ACTOR_HASH_SALT") or str(tel_raw.get("actor_hash_salt") or ""),
-        log_refused_sql=bool(tel_raw.get("log_refused_sql", True)),
-        log_sql_fingerprint=bool(tel_raw.get("log_sql_fingerprint", True)),
+        log_refused_sql=_require_bool(
+            tel_raw, "log_refused_sql", TelemetryConfig.log_refused_sql, "telemetry.log_refused_sql"),
+        log_sql_fingerprint=_require_bool(tel_raw, "log_sql_fingerprint", True, "telemetry.log_sql_fingerprint"),
     )
 
     tables: list[TableSpec] = []
@@ -724,7 +749,7 @@ def load_gateway_config(config_path: str | Path) -> GatewayConfig:
     env_hosts = [h.strip() for h in os.environ.get("REFDESK_ALLOWED_HOSTS", "").split(",") if h.strip()]
     allowed_hosts = tuple(env_hosts or srv_cfg.get("allowed_hosts", []))
 
-    auth_cfg = raw.get("auth", {})
+    auth_cfg = _mapping(raw, "auth")
     default_groups = tuple(auth_cfg.get("default_groups", ["group:default/analytics"]))
     default_allow_dataset = _load_default_allow_dataset(auth_cfg, bq_cfg)
     triage = _load_triage(raw.get("triage"))

@@ -38,6 +38,23 @@ def _extract_custom_prop(props: list[dict[str, Any]] | None, key: str) -> str:
     return ""
 
 
+def _partition_filter_required(props: list[dict[str, Any]] | None, rel_path: str) -> bool:
+    """The `requirePartitionFilter` custom property: ODCS custom values are usually strings, so "true"/"false" (any
+    case) and YAML Booleans both work and a missing property is False. Anything else fails the load, since a typo
+    read as False would silently drop the partition requirement."""
+    for item in props or []:
+        if isinstance(item, dict) and item.get("property") == "requirePartitionFilter":
+            value = item.get("value")
+            if isinstance(value, bool):
+                return value
+            if isinstance(value, str) and value.lower() in ("true", "false"):
+                return value.lower() == "true"
+            raise ValueError(
+                f"{rel_path}: customProperties `requirePartitionFilter` must be true or false (got {value!r})."
+            )
+    return False
+
+
 def _parse_codeowners(path: Path) -> dict[str, str]:
     owners: dict[str, str] = {}
     if path.exists():
@@ -116,7 +133,7 @@ def _parse_odcs_contract(
     bq_project = _extract_custom_prop(props, "bigqueryProject") or default_project
     bq_dataset = _extract_custom_prop(props, "bigqueryDataset") or dataset_map.get(domain, default_dataset)
     partition_field = _extract_custom_prop(props, "partitionField") or None
-    req_partition = _extract_custom_prop(props, "requirePartitionFilter").lower() == "true"
+    req_partition = _partition_filter_required(props, rel_path)
 
     out: list[TableSpec] = []
     for schema_obj in doc.get("schema") or []:

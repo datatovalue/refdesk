@@ -143,6 +143,18 @@ MAX_LOGGED_NAME_CHARS = 256         # telemetry.v1 maxLength of `table`, `denied
 # operator-chosen labels (a static key named after a person, a Google group) but never an address.
 _EMAIL_SHAPED = re.compile(r"[^\s@]@[^\s@]")
 _REDACTED = "[redacted]"
+_PROVIDER_REASON_CODE = re.compile(r"[A-Za-z]{1,64}")  # BigQuery's own error `reason` enum, e.g. invalidQuery
+
+
+def _provider_reason(exc: gexc.GoogleAPICallError, error_class: str) -> str:
+    """A BigQuery error for telemetry without its message, which can quote the query's literals: the error type,
+    BigQuery's `reason` code and refdesk's error class."""
+    errors = getattr(exc, "errors", None) or ()
+    code = errors[0].get("reason") if errors and isinstance(errors[0], dict) else None
+    code = code if isinstance(code, str) and _PROVIDER_REASON_CODE.fullmatch(code) else "unknown"
+    return f"BigQuery {type(exc).__name__} ({code}); error_class {error_class}."
+
+
 VIEW_METADATA_NOTE = (
     "BigQuery views do not expose row counts or data refresh timestamps in catalog metadata; run_query returns "
     "data_as_of_utc when base-table metadata is accessible (avoid running a separate freshness query unless "
@@ -1079,6 +1091,9 @@ class GatewayRuntime:
         now_utc = datetime.now(timezone.utc)  # one instant for pinning, partition spans and `stale`
         log_fp = self.config.telemetry.log_sql_fingerprint
         fp = sql_fingerprint(sql) if log_fp else ""
+        # Off (the default): failure events carry no SQL text at all, neither the query nor a parser or BigQuery
+        # message quoting it, since a refused query often holds the very literal (an email) that refused it.
+        log_sql = self.config.telemetry.log_refused_sql
         job = None
         joined = False  # this request waits on an identical query another request started
 
@@ -1243,7 +1258,7 @@ class GatewayRuntime:
                     "question_category": question_category,
                     "error_class": error_class,
                     "reason": reason[:500],
-                    "sql": str(sql)[:4000] if self.config.telemetry.log_refused_sql else None,
+                    "sql": str(sql)[:4000] if log_sql else None,
                 }
             )
 
@@ -1316,8 +1331,8 @@ class GatewayRuntime:
                     "error_class": exc.error_class,
                     "policy_rule": exc.policy_rule,
                     "denied_resource": (exc.denied_resource or "")[:MAX_LOGGED_NAME_CHARS],
-                    "reason": str(exc)[:500],
-                    "sql": str(sql)[:4000] if self.config.telemetry.log_refused_sql else None,
+                    "reason": (str(exc) if log_sql else exc.telemetry_reason)[:500],
+                    "sql": str(sql)[:4000] if log_sql else None,
                 }
             )
             raise ToolError(f"Query rejected: {exc}") from exc
@@ -1329,7 +1344,7 @@ class GatewayRuntime:
                 or str(exc)
             )
             err_cls = classify_error(detail)
-            log_query_error(err_cls, str(detail))
+            log_query_error(err_cls, str(detail) if log_sql else _provider_reason(exc, err_cls))
             raise ToolError(f"BigQuery error ({err_cls}): {detail}") from exc
 
         except TimeoutError as exc:  # concurrent.futures.TimeoutError is TimeoutError on Python 3.11+
@@ -1358,7 +1373,7 @@ class GatewayRuntime:
             raise ToolError(str(exc)) from exc
 
         except Exception as exc:
-            log_query_error("internal", f"{type(exc).__name__}: {exc}")
+            log_query_error("internal", f"{type(exc).__name__}: {exc}" if log_sql else type(exc).__name__)
             raise ToolError("Internal query execution error.") from exc
 
     def report_feedback(

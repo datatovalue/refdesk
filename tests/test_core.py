@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import re
 import shlex
+import shutil
 from dataclasses import replace
 from pathlib import Path
 
@@ -700,3 +701,97 @@ def test_actor_id_mode_supports_only_hashed_at_load(tmp_path: Path, mode):
     with pytest.raises(ValueError, match="actor_id_mode"):
         load_gateway_config(_standalone_with(tmp_path, telemetry={"actor_id_mode": mode}))
     assert load_gateway_config(_standalone_with(tmp_path, telemetry={"actor_id_mode": "hashed"})).telemetry.actor_id_mode == "hashed"
+
+
+# --- Strict gateway booleans ---------------------------------------------------------------------------------------
+
+GATEWAY_BOOLEANS = [
+    ("feedback", "enabled", True),
+    ("telemetry", "enabled", True),
+    ("telemetry", "log_refused_sql", False),
+    ("telemetry", "log_sql_fingerprint", True),
+]
+
+
+def _standalone_edited(tmp_path: Path, edit) -> Path:
+    doc = yaml.safe_load(STANDALONE_CONFIG.read_text(encoding="utf-8"))
+    edit(doc)
+    path = tmp_path / "gateway.yaml"
+    path.write_text(yaml.safe_dump(doc), encoding="utf-8")
+    return path
+
+
+@pytest.mark.parametrize(("section", "key", "default"), GATEWAY_BOOLEANS)
+@pytest.mark.parametrize("bad", ["false", "true", "no", 0, 1, None, [], {}, 1.0])
+def test_gateway_booleans_accept_only_yaml_booleans(tmp_path, section, key, default, bad):
+    path = _standalone_edited(tmp_path, lambda doc: doc.update({section: {**(doc.get(section) or {}), key: bad}}))
+    with pytest.raises(ValueError, match=rf"`{section}\.{key}` must be true or false"):
+        load_gateway_config(path)
+
+
+@pytest.mark.parametrize(("section", "key", "default"), GATEWAY_BOOLEANS)
+def test_gateway_booleans_keep_true_false_and_default_only_when_omitted(tmp_path, section, key, default):
+    def read(cfg):
+        return getattr(getattr(cfg, section), key)
+
+    for value in (True, False):
+        path = _standalone_edited(tmp_path, lambda doc: doc.update({section: {**(doc.get(section) or {}), key: value}}))
+        assert read(load_gateway_config(path)) is value
+    omitted = _standalone_edited(tmp_path, lambda doc: (doc.get(section) or {}).pop(key, None))
+    assert read(load_gateway_config(omitted)) is default
+
+
+@pytest.mark.parametrize("section", ["feedback", "telemetry", "auth"])
+@pytest.mark.parametrize("bad", [False, "off", ["enabled"], 0])
+def test_a_present_non_mapping_section_fails_the_load(tmp_path, section, bad):
+    with pytest.raises(ValueError, match=rf"`{section}` must be a mapping"):
+        load_gateway_config(_standalone_edited(tmp_path, lambda doc: doc.update({section: bad})))
+
+
+@pytest.mark.parametrize("section", ["feedback", "telemetry", "auth"])
+def test_an_empty_section_is_all_defaults(tmp_path, section):
+    cfg = load_gateway_config(_standalone_edited(tmp_path, lambda doc: doc.update({section: None})))
+    assert cfg.feedback.enabled is True and cfg.telemetry.log_refused_sql is False
+
+
+def test_table_require_partition_filter_is_strict(tmp_path):
+    def set_flag(value):
+        return lambda doc: doc["tables"][0].update(require_partition_filter=value)
+
+    for bad in ("false", "true", 0, 1, None):
+        with pytest.raises(ValueError, match=r"`tables\[1\]\.require_partition_filter` must be true or false"):
+            load_gateway_config(_standalone_edited(tmp_path, set_flag(bad)))
+    for value in (True, False):
+        assert load_gateway_config(_standalone_edited(tmp_path, set_flag(value))).tables[0].require_partition_filter is value
+    omitted = _standalone_edited(tmp_path, lambda doc: doc["tables"][0].pop("require_partition_filter", None))
+    assert load_gateway_config(omitted).tables[0].require_partition_filter is False
+
+
+def _acme_with_partition_flag(tmp_path: Path, value: str | None) -> Path:
+    root = tmp_path / "acme"
+    shutil.copytree(ROOT / "examples/acme-commerce", root)
+    contract = root / "contracts/commerce/orders_daily.odcs.yaml"
+    line = '  - {property: requirePartitionFilter, value: "true", vendor: acme}\n'
+    text = contract.read_text(encoding="utf-8")
+    assert text.count(line) == 1
+    replacement = "" if value is None else f"  - {{property: requirePartitionFilter, value: {value}, vendor: acme}}\n"
+    contract.write_text(text.replace(line, replacement), encoding="utf-8")
+    return root / "gateway.yaml"
+
+
+def _orders_daily(cfg):
+    return next(t for t in cfg.tables if t.table == "orders_daily")
+
+
+@pytest.mark.parametrize(("value", "expected"), [
+    ('"true"', True), ('"false"', False), ("true", True), ("false", False), ('"TRUE"', True), ('"False"', False),
+    (None, False),
+])
+def test_odcs_require_partition_filter_keeps_strings_and_booleans(tmp_path, value, expected):
+    assert _orders_daily(load_gateway_config(_acme_with_partition_flag(tmp_path, value))).require_partition_filter is expected
+
+
+@pytest.mark.parametrize("value", ['"yes"', '"ture"', "1", "0", "null", '""', '" true"', "[true]"])
+def test_odcs_require_partition_filter_rejects_any_other_value(tmp_path, value):
+    with pytest.raises(ValueError, match=r"orders_daily\.odcs\.yaml.*requirePartitionFilter"):
+        load_gateway_config(_acme_with_partition_flag(tmp_path, value))

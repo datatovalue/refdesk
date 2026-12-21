@@ -1084,3 +1084,68 @@ def test_every_example_metric_builds_a_query_that_passes_layers_1_to_3(cfg):
         facts = analyze_sql_ast(sql, cfg.data_project, cfg.default_dataset)
         resolved = check_ast_and_policies(facts, cfg, PolicyEngine(cfg), ANALYTICS)
         assert [t.fq_name for t in resolved] == [spec.fq_name], metric.metric_id
+
+
+# --- Gate 4 discloses only the names the query itself typed --------------------------------------------------------
+
+VIEW = ("acme-observatory", "obs_curated", "gsc_site_impressions_daily")       # an approved view
+UPSTREAM = ("acme-observatory", "obs_searchconsole", "searchdata_site_impression")  # a permitted upstream base table
+HIDDEN = ("acme-observatory", "obs_secret_raw", "hidden_base_tbl")           # outside every dataset, behind a view
+TYPED = ("other-proj", "archive", "orders_old")                              # outside, typed by the caller
+META = ("acme-observatory", "obs_curated", "INFORMATION_SCHEMA.TABLES")
+
+
+def _gate4(cfg, referenced, direct):
+    facts = DryRunFacts(statement_type="SELECT", referenced_tables=list(referenced), referenced_routines=[],
+                        bytes_processed=1024)
+    ast_facts = None if direct is None else dataclasses.replace(
+        analyze_sql_ast("SELECT 1 AS x FROM request_activity_daily", cfg.data_project, cfg.default_dataset),
+        direct_tables=tuple(direct))
+    with pytest.raises(QueryRejected) as exc_info:
+        check_dry_run(facts, cfg, ast_facts=ast_facts)
+    return exc_info.value
+
+
+def _names_none(exc: QueryRejected, *tables) -> None:
+    for text in (str(exc), exc.denied_resource or "", exc.telemetry_reason):
+        for _, dataset, table in tables:
+            assert dataset not in text and table not in text
+
+
+def test_gate4_names_outside_tables_the_query_typed(cfg):
+    exc = _gate4(cfg, [TYPED], [TYPED])
+    assert exc.error_class == "outside_dataset"
+    assert exc.denied_resource == "other-proj.archive.orders_old" and "other-proj.archive.orders_old" in str(exc)
+    upper = _gate4(cfg, [TYPED], [tuple(part.upper() for part in TYPED)])  # the same names, typed in another case
+    assert upper.denied_resource == "other-proj.archive.orders_old"
+
+
+@pytest.mark.parametrize(("referenced", "direct"), [
+    pytest.param([HIDDEN], [VIEW], id="allowed-view-outside-base"),
+    pytest.param([UPSTREAM, HIDDEN], [VIEW], id="permitted-and-hidden-upstream"),
+    pytest.param([TYPED, HIDDEN], [VIEW, TYPED], id="mixed-typed-and-hidden"),
+    pytest.param([HIDDEN], None, id="no-ast-facts"),
+    pytest.param([HIDDEN], [], id="empty-ast-facts"),
+    pytest.param([TYPED], None, id="typed-but-unproven"),
+])
+def test_gate4_names_nothing_it_cannot_prove_the_query_typed(cfg, referenced, direct):
+    exc = _gate4(cfg, referenced, direct)
+    assert (exc.error_class, exc.denied_resource) == ("outside_dataset", "upstream_outside_allowed_datasets")
+    _names_none(exc, HIDDEN, TYPED, UPSTREAM)
+
+
+def test_gate4_metadata_names_follow_the_same_rule(cfg):
+    typed = _gate4(cfg, [META], [META])
+    assert typed.error_class == "wildcard_or_metadata" and "INFORMATION_SCHEMA.TABLES" in str(typed)
+    for direct in ([VIEW], None):
+        hidden = _gate4(cfg, [META], direct)
+        assert (hidden.error_class, hidden.denied_resource) == ("wildcard_or_metadata", "upstream_wildcard_or_metadata")
+        assert "INFORMATION_SCHEMA" not in str(hidden)
+
+
+def test_gate4_still_admits_a_permitted_upstream_behind_an_approved_view(cfg):
+    ast_facts = dataclasses.replace(
+        analyze_sql_ast("SELECT 1 AS x FROM request_activity_daily", cfg.data_project, cfg.default_dataset),
+        direct_tables=(VIEW,))
+    check_dry_run(DryRunFacts(statement_type="SELECT", referenced_tables=[UPSTREAM], referenced_routines=[],
+                              bytes_processed=1024), cfg, ast_facts=ast_facts)

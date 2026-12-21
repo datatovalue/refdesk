@@ -367,6 +367,28 @@ def test_telemetry_correlates_undeclared_qualified_tables(acme, caplog, entity, 
 
 def test_telemetry_correlates_qualified_feedback_to_outside_allowlist_list(acme):
     from refdesk.evidence import fetch_telemetry_evidence
+    from refdesk.query_guard import DryRunFacts, QueryRejected, analyze_sql_ast, check_dry_run
+
+    facts = DryRunFacts(
+        statement_type="SELECT", referenced_tables=[("archive", "old", "orders"), ("other-proj", "raw", "events")],
+        referenced_routines=[], bytes_processed=0,
+    )
+    # The query typed both tables, so the refusal may name them.
+    typed = analyze_sql_ast("SELECT o.a FROM `archive.old.orders` AS o CROSS JOIN `other-proj.raw.events` AS e",
+                            acme.data_project, acme.default_dataset)
+    with pytest.raises(QueryRejected) as rejected:
+        check_dry_run(facts, acme, ast_facts=typed)
+    denial = rejected.value
+    assert denial.denied_resource == "archive.old.orders, other-proj.raw.events"
+    row = {"event": "query_rejected", "error_class": denial.error_class, "denied_resource": denial.denied_resource}
+    feedback = replace(FEEDBACK, missing_entity="other-proj.raw.events", related_tables=(), related_job_id="")
+    evidence = fetch_telemetry_evidence(FakeBigQuery([row]), acme, feedback, NOW)
+    assert evidence.error_classes == ("outside_dataset",)
+    unrelated = replace(feedback, missing_entity="elsewhere.raw.events")
+    assert not fetch_telemetry_evidence(FakeBigQuery([row]), acme, unrelated, NOW).error_classes
+
+
+def test_outside_allowlist_refusal_without_ast_facts_names_no_table(acme):
     from refdesk.query_guard import DryRunFacts, QueryRejected, check_dry_run
 
     facts = DryRunFacts(
@@ -376,13 +398,9 @@ def test_telemetry_correlates_qualified_feedback_to_outside_allowlist_list(acme)
     with pytest.raises(QueryRejected) as rejected:
         check_dry_run(facts, acme)
     denial = rejected.value
-    assert denial.denied_resource == "archive.old.orders, other-proj.raw.events"
-    row = {"event": "query_rejected", "error_class": denial.error_class, "denied_resource": denial.denied_resource}
-    feedback = replace(FEEDBACK, missing_entity="other-proj.raw.events", related_tables=(), related_job_id="")
-    evidence = fetch_telemetry_evidence(FakeBigQuery([row]), acme, feedback, NOW)
-    assert evidence.error_classes == ("outside_dataset",)
-    unrelated = replace(feedback, missing_entity="elsewhere.raw.events")
-    assert not fetch_telemetry_evidence(FakeBigQuery([row]), acme, unrelated, NOW).error_classes
+    assert (denial.error_class, denial.denied_resource) == ("outside_dataset", "upstream_outside_allowed_datasets")
+    for name in ("archive", "orders", "other-proj", "events"):
+        assert name not in str(denial)
 
 
 @pytest.mark.parametrize("entity,tables,summary", [
