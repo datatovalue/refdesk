@@ -686,6 +686,58 @@ def test_demand_cluster_keys_match_refdesk(wh):
     assert {r["demand_type"] for r in clusters.values()} == {"column", "metric", "query"}
 
 
+def _insert_live(wh, event: dict, insert_id: str, *, ago: dt.timedelta = dt.timedelta(hours=1)) -> None:
+    """One sink row as the gateway logs it; `live-` ids are deleted again by the `wh` fixture."""
+    payload = {**event, "severity": "INFO", "logger": "refdesk"}
+    with wh._lock:
+        sink.insert_event(wh._con, wh.project, wh._routes[event["event"]], timestamp=NOW - ago,
+                          insert_id=f"live-{insert_id}", payload=payload)
+
+
+def test_the_bare_column_sample_joins_its_denials_in_one_cluster(wh):
+    fixture = json.loads((ROOT / "examples/acme-commerce/sample_feedback_discount_code.json").read_text())
+    _insert_live(wh, {"event": "feedback", "feedback_id": fixture["id"], **fixture["data"]}, "sample-fb")
+    _insert_live(wh, {"event": "policy_denied", "client": "claude_ai", "actor_id": fixture["data"]["actor_id"],
+                      "policy_rule": "contract.uncontracted_column", "error_class": "uncontracted_column",
+                      "denied_resource": "curated_mart.orders_daily.discount_code"}, "sample-denial")
+    clusters = {(r["demand_type"], r["target"]): dict(r.items())
+                for r in run(wh, f"SELECT * FROM {TELEMETRY}.v_demand_clusters`")}
+    discount = clusters[("column", "curated_mart.orders_daily.discount_code")]
+    assert discount["cluster_key"] == "dc_434e31678e645ee0"
+    assert (discount["feedback_count_28d"], discount["denial_count_28d"]) == (4, 9)
+    assert fixture["id"] in discount["feedback_ids"]
+    assert ("entity", "discount_code") not in clusters
+    assert not [r for r in clusters.values() if r["demand_type"] == "entity" and fixture["id"] in r["feedback_ids"]]
+    assert wh.faults == []
+
+
+def test_view_and_refdesk_key_bare_columns_identically(wh):
+    from test_spec import RELATED_TABLE_CASES
+
+    from refdesk.spec import natural_key
+
+    expected = {}
+    for n, (entity, metric, tables, _) in enumerate(RELATED_TABLE_CASES):
+        if isinstance(tables, str):
+            continue  # BigQuery's JSON_VALUE_ARRAY gives NULL for a scalar; DuckDB raises. The writer logs lists only.
+        feedback_id = f"fb_{n + 0xA000:016x}"
+        event = {"event": "feedback", "feedback_id": feedback_id, "client": "claude_ai", "kind": "data_gap",
+                 "urgency": "normal", "summary": "Parity case for the bare-column rule.",
+                 "missing_entity": entity, "stuck_metric": metric}
+        if tables is not None:
+            event["related_tables"] = tables
+        _insert_live(wh, event, f"parity-{n:03d}")
+        expected[feedback_id] = cluster_key(natural_key(feedback_id=feedback_id, missing_entity=entity,
+                                                        stuck_metric=metric, related_tables=tables))
+    actual = {}
+    for row in run(wh, f"SELECT cluster_key, feedback_ids FROM {TELEMETRY}.v_demand_clusters`"):
+        for feedback_id in row["feedback_ids"]:
+            if feedback_id in expected:
+                actual[feedback_id] = row["cluster_key"]
+    assert actual == expected
+    assert wh.faults == []
+
+
 def _terraform_copy(tmp_path: Path) -> Path:
     dest = tmp_path / "terraform"
     dest.mkdir()

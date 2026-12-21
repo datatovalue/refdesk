@@ -424,7 +424,7 @@ run "create_reverse_intelligence_views" {
       one(google_bigquery_table.v_feedback_requesters).table_id == "v_feedback_requesters" &&
       startswith(
         replace(trimspace(output.reverse_intelligence_views_sql.v_feedback_requesters), "/\\s+/", " "),
-        "SELECT feedback_id, requester_email, LOWER(TRIM(IFNULL(missing_entity, ''))) AS missing_entity, LOWER(TRIM(IFNULL(stuck_metric, ''))) AS stuck_metric, timestamp FROM "
+        "SELECT feedback_id, requester_email, LOWER(TRIM(IFNULL(missing_entity, ''))) AS missing_entity, LOWER(TRIM(IFNULL(stuck_metric, ''))) AS stuck_metric, related_tables, timestamp FROM "
       ) &&
       strcontains(output.reverse_intelligence_views_sql.v_feedback_requesters, "${var.billing_project_id}.mcp_feedback.v_feedback") &&
       strcontains(output.reverse_intelligence_views_sql.v_feedback_requesters, "WHERE timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 180 DAY)") &&

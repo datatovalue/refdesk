@@ -155,6 +155,11 @@ def cmd_check_query(args: argparse.Namespace) -> int:
 def _read_feedback_json(path: str) -> tuple[FeedbackInput, TelemetryEvidence]:
     raw = json.loads(Path(path).read_text(encoding="utf-8"))
     fb_data = raw.get("data", raw)
+    related_tables = fb_data.get("related_tables")
+    related_tables = [] if related_tables is None else related_tables
+    if not isinstance(related_tables, list) or not all(isinstance(t, str) for t in related_tables):
+        # tuple() of a string is its characters; refuse it instead of keying the report on them.
+        raise SystemExit(f"{path}: `related_tables` must be a JSON array of table names.")
     fb = FeedbackInput(
         feedback_id=raw.get("id") or fb_data.get("feedback_id") or "fb_manual000001",
         kind=fb_data["kind"],
@@ -168,7 +173,7 @@ def _read_feedback_json(path: str) -> tuple[FeedbackInput, TelemetryEvidence]:
         missing_entity=fb_data.get("missing_entity", ""),
         stuck_metric=fb_data.get("stuck_metric", ""),
         expected_vs_actual=fb_data.get("expected_vs_actual", ""),
-        related_tables=tuple(fb_data.get("related_tables", [])),
+        related_tables=tuple(related_tables),
         related_job_id=fb_data.get("related_job_id", ""),
         suggested_grain=fb_data.get("suggested_grain", ""),
     )
