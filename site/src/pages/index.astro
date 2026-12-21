@@ -1,9 +1,6 @@
 ---
 import "../styles/global.css";
-import SixPillarsGrid from "../components/diagrams/SixPillarsGrid.astro";
 import ArchitectureLoopDiagram from "../components/diagrams/ArchitectureLoopDiagram.astro";
-import QueryShieldDiagram from "../components/diagrams/QueryShieldDiagram.astro";
-import DemandFlywheelDiagram from "../components/diagrams/DemandFlywheelDiagram.astro";
 
 const version = "0.2.0";
 const tag = `v${version}`;
@@ -31,111 +28,92 @@ metrics:
     source_tables: ["acme-dwh.curated.orders_daily"]
 
 policies:
-  - {id: "yaml.block_personal_data", effect: "forbid", resource_kind: "column",
-     personal_data_ne_none: true, unless_groups: ["group:default/privacy"]}`;
+  - {id: "yaml.block_personal_data", effect: "forbid",
+     resource_kind: "column", personal_data_ne_none: true,
+     unless_groups: ["group:default/privacy"]}`;
 
-const guardOutput = [
-  ["$ refdesk check-query --config examples/acme-commerce/gateway.yaml --groups group:default/analytics \\", "muted"],
-  ["    --sql \"SELECT event_date, customer_email FROM staging.customer_events WHERE event_date = DATE '2026-12-01'\"", "muted"],
-  ["{", ""],
-  ["  \"status\": \"rejected\",", "fail"],
-  ["  \"error_class\": \"policy_denied\",", "fail"],
-  ["  \"policy_rule\": \"global.personal_data_restricted\",", ""],
-  ["  \"denied_resource\": \"dataset:staging/customer_events.customer_email\"", ""],
-  ["}", ""],
+type Token = { text: string; cls?: string };
+
+function tokenizeYamlLine(line: string): Token[] {
+  const tokens: Token[] = [];
+  const pattern = /("[^"]*")|(\b(?:true|false)\b)|(\b\d+\b)|([A-Za-z_][A-Za-z0-9_]*(?=\s*:))|(\b(?:DATE|INT64|STRING)\b)/g;
+  let last = 0;
+  for (const match of line.matchAll(pattern)) {
+    const idx = match.index ?? 0;
+    if (idx > last) tokens.push({ text: line.slice(last, idx) });
+    if (match[1]) tokens.push({ text: match[1], cls: "tok-str" });
+    else if (match[2]) tokens.push({ text: match[2], cls: "tok-kw" });
+    else if (match[3]) tokens.push({ text: match[3], cls: "tok-num" });
+    else if (match[4]) tokens.push({ text: match[4], cls: "tok-key" });
+    else if (match[5]) tokens.push({ text: match[5], cls: "tok-kw" });
+    last = idx + match[0].length;
+  }
+  if (last < line.length) tokens.push({ text: line.slice(last) });
+  return tokens;
+}
+
+const yamlLines = gatewayYaml.split("\n").map((line, idx) => ({
+  num: idx + 1,
+  tokens: tokenizeYamlLine(line),
+}));
+
+const gates = [
+  ["Gate 1", "Lexer", "SELECT / WITH only · blocks DDL, DML, ML.*"],
+  ["Gate 2", "Scope AST", "Resolves CTEs & joins via sqlglot BigQuery"],
+  ["Gate 3", "Policies", "Group, column, PII & partition-span rules"],
+  ["Gate 4", "Free Dry-Run", "Checks base tables behind views & scan cap"],
 ];
 
-const ticketOutput = [
-  ["$ refdesk synth-ticket --config gateway.yaml --latest --live-bq", "muted"],
-  ["# [P1] Expose `discount_code` from `staging.customer_events` into `curated_mart.orders_daily`", "pass"],
-  ["- Root Cause: `unexposed_existing_column`", ""],
-  ["- Demand (30d): 4 actors · 5 failed queries (`uncontracted_column`) · impact: blocked", ""],
-  ["- Warehouse: `acme-analytics.staging.customer_events.discount_code` (STRING, personal data: none)", ""],
-  ["- Changes: `models/orders_daily.sqlx` + `contracts/commerce/orders_daily.odcs.yaml` + acceptance SQL", ""],
+const loopSteps = [
+  ["Step 1", "Stuck", "Missing column or metric blocks an answer"],
+  ["Step 2", "Confirmed feedback", "User approves PII-checked report_feedback card"],
+  ["Step 3", "28d clusters", "refdesk demand ranks repeated gaps across actors"],
+  ["Step 4", "Checked draft PR", "Identifier-only spec + fail-closed git tree check"],
 ];
 
-const demandFlow = `refdesk demand                    ranks 28-day clusters of feedback, denials and recurring queries
-refdesk spec --create-issue       files an identifier-only spec.v1 issue, Tier A or Tier B
-refdesk:factory-ready             a maintainer approves a Tier A spec for the factory
-refdesk spec-check --stage post   only the spec's files change; no other access changes
-refdesk shipped-add               records the change in shipped.yaml
-list_tables + notify-shipped      What's New for callers who can see the tables, and Slack`;
-
-// Every cell strictly <= 15 words.
-const capabilities = [
-  [
-    "Query & column guard",
-    "GoogleSQL lexer + sqlglot AST + Cedar/YAML",
-    "Blocks non-SELECT SQL, uncontracted or personalData columns, and SELECT * on restricted tables.",
-  ],
-  [
-    "Cost & scan caps",
-    "Dry-run + maximum_bytes_billed + Cloud Quotas",
-    "Enforces per-query byte, row, timeout, and partition-span caps plus daily project quotas.",
-  ],
-  [
-    "Shared metrics",
-    "Stringline (ODCS, Ossie, OKF) or YAML",
-    "Serves group-filtered SQL metric formulas via MCP tools, resources, and Claude skill zips.",
-  ],
-  [
-    "Team & user auth",
-    "Static Bearer keys + OAuth 2.1 JWT",
-    "Supports per-connector keys and asymmetric OIDC JWTs with salted hashed actor IDs.",
-  ],
-  [
-    "Confirmed feedback",
-    "report_feedback (readOnlyHint=False)",
-    "Triggers client confirmation, blocks PII and row dumps, and logs CloudEvents to BigQuery.",
-  ],
-  [
-    "Ticket synthesis",
-    "triage + synth-ticket + triage-mcp",
-    "Joins feedback, 30-day query failures, and INFORMATION_SCHEMA.COLUMNS into diffs or GitHub issues.",
-  ],
-  [
-    "Demand to spec",
-    "demand + spec --create-issue",
-    "Ranks 28-day demand and files identifier-only spec.v1 issues, Tier A or Tier B.",
-  ],
-  [
-    "Change guard",
-    "spec-check --stage pre | post",
-    "Re-derives the tier and refuses changes beyond the spec's files or access.",
-  ],
-  [
-    "What's New",
-    "shipped.yaml + notify-shipped",
-    "Announces shipped changes in list_tables and Slack from fixed templates.",
-  ],
-];
-
-const schemas = [
-  [
-    "Feedback CloudEvent",
-    "/schemas/feedback.v1.schema.json",
-    "dev.refdesk.feedback.v1 — user-confirmed gap reports with impact, goal, and trace ID.",
-  ],
-  [
-    "Telemetry event",
-    "/schemas/telemetry.v1.schema.json",
-    "Stdout JSON log schema for queries, fingerprints, table/metric misses, and policy denials.",
-  ],
-  [
-    "Synthesized ticket",
-    "/schemas/ticket.v1.schema.json",
-    "Engineering ticket with 30-day demand counts, column matches, file diffs, and acceptance SQL.",
-  ],
-  [
-    "Demand spec",
-    "/schemas/spec.v1.schema.json",
-    "Identifier-only spec of a demand cluster: change type, risk tier, target files, checks.",
-  ],
-  [
-    "Shipped log",
-    "/schemas/shipped.v1.schema.json",
-    "shipped.yaml entries that feed What's New and notify-shipped.",
-  ],
+const features = [
+  {
+    title: "Control & safety",
+    desc: "Group and column policies, PII blocks, and a service account with zero write IAM.",
+    href: "/docs/security-and-limits/",
+    link: "Security & policies →",
+    icon: "shield",
+  },
+  {
+    title: "Shared metric SQL",
+    desc: "Serve canonical formulas from YAML or Stringline so every chat computes the same number.",
+    href: "/docs/semantic-layer/",
+    link: "Semantic layer →",
+    icon: "layers",
+  },
+  {
+    title: "Hard cost caps",
+    desc: "Free dry-run byte caps, partition-span rules, row limits, and daily quotas stop bad scans.",
+    href: "/docs/security-and-limits/#cost-caps",
+    link: "Cost caps →",
+    icon: "gauge",
+  },
+  {
+    title: "Zero-write telemetry",
+    desc: "Structured stdout logs stream through Cloud Logging sinks into your own BigQuery project.",
+    href: "/docs/architecture/#zero-write-iam",
+    link: "Zero-write sinks →",
+    icon: "activity",
+  },
+  {
+    title: "Confirmed feedback",
+    desc: "A user-approved feedback card captures data gaps while blocking PII and raw row dumps.",
+    href: "/docs/feedback-and-triage/",
+    link: "Feedback & triage →",
+    icon: "feedback",
+  },
+  {
+    title: "Prioritized triage",
+    desc: "Rank 28-day demand clusters across users, draft checked specs, and announce shipped updates.",
+    href: "/docs/demand-and-factory/",
+    link: "Demand & factory →",
+    icon: "loop",
+  },
 ];
 ---
 
@@ -167,6 +145,7 @@ const schemas = [
   </head>
   <body>
     <a class="skip" href="#main">Skip to content</a>
+
     <header class="site-header">
       <div class="wrap">
         <a class="wordmark" href="/" aria-label="Refdesk home">
@@ -175,12 +154,11 @@ const schemas = [
           </span>
           refdesk
         </a>
-        <nav aria-label="Sections">
+        <nav aria-label="Primary">
           <ul>
             <li><a href="/docs/">Docs</a></li>
-            <li class="d"><a href="#loop">How it works</a></li>
-            <li class="d"><a href="#quickstart">Quickstart</a></li>
-            <li class="d"><a href="#limits">Limits</a></li>
+            <li class="nav-wide"><a href="#loop">How it works</a></li>
+            <li><a href="#quickstart">Quickstart</a></li>
             <li><a href="https://github.com/datatovalue/refdesk">GitHub</a></li>
           </ul>
         </nav>
@@ -188,273 +166,549 @@ const schemas = [
     </header>
 
     <main id="main">
+      <!-- 1. HERO -->
       <section class="hero" aria-labelledby="title">
-        <div class="wrap">
-          <p class="descriptor">
-            <span class="nowrap">Read-only MCP server for BigQuery.</span>{" "}
-            <span class="nowrap">Self-hosted, MIT.</span>
-          </p>
-          <h1 id="title">
-            Self-serve analytics<br class="m" /> that tells you<br class="d" /> what<br class="m" /> to build next.
-          </h1>
-          <p class="lead prose">
-            Teams query BigQuery from Claude or Cursor, on your metric SQL and inside your PII and cost limits. What
-            they can't get comes back ranked, as a draft you review.
-          </p>
+        <div class="wrap hero-grid">
+          <div>
+            <p class="eyebrow">
+              <span class="eyebrow-dot" aria-hidden="true"></span>
+              <span class="m">Read-only BigQuery MCP · Self-hosted · MIT</span>
+              <span class="d">Read-only MCP server for BigQuery · Self-hosted · MIT</span>
+            </p>
+            <h1 id="title">Self-serve analytics that tells you what to build next.</h1>
+            <p class="lead">
+              Teams query BigQuery from Claude or Cursor, on your metric SQL and inside your PII and cost limits. What
+              they can't get comes back ranked, as a draft you review.
+            </p>
+
+            <div class="actions">
+              <a class="button" href="/docs/getting-started/">Get started</a>
+              <div class="install-chip">
+                <span class="install-prompt" aria-hidden="true">$</span>
+                <code class="m">pip install refdesk=={version}</code>
+                <code class="d">uv tool install refdesk=={version}</code>
+                <button type="button" class="copy-btn" aria-label="Copy install command" hidden>
+                  <svg
+                    class="copy-icon"
+                    width="14"
+                    height="14"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    aria-hidden="true"
+                  >
+                    <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
+                    <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                  </svg>
+                  <span class="copy-state" aria-live="polite"></span>
+                </button>
+              </div>
+            </div>
+
+            <p class="hero-meta">
+              <a href="https://github.com/datatovalue/refdesk">GitHub <span aria-hidden="true">↗</span></a>
+              <span aria-hidden="true">·</span>
+              <span>{tag}</span>
+              <span aria-hidden="true">·</span>
+              <span>MIT</span>
+              <span class="d" aria-hidden="true">·</span>
+              <a class="d" href="/docs/connect/">Connect Claude &amp; Cursor</a>
+            </p>
+          </div>
 
           <figure class="ledger" aria-labelledby="ledger-cap">
-            <p class="ledger-head"><span>acme-analytics · one day</span><span>example data</span></p>
-            <ul>
-              <li class="row pass">
-                <p class="line"><span><span class="glyph" aria-hidden="true">✓</span><span class="sr">Answered:</span> 142 queries answered</span><span class="fig">≈ $0.19</span></p>
-                <p class="detail">61 metric lookups · 31 GiB billed<span class="d"> · all passed 4 gates</span></p>
+            <div class="window-bar">
+              <span class="window-title">
+                <span class="window-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+                <span>acme-analytics · one day</span>
+              </span>
+              <span class="window-tag">example data</span>
+            </div>
+            <ul class="ledger-rows">
+              <li class="ledger-row pass">
+                <p class="ledger-line">
+                  <span class="ledger-label">
+                    <span class="glyph" aria-hidden="true">✓</span>
+                    <span class="sr">Answered:</span>
+                    <span>142 queries answered</span>
+                  </span>
+                  <span class="ledger-fig">≈ $0.19</span>
+                </p>
+                <p class="ledger-detail">
+                  61 metric lookups · 31 GiB<span class="m"> · 4 gates</span><span class="d"> billed · all passed 4 gates</span>
+                </p>
               </li>
-              <li class="row fail">
-                <p class="line"><span><span class="glyph" aria-hidden="true">✕</span><span class="sr">Refused:</span> 3 refused before they ran</span><span class="fig">$0.00</span></p>
-                <p class="detail">customer_email<span class="d"> (personalData)</span> · 4.2 TiB scan · SELECT *</p>
+              <li class="ledger-row fail">
+                <p class="ledger-line">
+                  <span class="ledger-label">
+                    <span class="glyph" aria-hidden="true">✕</span>
+                    <span class="sr">Refused:</span>
+                    <span>3 refused before they ran</span>
+                  </span>
+                  <span class="ledger-fig">$0.00</span>
+                </p>
+                <p class="ledger-detail">
+                  customer_email<span class="d"> (personalData)</span> · 4.2 TiB scan · SELECT *
+                </p>
               </li>
-              <li class="row next">
-                <p class="line"><span><span class="glyph" aria-hidden="true">▸</span><span class="sr">Drafted:</span> 1 spec drafted for review</span><span class="fig">4 actors<span class="d"> · 28d</span></span></p>
-                <p class="detail">expose discount_code<span class="d"> in orders_daily</span> · spec-check pass</p>
+              <li class="ledger-row next">
+                <p class="ledger-line">
+                  <span class="ledger-label">
+                    <span class="glyph" aria-hidden="true">▸</span>
+                    <span class="sr">Drafted:</span>
+                    <span>1 spec drafted for review</span>
+                  </span>
+                  <span class="ledger-fig">4 actors<span class="d"> · 28d</span></span>
+                </p>
+                <p class="ledger-detail">
+                  expose discount_code<span class="d"> in orders_daily</span> · spec-check pass
+                </p>
               </li>
             </ul>
-            <figcaption id="ledger-cap">Zero BigQuery write IAM. <span class="m">Logs stay</span><span class="d">Telemetry and feedback stay</span> in your GCP project.</figcaption>
+            <figcaption class="ledger-foot" id="ledger-cap">
+              Zero BigQuery write IAM. Telemetry and feedback stay in your GCP project.
+            </figcaption>
           </figure>
+        </div>
+      </section>
 
-          <div class="actions">
-            <a class="button" href="/docs/getting-started/">Get started</a>
-            <div class="install-chip">
-              <code class="m">pip install refdesk</code>
-              <code class="d">uv tool install refdesk=={version}</code>
-              <button type="button" class="copy-btn" aria-label="Copy install command" hidden>
-                <svg class="copy-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
-                  <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
-                </svg>
-                <span class="copy-state" aria-live="polite"></span>
+      <!-- 2. INTERACTIVE 3-TAB PRODUCT WALKTHROUGH -->
+      <section id="loop" aria-labelledby="loop-h">
+        <div class="wrap" id="how-it-works">
+          <div class="section-head">
+            <p class="kicker">How it works</p>
+            <h2 id="loop-h">One YAML boundary. Four query gates. Ranked drafts from real demand.</h2>
+            <p class="section-sub">
+              Define approved datasets, column policies, and metric SQL once—Refdesk blocks unsafe or runaway queries
+              before BigQuery bills a cent and turns repeated gaps into reviewed specs.
+            </p>
+          </div>
+
+          <div class="tabs-shell" data-tabs>
+            <div class="tablist" role="tablist" aria-label="Refdesk workflow">
+              <button
+                type="button"
+                role="tab"
+                id="tab-define"
+                class="tab-btn"
+                aria-selected="true"
+                aria-controls="panel-define"
+              >
+                <span class="tab-step">01</span>
+                <span>Define once</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                id="tab-shield"
+                class="tab-btn"
+                aria-selected="false"
+                aria-controls="panel-shield"
+                tabindex="-1"
+              >
+                <span class="tab-step">02</span>
+                <span>Blocked at $0.00</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                id="tab-demand"
+                class="tab-btn"
+                aria-selected="false"
+                aria-controls="panel-demand"
+                tabindex="-1"
+              >
+                <span class="tab-step">03</span>
+                <span>Demand becomes a draft</span>
               </button>
             </div>
-            <a class="cta-link d" href="https://github.com/datatovalue/refdesk">GitHub <span aria-hidden="true">↗</span></a>
-            <span class="cta-meta d">{tag} · MIT</span>
+
+            <!-- Tab 1: Define once -->
+            <div role="tabpanel" id="panel-define" class="tabpanel" aria-labelledby="tab-define">
+              <div class="define-split">
+                <div class="code-window">
+                  <div class="window-bar">
+                    <span class="window-title">
+                      <span class="window-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+                      <span>examples/standalone/gateway.yaml</span>
+                    </span>
+                    <span class="window-tag">standalone · synthetic</span>
+                  </div>
+                  <pre tabindex="0"><code>{yamlLines.map((row) => (<span class="code-line"><span class="ln">{row.num}</span>{row.tokens.map((t) => (t.cls ? <span class={t.cls}>{t.text}</span> : t.text))}{"\n"}</span>))}</code></pre>
+                </div>
+
+                <ul class="callout-rail">
+                  <li class="callout-item">
+                    <div class="callout-head">
+                      <span class="callout-key">bigquery:</span>
+                      <h3>Projects &amp; job limits</h3>
+                    </div>
+                    <p>
+                      Separates billing from data projects, allowlists <code>acme-dwh.curated</code>, and caps bytes
+                      billed, rows, and query timeout.
+                    </p>
+                  </li>
+                  <li class="callout-item">
+                    <div class="callout-head">
+                      <span class="callout-key">tables:</span>
+                      <h3>Contracted columns &amp; partitions</h3>
+                    </div>
+                    <p>
+                      Exposes only declared columns on <code>curated.orders_daily</code>, requires an{" "}
+                      <code>order_date</code> filter, and marks <code>personal_data</code>.
+                    </p>
+                  </li>
+                  <li class="callout-item">
+                    <div class="callout-head">
+                      <span class="callout-key">metrics:</span>
+                      <h3>Canonical SQL formulas</h3>
+                    </div>
+                    <p>
+                      Publishes <code>conversion_rate</code> over MCP skills—or points <code>stringline.estate_dir</code>{" "}
+                      at a <a href="https://stringline.org">Stringline</a> estate.
+                    </p>
+                  </li>
+                  <li class="callout-item">
+                    <div class="callout-head">
+                      <span class="callout-key">policies:</span>
+                      <h3>Group &amp; PII rules</h3>
+                    </div>
+                    <p>
+                      Forbids any column where <code>personal_data != none</code> (and <code>SELECT *</code> on that
+                      table) outside <code>group:default/privacy</code>.
+                    </p>
+                  </li>
+                </ul>
+              </div>
+            </div>
+
+            <!-- Tab 2: Blocked at $0.00 -->
+            <div role="tabpanel" id="panel-shield" class="tabpanel" aria-labelledby="tab-shield" hidden>
+              <ol class="step-strip">
+                {
+                  gates.map(([num, title, desc]) => (
+                    <li class="step-node">
+                      <span class="step-num">{num}</span>
+                      <span class="step-title">{title}</span>
+                      <span class="step-desc">{desc}</span>
+                    </li>
+                  ))
+                }
+              </ol>
+
+              <div class="strip-banner">
+                <strong>✕ Rejected before BigQuery scans a byte</strong>
+                <span>Returns a bounded recovery hint to the assistant and logs the refusal to <code>mcp_telemetry</code>.</span>
+              </div>
+
+              <div class="code-window">
+                <div class="window-bar">
+                  <span class="window-title">
+                    <span class="window-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+                    <span>refdesk check-query</span>
+                  </span>
+                  <span class="window-tag">$0.00 billed</span>
+                </div>
+                <pre tabindex="0"><code><span class="tok-muted">$ refdesk check-query --config examples/acme-commerce/gateway.yaml --groups group:default/analytics \</span>
+<span class="tok-muted">    --sql "SELECT event_date, customer_email FROM staging.customer_events WHERE event_date = DATE '2026-12-01'"</span>
+{"{"}
+  <span class="tok-key">"status"</span>: <span class="tok-fail">"rejected"</span>,
+  <span class="tok-key">"error_class"</span>: <span class="tok-fail">"policy_denied"</span>,
+  <span class="tok-key">"policy_rule"</span>: <span class="tok-str">"global.personal_data_restricted"</span>,
+  <span class="tok-key">"denied_resource"</span>: <span class="tok-str">"dataset:staging/customer_events.customer_email"</span>
+{"}"}</code></pre>
+              </div>
+            </div>
+
+            <!-- Tab 3: Demand becomes a draft -->
+            <div role="tabpanel" id="panel-demand" class="tabpanel" aria-labelledby="tab-demand" hidden>
+              <ol class="step-strip">
+                {
+                  loopSteps.map(([num, title, desc]) => (
+                    <li class="step-node">
+                      <span class="step-num">{num}</span>
+                      <span class="step-title">{title}</span>
+                      <span class="step-desc">{desc}</span>
+                    </li>
+                  ))
+                }
+              </ol>
+
+              <div class="demand-grid">
+                <div class="code-window">
+                  <div class="window-bar">
+                    <span class="window-title">
+                      <span class="window-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+                      <span>refdesk synth-ticket</span>
+                    </span>
+                    <span class="window-tag">condensed output</span>
+                  </div>
+                  <pre tabindex="0"><code><span class="tok-muted">$ refdesk synth-ticket --config examples/acme-commerce/gateway.yaml \</span>
+<span class="tok-muted">    --latest --live-bq</span>
+<span class="tok-pass"># [P1] Expose `discount_code` into `curated_mart.orders_daily`</span>
+- <span class="tok-key">**Unique actors affected:**</span> <span class="tok-num">4</span>
+- <span class="tok-key">**Failed queries:**</span> <span class="tok-num">5</span>  <span class="tok-muted">(28d cluster)</span>
+| <span class="tok-str">`staging.customer_events`</span> | <span class="tok-str">`discount_code`</span> | <span class="tok-kw">`STRING`</span> |
+<span class="tok-key">### `models/orders_daily.sqlx` — add_column</span></code></pre>
+                </div>
+
+                <div class="code-window">
+                  <div class="window-bar">
+                    <span class="window-title">
+                      <span class="window-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+                      <span>demand → checked PR</span>
+                    </span>
+                    <span class="window-tag">fail-closed</span>
+                  </div>
+                  <pre tabindex="0"><code><span class="tok-key">refdesk demand</span>                    <span class="tok-muted"># rank 28d gaps</span>
+<span class="tok-key">refdesk spec</span> --cluster-key dc_… --create-issue
+<span class="tok-muted"># label refdesk:factory-ready → human Tier A gate</span>
+<span class="tok-key">refdesk spec-check</span> --stage post   <span class="tok-muted"># verify tree</span>
+<span class="tok-key">refdesk shipped-add</span>               <span class="tok-muted"># What's New</span></code></pre>
+                </div>
+              </div>
+
+              <p class="panel-note">
+                AI nodes in the <a href="/docs/demand-and-factory/">factory recipe</a> hold zero GitHub write
+                credentials; a separate publisher re-verifies the git tree and opens a Draft PR for human review.
+              </p>
+            </div>
           </div>
         </div>
       </section>
 
-      <section id="define" aria-labelledby="define-h">
-        <div class="wrap">
-          <p class="kicker">What you define</p>
-          <h2 id="define-h">
-            One YAML file sets what teams can see, what a query may cost, and what your metrics mean.
-          </h2>
-          <p class="prose">
-            Approved datasets, byte and row caps, column and personal-data policies, and metric SQL sit in{" "}
-            <code>gateway.yaml</code>. Terraform deploys it to Cloud Run under a service account that can only read.
-          </p>
-          <p class="label"><code>gateway.yaml</code> · standalone example, synthetic data</p>
-          <pre tabindex="0"><code>{gatewayYaml}</code></pre>
-          <p class="caption prose">
-            Already on <a href="https://stringline.org">Stringline</a>? Point <code>stringline.estate_dir</code> at your
-            estate and keep the same limits.
-          </p>
-        </div>
-      </section>
-
+      <!-- 3. SIX FEATURES + ONE SPACIOUS ARCHITECTURE VISUAL -->
       <section id="pillars" aria-labelledby="pillars-h">
         <div class="wrap">
-          <p class="kicker">Six integrated parts</p>
-          <h2 id="pillars-h">Safety, shared logic, telemetry, and triage in one package.</h2>
-          <SixPillarsGrid />
-        </div>
-      </section>
+          <div class="section-head">
+            <p class="kicker">Architecture &amp; capabilities</p>
+            <h2 id="pillars-h">Read-only on the query path. Zero-write on the demand loop.</h2>
+            <p class="section-sub">
+              Six focused primitives that keep warehouse access governed while turning user friction into clear
+              engineering signal.
+            </p>
+          </div>
 
-      <section id="loop" aria-labelledby="loop-h">
-        <div class="wrap">
-          <p class="kicker">How it works</p>
-          <h2 id="loop-h">How a refused query becomes a drafted spec.</h2>
-          <ArchitectureLoopDiagram />
-          <p class="label">Blocked before BigQuery runs</p>
-          <QueryShieldDiagram />
-          <pre tabindex="0"><code>{guardOutput.map(([line, tone], i) => <span class={tone}>{i ? "\n" : ""}{line}</span>)}</code></pre>
-          <p class="label">Synthesized from live metadata (summary)</p>
-          <pre tabindex="0"><code>{ticketOutput.map(([line, tone], i) => <span class={tone}>{i ? "\n" : ""}{line}</span>)}</code></pre>
-          <p class="label">From demand to a shipped change</p>
-          <DemandFlywheelDiagram />
-          <pre tabindex="0"><code>{demandFlow}</code></pre>
-          <p class="prose">
-            Only Tier A specs reach the <a href="/docs/demand-and-factory/">factory recipe</a>, and only after a
-            maintainer approves them. AI agents in the factory hold no GitHub write credential; a separate publisher
-            re-runs the checks and opens a Draft PR for a person to review.
-          </p>
-        </div>
-      </section>
-
-      <section id="capabilities" aria-labelledby="capabilities-h">
-        <div class="wrap">
-          <p class="kicker">Capabilities</p>
-          <h2 id="capabilities-h">What runs in the gateway and CLI</h2>
-          <p class="prose">
-            Pairs natively with <a href="https://stringline.org">Stringline</a> (ODCS contracts, Apache Ossie metrics,
-            OKF concepts, Cedar policies) or runs standalone from a single <code>gateway.yaml</code>.
-          </p>
-          <table>
-            <thead>
-              <tr>
-                <th scope="col">Capability</th>
-                <th scope="col">Mechanism</th>
-                <th scope="col">What it does</th>
-              </tr>
-            </thead>
-            <tbody>
-              {
-                capabilities.map(([cap, mech, desc]) => (
-                  <tr>
-                    <th scope="row">{cap}</th>
-                    <td data-label="Mechanism"><code>{mech}</code></td>
-                    <td data-label="Details">{desc}</td>
-                  </tr>
-                ))
-              }
-            </tbody>
-          </table>
-        </div>
-      </section>
-
-      <section id="schemas" aria-labelledby="schemas-h">
-        <div class="wrap">
-          <p class="kicker">Open schemas</p>
-          <h2 id="schemas-h">Warehouse-agnostic JSON Schema 2020-12 contracts</h2>
-          <p class="prose">
-            Log events, feedback, tickets, demand specs, and the shipped log follow versioned schemas published at{" "}
-            <code>https://refdesk.dev/schemas/</code>. See the <a href="/docs/schemas/">schema field reference</a>.
-          </p>
-          <table>
-            <thead>
-              <tr>
-                <th scope="col">Contract</th>
-                <th scope="col">Schema URL</th>
-                <th scope="col">Purpose</th>
-              </tr>
-            </thead>
-            <tbody>
-              {
-                schemas.map(([name, href, purpose]) => (
-                  <tr>
-                    <th scope="row">{name}</th>
-                    <td data-label="Schema URL">
-                      <a href={href}><code>{href}</code></a>
-                    </td>
-                    <td data-label="Purpose">{purpose}</td>
-                  </tr>
-                ))
-              }
-            </tbody>
-          </table>
-        </div>
-      </section>
-
-      <section id="quickstart" aria-labelledby="quickstart-h">
-        <div class="wrap">
-          <p class="kicker">Quickstart</p>
-          <h2 id="quickstart-h">Inspect, check queries, and run locally</h2>
-          <p class="prose">
-            Catalog inspection, skill export, and local SQL policy checks run offline with Python 3.11+ and{" "}
-            <a href="https://docs.astral.sh/uv/">uv</a>. Install Refdesk {version} from PyPI (or{" "}
-            <code>pip install refdesk=={version}</code>). See <a href="/docs/getting-started/">Getting Started</a>{" "}
-            for live BigQuery dry-runs and <a href="/docs/deploy-gcp/">Deploy on GCP</a> for Terraform setup.
-          </p>
-          <pre tabindex="0"><code>uv tool install refdesk=={version}
-refdesk --version</code></pre>
-          <p class="prose">Clone the tag to run the bundled examples and tests:</p>
-          <pre tabindex="0"><code>git clone --branch {tag} https://github.com/datatovalue/refdesk && cd refdesk
-uv venv --python 3.12 .venv
-uv pip install --python .venv/bin/python -e ".[dev]"
-.venv/bin/pytest -q
-
-.venv/bin/refdesk inspect --config examples/standalone/gateway.yaml
-.venv/bin/refdesk check-query --config examples/standalone/gateway.yaml \
-  --sql "SELECT order_date, SUM(orders) FROM curated.orders_daily WHERE order_date >= DATE '2026-12-01' GROUP BY 1"</code></pre>
-        </div>
-      </section>
-
-      <section id="limits" aria-labelledby="limits-h">
-        <div class="wrap">
-          <p class="kicker">Limits</p>
-          <h2 id="limits-h">What {tag} does not do</h2>
-          <ul class="limits prose">
-            <li>
-              <strong>BigQuery + Cloud Run first.</strong> The query guard, log sinks, and Terraform module target GCP
-              BigQuery. The JSON Schemas stay warehouse-agnostic so future Snowflake, Databricks, or Postgres adapters
-              can share the same triage format.
-            </li>
-            <li>
-              <strong>Read-only SELECT subset.</strong> Refdesk rejects DDL, DML, multi-statement scripts, routines,
-              table-valued functions, <code>INFORMATION_SCHEMA</code>, and <code>ML.*</code> / <code>AI.*</code> /{" "}
-              <code>EXTERNAL_QUERY</code> calls.
-            </li>
-            <li>
-              <strong>Constant partition bounds when span caps are on.</strong> When{" "}
-              <code>max_partition_span_days</code> is configured, partition filters must use constant dates or{" "}
-              <code>CURRENT_DATE()</code> intervals; dynamic subquery bounds fail closed.
-            </li>
-            <li>
-              <strong>Narrow automation.</strong> The factory implements only Tier A specs, exposing an allowlisted,
-              non-personal column or adding a metric, and opens a Draft PR that a person reviews and merges. Everything
-              else is a Tier B issue for a person.
-            </li>
-            <li>
-              <strong>Shared keys do not identify individuals.</strong> Static Bearer keys authenticate a connector and
-              its groups with an empty <code>actor_id</code>; per-user salted hashed <code>actor_id</code> attribution
-              requires OAuth 2.1 / OIDC JWT mode.
-            </li>
+          <ul class="feature-grid">
+            {
+              features.map((f) => (
+                <li class="feature-cell">
+                  <div>
+                    {f.icon === "shield" && (
+                      <svg class="feature-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M12 3l7 3v6c0 4.8-3 8.3-7 9.8-4-1.5-7-5-7-9.8V6l7-3z" />
+                        <path d="M9 12l2 2 4-4" />
+                      </svg>
+                    )}
+                    {f.icon === "layers" && (
+                      <svg class="feature-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M12 3l9 4.5-9 4.5-9-4.5L12 3z" />
+                        <path d="M3 12l9 4.5 9-4.5" />
+                        <path d="M3 16.5L12 21l9-4.5" />
+                      </svg>
+                    )}
+                    {f.icon === "gauge" && (
+                      <svg class="feature-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M4.5 16.5a8 8 0 1 1 15 0" />
+                        <path d="M12 13l3.5-3.5" />
+                        <circle cx="12" cy="13" r="1.5" />
+                        <path d="M6 19h12" />
+                      </svg>
+                    )}
+                    {f.icon === "activity" && (
+                      <svg class="feature-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <rect x="3" y="4" width="18" height="16" rx="2" />
+                        <path d="M7 14l2.5-3 2.5 2.5L15 9l2 3" />
+                      </svg>
+                    )}
+                    {f.icon === "feedback" && (
+                      <svg class="feature-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M21 14a2 2 0 0 1-2 2H8l-5 4V6a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v8z" />
+                        <path d="M9.5 10l1.8 1.8 3.7-3.6" />
+                      </svg>
+                    )}
+                    {f.icon === "loop" && (
+                      <svg class="feature-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M3 11a8 8 0 0 1 14.3-4.8L20 9" />
+                        <path d="M20 4v5h-5" />
+                        <path d="M21 13a8 8 0 0 1-14.3 4.8L4 15" />
+                        <path d="M4 20v-5h5" />
+                      </svg>
+                    )}
+                    <h3>{f.title}</h3>
+                    <p>{f.desc}</p>
+                  </div>
+                  <a class="feature-link" href={f.href}>{f.link}</a>
+                </li>
+              ))
+            }
           </ul>
+
+          <div class="arch-block">
+            <ArchitectureLoopDiagram />
+            <div class="docs-strip">
+              <span>Warehouse-agnostic JSON Schema 2020-12 contracts for telemetry, feedback, tickets, specs, and shipped logs.</span>
+              <div class="docs-strip-links">
+                <a href="/docs/">All capabilities →</a>
+                <a href="/docs/schemas/">Open Schemas →</a>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 4. QUICKSTART + HONEST SCOPE (COMPACT 2-COLUMN FINALE) -->
+      <section aria-labelledby="quickstart-h">
+        <div class="wrap finale-grid">
+          <div id="quickstart">
+            <p class="kicker">Quickstart</p>
+            <h2 id="quickstart-h">Inspect, check queries, and run locally.</h2>
+            <p class="section-sub" style="margin-bottom: 18px;">
+              Catalog checks, skill export, and SQL policy validation run offline with Python 3.11+ and{" "}
+              <a href="https://docs.astral.sh/uv/">uv</a>.
+            </p>
+
+            <div class="code-window">
+              <div class="window-bar">
+                <span class="window-title">
+                  <span class="window-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+                  <span>terminal · local verification</span>
+                </span>
+                <span class="window-tag">Python 3.11+</span>
+              </div>
+              <pre tabindex="0"><code><span class="tok-muted"># Install from PyPI (or: pip install refdesk=={version})</span>
+<span class="tok-cmd">uv tool install refdesk=={version}</span>
+<span class="tok-cmd">refdesk --version</span>
+
+<span class="tok-muted"># Clone {tag} for bundled examples &amp; offline SQL checks</span>
+<span class="tok-cmd">git clone --branch {tag} https://github.com/datatovalue/refdesk &amp;&amp; cd refdesk</span>
+<span class="tok-cmd">refdesk inspect --config examples/standalone/gateway.yaml</span>
+<span class="tok-cmd">refdesk check-query --config examples/standalone/gateway.yaml \</span>
+  <span class="tok-cmd">--sql</span> <span class="tok-str">"SELECT order_date, SUM(orders) FROM curated.orders_daily \</span>
+         <span class="tok-str">WHERE order_date &gt;= DATE '2026-12-01' GROUP BY 1"</span></code></pre>
+            </div>
+
+            <div class="quickstart-links">
+              <a href="/docs/getting-started/">Getting started guide →</a>
+              <a href="/docs/connect/">Connect Claude, Cursor &amp; Codex →</a>
+              <a href="/docs/deploy-gcp/">Deploy with Terraform →</a>
+            </div>
+          </div>
+
+          <aside class="scope-card" id="limits" aria-labelledby="limits-h">
+            <p class="kicker">Scope</p>
+            <h2 id="limits-h">Scope &amp; limits in v0.2</h2>
+            <ul class="scope-list">
+              <li>
+                <strong>BigQuery + Cloud Run first.</strong> Runtime guard, log sinks, and Terraform target GCP BigQuery
+                today; JSON Schemas stay warehouse-agnostic.
+              </li>
+              <li>
+                <strong>Read-only SELECT subset.</strong> Rejects DDL, DML, scripts, routines, TVFs,{" "}
+                <code>INFORMATION_SCHEMA</code>, <code>ML.*</code> / <code>AI.*</code> / <code>EXTERNAL_QUERY</code>,
+                and dynamic partition bounds.
+              </li>
+              <li>
+                <strong>Human-reviewed Tier A automation.</strong> The factory only drafts PRs for allowlisted columns
+                or metrics after <code class="nowrap">refdesk:factory-ready</code>; a person reviews and merges.
+              </li>
+              <li>
+                <strong>OAuth for per-user identity.</strong> Static Bearer keys authenticate shared connectors;
+                per-user hashed <code>actor_id</code> attribution requires OAuth 2.1 / OIDC JWTs.
+              </li>
+            </ul>
+          </aside>
         </div>
       </section>
     </main>
 
     <footer class="site-footer">
       <div class="wrap">
-        Refdesk {tag} · MIT · <a href="/docs/">Docs</a> · <a href="#capabilities">Capabilities</a> · <a href="#schemas">Schemas</a> · <a href="https://github.com/datatovalue/refdesk">GitHub</a> · Maintained by <a href="https://datatovalue.com">Data to Value</a>
+        <span>refdesk {tag} · MIT</span>
+        <nav class="footer-nav" aria-label="Footer">
+          <a href="/docs/">Docs</a>
+          <a href="/docs/connect/">Connect</a>
+          <a href="/docs/schemas/">Schemas</a>
+          <a href="https://github.com/datatovalue/refdesk">GitHub</a>
+          <span>Maintained by <a href="https://datatovalue.com">Data to Value</a></span>
+        </nav>
       </div>
     </footer>
 
     <script is:inline>
       (() => {
+        // Install chip copy button
         const chip = document.querySelector(".install-chip");
         const btn = chip?.querySelector(".copy-btn");
         const state = btn?.querySelector(".copy-state");
-        if (!chip || !btn || !state) return;
-        btn.hidden = false;
-        let timer = 0;
-        btn.addEventListener("click", async () => {
-          const code = Array.from(chip.querySelectorAll("code")).find(
-            (el) => getComputedStyle(el).display !== "none"
-          );
-          const cmd = code?.textContent?.trim();
-          if (!cmd) return;
-          let copied = false;
-          if (navigator.clipboard?.writeText) {
-            try {
-              await navigator.clipboard.writeText(cmd);
-              copied = true;
-            } catch {}
-          }
-          if (!copied && code) {
-            const range = document.createRange();
-            range.selectNodeContents(code);
-            const sel = window.getSelection();
-            sel?.removeAllRanges();
-            sel?.addRange(range);
-            try {
-              copied = document.execCommand("copy");
-            } catch {}
-          }
-          btn.dataset.copied = copied ? "true" : "false";
-          state.textContent = copied ? "Copied" : "Selected";
-          window.clearTimeout(timer);
-          timer = window.setTimeout(() => {
-            delete btn.dataset.copied;
-            state.textContent = "";
-          }, 1600);
+        if (chip && btn && state) {
+          btn.hidden = false;
+          let timer = 0;
+          btn.addEventListener("click", async () => {
+            const code = Array.from(chip.querySelectorAll("code")).find(
+              (el) => getComputedStyle(el).display !== "none"
+            );
+            const cmd = code?.textContent?.trim();
+            if (!cmd) return;
+            let copied = false;
+            if (navigator.clipboard?.writeText) {
+              try {
+                await navigator.clipboard.writeText(cmd);
+                copied = true;
+              } catch {}
+            }
+            if (!copied && code) {
+              const range = document.createRange();
+              range.selectNodeContents(code);
+              const sel = window.getSelection();
+              sel?.removeAllRanges();
+              sel?.addRange(range);
+              try {
+                copied = document.execCommand("copy");
+              } catch {}
+            }
+            btn.dataset.copied = copied ? "true" : "false";
+            state.textContent = copied ? "Copied" : "Selected";
+            window.clearTimeout(timer);
+            timer = window.setTimeout(() => {
+              delete btn.dataset.copied;
+              state.textContent = "";
+            }, 1600);
+          });
+        }
+
+        // Accessible ARIA tabs with arrow/home/end keyboard support
+        const shell = document.querySelector("[data-tabs]");
+        if (!shell) return;
+        const tabs = Array.from(shell.querySelectorAll('[role="tab"]'));
+        const panels = tabs.map((t) => document.getElementById(t.getAttribute("aria-controls") || ""));
+
+        const activate = (idx, focus = false) => {
+          tabs.forEach((tab, i) => {
+            const active = i === idx;
+            tab.setAttribute("aria-selected", active ? "true" : "false");
+            tab.tabIndex = active ? 0 : -1;
+            if (panels[i]) panels[i].hidden = !active;
+          });
+          if (focus) tabs[idx]?.focus();
+        };
+
+        tabs.forEach((tab, i) => {
+          tab.addEventListener("click", () => activate(i, false));
+          tab.addEventListener("keydown", (e) => {
+            let next = -1;
+            if (e.key === "ArrowRight" || e.key === "ArrowDown") next = (i + 1) % tabs.length;
+            else if (e.key === "ArrowLeft" || e.key === "ArrowUp") next = (i - 1 + tabs.length) % tabs.length;
+            else if (e.key === "Home") next = 0;
+            else if (e.key === "End") next = tabs.length - 1;
+            if (next !== -1) {
+              e.preventDefault();
+              activate(next, true);
+            }
+          });
         });
       })();
     </script>
