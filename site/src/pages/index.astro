@@ -172,7 +172,8 @@ const features = [
           <div>
             <p class="eyebrow">
               <span class="eyebrow-dot" aria-hidden="true"></span>
-              <span>Read-only MCP server for BigQuery · <span class="nowrap">Self-hosted</span> · MIT</span>
+              <span class="m">Read-only BigQuery MCP · Self-hosted · MIT</span>
+              <span class="d">Read-only MCP server for BigQuery · Self-hosted · MIT</span>
             </p>
             <h1 id="title">Self-serve analytics that tells you what to build next.</h1>
             <p class="lead">
@@ -213,8 +214,8 @@ const features = [
               <span>{tag}</span>
               <span aria-hidden="true">·</span>
               <span>MIT</span>
-              <span aria-hidden="true">·</span>
-              <a href="/docs/connect/">Connect Claude &amp; Cursor</a>
+              <span class="d" aria-hidden="true">·</span>
+              <a class="d" href="/docs/connect/">Connect Claude &amp; Cursor</a>
             </p>
           </div>
 
@@ -556,10 +557,10 @@ const features = [
 <span class="tok-cmd">uv tool install refdesk=={version}</span>
 <span class="tok-cmd">refdesk --version</span>
 
-<span class="tok-muted"># Or clone {tag} for bundled examples &amp; offline SQL checks</span>
+<span class="tok-muted"># Clone {tag} for bundled examples &amp; offline SQL checks</span>
 <span class="tok-cmd">git clone --branch {tag} https://github.com/datatovalue/refdesk &amp;&amp; cd refdesk</span>
-<span class="tok-cmd">.venv/bin/refdesk inspect --config examples/standalone/gateway.yaml</span>
-<span class="tok-cmd">.venv/bin/refdesk check-query --config examples/standalone/gateway.yaml \</span>
+<span class="tok-cmd">refdesk inspect --config examples/standalone/gateway.yaml</span>
+<span class="tok-cmd">refdesk check-query --config examples/standalone/gateway.yaml \</span>
   <span class="tok-str">--sql "SELECT order_date, SUM(orders) FROM curated.orders_daily \</span>
          <span class="tok-str">WHERE order_date &gt;= DATE '2026-12-01' GROUP BY 1"</span></code></pre>
             </div>

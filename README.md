@@ -2,8 +2,8 @@
 
 **Self-hosted, read-only MCP server for BigQuery — self-serve analytics that tells you what to build next.**
 
-[![PyPI v0.2.0](https://img.shields.io/badge/pypi-v0.2.0-1d4ed8?style=flat)](https://pypi.org/project/refdesk/)
-[![CI](https://img.shields.io/badge/ci-passing-15803d?style=flat)](https://github.com/datatovalue/refdesk/actions)
+[![PyPI](https://img.shields.io/pypi/v/refdesk?style=flat&color=1d4ed8)](https://pypi.org/project/refdesk/)
+[![CI](https://github.com/datatovalue/refdesk/actions/workflows/ci.yml/badge.svg)](https://github.com/datatovalue/refdesk/actions/workflows/ci.yml)
 [![MIT License](https://img.shields.io/badge/license-MIT-52555c?style=flat)](https://github.com/datatovalue/refdesk/blob/main/LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-52555c?style=flat)](https://pypi.org/project/refdesk/)
 [![Docs](https://img.shields.io/badge/docs-refdesk.dev-1d4ed8?style=flat)](https://refdesk.dev/docs/)
