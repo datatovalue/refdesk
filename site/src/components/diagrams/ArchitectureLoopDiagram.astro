@@ -7,12 +7,14 @@ const { caption } = Astro.props;
 ---
 
 <figure class="rf-diagram not-content">
-  <div
-    class="rf-diagram-scroll"
-    role="region"
-    tabindex="0"
-    aria-label="Refdesk two-lane architecture: read-only query path and zero-write demand loop"
-  >
+  <p class="rf-scroll-cue" aria-hidden="true">Scroll diagram →</p>
+  <div class="rf-diagram-viewport">
+    <div
+      class="rf-diagram-scroll"
+      role="region"
+      tabindex="0"
+      aria-label="Refdesk two-lane architecture: read-only query path and zero-write demand loop"
+    >
     <svg
       xmlns="http://www.w3.org/2000/svg"
       viewBox="0 0 960 392"
@@ -151,6 +153,7 @@ const { caption } = Astro.props;
       <line x1="714" y1="316" x2="908" y2="316" class="al-sep" />
       <text x="714" y="337" class="al-code">triage · demand · spec-check</text>
     </svg>
+    </div>
   </div>
   {caption && <figcaption class="rf-diagram-caption">{caption}</figcaption>}
 </figure>

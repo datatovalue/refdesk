@@ -24,12 +24,12 @@ acme-analytics · one day · example data
 
 | Capability | What it does |
 | :--- | :--- |
-| **Control & safety** | Read-only gateway with Cedar or YAML group and column policies, `personalData` PII blocks, OAuth 2.1 / Bearer auth, and zero BigQuery write IAM. |
-| **Shared metric SQL** | Serve canonical metrics and contracts ([Stringline](https://github.com/datatovalue/stringline) ODCS / Ossie / OKF or standalone `gateway.yaml`) via Skills over MCP or `export-skill --zip`. |
-| **Hard cost caps** | Enforce free BigQuery dry-run byte caps, `maximum_bytes_billed`, partition-span rules, row and 64 KiB wire caps, and daily Cloud Quotas before execution. |
-| **Zero-write telemetry** | Route structured stdout JSON via Cloud Logging sinks into `mcp_telemetry` inside your own BigQuery project. |
-| **Confirmed feedback** | Capture data gaps right where someone gets stuck via a user-confirmed `report_feedback` card (`readOnlyHint=False`) that blocks PII and row dumps. |
-| **Prioritized triage** | Rank 28-day demand clusters, synthesize live-metadata tickets, and draft tree-checked Tier A/B specs (`triage`, `demand`, `spec`, `spec-check`). |
+| **Control & safety** | Enforces Cedar/YAML group and column policies, `personalData` blocks, and zero BigQuery write IAM. |
+| **Shared metric SQL** | Serves canonical metrics from [Stringline](https://github.com/datatovalue/stringline) or `gateway.yaml` via Skills over MCP. |
+| **Hard cost caps** | Stops runaway scans before execution with free dry-run byte caps, partition-span rules, and row limits. |
+| **Zero-write telemetry** | Streams structured stdout JSON through Cloud Logging sinks into `mcp_telemetry` in your GCP project. |
+| **Confirmed feedback** | Captures data gaps via a user-approved `report_feedback` card that blocks PII and raw row dumps. |
+| **Prioritized triage** | Ranks 28-day demand clusters into live-metadata tickets and tree-checked Tier A/B draft specs. |
 
 ## Install
 

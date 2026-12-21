@@ -58,10 +58,10 @@ const yamlLines = gatewayYaml.split("\n").map((line, idx) => ({
 }));
 
 const gates = [
-  ["Gate 1", "1. Lexer", "SELECT / WITH only · blocks DDL, DML, ML.*"],
-  ["Gate 2", "2. Scope AST", "Resolves CTEs & joins via sqlglot BigQuery"],
-  ["Gate 3", "3. Policies", "Group, column, PII & partition-span rules"],
-  ["Gate 4", "4. Free Dry-Run", "Checks base tables behind views & scan cap"],
+  ["Gate 1", "Lexer", "SELECT / WITH only · blocks DDL, DML, ML.*"],
+  ["Gate 2", "Scope AST", "Resolves CTEs & joins via sqlglot BigQuery"],
+  ["Gate 3", "Policies", "Group, column, PII & partition-span rules"],
+  ["Gate 4", "Free Dry-Run", "Checks base tables behind views & scan cap"],
 ];
 
 const loopSteps = [
@@ -237,7 +237,9 @@ const features = [
                   </span>
                   <span class="ledger-fig">≈ $0.19</span>
                 </p>
-                <p class="ledger-detail">61 metric lookups · 31 GiB billed · all passed 4 gates</p>
+                <p class="ledger-detail">
+                  61 metric lookups · 31 GiB<span class="m"> · 4 gates</span><span class="d"> billed · all passed 4 gates</span>
+                </p>
               </li>
               <li class="ledger-row fail">
                 <p class="ledger-line">
@@ -248,7 +250,9 @@ const features = [
                   </span>
                   <span class="ledger-fig">$0.00</span>
                 </p>
-                <p class="ledger-detail">customer_email (personalData) · 4.2 TiB scan · SELECT *</p>
+                <p class="ledger-detail">
+                  customer_email<span class="d"> (personalData)</span> · 4.2 TiB scan · SELECT *
+                </p>
               </li>
               <li class="ledger-row next">
                 <p class="ledger-line">
@@ -257,9 +261,11 @@ const features = [
                     <span class="sr">Drafted:</span>
                     <span>1 spec drafted for review</span>
                   </span>
-                  <span class="ledger-fig">4 actors · 28d</span>
+                  <span class="ledger-fig">4 actors<span class="d"> · 28d</span></span>
                 </p>
-                <p class="ledger-detail">expose discount_code in orders_daily · spec-check pass</p>
+                <p class="ledger-detail">
+                  expose discount_code<span class="d"> in orders_daily</span> · spec-check pass
+                </p>
               </li>
             </ul>
             <figcaption class="ledger-foot" id="ledger-cap">
@@ -327,7 +333,7 @@ const features = [
                   <div class="window-bar">
                     <span class="window-title">
                       <span class="window-dots" aria-hidden="true"><i></i><i></i><i></i></span>
-                      <span>gateway.yaml</span>
+                      <span>examples/standalone/gateway.yaml</span>
                     </span>
                     <span class="window-tag">standalone · synthetic</span>
                   </div>
@@ -336,24 +342,43 @@ const features = [
 
                 <ul class="callout-rail">
                   <li class="callout-item">
-                    <h3>Hard cost &amp; row caps</h3>
+                    <div class="callout-head">
+                      <span class="callout-key">bigquery:</span>
+                      <h3>Projects &amp; job limits</h3>
+                    </div>
                     <p>
-                      <code>max_bytes_billed_gib</code>, row limits, query timeouts, and required partition filters stop
-                      full-table scans before execution.
+                      Separates billing from data projects, allowlists <code>acme-dwh.curated</code>, and caps bytes
+                      billed, rows, and query timeout.
                     </p>
                   </li>
                   <li class="callout-item">
-                    <h3>PII &amp; column policies</h3>
+                    <div class="callout-head">
+                      <span class="callout-key">tables:</span>
+                      <h3>Contracted columns &amp; partitions</h3>
+                    </div>
                     <p>
-                      Tag <code>personal_data</code> on sensitive columns; Cedar or YAML rules block restricted fields
-                      and <code>SELECT *</code> per group.
+                      Exposes only declared columns on <code>curated.orders_daily</code>, requires an{" "}
+                      <code>order_date</code> filter, and marks <code>personal_data</code>.
                     </p>
                   </li>
                   <li class="callout-item">
-                    <h3>Canonical metric SQL — YAML or Stringline</h3>
+                    <div class="callout-head">
+                      <span class="callout-key">metrics:</span>
+                      <h3>Canonical SQL formulas</h3>
+                    </div>
                     <p>
-                      Serve verified metric SQL via MCP skills, or point <code>stringline.estate_dir</code> at an
-                      existing <a href="https://stringline.org">Stringline</a> estate.
+                      Publishes <code>conversion_rate</code> over MCP skills—or points <code>stringline.estate_dir</code>{" "}
+                      at a <a href="https://stringline.org">Stringline</a> estate.
+                    </p>
+                  </li>
+                  <li class="callout-item">
+                    <div class="callout-head">
+                      <span class="callout-key">policies:</span>
+                      <h3>Group &amp; PII rules</h3>
+                    </div>
+                    <p>
+                      Forbids any column where <code>personal_data != none</code> (and <code>SELECT *</code> on that
+                      table) outside <code>group:default/privacy</code>.
                     </p>
                   </li>
                 </ul>
@@ -419,14 +444,15 @@ const features = [
                       <span class="window-dots" aria-hidden="true"><i></i><i></i><i></i></span>
                       <span>refdesk synth-ticket</span>
                     </span>
-                    <span class="window-tag">live metadata</span>
+                    <span class="window-tag">condensed output</span>
                   </div>
-                  <pre tabindex="0"><code><span class="tok-muted">$ refdesk synth-ticket --config gateway.yaml --latest --live-bq</span>
+                  <pre tabindex="0"><code><span class="tok-muted">$ refdesk synth-ticket --config examples/acme-commerce/gateway.yaml \</span>
+<span class="tok-muted">    --latest --live-bq</span>
 <span class="tok-pass"># [P1] Expose `discount_code` into `curated_mart.orders_daily`</span>
-<span class="tok-key">- Root Cause:</span> <span class="tok-str">`unexposed_existing_column`</span>
-<span class="tok-key">- Demand (30d):</span> <span class="tok-num">4</span> actors · <span class="tok-num">5</span> failed queries (`uncontracted_column`)
-<span class="tok-key">- Source:</span> `staging.customer_events.discount_code` (STRING, pii: none)
-<span class="tok-key">- Changes:</span> `models/orders_daily.sqlx` + `orders_daily.odcs.yaml`</code></pre>
+- <span class="tok-key">**Unique actors affected:**</span> <span class="tok-num">4</span>
+- <span class="tok-key">**Failed queries:**</span> <span class="tok-num">5</span>  <span class="tok-muted">(28d cluster)</span>
+| <span class="tok-str">`staging.customer_events`</span> | <span class="tok-str">`discount_code`</span> | <span class="tok-kw">`STRING`</span> |
+<span class="tok-key">### `models/orders_daily.sqlx` — add_column</span></code></pre>
                 </div>
 
                 <div class="code-window">
@@ -437,11 +463,11 @@ const features = [
                     </span>
                     <span class="window-tag">fail-closed</span>
                   </div>
-                  <pre tabindex="0"><code><span class="tok-key">refdesk demand</span>               <span class="tok-muted"># rank 28d clusters</span>
-<span class="tok-key">refdesk spec</span> --create-issue  <span class="tok-muted"># file spec.v1 issue</span>
-<span class="tok-kw">refdesk:factory-ready</span>        <span class="tok-muted"># human Tier A gate</span>
-<span class="tok-key">refdesk spec-check</span> --stage post <span class="tok-muted"># verify git tree</span>
-<span class="tok-key">refdesk shipped-add</span>          <span class="tok-muted"># update What's New</span></code></pre>
+                  <pre tabindex="0"><code><span class="tok-key">refdesk demand</span>                    <span class="tok-muted"># rank 28d gaps</span>
+<span class="tok-key">refdesk spec</span> --cluster-key dc_… --create-issue
+<span class="tok-muted"># label refdesk:factory-ready → human Tier A gate</span>
+<span class="tok-key">refdesk spec-check</span> --stage post   <span class="tok-muted"># verify tree</span>
+<span class="tok-key">refdesk shipped-add</span>               <span class="tok-muted"># What's New</span></code></pre>
                 </div>
               </div>
 
@@ -561,7 +587,7 @@ const features = [
 <span class="tok-cmd">git clone --branch {tag} https://github.com/datatovalue/refdesk &amp;&amp; cd refdesk</span>
 <span class="tok-cmd">refdesk inspect --config examples/standalone/gateway.yaml</span>
 <span class="tok-cmd">refdesk check-query --config examples/standalone/gateway.yaml \</span>
-  <span class="tok-str">--sql "SELECT order_date, SUM(orders) FROM curated.orders_daily \</span>
+  <span class="tok-cmd">--sql</span> <span class="tok-str">"SELECT order_date, SUM(orders) FROM curated.orders_daily \</span>
          <span class="tok-str">WHERE order_date &gt;= DATE '2026-12-01' GROUP BY 1"</span></code></pre>
             </div>
 
@@ -574,7 +600,7 @@ const features = [
 
           <aside class="scope-card" id="limits" aria-labelledby="limits-h">
             <p class="kicker">Scope</p>
-            <h2 id="limits-h">What v0.2 does not do</h2>
+            <h2 id="limits-h">Scope &amp; limits in v0.2</h2>
             <ul class="scope-list">
               <li>
                 <strong>BigQuery + Cloud Run first.</strong> Runtime guard, log sinks, and Terraform target GCP BigQuery
@@ -587,7 +613,7 @@ const features = [
               </li>
               <li>
                 <strong>Human-reviewed Tier A automation.</strong> The factory only drafts PRs for allowlisted columns
-                or metrics after <code>refdesk:factory-ready</code>; a person reviews and merges.
+                or metrics after <code class="nowrap">refdesk:factory-ready</code>; a person reviews and merges.
               </li>
               <li>
                 <strong>OAuth for per-user identity.</strong> Static Bearer keys authenticate shared connectors;

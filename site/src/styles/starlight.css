@@ -15,7 +15,7 @@
   --sl-color-gray-6: #13151a;
   --sl-color-black: #0c0d10;
 
-  --sl-color-accent-low: #15223c;
+  --sl-color-accent-low: rgba(59, 130, 246, 0.15);
   --sl-color-accent: #3b82f6;
   --sl-color-accent-high: #60a5fa;
 
@@ -70,7 +70,7 @@
 
   --sl-color-accent-high: #1e3a8a;
   --sl-color-accent: #1d4ed8;
-  --sl-color-accent-low: #dbeafe;
+  --sl-color-accent-low: #e8f0fe;
 
   --sl-color-bg: #f9f9f7;
   --sl-color-bg-nav: #f9f9f7;
@@ -155,6 +155,15 @@
   font-weight: 600;
 }
 
+/* Calm editorial active sidebar state */
+.sidebar-content a[aria-current="page"],
+.sidebar-content a[aria-current="page"]:hover,
+.sidebar-content a[aria-current="page"]:focus {
+  background-color: var(--sl-color-accent-low);
+  color: var(--sl-color-text-accent);
+  font-weight: 600;
+}
+
 /* Calm pagination cards without heavy shadows */
 .pagination-links a {
   box-shadow: none;
@@ -175,6 +184,40 @@
   background: var(--rf-surface);
   max-width: 100%;
   overflow: hidden;
+}
+
+.rf-scroll-cue {
+  display: none;
+}
+
+.rf-diagram-viewport {
+  position: relative;
+}
+
+@media (max-width: 679px) {
+  .rf-scroll-cue {
+    display: flex;
+    justify-content: flex-end;
+    align-items: center;
+    margin: 0;
+    padding: 5px 12px;
+    border-bottom: 1px solid var(--rf-border);
+    background: var(--rf-surface-muted);
+    font-family: var(--rf-mono);
+    font-size: 0.6875rem;
+    letter-spacing: 0.02em;
+    color: var(--rf-ink-muted);
+  }
+  .rf-diagram-viewport::after {
+    content: "";
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: 34px;
+    background: linear-gradient(to right, transparent, var(--rf-surface));
+    pointer-events: none;
+  }
 }
 
 .rf-diagram-scroll {
