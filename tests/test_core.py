@@ -511,6 +511,35 @@ def test_readme_documents_the_live_inbox_and_a_quickstart_zsh_can_run():
     assert "second terminal" in lines[lines.index(smoke) - 1]
 
 
+def test_the_homepage_gateway_yaml_loads_and_governs_as_advertised(tmp_path):
+    landing = (ROOT / "site" / "src" / "pages" / "index.astro").read_text(encoding="utf-8")
+    (literal,) = re.findall(r"const gatewayYaml = `(.*?)`;", landing, flags=re.S)
+    path = tmp_path / "gateway.yaml"
+    path.write_text(literal, encoding="utf-8")
+    cfg = load_gateway_config(path)
+    (table,) = cfg.tables
+    assert table.fq_name == "acme-dwh.curated.orders_daily"
+    engine = PolicyEngine(cfg)
+    analytics, privacy, other = ("group:default/analytics",), ("group:default/analytics", "group:default/privacy"), ("group:default/sales",)
+    assert engine.can_access_table(analytics, table).allowed
+    assert not engine.can_access_table(other, table).allowed
+    assert not engine.can_access_table((), table).allowed
+    email_hash = next(c for c in table.columns if c.name == "buyer_email_hash")
+    assert not engine.can_access_column(analytics, table, email_hash).allowed
+    assert engine.can_access_column(privacy, table, email_hash).allowed
+    semantic = SemanticEngine(cfg, engine)
+    assert [m["name"] for m in semantic.list_metrics(analytics)] == ["conversion_rate"]
+    assert semantic.list_metrics(other) == []
+
+
+def test_security_policy_supports_the_running_release_series():
+    from refdesk import __version__
+
+    major, minor = __version__.split(".")[:2]
+    text = (ROOT / "SECURITY.md").read_text(encoding="utf-8")
+    assert re.findall(r"The latest (\d+\.\d+)\.x release gets security fixes\.", text) == [f"{major}.{minor}"]
+
+
 def test_release_version_and_pypi_install_agree_across_package_site_docs_and_release_workflow():
     from refdesk import __version__
 
@@ -528,7 +557,7 @@ def test_release_version_and_pypi_install_agree_across_package_site_docs_and_rel
         assert f"{pin} --hash=sha256:" in text and "pip install --require-hashes -r requirements.txt" in text
         # The Git tag stays as the source install, and the clone for the bundled examples and tests.
         assert f"uv tool install --from git+https://github.com/datatovalue/refdesk@{tag} refdesk" in text
-        assert f"git clone --branch {tag} " in text and 'uv pip install --python .venv/bin/python -e ".[dev]"' in text
+        assert f"git clone --branch {tag} " in text and 'uv pip install --python .venv/bin/python -e ".[dev,eval]"' in text
         assert "not on PyPI" not in text
     changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
     assert f"uv tool install {pin}" in changelog and f"pip install {pin}" in changelog

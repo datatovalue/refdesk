@@ -47,7 +47,7 @@ Runs a free dry-run (`use_query_cache=False`):
 
 ## Cedar or YAML policies
 
-With a Stringline estate, Refdesk parses `policies/*.cedar` directly and fails closed on unsupported syntax:
+Refdesk supports a subset of Cedar with three shapes: dataset `permit` rules, dataset `forbid` rules, and `forbid` rules on columns whose `personalData` is not `none`, each scoped to all principals or to listed groups (with an `unless` group exception on forbids). With a Stringline estate, Refdesk parses `policies/*.cedar` directly and fails closed on any other syntax:
 
 ```text
 @id("commerce.analytics_read_orders")
@@ -151,6 +151,8 @@ bigquery:
 
 Every permitted `run_query` returns `bytes_scanned` (from the dry-run), `bytes_billed`, `cache_hit`, `truncated` and `truncated_reason` (`row_cap`, or `response_size_cap` when the next row would push the result past the 64 KiB limit below). A size cut keeps the longest prefix of rows that fits and adds a `hint` that names how many rows were kept. A query with `0` rows adds a `hint` to check dates and filters before assuming data is missing.
 
+Cells use JSON types, except that `NUMERIC` and `BIGNUMERIC` values are exact fixed-point strings (`"1234.50"`), as in BigQuery's REST API, because a JSON number would round them through a float. Dates and timestamps are ISO 8601 strings.
+
 ## Caching
 
 Refdesk pins `CURRENT_DATE()` and `CURRENT_DATE('IANA/Zone')` to a date literal, so identical queries from different callers can reuse BigQuery's native cache through the shared service account. Native hits bill zero bytes and usually last up to 24 hours; BigQuery drops them when a referenced table or view changes, including base tables behind authorized views ([BigQuery cache behavior](https://cloud.google.com/bigquery/docs/cached-results)). Pinning is skipped when the query also calls `CURRENT_TIMESTAMP`, `CURRENT_DATETIME` or `CURRENT_TIME`, because BigQuery evaluates all clock functions at one instant and a pinned date could disagree with them across UTC midnight.
@@ -162,7 +164,7 @@ Gates 1–3 run for every caller. Only then can a request share another request'
 - **Freshness and revocation:** the TTL starts when the BigQuery job starts, so upstream writes and BigQuery IAM revocations can take up to `result_cache_s` seconds to reach callers on that instance. `result_cache_s: 0` turns the result cache off; requests that overlap a running job still share it through singleflight.
 - **Volatile functions skip both:** a query calling `CURRENT_TIMESTAMP`, `CURRENT_DATETIME`, `CURRENT_TIME`, `RAND`, `GENERATE_UUID`, `SESSION_USER`, or an unpinned `CURRENT_DATE` always runs its own job.
 
-For charts and totals, show `data_as_of_utc` when present, flag results that are `stale` against the configured `freshness_sla`, and label `truncated` results as partial.
+For charts and totals, show `data_as_of_utc` when present, flag results that are `stale` against the configured `freshness_sla`, and label `truncated` results as partial. `data_as_of_utc` is the oldest BigQuery `modified` timestamp among the physical base tables the query read, or null when any of them is unknown. It says when a table last changed, not that its partitions or business data are complete.
 
 For year-over-year comparisons, scan each period in its own CTE with a bounded partition filter. Each scan below covers 28 inclusive days:
 

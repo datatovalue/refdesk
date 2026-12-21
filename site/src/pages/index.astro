@@ -14,6 +14,7 @@ const gatewayYaml = `bigquery:
 
 tables:
   - id: "curated.orders_daily"
+    table: "orders_daily"
     partition_field: "order_date"
     require_partition_filter: true
     columns:
@@ -28,6 +29,9 @@ metrics:
     source_tables: ["acme-dwh.curated.orders_daily"]
 
 policies:
+  - {id: "yaml.allow_analytics", effect: "permit",
+     resource_kind: "dataset", resource_id: "curated.orders_daily",
+     groups: ["group:default/analytics"]}
   - {id: "yaml.block_personal_data", effect: "forbid",
      resource_kind: "column", personal_data_ne_none: true,
      unless_groups: ["group:default/privacy"]}`;
@@ -66,7 +70,7 @@ const gates = [
 
 const loopSteps = [
   ["Step 1", "Stuck", "Missing column or metric blocks an answer"],
-  ["Step 2", "Confirmed feedback", "User approves PII-checked report_feedback card"],
+  ["Step 2", "Confirmed feedback", "Host-prompted report_feedback card, email & row-dump checks"],
   ["Step 3", "28d clusters", "refdesk demand ranks repeated gaps across actors"],
   ["Step 4", "Checked draft PR", "Identifier-only spec + fail-closed git tree check"],
 ];
@@ -74,21 +78,21 @@ const loopSteps = [
 const features = [
   {
     title: "Control & safety",
-    desc: "Group and column policies, PII blocks, and a service account with zero write IAM.",
+    desc: "Cedar-subset or YAML dataset and PII column rules, and a service account with zero write IAM.",
     href: "/docs/security-and-limits/",
     link: "Security & policies →",
     icon: "shield",
   },
   {
     title: "Shared metric SQL",
-    desc: "Serve canonical formulas from YAML or Stringline so every chat computes the same number.",
+    desc: "Serve catalog-defined metric SQL from YAML or Stringline through get_metric and skills, so assistants start from one formula.",
     href: "/docs/semantic-layer/",
     link: "Semantic layer →",
     icon: "layers",
   },
   {
     title: "Hard cost caps",
-    desc: "Free dry-run byte caps, partition-span rules, row limits, and daily quotas stop bad scans.",
+    desc: "A hard per-job bytes-billed cap, free dry-run estimates, partition-span rules, and row limits stop bad scans.",
     href: "/docs/security-and-limits/#cost-caps",
     link: "Cost caps →",
     icon: "gauge",
@@ -102,7 +106,7 @@ const features = [
   },
   {
     title: "Confirmed feedback",
-    desc: "A user-approved feedback card captures data gaps while blocking PII and raw row dumps.",
+    desc: "Hosts can show report_feedback as an approval card; pattern checks reject email addresses and pasted row dumps.",
     href: "/docs/feedback-and-triage/",
     link: "Feedback & triage →",
     icon: "feedback",
@@ -126,7 +130,7 @@ const features = [
     <title>Refdesk · Read-only MCP server for BigQuery</title>
     <meta
       name="description"
-      content="Self-hosted, read-only MCP server for BigQuery. Teams query from Claude or Cursor on your metric SQL, inside PII and cost limits. Gaps return as ranked drafts."
+      content="Self-hosted, read-only MCP server for BigQuery. Teams query from Claude or Cursor with catalog-defined metric SQL, inside PII and cost limits. Gaps return as ranked drafts."
     />
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
     <link rel="canonical" href="https://refdesk.dev/" />
@@ -135,7 +139,7 @@ const features = [
     <meta property="og:title" content="Refdesk: self-serve analytics that tells you what to build next" />
     <meta
       property="og:description"
-      content="Self-hosted, read-only MCP server for BigQuery. Teams query from Claude or Cursor on your metric SQL, inside PII and cost limits. Gaps return as ranked drafts."
+      content="Self-hosted, read-only MCP server for BigQuery. Teams query from Claude or Cursor with catalog-defined metric SQL, inside PII and cost limits. Gaps return as ranked drafts."
     />
     <meta property="og:image" content="https://refdesk.dev/og.png" />
     <meta property="og:image:width" content="1200" />
@@ -177,7 +181,7 @@ const features = [
             </p>
             <h1 id="title">Self-serve analytics that tells you what to build next.</h1>
             <p class="lead">
-              Teams query BigQuery from Claude or Cursor, on your metric SQL and inside your PII and cost limits. What
+              Teams query BigQuery from Claude or Cursor with catalog-defined metric SQL, inside your PII and cost limits. What
               they can't get comes back ranked, as a draft you review.
             </p>
 
@@ -211,7 +215,7 @@ const features = [
             <p class="hero-meta">
               <a href="https://github.com/datatovalue/refdesk">GitHub <span aria-hidden="true">↗</span></a>
               <span aria-hidden="true">·</span>
-              <span>{tag}</span>
+              <span>{tag} · Alpha</span>
               <span aria-hidden="true">·</span>
               <span>MIT</span>
               <span class="d" aria-hidden="true">·</span>
@@ -261,7 +265,7 @@ const features = [
                     <span class="sr">Drafted:</span>
                     <span>1 spec drafted for review</span>
                   </span>
-                  <span class="ledger-fig">4 actors<span class="d"> · 28d</span></span>
+                  <span class="ledger-fig">4 OAuth actors<span class="d"> · 28d</span></span>
                 </p>
                 <p class="ledger-detail">
                   expose discount_code<span class="d"> in orders_daily</span> · spec-check pass
@@ -364,11 +368,12 @@ const features = [
                   <li class="callout-item">
                     <div class="callout-head">
                       <span class="callout-key">metrics:</span>
-                      <h3>Canonical SQL formulas</h3>
+                      <h3>Catalog-defined metric SQL</h3>
                     </div>
                     <p>
-                      Publishes <code>conversion_rate</code> over MCP skills—or points <code>stringline.estate_dir</code>{" "}
-                      at a <a href="https://stringline.org">Stringline</a> estate.
+                      Publishes <code>conversion_rate</code> through <code>get_metric</code> and MCP skills—or points{" "}
+                      <code>stringline.estate_dir</code> at a <a href="https://stringline.org">Stringline</a> estate.
+                      Assistants are guided to it; <code>run_query</code> does not enforce it.
                     </p>
                   </li>
                   <li class="callout-item">
@@ -377,8 +382,9 @@ const features = [
                       <h3>Group &amp; PII rules</h3>
                     </div>
                     <p>
-                      Forbids any column where <code>personal_data != none</code> (and <code>SELECT *</code> on that
-                      table) outside <code>group:default/privacy</code>.
+                      Permits <code>group:default/analytics</code> on <code>curated.orders_daily</code> and forbids any
+                      column where <code>personal_data != none</code> (and <code>SELECT *</code> on that table) outside{" "}
+                      <code>group:default/privacy</code>.
                     </p>
                   </li>
                 </ul>
@@ -444,15 +450,16 @@ const features = [
                       <span class="window-dots" aria-hidden="true"><i></i><i></i><i></i></span>
                       <span>refdesk synth-ticket</span>
                     </span>
-                    <span class="window-tag">condensed output</span>
+                    <span class="window-tag">example data · condensed</span>
                   </div>
                   <pre tabindex="0"><code><span class="tok-muted">$ refdesk synth-ticket --config examples/acme-commerce/gateway.yaml \</span>
 <span class="tok-muted">    --latest --live-bq</span>
-<span class="tok-pass"># [P1] Expose `discount_code` into `curated_mart.orders_daily`</span>
-- <span class="tok-key">**Unique actors affected:**</span> <span class="tok-num">4</span>
-- <span class="tok-key">**Failed queries:**</span> <span class="tok-num">5</span>  <span class="tok-muted">(28d cluster)</span>
-| <span class="tok-str">`staging.customer_events`</span> | <span class="tok-str">`discount_code`</span> | <span class="tok-kw">`STRING`</span> |
-<span class="tok-key">### `models/orders_daily.sqlx` — add_column</span></code></pre>
+<span class="tok-pass"># [P1] Expose `discount_code` from `staging.customer_events` into `curated_mart.orders_daily`</span>
+<span class="tok-key">## 1. Demand &amp; Friction Evidence (Last 30 Days)</span>
+- <span class="tok-key">**Unique actors affected:**</span> <span class="tok-num">4</span>  <span class="tok-muted"># OAuth actor IDs</span>
+- <span class="tok-key">**Failed queries:**</span> <span class="tok-num">5</span>
+| <span class="tok-str">`acme-analytics.staging.customer_events`</span> | <span class="tok-str">`discount_code`</span> | <span class="tok-kw">`STRING`</span> |
+<span class="tok-key">### `contracts/commerce/orders_daily.odcs.yaml` — Document `discount_code` in ODCS contract schema</span></code></pre>
                 </div>
 
                 <div class="code-window">

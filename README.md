@@ -8,7 +8,9 @@
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-52555c?style=flat)](https://pypi.org/project/refdesk/)
 [![Docs](https://img.shields.io/badge/docs-refdesk.dev-1d4ed8?style=flat)](https://refdesk.dev/docs/)
 
-Teams query BigQuery from Claude, Cursor, or Codex on your canonical metric SQL and inside the column, PII, and cost limits you define. Every query passes four fail-closed gates with zero BigQuery write IAM—and what people can't get comes back ranked inside your own GCP project as a checked draft spec you review.
+Teams query BigQuery from Claude, Cursor, or Codex with catalog-defined metric SQL and inside the column, PII, and cost limits you define. Every query passes four fail-closed gates with zero BigQuery write IAM—and what people can't get comes back ranked inside your own GCP project as a checked draft spec you review.
+
+> **Status: Alpha.** Interfaces and defaults can still change between minor releases. Pin a version and read the [changelog](https://github.com/datatovalue/refdesk/blob/main/CHANGELOG.md) before upgrading.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://refdesk.dev/diagrams/overview-dark.svg">
@@ -19,16 +21,16 @@ Teams query BigQuery from Claude, Cursor, or Codex on your canonical metric SQL 
 acme-analytics · one day · example data
 ✓ 142 queries answered          ≈ $0.19   61 metric lookups · 31 GiB billed · passed 4 gates
 ✕   3 refused before they ran     $0.00   customer_email (personalData) · 4.2 TiB scan · SELECT *
-▸   1 spec drafted for review  4 actors   expose discount_code in orders_daily · spec-check pass
+▸   1 spec drafted for review  4 OAuth actors   expose discount_code in orders_daily · spec-check pass
 ```
 
 | Capability | What it does |
 | :--- | :--- |
-| **Control & safety** | Enforces Cedar/YAML group and column policies, `personalData` blocks, and zero BigQuery write IAM. |
-| **Shared metric SQL** | Serves canonical metrics from [Stringline](https://github.com/datatovalue/stringline) or `gateway.yaml` via Skills over MCP. |
-| **Hard cost caps** | Stops runaway scans before execution with free dry-run byte caps, partition-span rules, and row limits. |
+| **Control & safety** | Enforces Cedar-subset or YAML policies (dataset permits and forbids, `personalData` column forbids) with zero BigQuery write IAM. |
+| **Shared metric SQL** | Serves catalog-defined metric SQL from [Stringline](https://github.com/datatovalue/stringline) or `gateway.yaml` through `get_metric` and Skills over MCP; `run_query` does not enforce it. |
+| **Hard cost caps** | Caps every job with BigQuery's `maximum_bytes_billed` after a free dry-run estimate, plus partition-span rules and row limits. |
 | **Zero-write telemetry** | Streams structured stdout JSON through Cloud Logging sinks into `mcp_telemetry` in your GCP project. |
-| **Confirmed feedback** | Captures data gaps via a user-approved `report_feedback` card that blocks PII and raw row dumps. |
+| **Confirmed feedback** | Captures data gaps through `report_feedback`, which MCP hosts can show as an approval card; pattern checks reject email addresses, secrets and pasted row dumps. |
 | **Prioritized triage** | Ranks 28-day demand clusters into live-metadata tickets and tree-checked Tier A/B draft specs. |
 
 ## Install
@@ -66,7 +68,7 @@ Clone the release tag to run the bundled examples, offline SQL policy checks, an
 ```bash
 git clone --branch v0.2.0 https://github.com/datatovalue/refdesk && cd refdesk
 uv venv --python 3.12 .venv
-uv pip install --python .venv/bin/python -e ".[dev]"
+uv pip install --python .venv/bin/python -e ".[dev,eval]"
 .venv/bin/pytest -q
 
 # Inspect the catalog and export an uploadable Claude skill zip
@@ -107,10 +109,14 @@ $ refdesk check-query --config examples/acme-commerce/gateway.yaml --groups grou
 $ refdesk synth-ticket --config gateway.yaml --latest --live-bq
 # [P1] Expose `discount_code` from `staging.customer_events` into `curated_mart.orders_daily`
 - **Root Cause:** `unexposed_existing_column`
-- **Unique actors affected:** 4 · **Failed queries:** 5 (`uncontracted_column`)
+## 1. Demand & Friction Evidence (Last 30 Days)
+- **Unique actors affected:** 4
+- **Failed queries:** 5
 | **staging** | `acme-analytics.staging.customer_events` | `discount_code` | `STRING` | `none` |
 ### `contracts/commerce/orders_daily.odcs.yaml` — Document `discount_code` in ODCS contract schema
 ```
+
+Excerpt of the bundled `examples/acme-commerce` feedback with a synthetic metadata match; its four actors are pseudonymous OAuth IDs (a static-key connector would count once, however many people share it). Without `--live-bq`, the same feedback yields root cause `unknown` because the metadata probe is skipped.
 
 </details>
 
@@ -135,8 +141,9 @@ Only `tier_a_safe` specs reach automation, and only after a maintainer adds `ref
 ## Security Model
 
 - **Zero BigQuery write IAM** — Cloud Run holds `roles/bigquery.jobUser` and `roles/bigquery.dataViewer` only; telemetry and feedback flow via Cloud Logging sinks.
-- **Fail-closed 4-gate SQL shield** — GoogleSQL lexer, scope-aware `sqlglot` AST resolution, Cedar/YAML column policies, and free BigQuery dry-run byte caps run before any scan.
-- **Zero egress by default** — Query logs, fingerprints, and feedback stay in your GCP project; optional alert emails carry only `kind`, `urgency`, and project ID.
+- **Fail-closed 4-gate SQL shield** — GoogleSQL lexer, scope-aware `sqlglot` AST resolution, Cedar-subset or YAML policies, and free BigQuery dry-run byte caps run before any scan.
+- **Where data goes** — Authorized rows go to the MCP client that asked for them. Query telemetry and feedback stay in your GCP project by default, and refused SQL text is not logged unless you turn on `telemetry.log_refused_sql`. Optional outbound paths are off until you configure them: data-free alert emails, GitHub issue filing and the Slack shipped-change notifier.
+- **Cost limits** — `maximum_bytes_billed` is a hard per-job cap. Terraform's optional daily quotas are approximate and shared by the gateway's service account, and billing-budget alerts only send email; they do not stop jobs.
 - **Bounded responses & checked diffs** — Every MCP result is capped at 64 KiB and `max_rows`; `spec-check --stage post` verifies git trees and keeps GitHub write tokens out of AI nodes.
 
 ## Docs & Layout

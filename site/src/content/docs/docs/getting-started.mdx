@@ -23,7 +23,7 @@ The commands below use the bundled examples, so clone the tag and install it wit
 ```bash
 git clone --branch v0.2.0 https://github.com/datatovalue/refdesk && cd refdesk
 uv venv --python 3.12 .venv
-uv pip install --python .venv/bin/python -e ".[dev]"
+uv pip install --python .venv/bin/python -e ".[dev,eval]"
 .venv/bin/pytest -q
 ```
 
