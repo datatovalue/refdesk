@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shlex
 import subprocess
 import sys
@@ -84,6 +85,13 @@ def cmd_export_skill(args: argparse.Namespace) -> int:
     cfg = load_gateway_config(args.config)
     sem = SemanticEngine(cfg, PolicyEngine(cfg))
     groups = tuple(g.strip() for g in args.groups.split(",") if g.strip()) if args.groups is not None else None
+    if groups is None and cfg.policies:
+        print(
+            "Warning: no --groups given, so this skill lists every configured metric and concept and every declared "
+            "table in allowed_datasets without applying group policies. Pass --groups to export what those groups "
+            "may use.",
+            file=sys.stderr,
+        )
     if args.zip:
         sem.export_claude_skill_zip(args.zip, actor_groups=groups)
         print(f"Wrote Claude skill to {args.zip}")
@@ -447,7 +455,9 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
     cfg = load_gateway_config(args.config)
     app, _ = build_asgi_app(cfg)
-    uvicorn.run(app, host=args.host, port=args.port, proxy_headers=True, forwarded_allow_ips="*")
+    # Proxy headers set only the scheme and client address (never Host); trust them from loopback unless told otherwise.
+    forwarded = os.environ.get("REFDESK_FORWARDED_ALLOW_IPS", "127.0.0.1")
+    uvicorn.run(app, host=args.host, port=args.port, proxy_headers=True, forwarded_allow_ips=forwarded)
     return 0
 
 

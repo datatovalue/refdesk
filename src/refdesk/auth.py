@@ -6,15 +6,18 @@
                      "claude_privacy":   {"key": "<token>", "groups": ["group:default/analytics", "group:default/privacy"]}}
 
 Static keys identify connectors. OAuth identifies individual users by a salted issuer/subject hash.
-OAuth discovery and challenges are enabled only when OAuth is configured.
+OAuth discovery and challenges are enabled only when OAuth is configured. With OAuth configured, only OAuth tokens
+are accepted unless `auth.allow_static_keys_with_oauth: true` also enables the static keys.
 """
 from __future__ import annotations
 
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
@@ -52,9 +55,10 @@ _KNOWN_OAUTH_ENV_VARS = frozenset(
     f"REFDESK_OAUTH_{name}"
     for name in (
         "ISSUER", "AUDIENCE", "JWKS_URI", "AUTH_SERVERS", "RESOURCE", "GROUPS_CLAIM", "GROUP_MAP", "CLIENT_NAME",
-        "ALGORITHMS", "SCOPES",
+        "ALGORITHMS", "SCOPES", "REQUIRED_SCOPES",
     )
 )
+_log = logging.getLogger("refdesk.auth")
 
 
 @dataclass(frozen=True)
@@ -163,7 +167,8 @@ class OAuthConfig:
     client_name: str = "oauth"
     algorithms: tuple[str, ...] = _DEFAULT_ALGORITHMS
     leeway_s: int = 30
-    scopes_supported: tuple[str, ...] = ()
+    scopes_supported: tuple[str, ...] = ()   # discovery only: advertised in metadata, never enforced
+    required_scopes: tuple[str, ...] = ()    # every one must be granted by the token's `scope` (or `scp`) claim
 
     def __post_init__(self):
         _require_https_url(self.issuer, "issuer")
@@ -193,6 +198,10 @@ class OAuthConfig:
             isinstance(scope, str) and _SCOPE_TOKEN.fullmatch(scope) for scope in self.scopes_supported
         ):
             raise ValueError("OAuth scopes_supported must be non-empty printable ASCII scope tokens without spaces.")
+        if not isinstance(self.required_scopes, tuple) or not all(
+            isinstance(scope, str) and _SCOPE_TOKEN.fullmatch(scope) for scope in self.required_scopes
+        ):
+            raise ValueError("OAuth required_scopes must be non-empty printable ASCII scope tokens without spaces.")
 
 
 def load_oauth_config_from_env() -> OAuthConfig | None:
@@ -221,7 +230,51 @@ def load_oauth_config_from_env() -> OAuthConfig | None:
         client_name=env.get("CLIENT_NAME", "oauth"),
         algorithms=tuple(alg.strip() for alg in env["ALGORITHMS"].split(",")) if "ALGORITHMS" in env else _DEFAULT_ALGORITHMS,
         scopes_supported=tuple(scope.strip() for scope in env["SCOPES"].split(",")) if "SCOPES" in env else (),
+        required_scopes=(
+            tuple(scope.strip() for scope in env["REQUIRED_SCOPES"].split(",")) if "REQUIRED_SCOPES" in env else ()
+        ),
     )
+
+
+def transport_allowed_hosts(hosts: Iterable[str]) -> list[str]:
+    """The Host allowlist both the outer AuthMiddleware and the inner MCP transport check: every configured host as
+    written plus the same host on the default HTTPS port."""
+    hosts = list(hosts)
+    return hosts + [f"{host}:443" for host in hosts]
+
+
+def host_allowed(value: str, allowlist: list[str]) -> bool:
+    """The MCP SDK transport's Host rule, so a Host admitted by one layer is admitted by the other: a
+    case-insensitive exact match, or an entry `<host>:*` for that host on any numeric port."""
+    value = value.lower()
+    entries = {entry.lower() for entry in allowlist}
+    if value in entries:
+        return True
+    base, colon, port = value.rpartition(":")
+    return bool(colon and port.isascii() and port.isdigit() and f"{base}:*" in entries)
+
+
+def granted_scopes(claims: dict[str, Any]) -> frozenset[str] | None:
+    """The scopes a verified token grants: the space-delimited `scope` claim when present, otherwise `scp` (a
+    space-delimited string or a list of strings), never a union of both. No claim grants nothing; None marks a
+    malformed claim, which grants nothing either."""
+    name = "scope" if "scope" in claims else "scp" if "scp" in claims else ""
+    if not name:
+        return frozenset()
+    value = claims[name]
+    if isinstance(value, str):
+        tokens: Any = value.split(" ") if value else []
+    elif name == "scp" and isinstance(value, list):
+        tokens = value
+    else:
+        return None
+    if not all(isinstance(token, str) and _SCOPE_TOKEN.fullmatch(token) for token in tokens):
+        return None
+    return frozenset(tokens)
+
+
+class _InsufficientScope(Exception):
+    """A valid token that lacks a required scope: 403, never retried as another credential."""
 
 
 class AuthMiddleware:
@@ -238,13 +291,25 @@ class AuthMiddleware:
         self.app = app
         self.config = config
         self.tools = dict(tools or {})
+        self._allowed_hosts = transport_allowed_hosts(config.allowed_hosts)
         raw_keys = keys_json if keys_json is not None else os.environ.get("REFDESK_KEYS", "{}")
-        self.entries = parse_keys_json(raw_keys, config.default_groups)
         self.oauth = oauth if oauth is not None else load_oauth_config_from_env()
         if self.oauth is None:
+            self.entries = parse_keys_json(raw_keys, config.default_groups)
             if not self.entries:
                 raise ValueError("Configure at least one REFDESK_KEYS client key or OAuth.")
             return
+        if config.allow_static_keys_with_oauth:
+            self.entries = parse_keys_json(raw_keys, config.default_groups)
+        else:
+            # Deployments mount the key secret whether or not OAuth is on: ignore it unparsed, and say so without
+            # naming a client or a key.
+            self.entries = []
+            if raw_keys.strip() not in ("", "{}"):
+                _log.warning(
+                    "REFDESK_KEYS is set but ignored: OAuth is configured and auth.allow_static_keys_with_oauth is "
+                    "false, so only OAuth tokens are accepted."
+                )
 
         actor_hash_salt = os.environ.get("REFDESK_ACTOR_HASH_SALT", "")
         if not actor_hash_salt.strip() or actor_hash_salt == "refdesk-default":
@@ -306,11 +371,13 @@ class AuthMiddleware:
         email = claims.get("email")
         return email.lower() if is_valid_requester_email(email) else ""
 
-    @staticmethod
-    def _oauth_resource(scope, oauth: OAuthConfig) -> str:
+    def _oauth_resource(self, scope, oauth: OAuthConfig) -> str:
         if oauth.resource:
             return oauth.resource
-        # Only reflect a valid host authority in metadata and the quoted challenge URL.
+        if not self._allowed_hosts:
+            # Without a configured resource or allowed hosts, Host is whatever the caller sent: reflect nothing.
+            return ""
+        # Host already passed the allowlist; still reflect only a valid authority in metadata and the challenge.
         try:
             host = URL(scope=scope).netloc
             if _URL_AUTHORITY.fullmatch(host):
@@ -318,6 +385,13 @@ class AuthMiddleware:
         except ValueError:
             pass
         return ""
+
+    def _challenge(self, scope, oauth: OAuthConfig, *params: str) -> str:
+        resource = urlsplit(self._oauth_resource(scope, oauth))
+        if resource.netloc:
+            suffix = MCP_PATH if resource.path.rstrip("/") == MCP_PATH else ""
+            params = (*params, f'resource_metadata="{resource.scheme}://{resource.netloc}{_METADATA_PATH}{suffix}"')
+        return f"Bearer {', '.join(params)}" if params else "Bearer"
 
     async def __call__(self, scope, receive, send):
         if scope["type"] == "lifespan":
@@ -328,7 +402,13 @@ class AuthMiddleware:
 
         path, method = scope.get("path", ""), scope.get("method", "")
         if path == "/health" and method == "GET":
-            return await self.app(scope, receive, send)
+            return await self.app(scope, receive, send)  # the startup probe sends no public Host
+        if self._allowed_hosts:
+            # Before discovery, 405, a challenge or any token work: one Host, and an allowed one.
+            hosts = [bytes(v).decode("latin-1") for k, v in scope.get("headers", ()) if bytes(k).lower() == b"host"]
+            if len(hosts) != 1 or not host_allowed(hosts[0], self._allowed_hosts):
+                response = JSONResponse({"error": "misdirected_request"}, status_code=421)
+                return await response(scope, receive, send)
         oauth = self.oauth
         if path == "/.well-known" or path.startswith("/.well-known/"):
             response = JSONResponse({"error": "not_found"}, status_code=404)
@@ -360,18 +440,23 @@ class AuthMiddleware:
                 if scheme.lower() != "bearer" or not _BEARER_TOKEN.fullmatch(credential):
                     raise jwt.InvalidTokenError()
                 claims = await run_in_threadpool(self._verify_jwt, credential, oauth)
+                if oauth.required_scopes:
+                    granted = granted_scopes(claims)
+                    if granted is None or not granted.issuperset(oauth.required_scopes):
+                        raise _InsufficientScope()
                 actor_id, groups = self._oauth_identity(claims, oauth)
+            except _InsufficientScope:
+                challenge = self._challenge(
+                    scope, oauth, 'error="insufficient_scope"', f'scope="{" ".join(oauth.required_scopes)}"'
+                )
+                response = JSONResponse({"error": "insufficient_scope"}, status_code=403, headers={"WWW-Authenticate": challenge})
+                return await response(scope, receive, send)
             except jwt.PyJWKClientConnectionError:
                 # The IdP's JWKS endpoint is unreachable: the token was not judged, so no re-auth challenge.
                 response = JSONResponse({"error": "authentication_service_unavailable"}, status_code=503)
                 return await response(scope, receive, send)
             except (jwt.PyJWTError, ValueError, TypeError, OverflowError):
-                resource = urlsplit(self._oauth_resource(scope, oauth))
-                challenge = "Bearer"
-                if resource.netloc:
-                    suffix = MCP_PATH if resource.path.rstrip("/") == MCP_PATH else ""
-                    metadata_url = f"{resource.scheme}://{resource.netloc}{_METADATA_PATH}{suffix}"
-                    challenge = f'Bearer resource_metadata="{metadata_url}"'
+                challenge = self._challenge(scope, oauth)
                 response = JSONResponse({"error": "unauthorized"}, status_code=401, headers={"WWW-Authenticate": challenge})
                 return await response(scope, receive, send)
             if not groups:

@@ -331,6 +331,8 @@ class GatewayConfig:
     telemetry: TelemetryConfig = field(default_factory=TelemetryConfig)
     default_groups: tuple[str, ...] = ("group:default/analytics",)
     allowed_hosts: tuple[str, ...] = ()
+    # With OAuth configured, also accept the REFDESK_KEYS static keys (off: OAuth tokens only).
+    allow_static_keys_with_oauth: bool = False
     # Standalone mode with zero dataset rules only: allow undeclared tables inside allowed_datasets.
     default_allow_dataset: bool = False
     triage: TriageConfig = field(default_factory=TriageConfig)
@@ -752,6 +754,9 @@ def load_gateway_config(config_path: str | Path) -> GatewayConfig:
     auth_cfg = _mapping(raw, "auth")
     default_groups = tuple(auth_cfg.get("default_groups", ["group:default/analytics"]))
     default_allow_dataset = _load_default_allow_dataset(auth_cfg, bq_cfg)
+    allow_static_keys_with_oauth = _require_bool(
+        auth_cfg, "allow_static_keys_with_oauth", False, "auth.allow_static_keys_with_oauth"
+    )
     triage = _load_triage(raw.get("triage"))
     demand = _load_demand(raw)
     whats_new = _load_whats_new(raw)
@@ -778,6 +783,7 @@ def load_gateway_config(config_path: str | Path) -> GatewayConfig:
         telemetry=telemetry,
         default_groups=default_groups,
         allowed_hosts=allowed_hosts,
+        allow_static_keys_with_oauth=allow_static_keys_with_oauth,
         default_allow_dataset=default_allow_dataset,
         triage=triage,
         demand=demand,

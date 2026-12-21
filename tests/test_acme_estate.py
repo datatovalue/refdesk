@@ -158,3 +158,55 @@ def test_acme_discount_code_on_orders_daily_is_tier_a_with_a_probe():
     assert spec["change_type"] == "expose_existing_column"
     assert spec_mod.check_spec_pre(spec, config, probe=probe) == []
     assert spec_mod.build_spec(cluster, config)["risk_tier"] == spec_mod.TIER_B  # no probe, no Tier A
+
+
+# --- export-skill without --groups ---------------------------------------------------------------------------------
+
+UNSCOPED_WARNING = "Warning: no --groups given"
+
+
+def _skill_from(archive_path: Path) -> str:
+    with ZipFile(archive_path) as archive:
+        (member,) = archive.namelist()
+        return archive.read(member).decode("utf-8")
+
+
+@pytest.mark.parametrize("output", ["stdout", "out", "zip"])
+def test_export_skill_without_groups_warns_on_stderr_and_keeps_the_output(output, tmp_path, capsys):
+    config = load_gateway_config(GATEWAY)
+    expected = SemanticEngine(config, PolicyEngine(config)).export_claude_skill(actor_groups=None)
+    target = tmp_path / ("skill.zip" if output == "zip" else "SKILL.md")
+    assert run_cli("export-skill", *({"stdout": (), "out": ("--out", str(target)), "zip": ("--zip", str(target))}[output])) == 0
+    captured = capsys.readouterr()
+    assert captured.err.startswith(UNSCOPED_WARNING) and "--groups" in captured.err
+    assert UNSCOPED_WARNING not in captured.out
+    if output == "stdout":
+        assert captured.out == expected + "\n"
+    elif output == "out":
+        assert target.read_text(encoding="utf-8") == expected
+    else:
+        assert _skill_from(target) == expected
+
+
+@pytest.mark.parametrize("groups", ["group:default/marketing", ""])
+def test_export_skill_with_groups_stays_scoped_and_quiet(groups, tmp_path, capsys):
+    config = load_gateway_config(GATEWAY)
+    semantic = SemanticEngine(config, PolicyEngine(config))
+    expected = semantic.export_claude_skill(actor_groups=tuple(g for g in groups.split(",") if g))
+    archive_path = tmp_path / "skill.zip"
+    assert run_cli("export-skill", "--groups", groups, "--zip", str(archive_path)) == 0
+    assert capsys.readouterr().err == ""
+    assert _skill_from(archive_path) == expected
+    if not groups:
+        # An explicitly empty group list is scoped to nothing, never the unscoped catalog.
+        assert expected != semantic.export_claude_skill(actor_groups=None)
+        assert "metric:commerce/net_revenue" not in expected
+
+
+def test_export_skill_without_policies_needs_no_warning(monkeypatch, capsys):
+    from dataclasses import replace
+
+    config = replace(load_gateway_config(GATEWAY), policies=())
+    monkeypatch.setattr("refdesk.cli.load_gateway_config", lambda _: config)
+    assert run_cli("export-skill") == 0
+    assert capsys.readouterr().err == ""

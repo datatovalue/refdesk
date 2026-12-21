@@ -38,9 +38,11 @@ uv pip install --python .venv/bin/python -e ".[dev]"
 Export a companion Claude skill as Markdown or as an uploadable `.zip` holding `<slug>/SKILL.md` (when running over HTTP, Refdesk also serves a group- and selector-scoped `skill://<slug>/SKILL.md` natively via `io.modelcontextprotocol/skills`):
 
 ```bash
-.venv/bin/refdesk export-skill --config examples/standalone/gateway.yaml --out SKILL.md
-.venv/bin/refdesk export-skill --config examples/standalone/gateway.yaml --zip refdesk-skill.zip
+.venv/bin/refdesk export-skill --config examples/standalone/gateway.yaml --groups group:default/analytics --out SKILL.md
+.venv/bin/refdesk export-skill --config examples/standalone/gateway.yaml --groups group:default/analytics --zip refdesk-skill.zip
 ```
+
+`--groups` exports only what those groups may use. Without it, the skill lists every configured metric and concept and every declared table in `allowed_datasets`, and the command prints a warning on stderr when the config has policies.
 
 ## 3. Check allowed and blocked queries
 

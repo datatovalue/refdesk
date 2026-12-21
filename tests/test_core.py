@@ -710,6 +710,7 @@ GATEWAY_BOOLEANS = [
     ("telemetry", "enabled", True),
     ("telemetry", "log_refused_sql", False),
     ("telemetry", "log_sql_fingerprint", True),
+    ("auth", "allow_static_keys_with_oauth", False),
 ]
 
 
@@ -732,7 +733,7 @@ def test_gateway_booleans_accept_only_yaml_booleans(tmp_path, section, key, defa
 @pytest.mark.parametrize(("section", "key", "default"), GATEWAY_BOOLEANS)
 def test_gateway_booleans_keep_true_false_and_default_only_when_omitted(tmp_path, section, key, default):
     def read(cfg):
-        return getattr(getattr(cfg, section), key)
+        return getattr(cfg, key) if section == "auth" else getattr(getattr(cfg, section), key)
 
     for value in (True, False):
         path = _standalone_edited(tmp_path, lambda doc: doc.update({section: {**(doc.get(section) or {}), key: value}}))
@@ -752,6 +753,7 @@ def test_a_present_non_mapping_section_fails_the_load(tmp_path, section, bad):
 def test_an_empty_section_is_all_defaults(tmp_path, section):
     cfg = load_gateway_config(_standalone_edited(tmp_path, lambda doc: doc.update({section: None})))
     assert cfg.feedback.enabled is True and cfg.telemetry.log_refused_sql is False
+    assert cfg.allow_static_keys_with_oauth is False
 
 
 def test_table_require_partition_filter_is_strict(tmp_path):
@@ -795,3 +797,56 @@ def test_odcs_require_partition_filter_keeps_strings_and_booleans(tmp_path, valu
 def test_odcs_require_partition_filter_rejects_any_other_value(tmp_path, value):
     with pytest.raises(ValueError, match=r"orders_daily\.odcs\.yaml.*requirePartitionFilter"):
         load_gateway_config(_acme_with_partition_flag(tmp_path, value))
+
+
+# --- Static keys alongside OAuth, proxy trust ----------------------------------------------------------------------
+
+
+def test_static_keys_with_oauth_is_a_reviewed_config_field(tmp_path):
+    from refdesk import spec as spec_mod
+
+    assert "allow_static_keys_with_oauth" in spec_mod._CONFIG_FIELDS
+    base = load_gateway_config(STANDALONE_CONFIG)
+    head = load_gateway_config(_standalone_edited(tmp_path, lambda doc: doc.update({"auth": {"allow_static_keys_with_oauth": True}})))
+    assert head.allow_static_keys_with_oauth is True
+    reasons = spec_mod._semantic_diff({}, base, head, None)
+    assert "changed:allow_static_keys_with_oauth" in reasons
+
+
+def test_serve_trusts_forwarded_headers_from_loopback_unless_configured(monkeypatch):
+    import argparse
+
+    import uvicorn
+
+    from refdesk import cli
+
+    calls = []
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kwargs: calls.append(kwargs))
+    monkeypatch.setattr("refdesk.server.build_asgi_app", lambda cfg: (object(), None))
+    args = argparse.Namespace(config=str(STANDALONE_CONFIG), host="127.0.0.1", port=8080)
+    monkeypatch.delenv("REFDESK_FORWARDED_ALLOW_IPS", raising=False)
+    cli.cmd_serve(args)
+    monkeypatch.setenv("REFDESK_FORWARDED_ALLOW_IPS", "10.0.0.0/8")
+    cli.cmd_serve(args)
+    assert [(call["proxy_headers"], call["forwarded_allow_ips"]) for call in calls] == [(True, "127.0.0.1"), (True, "10.0.0.0/8")]
+
+
+@pytest.mark.parametrize(("env", "expected"), [
+    ({}, ["--port", "8080", "--forwarded-allow-ips", "*"]),
+    ({"PORT": "9000", "REFDESK_FORWARDED_ALLOW_IPS": "169.254.1.1, 10.0.0.0/8"},
+     ["--port", "9000", "--forwarded-allow-ips", "169.254.1.1, 10.0.0.0/8"]),
+])
+def test_dockerfile_cmd_quotes_its_expansions(tmp_path, env, expected):
+    import os
+    import subprocess
+
+    (tmp_path / "a-file-a-glob-would-match").write_text("", encoding="utf-8")
+    cmd = next(line for line in (ROOT / "Dockerfile").read_text(encoding="utf-8").splitlines() if line.startswith("CMD "))
+    script = cmd.removeprefix("CMD ").replace("exec uvicorn", "printf '%s\\n'", 1)
+    clean = {k: v for k, v in os.environ.items() if k not in ("PORT", "REFDESK_FORWARDED_ALLOW_IPS")}
+    argv = subprocess.run(
+        ["/bin/sh", "-c", script], cwd=tmp_path, env={**clean, **env}, capture_output=True, text=True, check=True
+    ).stdout.splitlines()
+    assert argv[argv.index("--port"):argv.index("--port") + 2] == expected[:2]
+    assert argv[argv.index("--forwarded-allow-ips"):] == expected[2:]
+    assert "--proxy-headers" in argv

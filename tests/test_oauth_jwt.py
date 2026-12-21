@@ -91,9 +91,9 @@ def make_client(monkeypatch, signing_keys):
 
     monkeypatch.setattr(jwt.PyJWKClient, "fetch_data", fetch_data)
 
-    def make(**kwargs):
+    def make(config: GatewayConfig | None = None, **kwargs):
         oauth = oauth_config(**{"group_map": {"analyst": GROUP}, **kwargs})
-        app = auth.AuthMiddleware(echo_context, GatewayConfig("test", "billing", "data", "EU", "dataset"), oauth=oauth)
+        app = auth.AuthMiddleware(echo_context, config or GatewayConfig("test", "billing", "data", "EU", "dataset"), oauth=oauth)
         return TestClient(app, base_url="https://request.example.com")
 
     return make
@@ -155,8 +155,10 @@ def test_oauth_without_mapping_accepts_only_cedar_groups(make_client, signing_ke
     assert response.json()["groups"] == [GROUP]
 
 
-def _email_client(feedback: FeedbackConfig, **kwargs):
-    config = GatewayConfig("test", "billing", "data", "EU", "dataset", feedback=feedback)
+def _email_client(feedback: FeedbackConfig, *, allow_static_keys_with_oauth: bool = False, **kwargs):
+    config = GatewayConfig(
+        "test", "billing", "data", "EU", "dataset", feedback=feedback, allow_static_keys_with_oauth=allow_static_keys_with_oauth
+    )
     app = auth.AuthMiddleware(echo_context, config, oauth=oauth_config(group_map={"analyst": GROUP}), **kwargs)
     return TestClient(app, base_url="https://request.example.com")
 
@@ -198,7 +200,9 @@ def test_oauth_ignores_a_verified_email_unless_feedback_records_it(monkeypatch, 
 
 def test_static_key_never_sets_a_requester_email(monkeypatch, signing_keys):
     monkeypatch.setattr(jwt.PyJWKClient, "fetch_data", lambda _: jwks(signing_keys))
-    client = _email_client(FeedbackConfig(requester_identity="email"), keys_json='{"static": "static-key"}')
+    client = _email_client(
+        FeedbackConfig(requester_identity="email"), keys_json='{"static": "static-key"}', allow_static_keys_with_oauth=True
+    )
     response = client.post("/mcp", headers={"Authorization": "Bearer static-key"})
     assert response.json() == {"actor_id": "", "groups": [GROUP], "client": "static", "requester_email": ""}
 
@@ -263,6 +267,7 @@ def test_malformed_oauth_environment_fails_closed(monkeypatch, name, value):
 @pytest.mark.parametrize(("scopes", "advertised"), [(None, None), ("mcp", ["mcp"]), ("mcp, refdesk:read", ["mcp", "refdesk:read"])])
 def test_oauth_metadata_advertises_only_configured_scopes(monkeypatch, scopes, advertised):
     set_required_oauth_env(monkeypatch)
+    monkeypatch.setenv("REFDESK_OAUTH_RESOURCE", RESOURCE)
     if scopes is not None:
         monkeypatch.setenv("REFDESK_OAUTH_SCOPES", scopes)
     app = auth.AuthMiddleware(echo_context, GatewayConfig("test", "billing", "data", "EU", "dataset"))
@@ -272,8 +277,22 @@ def test_oauth_metadata_advertises_only_configured_scopes(monkeypatch, scopes, a
 
 
 @pytest.mark.parametrize("path", [METADATA, f"{METADATA}/mcp"])
-def test_oauth_metadata_and_request_host_fallback(make_client, path):
+def test_oauth_without_resource_or_allowed_hosts_reflects_no_host(make_client, path):
     client = make_client()
+    response = client.get(path)
+    assert response.status_code == 404
+    assert response.json() == {"error": "not_found"}
+    response = client.post("/mcp")
+    assert response.status_code == 401
+    assert response.headers["www-authenticate"] == "Bearer"
+    assert "request.example.com" not in response.text
+    assert client.post(path).status_code == 404
+    assert client.get("/.well-known/oauth-authorization-server").status_code == 404
+
+
+@pytest.mark.parametrize("path", [METADATA, f"{METADATA}/mcp"])
+def test_oauth_metadata_and_challenge_derive_from_an_allowed_host(make_client, path):
+    client = make_client(config=GatewayConfig("test", "billing", "data", "EU", "dataset", allowed_hosts=("request.example.com",)))
     response = client.get(path)
     assert response.status_code == 200
     assert response.headers["cache-control"] == "public, max-age=300"
@@ -299,7 +318,10 @@ def test_slow_jwks_lookup_keeps_static_requests_responsive_and_isolates_context(
             assert release.wait(5)
             return jwks(signing_keys)
 
-    config = GatewayConfig("test", "billing", "data", "EU", "dataset", feedback=FeedbackConfig(requester_identity="email"))
+    config = GatewayConfig(
+        "test", "billing", "data", "EU", "dataset", feedback=FeedbackConfig(requester_identity="email"),
+        allow_static_keys_with_oauth=True,
+    )
     app = auth.AuthMiddleware(
         echo_context,
         config,
@@ -382,3 +404,310 @@ def test_jwks_client_sends_refdesk_user_agent(monkeypatch, signing_keys):
     )
     assert response.status_code == 503
     assert seen_headers and seen_headers[0].get("User-agent") == f"refdesk/{__version__}"
+
+
+# ---------------------------------------------------------------------------
+# JWT-only by default, explicit mixed mode
+# ---------------------------------------------------------------------------
+
+STATIC_KEYS = '{"static-connector": "static-secret-key"}'
+
+
+def _gateway_config(**kwargs) -> GatewayConfig:
+    return GatewayConfig("test", "billing", "data", "EU", "dataset", **kwargs)
+
+
+def _jwks_from(monkeypatch, signing_keys):
+    monkeypatch.setattr(jwt.PyJWKClient, "fetch_data", lambda _: jwks(signing_keys))
+
+
+def test_oauth_refuses_static_keys_by_default_and_warns_without_values(monkeypatch, signing_keys, caplog):
+    _jwks_from(monkeypatch, signing_keys)
+    with caplog.at_level("WARNING", logger="refdesk.auth"):
+        app = auth.AuthMiddleware(
+            echo_context, _gateway_config(), keys_json=STATIC_KEYS, oauth=oauth_config(resource=RESOURCE, group_map={"analyst": GROUP})
+        )
+    (record,) = [r for r in caplog.records if r.name == "refdesk.auth"]
+    assert "allow_static_keys_with_oauth" in record.getMessage()
+    assert "static-secret-key" not in record.getMessage() and "static-connector" not in record.getMessage()
+    client = TestClient(app, base_url="https://request.example.com")
+    response = client.post("/mcp", headers={"Authorization": "Bearer static-secret-key"})
+    assert response.status_code == 401
+    assert response.headers["www-authenticate"] == f'Bearer resource_metadata="https://refdesk.example.com{METADATA}/mcp"'
+    assert client.post("/other", headers={"Authorization": "Bearer static-secret-key"}).status_code == 401
+    response = client.post("/mcp", headers={"Authorization": f"Bearer {token(signing_keys)}"})
+    assert response.status_code == 200
+    assert response.json() == expected_identity("Person@example.com")
+
+
+@pytest.mark.parametrize("keys_json", ["", "{}", "  {}  "])
+def test_oauth_with_no_static_keys_mounted_logs_nothing(caplog, keys_json):
+    with caplog.at_level("WARNING", logger="refdesk.auth"):
+        app = auth.AuthMiddleware(echo_context, _gateway_config(), keys_json=keys_json, oauth=oauth_config())
+    assert app.entries == []
+    assert not [r for r in caplog.records if r.name == "refdesk.auth"]
+
+
+@pytest.mark.parametrize("keys_json", ["not json", '{"a": ""}', '{"a": "k", "b": "k"}'])
+def test_ignored_static_keys_are_not_parsed_but_enabled_ones_must_be_valid(keys_json):
+    app = auth.AuthMiddleware(echo_context, _gateway_config(), keys_json=keys_json, oauth=oauth_config())
+    assert app.entries == []
+    with pytest.raises(ValueError, match="REFDESK_KEYS"):
+        auth.AuthMiddleware(
+            echo_context, _gateway_config(allow_static_keys_with_oauth=True), keys_json=keys_json, oauth=oauth_config()
+        )
+    with pytest.raises(ValueError, match="REFDESK_KEYS"):
+        auth.AuthMiddleware(echo_context, _gateway_config(), keys_json=keys_json, oauth=None)
+
+
+def test_opted_in_mixed_mode_accepts_both_and_never_retries_a_rejected_jwt(monkeypatch, signing_keys):
+    _jwks_from(monkeypatch, signing_keys)
+    app = auth.AuthMiddleware(
+        echo_context, _gateway_config(allow_static_keys_with_oauth=True), keys_json=STATIC_KEYS,
+        oauth=oauth_config(group_map={"analyst": GROUP}),
+    )
+    client = TestClient(app, base_url="https://request.example.com")
+    response = client.post("/mcp", headers={"Authorization": "Bearer static-secret-key"})
+    assert response.json() == {"actor_id": "", "groups": [GROUP], "client": "static-connector", "requester_email": ""}
+    assert client.post("/mcp", headers={"Authorization": f"Bearer {token(signing_keys)}"}).json() == expected_identity(
+        "Person@example.com"
+    )
+    expired = token(signing_keys, exp=1)
+    assert client.post("/mcp", headers={"Authorization": f"Bearer {expired}"}).status_code == 401
+
+
+def test_static_only_deployments_are_unchanged():
+    app = auth.AuthMiddleware(echo_context, _gateway_config(), keys_json=STATIC_KEYS)
+    assert app.oauth is None
+    client = TestClient(app, base_url="https://request.example.com")
+    response = client.post("/mcp", headers={"Authorization": "Bearer static-secret-key"})
+    assert response.json()["client"] == "static-connector"
+    response = client.post("/mcp", headers={"Authorization": "Bearer wrong"})
+    assert response.status_code == 401
+    assert "www-authenticate" not in response.headers
+    assert client.get(METADATA).status_code == 404
+    with pytest.raises(ValueError, match="at least one"):
+        auth.AuthMiddleware(echo_context, _gateway_config(), keys_json="{}")
+
+
+# ---------------------------------------------------------------------------
+# Required scopes: separate from the advertised (discovery-only) scopes
+# ---------------------------------------------------------------------------
+
+
+def test_advertised_scopes_are_never_required(make_client, signing_keys):
+    """The stock Cloudflare Worker mints gateway JWTs with groups and no scope claim; advertising `mcp` keeps them working."""
+    client = make_client(resource=RESOURCE, scopes_supported=("mcp", "offline_access"))
+    response = client.post("/mcp", headers={"Authorization": f"Bearer {token(signing_keys)}"})
+    assert response.status_code == 200
+    assert client.get(METADATA).json()["scopes_supported"] == ["mcp", "offline_access"]
+
+
+@pytest.mark.parametrize(("claims", "allowed"), [
+    ({"scope": "mcp refdesk:read"}, True),
+    ({"scope": "openid refdesk:read profile mcp"}, True),
+    ({"scp": "mcp refdesk:read"}, True),
+    ({"scp": ["refdesk:read", "mcp"]}, True),
+    ({"scope": "mcp refdesk:read", "scp": "garbage \x00"}, True),     # `scope` wins; `scp` is not read
+    ({}, False),                                                     # absent
+    ({"scope": ""}, False),
+    ({"scope": "mcp"}, False),                                       # partial
+    ({"scp": ["mcp"]}, False),
+    ({"scope": "mcp", "scp": ["refdesk:read"]}, False),              # never a union of both claims
+    ({"scope": "MCP REFDESK:READ"}, False),                          # case-sensitive
+    ({"scope": "mcp:read refdesk:readonly"}, False),                 # misleading prefixes
+    ({"scope": "xmcp refdesk:read2"}, False),
+    ({"scope": "mcp,refdesk:read"}, False),                          # one token, not two
+    ({"scope": "mcp  refdesk:read"}, False),                         # malformed: empty token
+    ({"scope": "mcp\trefdesk:read"}, False),
+    ({"scope": ["mcp", "refdesk:read"]}, False),                     # `scope` must be a string
+    ({"scope": None}, False),
+    ({"scp": ["mcp", 1]}, False),
+    ({"scp": ["mcp refdesk:read"]}, False),
+    ({"scp": {"mcp": True, "refdesk:read": True}}, False),
+])
+def test_required_scopes_need_every_scope_exactly(make_client, signing_keys, claims, allowed):
+    client = make_client(resource=RESOURCE, required_scopes=("mcp", "refdesk:read"))
+    response = client.post("/mcp", headers={"Authorization": f"Bearer {token(signing_keys, **claims)}"})
+    if allowed:
+        assert response.status_code == 200
+        assert response.json() == expected_identity("Person@example.com")
+    else:
+        assert response.status_code == 403
+        assert response.json() == {"error": "insufficient_scope"}
+        assert response.headers["www-authenticate"] == (
+            f'Bearer error="insufficient_scope", scope="mcp refdesk:read", '
+            f'resource_metadata="https://refdesk.example.com{METADATA}/mcp"'
+        )
+
+
+def test_required_scopes_keep_401_403_and_503_distinct(make_client, signing_keys):
+    client = make_client(required_scopes=("mcp",))
+    response = client.post("/mcp", headers={"Authorization": f"Bearer {token(signing_keys, scope='mcp', exp=1)}"})
+    assert (response.status_code, response.headers["www-authenticate"]) == (401, "Bearer")
+    response = client.post("/mcp", headers={"Authorization": f"Bearer {token(signing_keys)}"})
+    assert (response.status_code, response.headers["www-authenticate"]) == (403, 'Bearer error="insufficient_scope", scope="mcp"')
+    # The scope check runs before group mapping: a scoped token without a mapped group is a group failure.
+    response = client.post("/mcp", headers={"Authorization": f"Bearer {token(signing_keys, scope='mcp', groups=[])}"})
+    assert (response.status_code, response.json()) == (403, {"error": "forbidden"})
+    assert "www-authenticate" not in response.headers
+    app = auth.AuthMiddleware(
+        echo_context, _gateway_config(), oauth=oauth_config(required_scopes=("mcp",)), jwks_client=UnreachableJWKS()
+    )
+    response = TestClient(app).post("/mcp", headers={"Authorization": f"Bearer {token(signing_keys, scope='mcp')}"})
+    assert response.status_code == 503
+
+
+def test_required_scopes_come_from_their_own_environment_variable(monkeypatch):
+    set_required_oauth_env(monkeypatch)
+    monkeypatch.setenv("REFDESK_OAUTH_SCOPES", "mcp, offline_access")
+    assert auth.load_oauth_config_from_env().required_scopes == ()
+    monkeypatch.setenv("REFDESK_OAUTH_REQUIRED_SCOPES", "mcp, refdesk:read")
+    oauth = auth.load_oauth_config_from_env()
+    assert (oauth.scopes_supported, oauth.required_scopes) == (("mcp", "offline_access"), ("mcp", "refdesk:read"))
+
+
+@pytest.mark.parametrize("value", ["", "mcp,", "mcp read", 'mcp,"quoted"', "mcp,café"])
+def test_malformed_required_scopes_fail_closed(monkeypatch, value):
+    set_required_oauth_env(monkeypatch)
+    monkeypatch.setenv("REFDESK_OAUTH_REQUIRED_SCOPES", value)
+    with pytest.raises(ValueError, match="required_scopes"):
+        auth.load_oauth_config_from_env()
+
+
+# ---------------------------------------------------------------------------
+# Host: one allowed Host before discovery, 405, challenges or token work
+# ---------------------------------------------------------------------------
+
+
+def _raw_request(app, method: str, path: str, headers: list[tuple[bytes, bytes]]) -> tuple[int, dict[str, str], bytes]:
+    """One ASGI request with exactly these raw header pairs (no client adds or folds a Host)."""
+    sent: list[dict] = []
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {
+        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": method, "scheme": "https",
+        "path": path, "raw_path": path.encode(), "query_string": b"", "root_path": "", "headers": headers,
+        "client": ("203.0.113.9", 4000), "server": ("10.0.0.1", 8080),
+    }
+    asyncio.run(app(scope, receive, send))
+    start = next(m for m in sent if m["type"] == "http.response.start")
+    body = b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
+    return start["status"], {k.decode().lower(): v.decode() for k, v in start.get("headers", [])}, body
+
+
+class CountingJWKS:
+    def __init__(self, signing_keys):
+        self.calls = 0
+        self._client = jwt.PyJWKClient(JWKS_URI)
+        self._client.fetch_data = lambda: jwks(signing_keys)
+
+    def get_signing_key_from_jwt(self, credential):
+        self.calls += 1
+        return self._client.get_signing_key_from_jwt(credential)
+
+
+HOST_CASES = [
+    # (configured hosts, Host header values, admitted)
+    (("refdesk.example.com",), ["refdesk.example.com"], True),
+    (("refdesk.example.com",), ["REFDESK.Example.COM"], True),
+    (("refdesk.example.com",), ["refdesk.example.com:443"], True),
+    (("refdesk.example.com",), ["refdesk.example.com:8443"], False),
+    (("refdesk.example.com:8443",), ["refdesk.example.com:8443"], True),
+    (("refdesk.example.com",), ["evil.example.com"], False),
+    (("refdesk.example.com",), ["refdesk.example.com.evil.example"], False),
+    (("refdesk.example.com",), [], False),                                              # missing
+    (("refdesk.example.com",), ["refdesk.example.com", "refdesk.example.com"], False),  # duplicate
+    (("refdesk.example.com",), ["refdesk.example.com", "evil.example.com"], False),
+    (("[::1]",), ["[::1]"], True),
+    (("[::1]",), ["[::1]:443"], True),
+    (("[::1]",), ["[::1]:8080"], False),
+    (("[::1]:*",), ["[::1]:8080"], True),
+    (("localhost:*",), ["localhost:8000"], True),
+    (("localhost:*",), ["localhost"], False),
+    (("localhost:*",), ["localhost:http"], False),
+]
+
+
+@pytest.mark.parametrize(("hosts", "values", "admitted"), HOST_CASES)
+def test_outer_host_check_matches_the_mcp_transport(hosts, values, admitted):
+    from mcp.server.transport_security import TransportSecurityMiddleware, TransportSecuritySettings
+
+    allowlist = auth.transport_allowed_hosts(hosts)
+    inner = TransportSecurityMiddleware(TransportSecuritySettings(allowed_hosts=allowlist))
+    if len(values) == 1:
+        assert auth.host_allowed(values[0], allowlist) is inner._validate_host(values[0]) is admitted
+    app = auth.AuthMiddleware(echo_context, _gateway_config(allowed_hosts=hosts), keys_json=STATIC_KEYS)
+    headers = [(b"host", v.encode()) for v in values] + [(b"authorization", b"Bearer static-secret-key")]
+    status, _, _ = _raw_request(app, "POST", "/mcp", headers)
+    assert status == (200 if admitted else 421)
+
+
+@pytest.mark.parametrize(("method", "path", "credential"), [
+    ("GET", METADATA, ""),
+    ("GET", f"{METADATA}/mcp", ""),
+    ("GET", "/mcp", ""),
+    ("POST", "/mcp", ""),
+    ("POST", "/mcp", "jwt"),
+    ("POST", "/mcp", "static-secret-key"),
+    ("GET", "/.well-known/other", ""),
+])
+@pytest.mark.parametrize("resource", ["", RESOURCE])
+def test_a_misdirected_host_gets_421_before_anything_else(signing_keys, method, path, credential, resource):
+    jwks_client = CountingJWKS(signing_keys)
+    app = auth.AuthMiddleware(
+        echo_context, _gateway_config(allowed_hosts=("refdesk.example.com",), allow_static_keys_with_oauth=True),
+        keys_json=STATIC_KEYS, oauth=oauth_config(resource=resource, group_map={"analyst": GROUP}), jwks_client=jwks_client,
+    )
+    headers = [(b"host", b"evil.example.com"), (b"x-forwarded-host", b"refdesk.example.com")]
+    if credential:
+        value = token(signing_keys) if credential == "jwt" else credential
+        headers.append((b"authorization", f"Bearer {value}".encode()))
+    status, response_headers, body = _raw_request(app, method, path, headers)
+    assert (status, json.loads(body)) == (421, {"error": "misdirected_request"})
+    assert "www-authenticate" not in response_headers and "allow" not in response_headers
+    assert b"example.com" not in body
+    assert jwks_client.calls == 0
+
+
+def test_health_and_lifespan_pass_before_the_host_check():
+    seen = []
+
+    async def app(scope, receive, send):
+        seen.append(scope["type"])
+        if scope["type"] == "http":
+            await JSONResponse({"ok": True})(scope, receive, send)
+
+    gate = auth.AuthMiddleware(app, _gateway_config(allowed_hosts=("refdesk.example.com",)), keys_json=STATIC_KEYS)
+    assert _raw_request(gate, "GET", "/health", [(b"host", b"10.0.0.1:8080")])[0] == 200
+    assert _raw_request(gate, "GET", "/health", [])[0] == 200
+    assert _raw_request(gate, "POST", "/health", [(b"host", b"10.0.0.1:8080")])[0] == 421
+
+    async def receive():
+        return {"type": "lifespan.startup"}
+
+    async def send(message):
+        pass
+
+    asyncio.run(gate({"type": "lifespan", "asgi": {"version": "3.0"}}, receive, send))
+    assert seen == ["http", "http", "lifespan"]
+
+
+def test_an_allowed_host_keeps_public_ordering_and_ignores_forwarded_host(make_client, signing_keys):
+    config = _gateway_config(allowed_hosts=("request.example.com",))
+    client = make_client(config=config)
+    forwarded = {"X-Forwarded-Host": "evil.example.com"}
+    assert client.get("/mcp", headers=forwarded).status_code == 405
+    response = client.post("/mcp", headers=forwarded)
+    assert response.headers["www-authenticate"] == f'Bearer resource_metadata="https://request.example.com{METADATA}/mcp"'
+    assert client.get(METADATA, headers=forwarded).json()["resource"] == "https://request.example.com/mcp"
+    response = client.post("/mcp", headers={**forwarded, "Authorization": f"Bearer {token(signing_keys)}"})
+    assert response.status_code == 200
+    # An explicit resource wins over the Host on an allowed request.
+    client = make_client(config=config, resource=RESOURCE)
+    assert client.get(METADATA).json()["resource"] == RESOURCE

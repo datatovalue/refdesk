@@ -482,7 +482,7 @@ def synthesize_ticket(
             {
                 "file": "skills/ (regenerated via `refdesk export-skill`)",
                 "action": "Re-export companion Claude Skill and redeploy gateway catalog",
-                "snippet": "refdesk export-skill --config gateway.yaml --out SKILL.md",
+                "snippet": "refdesk export-skill --config gateway.yaml --groups <comma-separated groups> --out SKILL.md",
             }
         )
         acceptance_sql = (

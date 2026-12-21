@@ -162,6 +162,28 @@ def test_well_known_discovery_gets_plain_404(make_gateway, path, key):
     assert "www-authenticate" not in response.headers
 
 
+def test_allowed_hosts_guard_the_whole_stack_in_public_order(make_gateway):
+    """Lifespan already ran in make_gateway; health passes any Host; then Host (421) before 405, 401 and MCP."""
+    gateway = make_gateway(config=replace(load_gateway_config(OBS_CONFIG), allowed_hosts=("refdesk.example.com",)))
+    client, payload = gateway.client, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+    signed = dict(MCP_HEADERS, Authorization=f"Bearer {ANALYTICS_KEY}")
+    assert client.get("/health", headers={"Host": "10.0.0.7:8080"}).status_code == 200
+    for host in ("refdesk.example.com", "Refdesk.Example.com:443"):
+        assert client.post("/mcp", json=payload, headers={**signed, "Host": host}).status_code == 200
+    for method, headers in (("POST", signed), ("POST", MCP_HEADERS), ("GET", {})):
+        response = client.request(method, "/mcp", json=payload, headers={**headers, "Host": "evil.example.com"})
+        assert (response.status_code, response.json()) == (421, {"error": "misdirected_request"})
+        assert "www-authenticate" not in response.headers and "allow" not in response.headers
+    response = client.get("/.well-known/oauth-protected-resource", headers={"Host": "evil.example.com"})
+    assert response.status_code == 421
+    assert client.get("/mcp", headers={"Host": "refdesk.example.com"}).status_code == 405
+    assert client.post("/mcp", json=payload, headers={**MCP_HEADERS, "Host": "refdesk.example.com"}).status_code == 401
+    # Browser origins are unchanged: the gateway's own https origin and claude.ai pass, any other gets the SDK's 403.
+    for origin, status in (("https://refdesk.example.com", 200), ("https://claude.ai", 200), ("https://evil.example", 403)):
+        headers = {**signed, "Host": "refdesk.example.com", "Origin": origin}
+        assert client.post("/mcp", json=payload, headers=headers).status_code == status
+
+
 def test_oauth_groups_reach_mcp_policy_and_pseudonymous_telemetry(make_gateway, events, monkeypatch):
     import jwt
     from cryptography.hazmat.primitives.asymmetric import rsa
@@ -183,11 +205,15 @@ def test_oauth_groups_reach_mcp_policy_and_pseudonymous_telemetry(make_gateway, 
         algorithm="RS256",
         headers={"kid": "test-key"},
     )
-    gateway = make_gateway()
+    gateway = make_gateway(config=replace(load_gateway_config(OBS_CONFIG), allow_static_keys_with_oauth=True))
     payload = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
     response = gateway.post(payload, key=credential)
     assert response.status_code == 200
     assert response.json()["result"] == gateway.post(payload, key=ANALYTICS_KEY).json()["result"]
+    # Without the opt-in the same deployment accepts the OAuth token and refuses the static key.
+    jwt_only = make_gateway()
+    assert jwt_only.post(payload, key=credential).status_code == 200
+    assert jwt_only.post(payload, key=ANALYTICS_KEY).status_code == 401
     oauth_events = [event for event in events if event.get("client") == "oauth"]
     assert oauth_events
     assert all(event.get("actor_id", "").startswith("a_") for event in oauth_events)

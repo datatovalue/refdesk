@@ -71,7 +71,7 @@ uv pip install --python .venv/bin/python -e ".[dev]"
 
 # Inspect the catalog and export an uploadable Claude skill zip
 .venv/bin/refdesk inspect --config examples/standalone/gateway.yaml
-.venv/bin/refdesk export-skill --config examples/standalone/gateway.yaml --zip refdesk-skill.zip
+.venv/bin/refdesk export-skill --config examples/standalone/gateway.yaml --groups group:default/analytics --zip refdesk-skill.zip
 
 # Check SQL against the lexer, AST and column policies locally (add --dry-run for live BigQuery)
 .venv/bin/refdesk check-query --config examples/standalone/gateway.yaml \

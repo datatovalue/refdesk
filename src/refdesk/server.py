@@ -50,7 +50,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.requests import Request
 from starlette.responses import PlainTextResponse
 
-from refdesk.auth import AuthMiddleware, parse_keys_json
+from refdesk.auth import AuthMiddleware, parse_keys_json, transport_allowed_hosts
 from refdesk.config import FeedbackConfig, GatewayConfig, TableSpec, load_gateway_config
 from refdesk.feedback import FeedbackRejected, RateLimiter, build_feedback_event
 from refdesk.mcp_common import (
@@ -1819,7 +1819,7 @@ def build_asgi_app(config: GatewayConfig, bq_client: Any | None = None, keys_jso
     hosts = list(config.allowed_hosts)
     sec = TransportSecuritySettings(
         enable_dns_rebinding_protection=bool(hosts),
-        allowed_hosts=hosts + [f"{h}:443" for h in hosts],
+        allowed_hosts=transport_allowed_hosts(hosts),  # AuthMiddleware checks the same list first
         allowed_origins=[f"https://{h}" for h in hosts] + ["https://claude.ai"],
     )
     mcp_app = mcp.streamable_http_app(stateless_http=True, json_response=True, transport_security=sec)

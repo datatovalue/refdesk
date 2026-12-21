@@ -3,15 +3,15 @@ title: Authentication
 description: Static Bearer keys for shared connectors, OAuth 2.1 / OIDC JWTs for per-user identity, the Cloudflare Worker front door, and requester email.
 ---
 
-Refdesk accepts two kinds of credential on `POST /mcp`. Static Bearer keys are the default; OAuth 2.1 / OIDC JWT verification runs alongside them or on its own.
+Refdesk accepts two kinds of credential on `POST /mcp`. Static Bearer keys are the default. Once OAuth 2.1 / OIDC JWT verification is configured, Refdesk accepts only OAuth tokens unless `auth.allow_static_keys_with_oauth: true` in `gateway.yaml` keeps the static keys working alongside them.
 
 | | Static Bearer keys (`REFDESK_KEYS`) | OAuth 2.1 / OIDC JWT (`REFDESK_OAUTH_*`) |
 |---|---|---|
 | **Best for** | Shared Claude for Teams connectors, CI smoke tests, local dev | Per-user groups and per-user demand attribution |
 | **Groups** | Bound per key | Mapped from the verified JWT `groups_claim` |
 | **Telemetry `actor_id`** | Empty (`actor_provenance: "shared_connector"`) | `a_<32hex>`: salted HMAC-SHA256 of case-preserving `issuer\|sub`, never a raw email or `sub` |
-| **`/.well-known/oauth-protected-resource`** | `404`, so clients never start OAuth discovery | `200` with RFC 9728 metadata |
-| **`401` responses** | No `WWW-Authenticate` header | `WWW-Authenticate: Bearer resource_metadata="..."` |
+| **`/.well-known/oauth-protected-resource`** | `404`, so clients never start OAuth discovery | `200` with RFC 9728 metadata when `REFDESK_OAUTH_RESOURCE` or allowed hosts are set, otherwise `404` |
+| **`401` responses** | No `WWW-Authenticate` header | `WWW-Authenticate: Bearer resource_metadata="..."`, or a plain `Bearer` without a resource or allowed hosts |
 
 Set `feedback.enabled: false` in `gateway.yaml` to unregister `report_feedback`, so every advertised tool has `readOnlyHint: true`.
 
@@ -60,10 +60,23 @@ Every check fails closed:
 
 - **Asymmetric algorithms only:** `RS256`, `RS384`, `RS512`, `ES256`, `ES384`, `ES512`, `EdDSA`. `none` and `HS*` are refused at startup.
 - **Claims and keys:** every token needs valid `iss`, `aud`, `exp` (30-second leeway) and a non-empty `sub`, verified against the `https://` `jwks_uri` (10-second fetch timeout, cached). An unreachable JWKS returns `503` without a `WWW-Authenticate` loop.
-- **Configuration:** an unknown `REFDESK_OAUTH_*` variable stops startup, so a typo such as `REFDESK_OAUTH_GROUPS_MAP` cannot silently drop the group map. RFC 9728 metadata lists `scopes_supported` only when `REFDESK_OAUTH_SCOPES` is set.
+- **Configuration:** an unknown `REFDESK_OAUTH_*` variable stops startup, so a typo such as `REFDESK_OAUTH_GROUPS_MAP` cannot silently drop the group map. RFC 9728 metadata lists `scopes_supported` only when `REFDESK_OAUTH_SCOPES` is set; those scopes are advertised, never required.
+- **Required scopes (optional):** `REFDESK_OAUTH_REQUIRED_SCOPES` (comma-separated, empty by default) lists scopes every token must carry, matched exactly and case-sensitively. Refdesk reads the space-delimited `scope` claim, or, only when `scope` is absent, `scp` as a space-delimited string or a list of strings; it never combines the two, and a malformed claim grants nothing. A valid token that lacks one gets `403` with `WWW-Authenticate: Bearer error="insufficient_scope", scope="..."`. Leave it empty behind the Cloudflare Worker below, whose gateway JWTs carry groups and no scope claim.
+- **Discovery:** metadata and the `401` challenge name `REFDESK_OAUTH_RESOURCE` when it is set. Without it, Refdesk derives the resource from the request's `Host` only when [allowed hosts](/docs/security-and-limits/#host-and-origin-checks) are configured, so the `Host` has already passed that check; with neither, both metadata paths return `404` and a `401` carries a plain `WWW-Authenticate: Bearer`. `X-Forwarded-Host` is never read.
 - **Actor hashing:** OAuth mode refuses to start without `REFDESK_ACTOR_HASH_SALT`.
 - **Groups:** with `REFDESK_OAUTH_GROUP_MAP` set, only mapped groups count. Without it, claim values must already match `^group:[a-z0-9_-]+/[a-z0-9_.-]+$`. A valid token with zero groups gets `403`.
-- **Both modes:** with `REFDESK_KEYS` and `REFDESK_OAUTH_*` both set, static keys are checked first, then the JWT.
+- **OAuth only by default:** with `REFDESK_OAUTH_*` set, a mounted `REFDESK_KEYS` is ignored without being parsed, and startup logs one warning that names no client or key. To accept both, set `auth.allow_static_keys_with_oauth: true` (a YAML Boolean): the keys are then validated as usual, checked first, then the JWT, and a rejected JWT is never retried as a static key.
+
+### Upgrading a mixed deployment from 0.2.0
+
+0.2.0 accepted static keys and OAuth tokens together whenever both were configured. From 0.2.1, a deployment with `REFDESK_OAUTH_*` set refuses its static keys (`401`) until `gateway.yaml` opts in:
+
+```yaml
+auth:
+  allow_static_keys_with_oauth: true
+```
+
+Add the setting before rolling out 0.2.1 if shared connectors, CI or `scripts/smoke_test.py` still use static keys against an OAuth deployment.
 
 ## Cloudflare Worker front door
 

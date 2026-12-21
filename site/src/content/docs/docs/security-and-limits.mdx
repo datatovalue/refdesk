@@ -87,6 +87,8 @@ policies:
 
 `REFDESK_ALLOWED_HOSTS` (comma-separated; Terraform sets it to the Cloud Run hostname) or `server.allowed_hosts` in `gateway.yaml` turns on DNS-rebinding protection. The `Host` header must then be one of those hosts, and a request that carries an `Origin` header must come from `https://<host>` for one of them or from `https://claude.ai`, which Refdesk appends by default so Claude's web connectors can reach the gateway. Requests without an `Origin` header, such as most server-side MCP clients, are not affected. Without allowed hosts, neither header is checked.
 
+The `Host` check runs first, before OAuth discovery, the `405` for non-`POST` methods, a `401` challenge or any token verification: a request without exactly one allowed `Host` gets `421 Misdirected Request` with no metadata or challenge. Matching ignores case, admits the default HTTPS port (`host:443`), and admits other ports only when listed (`host:8443`) or allowed with `host:*`; bracketed IPv6 such as `[::1]` works the same way. `GET /health` and server startup are exempt, because Cloud Run's startup probe does not send the public hostname. `X-Forwarded-Host` is never read.
+
 ## Tool inputs
 
 Both MCP servers check every tool call's raw `arguments` before the tool, the result cache or BigQuery runs. A call is refused with an `isError` result when `arguments` is not a JSON object, holds an unknown key, or has a value of the wrong JSON type (no coercion: `"5"`, `true` and `1.5` are not integers, `1` is not a boolean, a JSON-encoded string is not a list) or outside its bounds. The message names the declared field and the allowed argument names; it never repeats an unknown key or any value the caller sent.
