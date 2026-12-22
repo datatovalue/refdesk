@@ -924,7 +924,8 @@ class GatewayRuntime:
             "fq_name": spec.fq_name,
             "dataset_id": spec.dataset_id,
             "physical_type": spec.physical_type,
-            "description": (spec.description or live.get("bq_description", ""))[:400],
+            # Reviewed text only: a declared table's live BigQuery description is never served, even when empty here.
+            "description": spec.description[:400],
             "instructions": spec.instructions[:400],
             "owner": spec.owner,
             "freshness_sla": spec.freshness,
@@ -1024,6 +1025,10 @@ class GatewayRuntime:
             else:
                 proj, ds, tbl = parts[0], parts[1], parts[2]
             spec = TableSpec(dataset_id=f"{ds}.{tbl}", project=proj, dataset=ds, table=tbl)
+        # A declared table (any spelling of one) serves only the reviewed descriptions of its contract or gateway.yaml:
+        # live BigQuery descriptions are unreviewed text anyone with table edit rights can write. Only a discovered,
+        # undeclared table, which the strict profile never serves, shows them.
+        declared = self.config.find_case_variant(spec.project, spec.dataset, spec.table) is not None
 
         def log_denial(denied_spec: TableSpec, denied: PolicyDecision) -> None:
             self._log(
@@ -1078,7 +1083,7 @@ class GatewayRuntime:
 
         live = live or {}
         # A contracted table exposes only its permitted contract columns (run_query rejects the rest);
-        # a table without a column contract exposes its live BigQuery schema.
+        # a table without a column contract exposes its live BigQuery schema (a declared one without live descriptions).
         restricted = {c.name.lower() for c, _ in self.policy.restricted_columns(groups, spec)}
         if strict:
             # A contracted column the live table holds as a container is not served either, whatever the contract says.
@@ -1091,14 +1096,14 @@ class GatewayRuntime:
                 {
                     "name": c.name,
                     "type": live_cols_map.get(c.name.lower(), {}).get("type") or c.data_type,
-                    "description": c.description or live_cols_map.get(c.name.lower(), {}).get("description", ""),
+                    "description": c.description,
                 }
                 for c in spec.columns
                 if c.name.lower() not in restricted
             ]
             uncontracted_count = sum(1 for c in live_cols if c["name"].lower() not in contracted)
         else:
-            columns = list(live_cols)
+            columns = [{**c, "description": ""} if declared else dict(c) for c in live_cols]
             uncontracted_count = 0
 
         self._log(
@@ -1119,7 +1124,7 @@ class GatewayRuntime:
             "fq_name": spec.fq_name,
             "dataset_id": spec.dataset_id,
             "physical_type": spec.physical_type,
-            "description": spec.description or live.get("bq_description", ""),
+            "description": spec.description if declared else live.get("bq_description", ""),
             "instructions": spec.instructions,
             "owner": spec.owner,
             "freshness_sla": spec.freshness,

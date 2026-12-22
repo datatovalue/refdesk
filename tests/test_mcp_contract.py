@@ -995,7 +995,9 @@ class WideMetadataBQ(ListingBQ):
 
 CATALOG_250 = [f"t{i:03d}" for i in range(250)]
 DECLARED_250 = replace(STANDALONE, tables=tuple(
-    TableSpec(dataset_id=f"ds.{name}", project="data-proj", dataset="ds", table=name, instructions="i" * 400)
+    # A declared table serves only its reviewed description, so it is the one that fills the entry here.
+    TableSpec(dataset_id=f"ds.{name}", project="data-proj", dataset="ds", table=name, description="d" * 400,
+              instructions="i" * 400)
     for name in CATALOG_250
 ))
 
