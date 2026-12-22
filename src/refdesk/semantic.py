@@ -34,7 +34,7 @@ from sqlglot.optimizer.scope import Scope, traverse_scope, walk_in_scope
 from refdesk.config import ConceptSpec, GatewayConfig, MetricSpec, TableSpec
 from refdesk.mcp_common import GATEWAY_TOOLSETS
 from refdesk.policy import PolicyEngine
-from refdesk.query_guard import _using_sides
+from refdesk.query_guard import ExecutableMetric, _using_sides, check_executable_metrics
 
 ActorGroups = tuple[str, ...] | list[str]
 
@@ -64,7 +64,9 @@ SKILL_REFERENCE_MAX_BYTES = 32 * 1024
 _SKILL_RESERVED_NAMES = ("anthropic-skills",)
 _SKILL_ENTRY_CHARS = 200                   # one name-and-description line in a references/*.md file
 # The tools a served skill's workflow is about: a caller who sees none of them is served no skill.
-SKILL_WORKFLOW_TOOLS = frozenset({"list_tables", "describe_table", "list_metrics", "get_metric", "get_concept", "run_query"})
+SKILL_WORKFLOW_TOOLS = frozenset(
+    {"list_tables", "describe_table", "list_metrics", "get_metric", "get_concept", "run_query", "run_metric"}
+)
 _GATEWAY_TOOLS = frozenset(tool for tools in GATEWAY_TOOLSETS.values() for tool in tools)
 _IDENTIFIER_TOKEN = re.compile(r"[a-z0-9_]+")
 
@@ -236,6 +238,11 @@ def _skill_workflow(can: Callable[..., bool], offer_feedback: bool) -> list[str]
             "**Check canonical metrics first:** Call `get_metric(query)` before calculating any KPI. Use its exact `canonical_sql`.",
         ),
         (
+            can("run_metric"),
+            "**Run executable metrics:** For a metric marked `executable: true`, call `run_metric(metric_id, start_date, "
+            "end_date)` with its exact name and ISO dates instead of writing SQL; it runs the canonical definition.",
+        ),
+        (
             can("list_tables", "describe_table"),
             "**Inspect approved tables:** Call `list_tables` and `describe_table(table)` before querying.",
         ),
@@ -258,6 +265,17 @@ class SemanticEngine:
         self.config = config
         self.policy_engine = policy_engine
         self._concepts_by_id = {c.concept_id.lower(): c for c in config.concepts}
+        # Checked once more here (GatewayConfig checks them at construction) for the compiled form run_metric runs.
+        self.executable_metrics: dict[str, ExecutableMetric] = check_executable_metrics(config)
+        tools = set(_GATEWAY_TOOLS)
+        if not config.feedback.enabled:
+            tools.discard("report_feedback")
+        if config.disable_run_query:
+            tools.discard("run_query")
+        if not self.executable_metrics:
+            tools.discard("run_metric")
+        # Every gateway tool this configuration registers; `create_mcp_server` registers exactly these.
+        self.configured_tools = frozenset(tools)
 
     # -- visibility -----------------------------------------------------
     def _resolve_table(self, name: str) -> TableSpec | None:
@@ -522,6 +540,34 @@ class SemanticEngine:
 
         return True
 
+    def runnable_metric(self, metric: MetricSpec, actor_groups: ActorGroups | None) -> ExecutableMetric | None:
+        """The compiled metric `run_metric` may run for these groups (None: for no groups in particular), else None:
+        it must be executable, visible (`is_metric_visible`) and its `date_field` readable by the groups."""
+        compiled = self.executable_metrics.get(metric.metric_id)
+        if compiled is None or compiled.metric != metric:
+            return None
+        if actor_groups is None:
+            return compiled
+        groups = tuple(actor_groups)
+        if not self.is_metric_visible(metric, groups):
+            return None
+        if not self._column_allowed_on_spec(groups, compiled.table, compiled.date_field):
+            return None
+        return compiled
+
+    def resolve_run_metric(self, name: str, actor_groups: ActorGroups) -> tuple[ExecutableMetric | None, MetricSpec | None, bool]:
+        """`run_metric`'s exact lookup: (the metric to run, the visible discovery-only metric of that name, whether a
+        metric of that name exists that these groups may not run). Matches a metric name or metric_id exactly, case
+        aside, and nothing else: no synonyms, display names or fuzzy matches."""
+        q = name.lower() if isinstance(name, str) else ""
+        groups = tuple(actor_groups)
+        matches = [m for m in self.config.metrics if q and q in (m.name.lower(), m.metric_id.lower())]
+        for m in matches:
+            if (compiled := self.runnable_metric(m, groups)) is not None:
+                return compiled, None, False
+        discovery = next((m for m in matches if not m.executable and self.is_metric_visible(m, groups)), None)
+        return None, discovery, bool(matches) and discovery is None
+
     def _candidates(self, actor_groups: ActorGroups | None) -> list[MetricSpec]:
         if actor_groups is None:
             return list(self.config.metrics)
@@ -529,7 +575,13 @@ class SemanticEngine:
         return [m for m in self.config.metrics if self.is_metric_visible(m, groups)]
 
     # -- lookup ---------------------------------------------------------
-    def list_metrics(self, actor_groups: ActorGroups | None = None) -> list[dict]:
+    def _runnable_fields(self, metric: MetricSpec, actor_groups: ActorGroups | None) -> dict:
+        compiled = self.runnable_metric(metric, actor_groups)
+        return {} if compiled is None else {"executable": True, "date_field": compiled.date_field}
+
+    def list_metrics(self, actor_groups: ActorGroups | None = None, *, mark_runnable: bool = False) -> list[dict]:
+        """The metrics these groups may see; with `mark_runnable`, each one `run_metric` would run for them carries
+        `executable: true` and its `date_field`."""
         return [
             {
                 "metric_id": m.metric_id,
@@ -539,6 +591,7 @@ class SemanticEngine:
                 "synonyms": list(m.synonyms),
                 "source_tables": list(m.source_tables),
                 "owner": m.owner,
+                **(self._runnable_fields(m, actor_groups) if mark_runnable else {}),
             }
             for m in self._candidates(actor_groups)
         ]
@@ -578,7 +631,9 @@ class SemanticEngine:
         """Ranked matches; an empty/whitespace query matches nothing."""
         return [m for _, m in self._ranked(query, actor_groups)]
 
-    def get_metric_detail(self, query: str, actor_groups: ActorGroups | None = None) -> dict | None:
+    def get_metric_detail(
+        self, query: str, actor_groups: ActorGroups | None = None, *, mark_runnable: bool = False,
+    ) -> dict | None:
         ranked = self._ranked(query, actor_groups)
         if not ranked:
             return None
@@ -609,6 +664,7 @@ class SemanticEngine:
             ),
             "ambiguous": bool(tied),
             "other_matches": [x.metric_id for x in others[:_MAX_OTHER_MATCHES]],
+            **(self._runnable_fields(m, actor_groups) if mark_runnable else {}),
         }
         if tied:
             detail["clarification"] = (
@@ -654,23 +710,31 @@ class SemanticEngine:
     # -- agent channels -------------------------------------------------
     def build_server_instructions(self, visible_tools: frozenset[str] | None = None) -> str:
         """Build MCP server.instructions for the tools a caller may see (`visible_tools`; None: every tool this
-        configuration registers).
+        configuration registers, `configured_tools`).
 
         A pure function of the configuration and that set, so it is the same for every caller with the same
         selectors, whatever their groups. Apart from the operator's `instructions_extra`, appended verbatim, it names no
         metric, table or dataset, and each workflow step appears only when every tool it names (or, for dashboards,
         the query results it is about) is visible.
         """
-        def can(*tools: str) -> bool:
-            return visible_tools is None or all(tool in visible_tools for tool in tools)
+        shown = self.configured_tools if visible_tools is None else visible_tools & self.configured_tools
 
-        offer_feedback = self.config.feedback.enabled and can("report_feedback")  # disabled feedback registers no tool
+        def can(*tools: str) -> bool:
+            return all(tool in shown for tool in tools)
+
+        offer_feedback = can("report_feedback")  # disabled feedback registers no tool
         steps = [
             (
                 can("get_metric", "list_metrics"),
                 "Before computing any KPI, call `get_metric(query)` and use its `canonical_sql` exactly. Use "
                 "`list_metrics()` only to find a metric's name. Never invent an ad-hoc formula when a canonical "
                 "metric exists. If `get_metric` reports `ambiguous: true`, ask the user which metric they mean.",
+            ),
+            (
+                can("run_metric"),
+                "For a metric marked `executable: true`, call `run_metric(metric_id, start_date, end_date)` with its exact "
+                "name and ISO dates (both included) instead of writing SQL. Report its value with the dates, source "
+                "table, caveats and data_as_of_utc it returns.",
             ),
             (
                 can("list_tables", "describe_table"),
@@ -775,7 +839,10 @@ class SemanticEngine:
             "> Auto-generated by `refdesk` from the canonical semantic layer & data contracts. Do not hand-edit.",
             "",
             "## Workflow",
-            *_skill_workflow(lambda *tools: True, self.config.feedback.enabled),
+            *_skill_workflow(
+                lambda *tools: all(tool in self.configured_tools for tool in tools),
+                "report_feedback" in self.configured_tools,
+            ),
             "",
             "## Canonical Metrics",
             "",
@@ -881,9 +948,7 @@ class SemanticEngine:
         and, with `groups`, a declared table, dataset, metric or concept it may not see, or a restricted column of a
         table it may see. Unavailable tools and restricted columns stay excluded unconditionally; other hidden objects
         yield only when an exact visible identifier shares the same tokens."""
-        callable_tools = visible_tools if visible_tools is not None else (
-            _GATEWAY_TOOLS if self.config.feedback.enabled else _GATEWAY_TOOLS - {"report_feedback"}
-        )
+        callable_tools = self.configured_tools if visible_tools is None else visible_tools & self.configured_tools
         mandatory_hidden: set[str] = set(_GATEWAY_TOOLS - callable_tools)
         hidden_objects: set[str] = set()
         listed: set[str] = set()
@@ -978,8 +1043,8 @@ class SemanticEngine:
         self, actor_groups: ActorGroups | None = None, visible_tools: frozenset[str] | None = None,
     ) -> SkillDefinition | None:
         """The warehouse skill served over MCP to callers with `actor_groups` (None: everything inside
-        `allowed_datasets`) who see `visible_tools` (None: every tool this configuration registers); None when there
-        is nothing to serve them.
+        `allowed_datasets`) who see `visible_tools` (None: every tool this configuration registers, `configured_tools`);
+        None when there is nothing to serve them.
 
         SKILL.md holds the workflow and governance rules for the visible tools only. `references/` lists the visible
         metrics, tables and concepts by their exact lookup identifier (metric name, `project.dataset.table`, concept
@@ -992,10 +1057,12 @@ class SemanticEngine:
         No skill when the caller sees no workflow tool, or (with groups) may use no table and no metric: with declared
         tables when it sees none of them, in discovery mode when no allowed dataset grants it (`_discovery_datasets`).
         """
-        def can(*tools: str) -> bool:
-            return visible_tools is None or all(tool in visible_tools for tool in tools)
+        shown = self.configured_tools if visible_tools is None else visible_tools & self.configured_tools
 
-        if visible_tools is not None and not SKILL_WORKFLOW_TOOLS & visible_tools:
+        def can(*tools: str) -> bool:
+            return all(tool in shown for tool in tools)
+
+        if not SKILL_WORKFLOW_TOOLS & shown:
             return None
         groups = None if actor_groups is None else tuple(actor_groups)
         if groups is None:
@@ -1013,7 +1080,20 @@ class SemanticEngine:
 
         files: dict[str, str] = {}
         references: list[str] = []
-        if metrics and (can("get_metric") or can("list_metrics")):
+        if metrics and not (can("get_metric") or can("list_metrics")) and can("run_metric"):
+            # Only run_metric to look metrics up with: list the ones it runs for these groups, by exact name.
+            runnable_entries = [
+                _reference_entry(m.name, m.display_name, m.description, unlisted)
+                for m in sorted(metrics, key=lambda m: (m.name.lower(), m.name))
+                if self.runnable_metric(m, groups) is not None
+                and len(m.name) <= MAX_LOOKUP_QUERY_CHARS and not unlisted(m.name)
+            ]
+            if runnable_entries:
+                files["references/metrics.md"] = _reference_file("Metrics", runnable_entries, "metrics", None)
+                references.append(
+                    f"- [Metrics](references/metrics.md): {len(runnable_entries)} metric(s) `run_metric` runs for you."
+                )
+        elif metrics and (can("get_metric") or can("list_metrics")):
             ordered = sorted(metrics, key=lambda m: (m.metric_id.lower(), m.metric_id))
             exact_keys: dict[str, list[MetricSpec]] = defaultdict(list)
             exact_aliases: dict[str, list[MetricSpec]] = defaultdict(list)
@@ -1052,7 +1132,7 @@ class SemanticEngine:
                 files["references/concepts.md"] = _reference_file("Concepts", concept_entries, "concepts", None)
                 references.append(f"- [Concepts](references/concepts.md): {len(concept_entries)} business concept(s).")
 
-        offer_feedback = self.config.feedback.enabled and can("report_feedback")
+        offer_feedback = can("report_feedback")
         rules = [
             *(
                 ["Use a metric's `canonical_sql` exactly and never invent a formula when a canonical metric exists. "
@@ -1063,6 +1143,10 @@ class SemanticEngine:
                 ["Obey each table's `instructions`, timezone, partition filter and aggregation rules, and the "
                  "`estate_notes` from `list_tables`."]
                 if can("list_tables", "describe_table") else []
+            ),
+            *(
+                ["Run the metrics `run_metric` accepts with it instead of recomputing them in SQL."]
+                if can("run_metric") else []
             ),
             *(
                 ["Filter on partition or date columns. Compute totals and rates in SQL, never from returned rows."]

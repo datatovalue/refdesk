@@ -106,6 +106,17 @@ class MetricSpec:
     owner: str = ""
     caveats: str = ""
     semantic_file: str = ""
+    # New fields go after the 0.2 ones, so a positional 0.2 constructor call keeps its meaning.
+    # Opt-in to `run_metric`: off by default, so a metric stays discovery-only (`get_metric`). GatewayConfig checks an
+    # executable metric against its one source table's contract when it is built (`query_guard.check_executable_metrics`).
+    executable: bool = False
+    date_field: str = ""            # the contracted DATE column `run_metric` bounds with start_date..end_date
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.executable, bool):
+            raise ValueError(f"Metric `{self.name}`: `executable` must be true or false (got {self.executable!r}).")
+        if not isinstance(self.date_field, str):
+            raise ValueError(f"Metric `{self.name}`: `date_field` must be a column name (got {self.date_field!r}).")
 
 
 @dataclass(frozen=True)
@@ -137,6 +148,7 @@ class PolicyRule:
 
 
 BQ_MIN_BYTES_BILLED = 10 * 2**20  # BigQuery bills at least 10 MiB per query; a lower job cap fails every job
+MAX_ACTOR_REQUESTS_PER_MINUTE = 10_000
 
 
 def _is_int(value: Any) -> bool:
@@ -157,6 +169,10 @@ class QueryLimits:
     # BigQuery IAM revocations can take up to this long to show there. Volatile queries (CURRENT_TIMESTAMP, RAND,
     # GENERATE_UUID, an unpinned CURRENT_DATE) are never cached.
     result_cache_s: int = 300
+    # Off (None) by default. A process-local, per-instance request throttle: at most this many `run_query` and
+    # `run_metric` calls per caller in any 60 s, counted on this instance only, before any BigQuery work. Not a
+    # distributed or byte budget: N instances admit up to N times as many requests.
+    actor_requests_per_minute: int | None = None
 
     def __post_init__(self) -> None:
         if not _is_int(self.max_bytes_billed) or self.max_bytes_billed < BQ_MIN_BYTES_BILLED:
@@ -190,6 +206,14 @@ class QueryLimits:
             raise ValueError(
                 "`bigquery.limits.result_cache_s` must be a whole number of seconds in [0, 3600]; 0 disables the "
                 f"result cache (got {self.result_cache_s!r})."
+            )
+        if self.actor_requests_per_minute is not None and (
+            not _is_int(self.actor_requests_per_minute)
+            or not 1 <= self.actor_requests_per_minute <= MAX_ACTOR_REQUESTS_PER_MINUTE
+        ):
+            raise ValueError(
+                "`bigquery.limits.actor_requests_per_minute` must be omitted (off) or a whole number in "
+                f"[1, {MAX_ACTOR_REQUESTS_PER_MINUTE}] (got {self.actor_requests_per_minute!r})."
             )
 
     @property
@@ -340,6 +364,16 @@ class GatewayConfig:
     # New fields go after the 0.2.0 ones, so a positional 0.2.0 constructor call keeps its meaning.
     # With OAuth configured, also accept the REFDESK_KEYS static keys (off: OAuth tokens only).
     allow_static_keys_with_oauth: bool = False
+    # 0.3: a metrics-only deployment registers no `run_query` tool at all, whatever a caller's selectors say.
+    disable_run_query: bool = False
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.disable_run_query, bool):
+            raise ValueError(f"`server.disable_run_query` must be true or false (got {self.disable_run_query!r}).")
+        if any(metric.executable for metric in self.metrics):
+            from refdesk.query_guard import check_executable_metrics  # query_guard imports this module
+
+            check_executable_metrics(self)  # fail closed: no config holds an executable metric run_metric cannot run
 
     @cached_property
     def config_digest(self) -> str:
@@ -459,7 +493,10 @@ def _load_standalone_tables(raw_tables: list[dict[str, Any]], default_project: s
 
 def _load_standalone_metrics(raw_metrics: list[dict[str, Any]]) -> list[MetricSpec]:
     out: list[MetricSpec] = []
-    for m in raw_metrics or []:
+    for idx, m in enumerate(raw_metrics or [], start=1):
+        date_field = m.get("date_field", "")
+        if not isinstance(date_field, str):
+            raise ValueError(f"`metrics[{idx}].date_field` must be a column name (got {date_field!r}).")
         out.append(
             MetricSpec(
                 metric_id=m.get("id", f"metric:{m['name']}"),
@@ -473,6 +510,8 @@ def _load_standalone_metrics(raw_metrics: list[dict[str, Any]]) -> list[MetricSp
                 concept_id=m.get("concept", ""),
                 owner=yaml_text(m.get("owner")),
                 caveats=yaml_text(m.get("caveats")),
+                executable=_require_bool(m, "executable", False, f"metrics[{idx}].executable"),
+                date_field=date_field,
             )
         )
     return out
@@ -678,6 +717,7 @@ def load_gateway_config(config_path: str | Path) -> GatewayConfig:
         max_partition_span_days=lim_raw.get("max_partition_span_days"),
         # Uncoerced, so QueryLimits rejects `true`, 2.5 or "300" from YAML too.
         result_cache_s=lim_raw.get("result_cache_s", QueryLimits.result_cache_s),
+        actor_requests_per_minute=lim_raw.get("actor_requests_per_minute"),
     )
 
     fb_raw = _mapping(raw, "feedback")
@@ -785,6 +825,7 @@ def load_gateway_config(config_path: str | Path) -> GatewayConfig:
         default_groups=default_groups,
         allowed_hosts=allowed_hosts,
         allow_static_keys_with_oauth=allow_static_keys_with_oauth,
+        disable_run_query=_require_bool(srv_cfg, "disable_run_query", False, "server.disable_run_query"),
         default_allow_dataset=default_allow_dataset,
         triage=triage,
         demand=demand,

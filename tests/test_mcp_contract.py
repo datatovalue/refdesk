@@ -64,11 +64,20 @@ GATEWAY_PROFILES = {
     "feedback_off": replace(ACME, shipped=(), feedback=replace(ACME.feedback, enabled=False)),
     "email_identity": replace(ACME, shipped=(), feedback=replace(ACME.feedback, requester_identity="email")),
     "shipped": ACME,
+    # No run_query; net_revenue runs through run_metric.
+    "metrics_only": replace(
+        ACME, shipped=(), disable_run_query=True,
+        metrics=tuple(
+            replace(m, executable=True, date_field="order_date") if m.name == "net_revenue" else m for m in ACME.metrics
+        ),
+    ),
 }
 GATEWAY_TOOLS = (
     "list_tables", "describe_table", "gateway_context", "list_metrics", "get_metric", "get_concept", "run_query",
-    "report_feedback",
+    "run_metric", "report_feedback",
 )
+# Tools a profile registers only when its configuration asks for them.
+OPTIONAL_GATEWAY_TOOLS = ("run_query", "run_metric", "report_feedback")
 TRIAGE_TOOLS = (
     "list_feedback_inbox", "get_gap_summary", "synthesize_ticket", "list_dashboard_candidates", "list_demand_clusters",
     "draft_cluster_spec", "preview_spec_issue", "create_spec_issue",
@@ -87,6 +96,7 @@ VALID_ARGS = {
     "get_metric": {"query": "net_revenue"},
     "get_concept": {"query": "net_revenue"},
     "run_query": {"sql": "SELECT order_date FROM orders_daily WHERE order_date >= DATE '2026-12-01'", "max_rows": 5},
+    "run_metric": {"metric_id": "net_revenue", "start_date": "2026-11-01", "end_date": "2026-11-30"},
     "report_feedback": {"kind": "data_gap", "summary": "Weekly net revenue by marketing channel is missing."},
     "list_feedback_inbox": {"days": 7, "limit": 5},
     "get_gap_summary": {"days": 7, "limit": 5},
@@ -103,7 +113,7 @@ GATEWAY_KEY = "test-key-acme-contract-0123456789"
 GATEWAY_KEYS_JSON = json.dumps({"acme": {"key": GATEWAY_KEY, "groups": ["group:default/marketing"]}})
 RUNTIME_ENTRYPOINTS = (
     "list_tables", "describe_table", "gateway_context", "list_metrics", "get_metric", "get_concept", "run_query",
-    "report_feedback",
+    "run_metric", "report_feedback",
 )
 LAUNCHER = Path(__file__).with_name("triage_stdio_launcher.py")
 MODERN_META = {"io.modelcontextprotocol/protocolVersion": MODERN, "io.modelcontextprotocol/clientCapabilities": {}}
@@ -337,8 +347,13 @@ def surface(request, monkeypatch, triage_processes) -> Surface:
     client = TestClient(app)
     client.__enter__()  # runs the MCP session manager lifespan
     request.addfinalizer(lambda: client.__exit__(None, None, None))
-    tools = GATEWAY_TOOLS if config.feedback.enabled else GATEWAY_TOOLS[:-1]
-    hidden = () if config.feedback.enabled else ("report_feedback",)
+    registered = {
+        "run_query": not config.disable_run_query,
+        "run_metric": any(metric.executable for metric in config.metrics),
+        "report_feedback": config.feedback.enabled,
+    }
+    tools = tuple(name for name in GATEWAY_TOOLS if registered.get(name, True))
+    hidden = tuple(name for name in OPTIONAL_GATEWAY_TOOLS if name not in tools)
     return Surface(HttpWire(client, version), tools, hidden, lambda: list(recorded))
 
 

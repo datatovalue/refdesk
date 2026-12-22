@@ -27,7 +27,7 @@ acme-analytics · one day · example data
 | Capability | What it does |
 | :--- | :--- |
 | **Control & safety** | Enforces Cedar-subset or YAML policies (dataset permits and forbids, `personalData` column forbids) with zero BigQuery write IAM. |
-| **Shared metric SQL** | Serves catalog-defined metric SQL from [Stringline](https://github.com/datatovalue/stringline) or `gateway.yaml` through `get_metric` and Skills over MCP; `run_query` does not enforce it. |
+| **Shared metric SQL** | Serves catalog-defined metric SQL from [Stringline](https://github.com/datatovalue/stringline) or `gateway.yaml` through `get_metric` and Skills over MCP; `run_query` does not enforce it. Metrics you mark `executable` run exactly as written through `run_metric`, and `server.disable_run_query` makes that the only query path. |
 | **Hard cost caps** | Caps every job with BigQuery's `maximum_bytes_billed` after a free dry-run estimate, plus partition-span rules and row limits. |
 | **Zero-write telemetry** | Streams structured stdout JSON through Cloud Logging sinks into `mcp_telemetry` in your GCP project. |
 | **Confirmed feedback** | Captures data gaps through `report_feedback`, which MCP hosts can show as an approval card; pattern checks reject email addresses, secrets and pasted row dumps. |
@@ -143,7 +143,7 @@ Only `tier_a_safe` specs reach automation, and only after a maintainer adds `ref
 - **Zero BigQuery write IAM** — Cloud Run holds `roles/bigquery.jobUser` and `roles/bigquery.dataViewer` only; telemetry and feedback flow via Cloud Logging sinks.
 - **Fail-closed 4-gate SQL shield** — GoogleSQL lexer, scope-aware `sqlglot` AST resolution, Cedar-subset or YAML policies, and free BigQuery dry-run byte caps run before any scan.
 - **Where data goes** — Authorized rows go to the MCP client that asked for them. Query telemetry and feedback stay in your GCP project by default, and refused SQL text is not logged unless you turn on `telemetry.log_refused_sql`. Optional outbound paths are off until you configure them: data-free alert emails, GitHub issue filing and the Slack shipped-change notifier.
-- **Cost limits** — `maximum_bytes_billed` is a hard per-job cap. Terraform's optional daily quotas are approximate and shared by the gateway's service account, and billing-budget alerts only send email; they do not stop jobs.
+- **Cost limits** — `maximum_bytes_billed` is a hard per-job cap. Terraform's optional daily quotas are approximate and shared by the gateway's service account, and billing-budget alerts only send email; they do not stop jobs. The optional `limits.actor_requests_per_minute` throttle is per instance, not a distributed budget.
 - **Bounded responses & checked diffs** — Every MCP result is capped at 64 KiB and `max_rows`; `spec-check --stage post` verifies git trees and keeps GitHub write tokens out of AI nodes.
 
 ## Docs & Layout

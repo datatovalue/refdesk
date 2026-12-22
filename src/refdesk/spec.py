@@ -1319,7 +1319,7 @@ _CONFIG_FIELDS = (
     "server_name", "org", "billing_project", "data_project", "location", "default_dataset", "allowed_datasets",
     "authorized_view_upstream_datasets", "instructions_extra", "codeowners", "limits", "feedback", "telemetry",
     "default_groups", "allowed_hosts", "allow_static_keys_with_oauth", "default_allow_dataset", "triage", "demand", "whats_new", "concepts",
-    "policies",
+    "policies", "disable_run_query",
 )
 
 
@@ -1467,6 +1467,8 @@ def _semantic_diff(
             reasons.append("metric_not_visible_to_default_groups")
         if not _safe_metric_text(new_metric):
             reasons.append("unsafe_metric_text")
+        if new_metric.executable:  # a new run_metric query surface is a human decision, never an automated one
+            reasons.append("new_metric_executable")
         for group_set in (None, *((g,) for g in estate_groups(base))):
             for metric in base.metrics:
                 for alias in {metric.name, metric.display_name, *metric.synonyms}:

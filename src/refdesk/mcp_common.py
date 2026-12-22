@@ -362,6 +362,7 @@ GATEWAY_TOOLSETS: Mapping[str, tuple[str, ...]] = MappingProxyType({
     "metrics": ("list_metrics", "get_metric"),
     "concepts": ("get_concept",),
     "query": ("run_query",),
+    "metric_query": ("run_metric",),
     "feedback": ("report_feedback",),
 })
 _READ_ONLY_VALUES = {"true": True, "false": False}

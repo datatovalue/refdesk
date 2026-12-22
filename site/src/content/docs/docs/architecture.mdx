@@ -15,14 +15,14 @@ Inside `GatewayRuntime`, each authenticated `POST /mcp` call passes through `Aut
 
 - **Catalog (`list_tables`, `describe_table`)** — cached BigQuery `tables.get` metadata (300 s TTL) filtered by the caller's contract and group policies, plus `whats_new` announcements.
 - **Semantic layer (`list_metrics`, `get_metric`, `get_concept`)** — group-filtered in-memory Stringline or YAML definitions.
-- **Query guard (`run_query`)** — four fail-closed gates before a read-only BigQuery `SELECT` job starts (see [Security & Cost Limits](/docs/security-and-limits/)).
+- **Query guard (`run_query`, `run_metric`)** — four fail-closed gates before a read-only BigQuery `SELECT` job starts (see [Security & Cost Limits](/docs/security-and-limits/)). `run_metric` compiles an executable metric's own aggregate over its one source table for a date range, so the agent sends no SQL; `server.disable_run_query: true` leaves only that path (see [Semantic Layer](/docs/semantic-layer/#executable-metrics-run_metric)).
 - **Feedback (`report_feedback`, `readOnlyHint=False`)** — client confirmation card, PII/secret/table-dump guard, and per-actor rate limiter.
 
 Cloud Logging project sinks route stdout events into `billing_project.mcp_telemetry` (`v_events`, `v_adoption_daily`, `v_metric_and_table_gaps`, `v_recurring_queries`, `v_friction_sessions`, `v_demand_clusters`) and `billing_project.mcp_feedback` (`v_feedback`, `v_feedback_inbox`, `v_feedback_requesters`), which `refdesk triage`, `synth-ticket`, `triage-mcp`, and `demand` join with `INFORMATION_SCHEMA.COLUMNS`.
 
 ## Four-gate query shield
 
-Every `run_query` request is checked before BigQuery can scan or bill a single byte:
+Every `run_query` and `run_metric` request is checked before BigQuery can scan or bill a single byte:
 
 <QueryShieldDiagram caption="If any gate rejects a query, Refdesk returns a bounded recovery message and logs the refusal without starting a BigQuery scan job." />
 
@@ -61,7 +61,7 @@ It never holds `roles/bigquery.dataEditor`. Every telemetry and feedback record 
 
 ## View metadata
 
-BigQuery's `tables.get` reports `num_rows = 0` and the DDL timestamp for logical views, which leads agents to call a live view empty or stale. For views, `list_tables` and `describe_table` return `rows: null`, `last_refreshed_utc: null` and:
+BigQuery's `tables.get` reports `num_rows = 0` and the DDL timestamp for logical views, which leads agents to call a live view empty or stale. For views, `list_tables` and `describe_table` return `rows: null`, `last_refreshed_utc: null` and (without the `run_query` clause when the connection cannot call it):
 
 ```json
 {
@@ -71,7 +71,7 @@ BigQuery's `tables.get` reports `num_rows = 0` and the DDL timestamp for logical
 
 ## What leaves your GCP project
 
-- **To the MCP client and its model provider:** table and metric descriptions for the caller's groups, and rows from permitted `run_query` calls, capped at `max_rows` (default `1,000`) and at 64 KiB per tool result.
+- **To the MCP client and its model provider:** table and metric descriptions for the caller's groups, rows from permitted `run_query` calls, capped at `max_rows` (default `1,000`) and at 64 KiB per tool result, and single metric values from `run_metric`.
 - **Nothing else by default:** SQL fingerprints, telemetry and `report_feedback` payloads stay in `mcp_telemetry` and `mcp_feedback` in `billing_project`. Refused SQL text is not logged at all unless `telemetry.log_refused_sql: true` (off by default).
 - **Optional outbound paths, off until configured:** data-free alert emails (below), GitHub issues filed by `synth-ticket --create-github-issue` or `triage-mcp --enable-issue-writes`, and the `notify-shipped` Slack notifier.
 - **Alert emails:** Cloud Monitoring alerts carry only the `kind` and `urgency` labels and the project ID, never feedback text, SQL or rows. Set `alert_emails = []` in Terraform to send none.

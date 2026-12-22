@@ -44,15 +44,18 @@ def _partition_filter_required(props: list[dict[str, Any]] | None, rel_path: str
     read as False would silently drop the partition requirement."""
     for item in props or []:
         if isinstance(item, dict) and item.get("property") == "requirePartitionFilter":
-            value = item.get("value")
-            if isinstance(value, bool):
-                return value
-            if isinstance(value, str) and value.lower() in ("true", "false"):
-                return value.lower() == "true"
-            raise ValueError(
-                f"{rel_path}: customProperties `requirePartitionFilter` must be true or false (got {value!r})."
-            )
+            return _strict_bool(item.get("value"), f"{rel_path}: customProperties `requirePartitionFilter`")
     return False
+
+
+def _strict_bool(value: Any, where: str) -> bool:
+    """A YAML Boolean, or "true"/"false" in any case (custom values are often strings); anything else fails the load,
+    since a typo read as False or True would silently change what the gateway does."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str) and value.lower() in ("true", "false"):
+        return value.lower() == "true"
+    raise ValueError(f"{where} must be true or false (got {value!r}).")
 
 
 def _parse_codeowners(path: Path) -> dict[str, str]:
@@ -200,6 +203,8 @@ def _parse_ossie_semantic(path: Path, rel_path: str) -> tuple[list[MetricSpec], 
         concept_id = ""
         owner = ""
         explicit_tables: list[str] = []
+        executable = False
+        date_field = ""
         for ext in m.get("nonportable_extensions") or []:
             data = ext.get("data") or {}
             if data.get("concept"):
@@ -208,6 +213,13 @@ def _parse_ossie_semantic(path: Path, rel_path: str) -> tuple[list[MetricSpec], 
                 owner = str(data["owner"])
             if data.get("source_tables"):
                 explicit_tables.extend(str(t) for t in data["source_tables"])
+            # Opt-in to run_metric; GatewayConfig validates the pair against the source table's contract.
+            if "executable" in data:
+                executable = _strict_bool(data["executable"], f"{rel_path}: metric `{m_name}` `executable`")
+            if "date_field" in data:
+                if not isinstance(data["date_field"], str):
+                    raise ValueError(f"{rel_path}: metric `{m_name}` `date_field` must be a column name.")
+                date_field = data["date_field"]
 
         metrics.append(
             MetricSpec(
@@ -223,6 +235,8 @@ def _parse_ossie_semantic(path: Path, rel_path: str) -> tuple[list[MetricSpec], 
                 owner=owner,
                 caveats=caveats,
                 semantic_file=rel_path,
+                executable=executable,
+                date_field=date_field,
             )
         )
     return metrics, source_map

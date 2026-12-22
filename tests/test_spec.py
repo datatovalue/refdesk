@@ -885,6 +885,10 @@ def test_post_stage_refuses_semantic_tricks(estate):
                                "      synonyms: [cvr checkout, checkout conversion rate, order conversion rate]\n"),
             "alias_shadowed")
     attempt(NEW_METRIC.replace("Checkout Rate", "Checkout Rate <@U123>"), "unsafe_metric_text")
+    # A new run_metric surface is a human decision, even for a metric that would pass every executable check.
+    attempt(NEW_METRIC.replace('          owner: "group:default/analytics"\n',
+                               '          owner: "group:default/analytics"\n          executable: true\n'
+                               '          date_field: session_date\n'), "new_metric_executable")
     attempt(NEW_METRIC.replace("web_sessions_daily]", "web_sessions_daily, acme-analytics.staging.customer_events]"),
             "metric_not_visible_to_default_groups")
     attempt(NEW_METRIC.replace("checkout_rate", "checkout_ratio"), "not_exactly_one_new_metric")

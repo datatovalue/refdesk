@@ -7,7 +7,8 @@ Exposes:
     - list_metrics
     - get_metric
     - get_concept
-    - run_query
+    - run_query (unless `server.disable_run_query`)
+    - run_metric (only when a metric is marked `executable`)
   Explicit user-approved feedback tool (readOnlyHint=False — triggers confirmation card in Claude),
   registered only when `feedback.enabled`:
     - report_feedback
@@ -18,23 +19,25 @@ Exposes:
   Skills over MCP (SEP-2640, `io.modelcontextprotocol/skills`):
     - skill://<slug>/SKILL.md and its references/*.md, scoped to each caller's groups and selectors
   MCP Prompts:
-    - analyze_metric
+    - analyze_metric (only with run_query)
 """
 import asyncio
 import dataclasses
+import decimal
 import functools
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Annotated, Any, Literal
 
 from google.api_core import exceptions as gexc
@@ -85,8 +88,10 @@ from refdesk.mcp_common import (
 from refdesk.policy import PolicyDecision, PolicyEngine
 from refdesk.query_guard import (
     MAX_TABLE_REF_CHARS,
+    METRIC_VALUE_COLUMN,
     AstFacts,
     DryRunFacts,
+    ExecutableMetric,
     QueryRejected,
     analyze_sql_ast,
     check_ast_and_policies,
@@ -128,13 +133,17 @@ IMPACT_LEVELS = Literal["", "blocked", "worked_around", "friction"]
 # than any serverInfo stamp `apply_contract` accepts, since that stamp must leave a 2 KiB error result room for text.
 CONSERVATIVE_STAMP_RESERVE = MAX_ERROR_BYTES
 RUN_QUERY_OVERSIZE_HINT = "Select fewer or narrower columns, or aggregate in SQL."
-# The recovery sentence each gateway tool's oversized result ends with.
+RUN_METRIC_OVERSIZE_HINT = "The metric's caveats or labels exceed the 64 KiB limit; ask the data team."
+# The recovery sentence each gateway tool's oversized result ends with (create_mcp_server keeps the registered ones).
 OVERSIZE_HINTS = {
     "describe_table": "Table instructions exceed the 64 KiB limit; ask the data team.",
     "get_metric": "Definition exceeds the 64 KiB limit; ask the data team.",
     "get_concept": "Definition exceeds the 64 KiB limit; ask the data team.",
     "run_query": RUN_QUERY_OVERSIZE_HINT,
+    "run_metric": RUN_METRIC_OVERSIZE_HINT,
 }
+ISO_DATE_PATTERN = r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"  # ASCII digits only: `\d` matches any Unicode digit
+_ISO_DATE = re.compile(ISO_DATE_PATTERN)
 # Response fields that differ between callers of one shared query result, so they are left out when the shared rows
 # are fitted: every caller's own fields can only add bytes to what the shared rows were fitted against.
 _CALLER_FIELDS = ("pinned", "stale", "served_from", "cached_at_utc", "cache_hit", "bytes_billed")
@@ -224,8 +233,49 @@ def _tool_annotations(read_only: bool) -> ToolAnnotations:
 class ResponseTooLarge(Exception):
     """A query result whose fields other than `rows` alone exceed MAX_RESULT_BYTES, so not even zero rows fit."""
 
-    def __init__(self) -> None:
-        super().__init__(oversize_text(RUN_QUERY_OVERSIZE_HINT))
+    def __init__(self, hint: str = RUN_QUERY_OVERSIZE_HINT) -> None:
+        super().__init__(oversize_text(hint))
+
+
+class RequestThrottle:
+    """`limits.actor_requests_per_minute`: how many run_query and run_metric calls one caller may start in any 60
+    seconds, counted in this process only.
+
+    Every instance counts on its own, so N instances admit up to N times the limit: a guard against one runaway
+    agent, not a distributed byte or cost cap (`maximum_bytes_billed` and the dry-run cap bound each query). Calls are
+    counted in one-second buckets, so a caller costs at most 60 buckets whatever the limit; at most MAX_KEYS callers
+    are tracked, least recently seen dropped first. Only admitted calls count.
+    """
+
+    WINDOW_S = 60
+    MAX_KEYS = 4096
+
+    def __init__(self, per_minute: int | None, clock: Callable[[], float] = time.monotonic):
+        self.per_minute = per_minute
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._windows: OrderedDict[str, deque[list[int]]] = OrderedDict()  # key -> [second, admitted] oldest first
+
+    def admit(self, key: str) -> int | None:
+        """None when the call is admitted (and counted); else the whole seconds until the caller may call again."""
+        if self.per_minute is None:
+            return None
+        now = self._clock()
+        second = int(now)
+        with self._lock:
+            window = self._windows.pop(key, None) or deque()
+            self._windows[key] = window  # most recently seen last
+            while window and window[0][0] <= second - self.WINDOW_S:
+                window.popleft()
+            if sum(count for _, count in window) >= self.per_minute:
+                return max(1, math.ceil(window[0][0] + self.WINDOW_S - now))
+            if window and window[-1][0] == second:
+                window[-1][1] += 1
+            else:
+                window.append([second, 1])
+            while len(self._windows) > self.MAX_KEYS:
+                self._windows.popitem(last=False)
+            return None
 
 
 def _size_cap_hint(kept: int, total: int) -> str:
@@ -282,11 +332,6 @@ def _fit_query_rows(response: dict[str, Any], stamp_reserve: int) -> dict[str, A
             raise ResponseTooLarge()
         raise AssertionError("exact row sizing overran the result budget")  # unreachable: sizes are additive
     return result
-
-
-def _view_metadata_note() -> str:
-    """The note a view's catalog entry carries, naming run_query only to a caller who can call it."""
-    return VIEW_METADATA_NOTE if tool_visible("run_query") else VIEW_METADATA_NOTE_WITHOUT_QUERY
 
 
 def _with_cursor(result: dict[str, Any], next_cursor: str | None) -> dict[str, Any]:
@@ -352,6 +397,8 @@ class GetMetricOutput(_Output):
     ambiguous: bool
     other_matches: list[str]
     clarification: str | None = None  # only when several metrics match equally well
+    executable: bool | None = None    # only true, and only when run_metric would run it for this caller
+    date_field: str | None = None     # with `executable`: the DATE column its start_date..end_date bound
 
 
 class GetConceptOutput(_Output):
@@ -382,6 +429,29 @@ class RunQueryOutput(_Output):
     freshness_sla: str | None = None
     hint: str | None = None
     pinned: dict[str, str] | None = None
+    stale: bool | None = None
+    cached_at_utc: str | None = None
+
+
+class RunMetricOutput(_Output):
+    metric_id: str
+    display_name: str
+    value: bool | int | float | str | None = Field(
+        description="The metric's value; NUMERIC and BIGNUMERIC as exact decimal strings, null when no rows matched.",
+    )
+    start_date: str
+    end_date: str
+    date_field: str
+    source_table: str
+    caveats: str
+    job_id: str
+    bytes_scanned: int
+    bytes_billed: int
+    cache_hit: bool
+    served_from: Literal["bigquery", "bigquery_cache", "refdesk_cache"]
+    data_as_of_utc: str | None
+    freshness_note: str | None = None
+    freshness_sla: str | None = None
     stale: bool | None = None
     cached_at_utc: str | None = None
 
@@ -423,6 +493,7 @@ class GatewayRuntime:
         self.policy = PolicyEngine(config)
         self.semantic = SemanticEngine(config, self.policy)
         self.rate_limiter = RateLimiter(config.feedback.rate_limit_per_hour)
+        self.throttle = RequestThrottle(config.limits.actor_requests_per_minute)
         self._bq = bq_client
         self._bq_lock = threading.Lock()  # client construction can be slow (ADC lookup); keep it off `_lock`
         self._metadata_ttl_s = metadata_ttl_s
@@ -563,10 +634,19 @@ class GatewayRuntime:
             "feedback_enabled": self._feedback_offered(),
         }
 
+    def _offered(self, tool: str) -> bool:
+        """Whether a message to this caller may name `tool`: this configuration registers it and the caller's selectors
+        leave it visible."""
+        return tool in self.semantic.configured_tools and tool_visible(tool)
+
     def _feedback_offered(self) -> bool:
         """Whether a message to this caller may offer `report_feedback`: it is registered (feedback enabled) and the
         caller's selectors leave it visible."""
-        return self.config.feedback.enabled and tool_visible("report_feedback")
+        return self._offered("report_feedback")
+
+    def _view_metadata_note(self) -> str:
+        """The note a view's catalog entry carries, naming run_query only to a caller who can call it."""
+        return VIEW_METADATA_NOTE if self._offered("run_query") else VIEW_METADATA_NOTE_WITHOUT_QUERY
 
     def _log(self, build, *, attach_context: bool = True) -> None:
         """Emit one telemetry event under this runtime's own `telemetry.enabled` setting."""
@@ -624,7 +704,9 @@ class GatewayRuntime:
             self._table_meta_cache[fq_name] = (now, meta)
         return meta
 
-    def _freshness(self, dry_facts: DryRunFacts, ast_facts: AstFacts) -> tuple[dict[str, Any], datetime | None, int | None]:
+    def _freshness(
+        self, dry_facts: DryRunFacts, ast_facts: AstFacts, tool: str = "run_query",
+    ) -> tuple[dict[str, Any], datetime | None, int | None]:
         """Freshness fields for a result, plus the oldest refresh time and strictest SLA seconds behind them.
 
         `data_as_of_utc` is the oldest refresh time among the physical base tables (the dry run's referenced
@@ -645,7 +727,7 @@ class GatewayRuntime:
                         "client": current_client.get(),
                         "actor_id": current_actor_id.get(),
                         "actor_groups": list(self._groups()),
-                        "tool": "run_query",
+                        "tool": tool,
                         "table": name[:MAX_LOGGED_NAME_CHARS],
                         "found": False,
                         "error_class": "internal",
@@ -698,7 +780,7 @@ class GatewayRuntime:
                 "last_refreshed_utc": None if is_view else live.get("last_refreshed_utc"),
             }
             if is_view:
-                entry["metadata_note"] = _view_metadata_note()
+                entry["metadata_note"] = self._view_metadata_note()
             out.append(entry)
 
         # 2. If standalone mode without explicit table contracts, discover from allowed_datasets
@@ -724,7 +806,7 @@ class GatewayRuntime:
                             "last_refreshed_utc": live.get("last_refreshed_utc"),
                         }
                         if live.get("is_view"):
-                            entry["metadata_note"] = _view_metadata_note()
+                            entry["metadata_note"] = self._view_metadata_note()
                         out.append(entry)
                 except Exception:
                     discovery_failed = True
@@ -920,7 +1002,7 @@ class GatewayRuntime:
             "uncontracted_column_count": uncontracted_count,
         }
         if is_view:
-            out["metadata_note"] = _view_metadata_note()
+            out["metadata_note"] = self._view_metadata_note()
         # A count only: describe_table never names a column the caller's groups may not read. Every page repeats this
         # header, and the table may also have uncontracted columns, so it never says what an unlisted field is.
         if restricted:
@@ -957,7 +1039,7 @@ class GatewayRuntime:
 
     def list_metrics(self) -> list[dict[str, Any]]:
         groups = self._groups()
-        metrics = self.semantic.list_metrics(actor_groups=groups)
+        metrics = self.semantic.list_metrics(actor_groups=groups, mark_runnable=self._offered("run_metric"))
         self._log(
             lambda: {
                 "event": "metric_lookup",
@@ -973,7 +1055,7 @@ class GatewayRuntime:
 
     def get_metric(self, query: str) -> dict[str, Any]:
         groups = self._groups()
-        detail = self.semantic.get_metric_detail(query, actor_groups=groups)
+        detail = self.semantic.get_metric_detail(query, actor_groups=groups, mark_runnable=self._offered("run_metric"))
         if detail is None and self.semantic.is_hidden_metric(query, groups):
             self._log(
                 lambda: {
@@ -1072,6 +1154,35 @@ class GatewayRuntime:
             "body_markdown": concept.body_markdown,
         }
 
+    def _throttle(self, question_category: str, sql: str | None, extras: dict[str, Any]) -> None:
+        """Count one run_query or run_metric call against this caller's `limits.actor_requests_per_minute` (a static
+        key's connector when no OAuth actor), before any guard, cache or singleflight work: a refused call fails alone
+        and never reaches, or fails, an identical query another caller started."""
+        actor_id = current_actor_id.get()
+        retry_after = self.throttle.admit(f"actor:{actor_id}" if actor_id else f"client:{current_client.get()}")
+        if retry_after is None:
+            return
+        per_minute = self.config.limits.actor_requests_per_minute
+        reason = f"More than {per_minute} queries in 60 seconds from this caller on this instance."
+        self._log(
+            lambda: {
+                "event": "query_rejected",
+                "client": current_client.get(),
+                "actor_id": actor_id,
+                "actor_groups": list(self._groups()),
+                **extras,
+                "question_category": question_category,
+                "error_class": "other",
+                "policy_rule": "limits.actor_requests_per_minute",
+                "reason": reason,
+                "sql": str(sql)[:4000] if sql is not None and self.config.telemetry.log_refused_sql else None,
+            }
+        )
+        raise ToolError(
+            f"Rate limit: this server allows {per_minute} queries (run_query and run_metric together) per minute per "
+            f"caller. Wait {retry_after}s, then try again; do not retry in a loop."
+        )
+
     def run_query(
         self,
         sql: str,
@@ -1086,8 +1197,34 @@ class GatewayRuntime:
         already running (singleflight) instead of starting a second BigQuery job. SQL with a volatile expression
         (CURRENT_TIMESTAMP, RAND, GENERATE_UUID, an unpinned CURRENT_DATE, ...) never shares: it always runs its own job.
         """
+        if self.config.disable_run_query:  # not registered then; this refuses direct callers of the runtime too
+            raise ToolError("run_query is disabled on this server.")
+        self._throttle(question_category, sql, {})
+        return self._run_sql(sql, max_rows, question_category)
+
+    def _run_sql(
+        self,
+        sql: str,
+        max_rows: int | None,
+        question_category: str,
+        *,
+        metric: ExecutableMetric | None = None,
+        shape: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """The guarded executor behind run_query and run_metric (see `run_query`).
+
+        With `metric` (run_metric), `sql` is that metric's compiled query: it must still name exactly the metric's
+        table (Layer 2), every telemetry event names the tool and metric, a policy refusal reads like an unknown metric,
+        and `shape` turns this caller's fitted response into its own result before the size check and the log.
+        """
         groups = self._groups()
         actor_id = current_actor_id.get()
+        tool = "run_query" if metric is None else "run_metric"
+        # run_query events stay exactly as they were; run_metric events name the tool and the metric.
+        extras: dict[str, Any] = (
+            {} if metric is None
+            else {"tool": tool, "metric_query": metric.metric.metric_id[:160], "matched_metrics": [metric.metric.metric_id[:160]]}
+        )
         now_utc = datetime.now(timezone.utc)  # one instant for pinning, partition spans and `stale`
         log_fp = self.config.telemetry.log_sql_fingerprint
         fp = sql_fingerprint(sql) if log_fp else ""
@@ -1104,6 +1241,7 @@ class GatewayRuntime:
                     "client": current_client.get(),
                     "actor_id": actor_id,
                     "actor_groups": list(groups),
+                    **extras,
                     "job_id": response["job_id"],
                     "sql_fingerprint": fp,
                     "referenced_tables": [f"{d}.{t}"[:MAX_LOGGED_NAME_CHARS] for _, d, t in ast_facts.direct_tables],
@@ -1135,14 +1273,24 @@ class GatewayRuntime:
                 response["stale"] = (now_utc - entry.data_as_of).total_seconds() > entry.freshness_sla_seconds
             return response
 
+        def shaped(response: dict[str, Any]) -> dict[str, Any]:
+            """This caller's result: the fitted response, or its `shape`, which must fit the result budget whole."""
+            if shape is None:
+                return response
+            result = shape(response)
+            if estimate_tool_result_bytes(result, stamp_reserve=self.stamp_reserve) > MAX_RESULT_BYTES:
+                raise ResponseTooLarge(RUN_METRIC_OVERSIZE_HINT)
+            return result
+
         def serve_shared(entry: _CacheEntry, ast_facts: AstFacts, pinned_map: dict[str, str], started: float) -> dict[str, Any]:
             """Answer from an L3 entry or a finished in-flight query, logged under this caller's identity."""
             response = json.loads(entry.payload)  # a private copy per caller
             response.update(served_from="refdesk_cache", cache_hit=True, bytes_billed=0, cached_at_utc=entry.cached_at_utc)
             # The shared rows fit beside the shared fields only: fit them to this caller's whole envelope before logging.
             response = _fit_query_rows(personalize(response, entry, pinned_map), self.stamp_reserve)
+            result = shaped(response)
             log_query(response, ast_facts, int((time.monotonic() - started) * 1000))
-            return response
+            return result
 
         def run_on_bigquery(
             exec_sql: str, ast_facts: AstFacts, limit: int, pinned_map: dict[str, str],
@@ -1200,7 +1348,7 @@ class GatewayRuntime:
             total_rows = int(result.total_rows or len(rows))
             truncated_reason = "row_cap" if total_rows > len(rows) else None
             bq_cache_hit = bool(getattr(job, "cache_hit", False))
-            freshness, data_as_of, sla_seconds = self._freshness(dry_facts, ast_facts)
+            freshness, data_as_of, sla_seconds = self._freshness(dry_facts, ast_facts, tool)
 
             shared: dict[str, Any] = {
                 "job_id": job.job_id,
@@ -1241,8 +1389,9 @@ class GatewayRuntime:
                 response = personalize(dict(shared), entry, pinned_map)
                 response["served_from"] = "bigquery_cache" if bq_cache_hit else "bigquery"
                 response = _fit_query_rows(response, self.stamp_reserve)
+                result = shaped(response)
                 log_query(response, ast_facts, query_ms, **job_stats)
-                return response
+                return result
 
             return entry, deliver
 
@@ -1253,6 +1402,7 @@ class GatewayRuntime:
                     "client": current_client.get(),
                     "actor_id": actor_id,
                     "actor_groups": list(groups),
+                    **extras,
                     "job_id": getattr(job, "job_id", None),
                     "sql_fingerprint": fp,
                     "question_category": question_category,
@@ -1273,6 +1423,11 @@ class GatewayRuntime:
 
             # Layer 2: AST table & column extraction
             ast_facts = analyze_sql_ast(pinned_sql, self.config.data_project, self.config.default_dataset)
+            if metric is not None and [tuple(part.lower() for part in key) for key in ast_facts.direct_tables] != [
+                tuple(part.lower() for part in metric.table_key)
+            ]:
+                # Unreachable for a compiled metric: it names its one table. Refused rather than trusted.
+                raise QueryRejected("The compiled metric query does not read exactly its declared table.", "internal")
 
             # Layer 3: Policy engine (dataset + column + SELECT * + partition filter), for every caller,
             # before any shared result can be reached.
@@ -1326,6 +1481,7 @@ class GatewayRuntime:
                     "client": current_client.get(),
                     "actor_id": actor_id,
                     "actor_groups": list(groups),
+                    **extras,
                     "sql_fingerprint": fp,
                     "question_category": question_category,
                     "error_class": exc.error_class,
@@ -1335,6 +1491,8 @@ class GatewayRuntime:
                     "sql": str(sql)[:4000] if log_sql else None,
                 }
             )
+            if metric is not None and denied:  # a metric these groups may not run reads like one that does not exist
+                raise ToolError(self._no_runnable_metric_text()) from exc
             raise ToolError(f"Query rejected: {exc}") from exc
 
         except gexc.GoogleAPICallError as exc:
@@ -1375,6 +1533,122 @@ class GatewayRuntime:
         except Exception as exc:
             log_query_error("internal", f"{type(exc).__name__}: {exc}" if log_sql else type(exc).__name__)
             raise ToolError("Internal query execution error.") from exc
+
+    def _no_runnable_metric_text(self) -> str:
+        """run_metric's one answer for a metric that does not exist, is hidden from the caller, or reads a column or
+        table its groups may not: it never repeats the name asked for, so every such case reads alike."""
+        how = (
+            " Call `list_metrics` and use the exact `name` of a metric marked `executable: true`."
+            if self._offered("list_metrics") else " Use a metric's exact name."
+        )
+        return (
+            f"No executable metric with that exact name is available to your access groups.{how} If the user needs "
+            f"one, tell them{self._access_request_offer()}"
+        )
+
+    def _metric_window(self, start_date: Any, end_date: Any) -> tuple[date, date]:
+        """run_metric's dates, both included: ISO `YYYY-MM-DD` calendar dates, start on or before end, spanning at most
+        `limits.max_partition_span_days` days when that is set. QueryRejected otherwise."""
+        days: list[date] = []
+        for label, text in (("start_date", start_date), ("end_date", end_date)):
+            try:
+                if not isinstance(text, str) or not _ISO_DATE.fullmatch(text):
+                    raise ValueError
+                days.append(date.fromisoformat(text))
+            except ValueError:
+                raise QueryRejected(
+                    f"`{label}` must be a calendar date written YYYY-MM-DD.", "other", "run_metric.dates",
+                ) from None
+        start, end = days
+        if start > end:
+            raise QueryRejected("`start_date` must be on or before `end_date`.", "other", "run_metric.dates")
+        span = self.config.limits.max_partition_span_days
+        if span is not None and (end - start).days + 1 > span:
+            raise QueryRejected(
+                f"The date range spans {(end - start).days + 1} days; this server allows at most {span} days per "
+                "query (both ends included). Split the range.",
+                "partition_span_exceeded", "limits.max_partition_span_days",
+            )
+        return start, end
+
+    def run_metric(self, metric_id: str, start_date: str, end_date: str) -> dict[str, Any]:
+        """Run one executable metric for start_date..end_date (both included): the operator's own aggregate over its one
+        declared table, compiled from the parsed dates, through every guard layer and the shared cache and
+        singleflight. Only an exact name or metric_id matches; one the caller may not run reads like one that does not
+        exist."""
+        groups = self._groups()
+        actor_id = current_actor_id.get()
+        asked = metric_id[:160] if isinstance(metric_id, str) else ""
+        extras = {"tool": "run_metric", "metric_query": asked}
+        self._throttle("kpi_lookup", None, extras)
+
+        def log(event: dict[str, Any]) -> None:
+            self._log(lambda: {
+                "client": current_client.get(), "actor_id": actor_id, "actor_groups": list(groups), **extras, **event,
+            })
+
+        try:
+            start, end = self._metric_window(start_date, end_date)
+        except QueryRejected as exc:
+            log({
+                "event": "query_rejected", "question_category": "kpi_lookup", "error_class": exc.error_class,
+                "policy_rule": exc.policy_rule, "reason": str(exc)[:500],
+            })
+            raise ToolError(f"Metric query rejected: {exc}") from exc
+
+        compiled, discovery_only, hidden = self.semantic.resolve_run_metric(metric_id, groups)
+        if compiled is None:
+            if hidden:
+                log({
+                    "event": "policy_denied", "policy_rule": "policy.metric_source_denied",
+                    "denied_resource": asked[:MAX_LOGGED_NAME_CHARS],
+                })
+            else:
+                log({
+                    "event": "metric_lookup", "found": discovery_only is not None,
+                    "matched_metrics": [discovery_only.metric_id[:160]] if discovery_only else [],
+                    **({"reason": "discovery-only metric: not marked executable"} if discovery_only else {}),
+                })
+            if discovery_only is None:
+                raise ToolError(self._no_runnable_metric_text())
+            follow_up = ""
+            if self._offered("get_metric"):
+                follow_up = " Call `get_metric` for its canonical SQL" + (
+                    " and run it with `run_query`." if self._offered("run_query") else "."
+                )
+            raise ToolError(
+                f"Metric `{discovery_only.name}` is discovery-only: it is not marked executable, so run_metric cannot "
+                f"run it.{follow_up}"
+            )
+
+        spec = compiled.metric
+
+        def envelope(response: dict[str, Any]) -> dict[str, Any]:
+            rows = response["rows"]
+            value = rows[0].get(METRIC_VALUE_COLUMN) if rows else None
+            if isinstance(value, float) and not math.isfinite(value):
+                value = str(decimal.Decimal(value))  # NaN and infinities as BigQuery's REST API writes them
+            out = {
+                "metric_id": spec.metric_id,
+                "display_name": spec.display_name,
+                "value": value,
+                "start_date": start.isoformat(),
+                "end_date": end.isoformat(),
+                "date_field": compiled.date_field,
+                "source_table": compiled.table.fq_name,
+                "caveats": spec.caveats,
+            }
+            out.update({
+                key: response[key]
+                for key in (
+                    "job_id", "bytes_scanned", "bytes_billed", "cache_hit", "served_from", "data_as_of_utc",
+                    "freshness_note", "freshness_sla", "stale", "cached_at_utc",
+                )
+                if key in response
+            })
+            return out
+
+        return self._run_sql(compiled.sql(start, end), 1, "kpi_lookup", metric=compiled, shape=envelope)
 
     def report_feedback(
         self,
@@ -1610,47 +1884,87 @@ def create_mcp_server(config: GatewayConfig, bq_client: Any | None = None, *, cu
     ) -> Annotated[CallToolResult, GetConceptOutput]:
         return tool_result(rt.get_concept(query))
 
-    @mcp.tool(
-        title="Run query",
-        annotations=_tool_annotations(read_only=True),
-        description=(
-            "Run one read-only BigQuery SELECT on approved tables. Filter on the partition column. Compute totals and "
-            "rates in SQL, never from returned rows; row-level SELECTs of permitted columns are allowed. State source, "
-            "timezone, freshness and caveats."
-        ),
-    )
-    def run_query(
-        sql: Annotated[
-            str,
-            Field(
-                min_length=1,
-                max_length=limits.max_sql_chars,  # the lexer's own limit, so an oversized string never reaches it
-                description=(
-                    "One BigQuery Standard SQL SELECT statement. "
-                    f"Limits: {format_bytes(limits.dry_run_cap)} scanned, {limits.query_timeout_s:g}s."
+    configured = rt.semantic.configured_tools
+    # `server.disable_run_query` leaves run_query unregistered: absent from tools/list, refused by name on tools/call,
+    # and never named by the instructions, skills, prompts or resources (Scoping and `configured_tools`).
+    if "run_query" in configured:
+        @mcp.tool(
+            title="Run query",
+            annotations=_tool_annotations(read_only=True),
+            description=(
+                "Run one read-only BigQuery SELECT on approved tables. Filter on the partition column. Compute totals "
+                "and rates in SQL, never from returned rows; row-level SELECTs of permitted columns are allowed. State "
+                "source, timezone, freshness and caveats."
+            ),
+        )
+        def run_query(
+            sql: Annotated[
+                str,
+                Field(
+                    min_length=1,
+                    max_length=limits.max_sql_chars,  # the lexer's own limit, so an oversized string never reaches it
+                    description=(
+                        "One BigQuery Standard SQL SELECT statement. "
+                        f"Limits: {format_bytes(limits.dry_run_cap)} scanned, {limits.query_timeout_s:g}s."
+                    ),
                 ),
+            ],
+            # GatewayRuntime.run_query still clamps to 1..max_rows for callers that bypass this schema.
+            max_rows: Annotated[
+                int,
+                Field(
+                    ge=1,
+                    le=limits.max_rows,
+                    description="Most rows to return. Results also stop at the 64 KiB response limit.",
+                ),
+            ] = limits.default_rows,
+            question_category: Annotated[
+                QUESTION_CATEGORIES, Field(description="Kind of question, for usage statistics.")
+            ] = "other",
+        ) -> Annotated[CallToolResult, RunQueryOutput]:
+            # The runtime fits rows to this server's exact envelope before caching and logging them.
+            try:
+                return tool_result(rt.run_query(sql=sql, max_rows=max_rows, question_category=question_category))
+            except ToolError as exc:
+                if isinstance(exc.__cause__, ResponseTooLarge):  # worded like every other oversized result
+                    return error_result(str(exc.__cause__))
+                raise
+
+    # Registered only when some metric is marked executable (and checked as such at config load).
+    if "run_metric" in configured:
+        span_note = (
+            f" At most {limits.max_partition_span_days} days from start_date to end_date, both included."
+            if limits.max_partition_span_days is not None else ""
+        )
+
+        @mcp.tool(
+            title="Run metric",
+            annotations=_tool_annotations(read_only=True),
+            description=(
+                "Compute one governed metric marked executable for a date range, with no SQL: runs its canonical "
+                "definition on its declared table. Report the value with its dates, source, caveats and freshness."
             ),
-        ],
-        # GatewayRuntime.run_query still clamps to 1..max_rows for callers that bypass this schema.
-        max_rows: Annotated[
-            int,
-            Field(
-                ge=1,
-                le=limits.max_rows,
-                description="Most rows to return. Results also stop at the 64 KiB response limit.",
-            ),
-        ] = limits.default_rows,
-        question_category: Annotated[
-            QUESTION_CATEGORIES, Field(description="Kind of question, for usage statistics.")
-        ] = "other",
-    ) -> Annotated[CallToolResult, RunQueryOutput]:
-        # The runtime fits rows to this server's exact envelope before caching and logging them.
-        try:
-            return tool_result(rt.run_query(sql=sql, max_rows=max_rows, question_category=question_category))
-        except ToolError as exc:
-            if isinstance(exc.__cause__, ResponseTooLarge):  # worded like every other oversized result
-                return error_result(str(exc.__cause__))
-            raise
+        )
+        def run_metric(
+            metric_id: Annotated[
+                str,
+                Field(
+                    min_length=1,
+                    max_length=MAX_LOOKUP_QUERY_CHARS,
+                    description="The exact name or metric_id of a metric marked `executable: true`; no synonyms.",
+                ),
+            ],
+            start_date: Annotated[
+                str, Field(pattern=ISO_DATE_PATTERN, description=f"First day, YYYY-MM-DD.{span_note}"),
+            ],
+            end_date: Annotated[str, Field(pattern=ISO_DATE_PATTERN, description="Last day, YYYY-MM-DD (included).")],
+        ) -> Annotated[CallToolResult, RunMetricOutput]:
+            try:
+                return tool_result(rt.run_metric(metric_id=metric_id, start_date=start_date, end_date=end_date))
+            except ToolError as exc:
+                if isinstance(exc.__cause__, ResponseTooLarge):  # worded like every other oversized result
+                    return error_result(str(exc.__cause__))
+                raise
 
     # With feedback disabled the server advertises only read-only tools; GatewayRuntime.report_feedback
     # still refuses direct calls.
@@ -1759,21 +2073,25 @@ def create_mcp_server(config: GatewayConfig, bq_client: Any | None = None, *, cu
             raise ResourceError(denial)  # an anticipated failure: the client gets this message, not a crash
         return concept.body_markdown if concept else f"Concept `{name}` not found."
 
-    @mcp.prompt()
-    def analyze_metric(metric_name: str, time_range: str = "last 30 days") -> str:
-        """Guide the AI through a governed KPI lookup using canonical definitions."""
-        # Listed only to callers who see get_metric and run_query (Scoping below); the other steps follow visibility.
-        steps = [
-            "Call `get_metric` first to load the exact canonical SQL and caveats.",
-            *(["Call `describe_table` on every source table."] if tool_visible("describe_table") else []),
-            "Run one aggregated `run_query` filtered by the partition column.",
-            "Report the number first, followed by source table, timezone, and any caveats.",
-        ]
-        return (
-            f"Calculate `{metric_name}` for {time_range}.\n"
-            + "\n".join(f"{number}. {step}" for number, step in enumerate(steps, 1))
-            + (" If data or the metric definition is missing, offer to call `report_feedback`." if rt._feedback_offered() else "")
-        )
+    if "run_query" in configured:
+        @mcp.prompt()
+        def analyze_metric(metric_name: str, time_range: str = "last 30 days") -> str:
+            """Guide the AI through a governed KPI lookup using canonical definitions."""
+            # Listed only to callers who see get_metric and run_query (Scoping below); the other steps follow visibility.
+            steps = [
+                "Call `get_metric` first to load the exact canonical SQL and caveats.",
+                *(["Call `describe_table` on every source table."] if tool_visible("describe_table") else []),
+                "Run one aggregated `run_query` filtered by the partition column.",
+                "Report the number first, followed by source table, timezone, and any caveats.",
+            ]
+            return (
+                f"Calculate `{metric_name}` for {time_range}.\n"
+                + "\n".join(f"{number}. {step}" for number, step in enumerate(steps, 1))
+                + (
+                    " If data or the metric definition is missing, offer to call `report_feedback`."
+                    if rt._feedback_offered() else ""
+                )
+            )
 
     @mcp.custom_route("/health", methods=["GET"])
     async def health(request: Request) -> PlainTextResponse:
@@ -1783,10 +2101,12 @@ def create_mcp_server(config: GatewayConfig, bq_client: Any | None = None, *, cu
     in_toolsets = {tool for members in GATEWAY_TOOLSETS.values() for tool in members}
     if unassigned := [tool for tool in registered if tool not in in_toolsets]:
         raise ValueError(f"Tools in no toolset, so no selector could keep them: {', '.join(unassigned)}.")
+    if set(registered) != configured:  # the instructions and skills describe `configured_tools`
+        raise AssertionError(f"Registered tools {sorted(registered)} differ from configured {sorted(configured)}.")
     scoping = Scoping(
         # A pure function of the configuration and the visible set, so one text per set serves every caller.
         instructions=functools.cache(rt.semantic.build_server_instructions),
-        prompts={"analyze_metric": ("get_metric", "run_query")},
+        prompts={"analyze_metric": ("get_metric", "run_query")} if "run_query" in configured else {},
         resources={
             "metric://{name}": ("get_metric",),
             "concept://{name}": ("get_concept",),
@@ -1794,7 +2114,8 @@ def create_mcp_server(config: GatewayConfig, bq_client: Any | None = None, *, cu
         },
     )
     # Read by listing_page when a tool runs, which is only after this function has returned.
-    tool_names = apply_contract(mcp, oversize_hints=OVERSIZE_HINTS, scoping=scoping)
+    hints = {tool: hint for tool, hint in OVERSIZE_HINTS.items() if tool in configured}
+    tool_names = apply_contract(mcp, oversize_hints=hints, scoping=scoping)
     return mcp, rt
 
 

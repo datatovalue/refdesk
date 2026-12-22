@@ -62,7 +62,7 @@ ALL_TOOLS = (
 READ_ONLY_TOOLS = ALL_TOOLS[:-1]
 INVALID_SELECTOR = {
     "error": "invalid_selector",
-    "allowed": {"read_only": ["true", "false"], "toolsets": ["catalog", "metrics", "concepts", "query", "feedback"]},
+    "allowed": {"read_only": ["true", "false"], "toolsets": ["catalog", "metrics", "concepts", "query", "metric_query", "feedback"]},
 }
 MODERN_META = {"io.modelcontextprotocol/protocolVersion": MODERN, "io.modelcontextprotocol/clientCapabilities": {}}
 ORDERS_REF = SimpleNamespace(project="acme-analytics", dataset_id="curated_mart", table_id="orders_daily")
