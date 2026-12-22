@@ -56,6 +56,19 @@ def _load_config(args: argparse.Namespace):
 def cmd_inspect(args: argparse.Namespace) -> int:
     cfg = _load_config(args)
     pe = PolicyEngine(cfg)
+    tables = [
+        {
+            "dataset_id": t.dataset_id,
+            "fq_name": t.fq_name,
+            "columns": len(t.columns),
+            # Refused to every caller, whatever its groups (`policy.unlabelled_personal_data`): label each one.
+            "unlabelled_columns": [c.name for c in t.columns if not c.personal_data.strip()],
+            "owner": t.owner,
+            "permitted_for_default_groups": pe.can_access_table(cfg.default_groups, t).allowed,
+        }
+        # The declarations the gateway serves: a `gateway.yaml` overlay supersedes its table's ODCS contract.
+        for t in cfg.physical_tables().values()
+    ]
     payload = {
         "server_name": cfg.server_name,
         "org": cfg.org,
@@ -79,16 +92,8 @@ def cmd_inspect(args: argparse.Namespace) -> int:
             "strict_flat_schema": cfg.strict_flat_schema,
             "disable_run_query": cfg.disable_run_query,
         },
-        "tables": [
-            {
-                "dataset_id": t.dataset_id,
-                "fq_name": t.fq_name,
-                "columns": len(t.columns),
-                "owner": t.owner,
-                "permitted_for_default_groups": pe.can_access_table(cfg.default_groups, t).allowed,
-            }
-            for t in cfg.tables
-        ],
+        "tables": tables,
+        "unlabelled_column_count": sum(len(t["unlabelled_columns"]) for t in tables),
         "metrics": [{"id": m.metric_id, "name": m.name, "synonyms": list(m.synonyms)} for m in cfg.metrics],
         "concepts": [c.concept_id for c in cfg.concepts],
         "policies": [r.rule_id for r in cfg.policies],
@@ -483,6 +488,27 @@ def cmd_verify_tags(args: argparse.Namespace) -> int:
     return code
 
 
+def cmd_verify_isolation(args: argparse.Namespace) -> int:
+    """Read-only: prove each declared view is readable while the physical tables behind it (found from the view's
+    own dry run and job, so a snapshot swap is followed) are refused by BigQuery IAM and by the gateway's guard, for
+    every group the estate names and each `--groups` group."""
+    from refdesk import verify_isolation
+
+    cfg = _load_config(args)
+    extra = tuple(g.strip() for g in (args.groups or "").split(",") if g.strip())
+    try:
+        bq = bigquery.Client(project=cfg.billing_project, location=cfg.location)
+    except Exception as exc:  # no ADC, a bad project: an INDETERMINATE report, never a traceback
+        checks = verify_isolation.client_unavailable(exc)
+    else:
+        checks = verify_isolation.verify_isolation(
+            bq, cfg, views=args.view, forbid_tables=args.forbid_table, groups=extra,
+        )
+    code, report = verify_isolation.summarize(checks, verify_isolation.phase3_groups(cfg, extra))
+    sys.stdout.write(json.dumps(report, indent=2) + "\n" if args.json else verify_isolation.render_text(report))
+    return code
+
+
 def cmd_serve(args: argparse.Namespace) -> int:
     import uvicorn
     from refdesk.server import build_asgi_app
@@ -627,13 +653,35 @@ def main(argv: list[str] | None = None) -> None:
     p_vt.add_argument("--json", action="store_true", help="Print the report as JSON")
     p_vt.set_defaults(func=cmd_verify_tags)
 
+    p_vi = sub.add_parser(
+        "verify-isolation",
+        help="Read-only: prove declared views are readable while their underlying tables are refused (run as the gateway SA)",
+    )
+    p_vi.add_argument("--config", required=True)
+    p_vi.add_argument(
+        "--view", action="append", default=[], metavar="VIEW",
+        help="A declared view to verify, as project.dataset.table, dataset.table or its dataset_id (repeatable; "
+             "default: every declared view)",
+    )
+    p_vi.add_argument(
+        "--forbid-table", action="append", default=[], metavar="PROJECT.DATASET.TABLE",
+        help="Also prove this table is refused directly and by the gateway (repeatable)",
+    )
+    p_vi.add_argument(
+        "--groups",
+        help="Comma-separated actor groups the guard also checks, besides every group the estate names (default "
+             "groups, policy principals and unless groups)",
+    )
+    p_vi.add_argument("--json", action="store_true", help="Print the report as JSON")
+    p_vi.set_defaults(func=cmd_verify_isolation)
+
     p_srv = sub.add_parser("serve", help="Run the MCP gateway locally")
     p_srv.add_argument("--config", required=True)
     p_srv.add_argument("--host", default="127.0.0.1")
     p_srv.add_argument("--port", type=int, default=8765)
     p_srv.set_defaults(func=cmd_serve)
 
-    for p_bq in (p_ins, p_chk, p_triage, p_triage_mcp, p_demand, p_spec, p_sc, p_ns, p_tk, p_vt):
+    for p_bq in (p_ins, p_chk, p_triage, p_triage_mcp, p_demand, p_spec, p_sc, p_ns, p_tk, p_vt, p_vi):
         p_bq.add_argument(
             "--billing-project",
             type=_billing_project_id,
@@ -649,6 +697,8 @@ def main(argv: list[str] | None = None) -> None:
         p_sc.error("--stage post requires --base")
     if args.command == "spec-check" and args.stage == "post" and args.billing_project:
         p_sc.error("--billing-project is only for --stage pre")
+    if args.command == "verify-isolation" and args.groups is not None and not args.groups.replace(",", "").strip():
+        p_vi.error("--groups needs at least one group name")  # never a vacuous pass as no group at all
     if args.command == "notify-shipped" and args.dm_requesters and not args.dry_run and not args.slack_token_env:
         p_ns.error("--dm-requesters requires --slack-token-env (or --dry-run)")
     sys.exit(args.func(args))

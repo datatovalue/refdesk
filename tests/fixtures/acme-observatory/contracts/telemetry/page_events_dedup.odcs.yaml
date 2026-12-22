@@ -22,12 +22,19 @@ schema:
     physicalName: page_events_dedup
     physicalType: view
     properties:
-      - {name: event_id, logicalType: string, physicalType: STRING, required: true}
-      - {name: event_name, logicalType: string, physicalType: STRING, required: true}
-      - {name: event_time, logicalType: timestamp, physicalType: TIMESTAMP, required: true}
-      - {name: page_path, logicalType: string, physicalType: STRING}
-      - {name: page_title, logicalType: string, physicalType: STRING}
-      - {name: language, logicalType: string, physicalType: STRING}
-      - {name: viewport_size, logicalType: string, physicalType: STRING}
+      - {name: event_id, logicalType: string, physicalType: STRING, required: true,
+         customProperties: [{property: personalData, value: none, vendor: acme}]}
+      - {name: event_name, logicalType: string, physicalType: STRING, required: true,
+         customProperties: [{property: personalData, value: none, vendor: acme}]}
+      - {name: event_time, logicalType: timestamp, physicalType: TIMESTAMP, required: true,
+         customProperties: [{property: personalData, value: none, vendor: acme}]}
+      - {name: page_path, logicalType: string, physicalType: STRING,
+         customProperties: [{property: personalData, value: none, vendor: acme}]}
+      - {name: page_title, logicalType: string, physicalType: STRING,
+         customProperties: [{property: personalData, value: none, vendor: acme}]}
+      - {name: language, logicalType: string, physicalType: STRING,
+         customProperties: [{property: personalData, value: none, vendor: acme}]}
+      - {name: viewport_size, logicalType: string, physicalType: STRING,
+         customProperties: [{property: personalData, value: none, vendor: acme}]}
       - {name: client_id, logicalType: string, physicalType: STRING, classification: confidential,
          customProperties: [{property: personalData, value: indirect, vendor: acme}]}

@@ -924,7 +924,8 @@ class GatewayRuntime:
             "fq_name": spec.fq_name,
             "dataset_id": spec.dataset_id,
             "physical_type": spec.physical_type,
-            "description": (spec.description or live.get("bq_description", ""))[:400],
+            # Reviewed text only: a declared table's live BigQuery description is never served, even when empty here.
+            "description": spec.description[:400],
             "instructions": spec.instructions[:400],
             "owner": spec.owner,
             "freshness_sla": spec.freshness,
@@ -1024,6 +1025,11 @@ class GatewayRuntime:
             else:
                 proj, ds, tbl = parts[0], parts[1], parts[2]
             spec = TableSpec(dataset_id=f"{ds}.{tbl}", project=proj, dataset=ds, table=tbl)
+        # Live BigQuery descriptions are unreviewed text anyone with table edit rights can write. Only pure standalone
+        # discovery (no declared tables, relaxed profile), whose list_tables discovers and describes live tables, shows
+        # them; with any declared table, every table (an undeclared one a dataset-wide grant permits included) serves
+        # only the reviewed descriptions of its contract or gateway.yaml, empty when it has none.
+        live_text = not self.config.tables and not self.config.strict_flat_schema
 
         def log_denial(denied_spec: TableSpec, denied: PolicyDecision) -> None:
             self._log(
@@ -1078,7 +1084,7 @@ class GatewayRuntime:
 
         live = live or {}
         # A contracted table exposes only its permitted contract columns (run_query rejects the rest);
-        # a table without a column contract exposes its live BigQuery schema.
+        # a table without a column contract exposes its live BigQuery schema (its live descriptions only in pure discovery).
         restricted = {c.name.lower() for c, _ in self.policy.restricted_columns(groups, spec)}
         if strict:
             # A contracted column the live table holds as a container is not served either, whatever the contract says.
@@ -1091,14 +1097,14 @@ class GatewayRuntime:
                 {
                     "name": c.name,
                     "type": live_cols_map.get(c.name.lower(), {}).get("type") or c.data_type,
-                    "description": c.description or live_cols_map.get(c.name.lower(), {}).get("description", ""),
+                    "description": c.description,
                 }
                 for c in spec.columns
                 if c.name.lower() not in restricted
             ]
             uncontracted_count = sum(1 for c in live_cols if c["name"].lower() not in contracted)
         else:
-            columns = list(live_cols)
+            columns = [dict(c) if live_text else {**c, "description": ""} for c in live_cols]
             uncontracted_count = 0
 
         self._log(
@@ -1119,7 +1125,7 @@ class GatewayRuntime:
             "fq_name": spec.fq_name,
             "dataset_id": spec.dataset_id,
             "physical_type": spec.physical_type,
-            "description": spec.description or live.get("bq_description", ""),
+            "description": live.get("bq_description", "") if live_text else spec.description,
             "instructions": spec.instructions,
             "owner": spec.owner,
             "freshness_sla": spec.freshness,
@@ -1713,15 +1719,19 @@ class GatewayRuntime:
                     )
 
     def _visible_layout(self, spec: TableSpec, live: dict[str, Any], served: set[str]) -> tuple[str | None, list[str]]:
-        """(partition field, clustering fields) a catalog entry shows. Under `bigquery.strict_flat_schema` only columns
-        in `served`, the caller's visible flat contract columns, are named: never a hidden or uncontracted one."""
+        """(partition field, clustering fields) a catalog entry shows. In either profile it never names a contract
+        column no caller may read (`PolicyEngine.unconditional_denial`: unlabelled, policy-tagged or forbidden to
+        everyone). Under `bigquery.strict_flat_schema` only columns in `served`, the caller's visible flat contract
+        columns, are named: never a hidden or uncontracted one."""
         partition = spec.partition_field or live.get("partitioned_by")
         clustering = list(live.get("clustered_by", []))
-        if not self.config.strict_flat_schema:
-            return partition, clustering
-        return (partition if partition and partition.lower() in served else None), [
-            c for c in clustering if c.lower() in served
-        ]
+        strict = self.config.strict_flat_schema
+        denied = set() if strict else {c.name.lower() for c in spec.columns if self.policy.unconditional_denial(spec, c)}
+
+        def shown(name: str) -> bool:
+            return name.lower() in served if strict else name.lower() not in denied
+
+        return (partition if partition and shown(partition) else None), [c for c in clustering if shown(c)]
 
     def _strict_served(self, spec: TableSpec, groups: tuple[str, ...], live: dict[str, Any]) -> set[str]:
         """Lowercased contract columns of `spec` the strict profile serves these groups: permitted by policy (flat and

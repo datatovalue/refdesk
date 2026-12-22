@@ -23,7 +23,8 @@ CONTRACT = "contracts/commerce/web_sessions_daily.odcs.yaml"
 SEMANTIC = "semantic/commerce.ossie.yaml"
 NEW_COLUMN = (
     '      - {name: checkout_completes, logicalType: integer, physicalType: INT64, required: true, '
-    'description: "Number of sessions that completed checkout."}\n'
+    'description: "Number of sessions that completed checkout.",\n'
+    "         customProperties: [{property: personalData, value: none, vendor: acme}]}\n"
 )
 NEW_METRIC = """\
   - name: checkout_rate
@@ -790,17 +791,18 @@ def test_post_stage_refuses_a_dirty_worktree(estate):
     assert "dirty_worktree" in estate.check(spec)
 
 
-@pytest.mark.parametrize("declassify", [
+@pytest.mark.parametrize(("declassify", "refusals"), [
     # block-style scalar: the value reads `none` only once YAML is parsed
-    lambda t: t.replace("value: indirect", "value: >-\n              none"),
-    # first customProperty wins: a new `none` above the real classification
-    lambda t: t.replace("          - property: personalData\n            value: indirect",
-                        "          - property: personalData\n            value: none\n            vendor: acme\n"
-                        "          - property: personalData\n            value: indirect"),
+    (lambda t: t.replace("value: indirect", "value: >-\n              none"), ("changed:column", "strict_yaml_rejected")),
+    # a new `none` above the real classification: two different labels fail the load (v0.3.2), never first-wins
+    (lambda t: t.replace("          - property: personalData\n            value: indirect",
+                         "          - property: personalData\n            value: none\n            vendor: acme\n"
+                         "          - property: personalData\n            value: indirect"),
+     ("head_estate_does_not_load",)),
     # quoted escape
-    lambda t: t.replace("value: indirect", 'value: "\\x6eone"'),
+    (lambda t: t.replace("value: indirect", 'value: "\\x6eone"'), ("changed:column", "strict_yaml_rejected")),
 ])
-def test_post_stage_refuses_declassification_in_the_target_file(estate, declassify):
+def test_post_stage_refuses_declassification_in_the_target_file(estate, declassify, refusals):
     block_column = (
         "      - name: visitor_ref\n"
         "        logicalType: string\n"
@@ -818,7 +820,7 @@ def test_post_stage_refuses_declassification_in_the_target_file(estate, declassi
     estate.edit(CONTRACT, lambda t: declassify(t) + NEW_COLUMN)
     estate.commit()
     reasons = estate.check(spec)
-    assert reasons and ("changed:column" in reasons or "strict_yaml_rejected" in reasons), reasons
+    assert reasons and any(r in reasons for r in refusals), reasons
 
 
 @pytest.mark.parametrize(("change", "reason"), [

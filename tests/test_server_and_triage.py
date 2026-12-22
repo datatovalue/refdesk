@@ -877,7 +877,7 @@ def test_package_declares_runtime_dependencies_and_reports_version_0_3_0():
     assert "jsonschema>=4.20" in project["dependencies"]
     targets = pyproject["tool"]["hatch"]["build"]["targets"]
     assert targets["wheel"]["force-include"] == {"schemas": "refdesk/_schemas"}
-    assert project["dynamic"] == ["version"] and refdesk.__version__ == "0.3.1"
+    assert project["dynamic"] == ["version"] and refdesk.__version__ == "0.3.2"
     # PEP 639 license metadata (hatchling 1.27 writes License-Expression) and an sdist without tests, evals or examples.
     assert pyproject["build-system"]["requires"] == ["hatchling>=1.27,<2"]
     assert (project["license"], project["license-files"]) == ("MIT", ["LICENSE"])
@@ -1511,8 +1511,8 @@ def test_unquoted_yaml_dates_in_free_text_fields_load_as_text(tmp_path):
             owner: 2026
             freshness: 2026-12-17
             columns:
-              - {name: order_date, type: DATE, description: 2026-12-17}
-              - {name: orders, type: INT64}
+              - {name: order_date, type: DATE, description: 2026-12-17, personal_data: none}
+              - {name: orders, type: INT64, personal_data: none}
         metrics:
           - name: orders
             sql: SUM(orders)

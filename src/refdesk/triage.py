@@ -15,6 +15,15 @@ if TYPE_CHECKING:
 _UNKNOWN_PRIVACY = "unclassified"
 _PRIVACY_REVIEW = "WARNING: unclassified upstream column — verify PII/privacy status and aggregation grain before exposing"
 _UNCONFIRMED_PRIVACY = ("", "none", _UNKNOWN_PRIVACY)
+_UNLABELLED_RULE = "policy.unlabelled_personal_data"
+
+
+def _odcs_label(src: ColumnLocation | None = None) -> str:
+    """The ODCS `customProperties` lines that label a column in a contract snippet: `src`'s personal-data label exactly
+    as its contract declares it (`unclassified` included), else `none`. Without a label the column is refused to every
+    caller (`policy.unlabelled_personal_data`)."""
+    label = src.personal_data.strip() if src is not None and src.labelled else ""
+    return f"        customProperties:\n          - property: personalData\n            value: {label or 'none'}"
 
 
 def _neutralize_untrusted_text(text: str) -> str:
@@ -88,6 +97,7 @@ class ColumnLocation:
     data_type: str
     layer: str              # curated | staging | raw | other
     personal_data: str = "none"
+    labelled: bool = True   # False: no contract labels the column, and `personal_data` is only `unclassified`
 
 
 @dataclass
@@ -265,6 +275,7 @@ def probe_bigquery_columns_live(
         dtype = str(row["data_type"])
         spec = config.find_physical(proj, ds, tbl)  # a warehouse row: never another table's dataset_id alias
         column = spec.column_map().get(col.lower()) if spec else None
+        label = column.personal_data.strip() if column else ""
         matches.append(
             ColumnLocation(
                 project=proj,
@@ -273,7 +284,10 @@ def probe_bigquery_columns_live(
                 column=col,
                 data_type=dtype,
                 layer=classify_dataset_layer(ds, config),
-                personal_data=column.personal_data if column else _UNKNOWN_PRIVACY,
+                # An unlabelled contracted column is as unclassified as an uncontracted one; a contract's own
+                # `unclassified` label stays a label.
+                personal_data=label or _UNKNOWN_PRIVACY,
+                labelled=bool(label),
             )
         )
     return matches, len(rows) > 50
@@ -436,6 +450,7 @@ def synthesize_ticket(
     exposed_to_caller: list[ColumnLocation] = []
     unexposed_elsewhere: list[ColumnLocation] = []
     uncontracted_on_target: list[tuple[ColumnLocation, TableSpec]] = []
+    unlabelled_on_target: list[tuple[ColumnLocation, TableSpec]] = []
     denied_rules: list[str] = []
     for m in warehouse_matches:
         fq = f"{m.project}.{m.dataset}.{m.table}".lower()
@@ -447,8 +462,10 @@ def synthesize_ticket(
             continue
         column = spec.column_map().get(m.column.lower())
         if column is None:
-            # Evaluate named and table policies without treating missing metadata as a classification.
-            classification = "" if m.personal_data.lower() == _UNKNOWN_PRIVACY else m.personal_data
+            # Evaluate named and table policies without treating missing metadata as a classification. An
+            # uncontracted column has no label to review yet (the contract allowlist refuses it on its own), so it is
+            # read as `none` here rather than tripping the unlabelled-column refusal meant for contracted columns.
+            classification = "none" if m.personal_data.strip().lower() in _UNCONFIRMED_PRIVACY else m.personal_data
             policy_column = ColumnSpec(m.column, m.data_type, personal_data=classification)
         else:
             policy_column = column
@@ -456,6 +473,8 @@ def synthesize_ticket(
         if not decision.allowed:
             if on_target:
                 denied_rules.append(decision.rule_id)
+                if decision.rule_id == _UNLABELLED_RULE:
+                    unlabelled_on_target.append((m, spec))
         elif spec.columns and column is None:
             if on_target:
                 uncontracted_on_target.append((m, spec))
@@ -514,7 +533,8 @@ def synthesize_ticket(
             "snippet": (
                 f"      - name: {src.column}\n"
                 f"        physicalType: {src.data_type}\n"
-                f"        # {privacy_note}"
+                f"        # {privacy_note}\n"
+                f"{_odcs_label(src)}"
             ),
         })
         # A plain projection: BigQuery cannot GROUP BY a GEOGRAPHY or JSON column, both valid contract types.
@@ -553,7 +573,8 @@ def synthesize_ticket(
                     f"      - name: {src.column}\n"
                     f"        logicalType: string\n"
                     f"        physicalType: {src.data_type}\n"
-                    f"        description: \"Exposed from {src.dataset}.{src.table} to answer user demand ({feedback.feedback_id}).\""
+                    f"        description: \"Exposed from {src.dataset}.{src.table} to answer user demand ({feedback.feedback_id}).\"\n"
+                    f"{_odcs_label(src)}"
                 ),
             }
         )
@@ -606,20 +627,57 @@ def synthesize_ticket(
         ).rstrip()
 
     elif root_cause == "policy_restricted":
-        rule_ref = policy_rules[0] if policy_rules else "policies/*.cedar"
-        title = f"Review access policy {_code(rule_ref)} for {_code(entity_label)} (privacy-safe aggregation or group grant)"
-        proposed.append(
-            {
-                "file": "policies/*.cedar",
-                "action": "DO NOT relax personalData forbid blindly — either create a privacy-safe aggregate view or add group permit after DPO review",
-                "snippet": (
-                    f"// Triggered by feedback {feedback.feedback_id} (groups: {list(feedback.actor_groups)})\n"
-                    f"// Option A (preferred): build a consent-gated / k-anonymous aggregate view without personalData columns.\n"
-                    f"// Option B (if approved by privacy owner): permit specific group in policies/*.cedar."
-                ),
-            }
-        )
-        acceptance_sql = f"-- Verify permitted aggregate view works for {list(feedback.actor_groups) or ['analytics']} without exposing personalData"
+        # No group grant serves an unlabelled column: its fix is a reviewed label in its contract, never a permit. Any
+        # other rule that fired is an access restriction of its own, reviewed beside the label.
+        labelling = _UNLABELLED_RULE in policy_rules or bool(unlabelled_on_target)
+        other_rules = [rule for rule in policy_rules if rule != _UNLABELLED_RULE]
+        if labelling:
+            src, spec = unlabelled_on_target[0] if unlabelled_on_target else (None, target_spec)
+            column = src.column if src else "<column>"
+            table_short = spec.short_name if spec else target_table_short
+            title = f"Label column {_code(src.column if src else entity_label)} in {_code(table_short)} with its personalData classification"
+            review = "        # `none` only after a privacy review; label personal data `indirect` or `direct` instead"
+            if spec is not None and spec.contract_file:
+                label_file, label = spec.contract_file, _odcs_label()
+            else:  # declared in gateway.yaml (standalone, or an overlay of a Stringline estate)
+                label_file, label = "gateway.yaml", "        personal_data: none"
+            proposed.append(
+                {
+                    "file": label_file,
+                    "action": (
+                        f"Label the contracted column {_code(column)} with its personalData classification: a column without a "
+                        f"label is refused to every caller ({_code(_UNLABELLED_RULE)}), so no group permit in policies/*.cedar "
+                        "can serve it"
+                    ),
+                    "snippet": f"      - name: {column}\n{label}\n{review}",
+                }
+            )
+            acceptance_sql = (
+                f"{_partition_note(spec, config)}"
+                f"SELECT {_ident(src.column)}\n"
+                f"FROM `{spec.fq_name}`\n"
+                f"{_where(_partition_filter(spec, config))}"
+                f"LIMIT 20"
+            ) if src and spec else ""
+        if other_rules or not labelling:
+            rule_ref = other_rules[0] if other_rules else "policies/*.cedar"
+            if not labelling:
+                title = f"Review access policy {_code(rule_ref)} for {_code(entity_label)} (privacy-safe aggregation or group grant)"
+                acceptance_sql = f"-- Verify permitted aggregate view works for {list(feedback.actor_groups) or ['analytics']} without exposing personalData"
+            proposed.append(
+                {
+                    "file": "policies/*.cedar",
+                    "action": (f"Review access policy {_code(rule_ref)} separately: " if labelling else "") + (
+                        "DO NOT relax personalData forbid blindly — either create a privacy-safe aggregate view or add "
+                        "group permit after DPO review"
+                    ),
+                    "snippet": (
+                        f"// Triggered by feedback {feedback.feedback_id} (groups: {list(feedback.actor_groups)})\n"
+                        f"// Option A (preferred): build a consent-gated / k-anonymous aggregate view without personalData columns.\n"
+                        f"// Option B (if approved by privacy owner): permit specific group in policies/*.cedar."
+                    ),
+                }
+            )
 
     elif root_cause == "schema_or_skill_ambiguity":
         title = f"Clarify schema / agent instructions on {_code(target_table_short)} for {_code(entity_label)}"

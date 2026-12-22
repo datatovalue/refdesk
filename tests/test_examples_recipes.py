@@ -600,7 +600,8 @@ def test_publish_pr_clean_tree_compares_files_without_running_git_there(tmp_path
 
 ORDERS_CONTRACT = "contracts/commerce/orders_daily.odcs.yaml"
 DISCOUNT_COLUMN = ('      - {name: discount_code, logicalType: string, physicalType: STRING, '
-                   'description: "Promotion code applied to the order."}\n')
+                   'description: "Promotion code applied to the order.",\n'
+                   '         customProperties: [{property: personalData, value: none, vendor: acme}]}\n')
 SECRET_PATH = "policies/round-one-scratch.yaml"
 SECRET_TEXT = "note: written in round one and removed in round two\n"
 

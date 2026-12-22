@@ -112,7 +112,10 @@ def test_acme_synthesize_ticket_with_upstream_match():
 
 
 MARKETING = ("group:default/marketing",)
-DISCOUNT_CODE = '      - {name: discount_code, logicalType: string, physicalType: STRING, description: "Discount code."}\n'
+DISCOUNT_CODE = (
+    '      - {name: discount_code, logicalType: string, physicalType: STRING, description: "Discount code.",\n'
+    "         customProperties: [{property: personalData, value: none, vendor: acme}]}\n"
+)
 
 
 def _estate_with_discount_code(tmp_path, column=DISCOUNT_CODE):
@@ -219,7 +222,10 @@ def test_contract_only_acceptance_sql_is_a_plain_projection_every_column_type_al
         "LIMIT 20"
     )
     delivered = _estate_with_discount_code(
-        tmp_path, f'      - {{name: delivery_area, logicalType: object, physicalType: {kind}, description: "Area."}}\n')
+        tmp_path,
+        f'      - {{name: delivery_area, logicalType: object, physicalType: {kind}, description: "Area.",\n'
+        "         customProperties: [{property: personalData, value: none, vendor: acme}]}\n",
+    )
     _gateway_accepts(delivered, ticket.acceptance_sql)
 
 
@@ -238,8 +244,8 @@ def _orders_daily(tmp_path, partition, kind, extra=(), span=None, listed=True, o
     table["partition_field"] = partition
     table["columns"] = [
         *(c for c in table["columns"] if others and c["name"] != "order_date"),
-        *([{"name": partition, **({"type": kind} if kind else {})}] if listed else []),
-        *({"name": name, "type": type_} for name, type_ in extra),
+        *([{"name": partition, "personal_data": "none", **({"type": kind} if kind else {})}] if listed else []),
+        *({"name": name, "type": type_, "personal_data": "none"} for name, type_ in extra),
     ]
     if span:
         doc["bigquery"]["limits"]["max_partition_span_days"] = span

@@ -485,7 +485,7 @@ def test_analyze_metric_follows_the_tools_it_names(version):
 @pytest.mark.parametrize("version", VERSIONS)
 def test_a_wide_contract_points_at_describe_table_only_where_it_is_visible(version):
     orders = next(table for table in ACME.tables if table.table == "orders_daily")
-    wide = replace(orders, columns=orders.columns + tuple(ColumnSpec(f"c{i:04d}") for i in range(150)))
+    wide = replace(orders, columns=orders.columns + tuple(ColumnSpec(f"c{i:04d}", personal_data="none") for i in range(150)))
     config = replace(ACME, tables=tuple(wide if table is orders else table for table in ACME.tables))
     sql = f"SELECT secret_col FROM orders_daily WHERE {DATE_RANGE}"
     with gateway(config) as gw:

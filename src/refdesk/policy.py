@@ -11,8 +11,9 @@ Security invariant:
     Only in standalone mode with zero dataset rules is a table inside `allowed_datasets` permitted
     without a permit, and then only if it is declared in `tables` or `default_allow_dataset` is set.
   - For columns: permitted if the parent dataset is permitted AND no column `forbid` rule matches AND the gateway
-    serves the column at all (`gateway_denial`: no `expected_policy_tag`, and under `bigquery.strict_flat_schema`
-    a flat scalar declared type), whatever the caller's groups.
+    serves the column at all (`gateway_denial`: an explicit `personalData` label, no `expected_policy_tag`, and under
+    `bigquery.strict_flat_schema` a flat scalar declared type), whatever the caller's groups. An `unless` group
+    exception lifts only a `forbid`, never a `gateway_denial`: an unlabelled column is served to no one.
 """
 from __future__ import annotations
 
@@ -98,6 +99,15 @@ class PolicyEngine:
 
         return self.default_denial(actor_groups, table)
 
+    def deciding_groups(self, table: TableSpec) -> set[str]:
+        """Every group a dataset rule naming `table` mentions, as a principal or an `unless` group: the only groups
+        `can_access_table` looks at for this table, so a caller's other groups never change its answer."""
+        found: set[str] = set()
+        for rule in self.dataset_rules:
+            if self._table_matches(rule, table):
+                found.update(rule.principal_groups, rule.unless_groups)
+        return found
+
     def default_denial(self, actor_groups: tuple[str, ...] | list[str], table: TableSpec) -> PolicyDecision:
         """The denial of a table no rule permits these groups to query (`policy.default_deny`)."""
         groups = set(actor_groups)
@@ -131,7 +141,7 @@ class PolicyEngine:
                 or not self._table_matches(rule, table)
             ):
                 continue
-            personal = rule.personal_data_ne_none and column.personal_data.lower() not in ("", "none")
+            personal = rule.personal_data_ne_none and column.personal_data.strip().lower() != "none"
             if personal or column.name.lower() in {c.lower() for c in rule.column_names}:
                 return PolicyDecision(
                     allowed=False,
@@ -162,7 +172,7 @@ class PolicyEngine:
         for rule in everyone:
             if rule.resource_kind != "column" or not self._table_matches(rule, table):
                 continue
-            personal = rule.personal_data_ne_none and column.personal_data.lower() not in ("", "none")
+            personal = rule.personal_data_ne_none and column.personal_data.strip().lower() != "none"
             if personal or column.name.lower() in {c.lower() for c in rule.column_names}:
                 return PolicyDecision(False, rule.rule_id, f"Column `{table.table}.{column.name}` is restricted by policy.")
         return None
@@ -170,10 +180,21 @@ class PolicyEngine:
     def gateway_denial(self, table: TableSpec, column: ColumnSpec) -> PolicyDecision | None:
         """The denial of a column no caller may read through this gateway, whatever its groups; None otherwise.
 
+        - A column without a `personalData` label (omitted, null, empty or blank): nobody reviewed whether it holds
+          personal data, so it is never served, in either profile, and no `unless` group exception can serve it.
         - A column with `expected_policy_tag`: the warehouse denies it to the deployment reader, so it is never offered.
         - With `bigquery.strict_flat_schema`, a column whose declared type is not a flat scalar (STRUCT/RECORD, ARRAY,
           JSON, RANGE, or a missing or unrecognised type): nested payloads stay behind curated flat views.
         """
+        if not column.personal_data.strip():
+            return PolicyDecision(
+                allowed=False,
+                rule_id="policy.unlabelled_personal_data",
+                reason=(
+                    f"Column `{table.table}.{column.name}` has no `personalData` label and is not served by "
+                    "this gateway. Label non-personal columns `personalData: none` explicitly in the contract."
+                ),
+            )
         if column.expected_policy_tag:
             return PolicyDecision(
                 allowed=False,

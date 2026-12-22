@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.3.2
+
+Pilot blockers: unlabelled columns fail closed for everyone, declared tables serve only reviewed descriptions, and `refdesk verify-isolation` proves served views do not expose the tables behind them.
+
+- **Unlabelled columns are refused to every caller.** A contracted column without an explicit personal-data label (`personalData` in an ODCS contract's `customProperties`, `personal_data` in `gateway.yaml`) used to count as `none`. It is now refused before any group rule, a group exempt from the personal-data `forbid` included (`policy_denied`, rule `policy.unlabelled_personal_data`), in both profiles and both loaders: `run_query` refuses it before BigQuery, `describe_table`, skills, metric listings and `export-skill` leave it out, as do the partition and clustering hints of `list_tables`, `describe_table` and skills, an executable metric that reads it fails the load, and `spec-check` refuses a new column without a label. A null, empty or blank label counts as missing. A label that is not text, that is not ASCII letters, digits, `_` and `-` (a zero-width space included), or that is given twice with different values fails the load. `refdesk inspect` lists the `unlabelled_columns` of each table as the gateway serves it (a `gateway.yaml` overlay in place of the contract it supersedes) and their total, `unlabelled_column_count`. Triage marks such a column `unclassified`, classifies the request as `policy_restricted` and proposes labelling the column in its contract, since no group permit can serve it; another policy rule that fired gets its own review in `policies/*.cedar` beside the label. A spec records it as `policy_restricted` with no automatic change (`change_type: none`), so a human labels it. Triage's proposals to expose a column now label it as well: with the label its upstream contract declares, `unclassified` included, and `none` only when no contract labels it.
+- **Reviewed descriptions only.** `list_tables` and `describe_table` describe a declared table and its columns only with the descriptions in its contract. BigQuery's live table and column descriptions, which anyone who can alter the table can rewrite, are no longer served for declared tables, even when the contract has none: a declared table without a column contract lists its live columns with empty descriptions. Undeclared tables found by standalone discovery (no table declared at all) keep their live, sanitized description; once any table is declared, an undeclared one that a dataset-wide `permit` lets a caller describe serves none either.
+- **`refdesk verify-isolation`.** A new read-only operator command, run as the gateway's service account, that proves each declared view (or each `--view`, resolved by physical name, its project in any letter case, before any `id` alias) is readable while the physical tables behind it are refused. It reads the base tables from the view's own dry run and job on every run, so it follows a SQLMesh snapshot swap with no snapshot name configured; a referenced-table list BigQuery may have cut short (50 or more entries), or a job that resolved other base tables than its dry run, never passes. It then requires each base table, and each `--forbid-table`, to be denied by BigQuery in both a dry run and a `LIMIT 1` job and refused by the gateway's four gates: `outside_dataset`, or `policy_denied` for every combination of the groups that decide the table's access (each principal and `unless` group of a dataset rule naming it) and any `--groups`. Past 12 such groups it asks only none, each alone and all together, and a refusal of all of them is `INDETERMINATE` `gateway_group_search_incomplete`, never `PASS`. Cache off, every real job capped at `bigquery.limits.max_bytes_billed_gib`, no row value printed, text or `--json`; exit `0` only when every check passes. A standalone `physical_type` is read in any letter case. `verify-isolation` and `refdesk verify-tags --canary` report a dropped connection as an `INDETERMINATE` probe error, never a traceback.
+- **`scripts/smoke_test.py --forbid-table`.** Repeatable; checks over live HTTP MCP that `run_query` answers `SELECT 1 FROM <table> LIMIT 1` with the gateway's own refusal of the table (outside the approved datasets or denied by policy) and no rows. Any other refusal, such as a missing partition filter, fails the check, as does a timeout or BigQuery error.
+
+### Upgrading
+
+1. **Label every column.** Unlabelled columns now fail closed unconditionally: non-personal columns must declare `personalData: none` (ODCS `customProperties: [{property: personalData, value: none}]`) or `personal_data: "none"` (`gateway.yaml`) explicitly. Run `refdesk inspect --config gateway.yaml` before deploying: each table's `unlabelled_columns`, and their total `unlabelled_column_count`, name every column that is now refused to everyone.
+2. **Descriptions.** A declared table or column whose contract has no description now reads an empty one in `list_tables` and `describe_table`. Write the reviewed text into the contract.
+3. **Isolation.** Run `refdesk verify-isolation --config gateway.yaml` as the gateway's service account after deploying, and again after every publication that swaps the table behind a view.
+4. **Standalone `physical_type`.** A `gateway.yaml` table's `physical_type` must be `table` or `view` (any letter case); another value now fails the load.
+
+Install it from PyPI:
+
+```sh
+uv tool install refdesk==0.3.2
+# or
+pip install refdesk==0.3.2
+```
+
 ## 0.3.1
 
 Hardening from a blind review of 0.3.0: misspelled settings fail the load, identity functions never reach BigQuery, ticket acceptance SQL passes the guard, demand counts only friction, `list_tables` reads metadata per page, and the OAuth Worker can turn off DCR and pin redirect hosts.

@@ -214,8 +214,8 @@ def test_using_key_stays_conservative_when_restricted_or_undeclared(cfg, sql, er
 
 def test_using_key_on_a_schema_less_side_table_is_not_trusted_alone():
     """Only a contract that declares the key rules a contracted table out; a schema-less table alone does not."""
-    contracted = TableSpec("ds.c", "p-roject", "ds", "c", columns=(ColumnSpec("k"), ColumnSpec("v")))
-    other = TableSpec("ds.o", "p-roject", "ds", "o", columns=(ColumnSpec("v"),))
+    contracted = TableSpec("ds.c", "p-roject", "ds", "c", columns=(ColumnSpec("k", personal_data="none"), ColumnSpec("v", personal_data="none")))
+    other = TableSpec("ds.o", "p-roject", "ds", "o", columns=(ColumnSpec("v", personal_data="none"),))
     loose = TableSpec("ds.s", "p-roject", "ds", "s")
     config = GatewayConfig("t", "p-roject", "p-roject", "EU", "ds", allowed_datasets=(("p-roject", "ds"),),
                            tables=(contracted, other, loose))
@@ -384,7 +384,7 @@ def _curated_cfg(outer: str, *columns: ColumnSpec) -> GatewayConfig:
 
 def test_correlated_names_through_schema_less_tables_are_checked():
     """A name a schema-less inner table cannot be shown to hold may resolve to the outer table."""
-    cfg = _curated_cfg("customers", ColumnSpec("customer_id"), ColumnSpec("email", personal_data="direct"))
+    cfg = _curated_cfg("customers", ColumnSpec("customer_id", personal_data="none"), ColumnSpec("email", personal_data="direct"))
     exc = rejected(cfg, "SELECT (SELECT email FROM events LIMIT 1) FROM customers")
     assert (exc.error_class, exc.denied_resource) == ("policy_denied", "curated.customers.email")
 
@@ -395,7 +395,7 @@ def test_correlated_names_through_schema_less_tables_are_checked():
 
 
 def test_correlated_names_through_schema_less_tables_must_be_in_the_outer_contract():
-    cfg = _curated_cfg("outer_tbl", ColumnSpec("id"))
+    cfg = _curated_cfg("outer_tbl", ColumnSpec("id", personal_data="none"))
     exc = rejected(cfg, "SELECT (SELECT extra FROM events LIMIT 1) FROM outer_tbl")
     assert (exc.error_class, exc.policy_rule, exc.denied_resource) == (
         "uncontracted_column",
@@ -1085,7 +1085,7 @@ def test_a_bare_current_user_column_meets_the_data_contract_like_any_other(cfg):
     assert rejected(cfg, sql).error_class == "uncontracted_column"
     # ...and once the contract lists it, the query passes Layers 1-3, as a column of that table.
     tables = tuple(
-        dataclasses.replace(t, columns=(*t.columns, ColumnSpec("current_user"))) if t.table == "request_activity_daily" else t
+        dataclasses.replace(t, columns=(*t.columns, ColumnSpec("current_user", personal_data="none"))) if t.table == "request_activity_daily" else t
         for t in cfg.tables
     )
     facts = guard(dataclasses.replace(cfg, tables=tables), sql)

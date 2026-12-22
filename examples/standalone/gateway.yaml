@@ -22,11 +22,12 @@ tables:
     owner: "@acme/analytics"
     partition_field: "order_date"
     require_partition_filter: true
+    # Every column carries an explicit personal_data label: an unlabelled column is never served to anyone.
     columns:
-      - {name: order_date, type: DATE, description: "UTC order date"}
-      - {name: orders, type: INT64, description: "Non-cancelled order count"}
-      - {name: sessions, type: INT64, description: "Site sessions"}
-      - {name: net_revenue_eur, type: NUMERIC, description: "Net revenue excluding VAT and shipping"}
+      - {name: order_date, type: DATE, personal_data: "none", description: "UTC order date"}
+      - {name: orders, type: INT64, personal_data: "none", description: "Non-cancelled order count"}
+      - {name: sessions, type: INT64, personal_data: "none", description: "Site sessions"}
+      - {name: net_revenue_eur, type: NUMERIC, personal_data: "none", description: "Net revenue excluding VAT and shipping"}
       - {name: buyer_email_hash, type: STRING, personal_data: "indirect", description: "Restricted hash"}
 
 metrics:

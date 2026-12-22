@@ -35,19 +35,19 @@ acme-analytics · one day · example data
 
 ## Install
 
-Install from PyPI with [uv](https://docs.astral.sh/uv/) (or `pip install refdesk==0.3.1`):
+Install from PyPI with [uv](https://docs.astral.sh/uv/) (or `pip install refdesk==0.3.2`):
 
 ```bash
-uv tool install refdesk==0.3.1
+uv tool install refdesk==0.3.2
 refdesk --version
 # or run once without installing:
-uvx refdesk@0.3.1 --help
+uvx refdesk@0.3.2 --help
 ```
 
 <details>
 <summary>Production hash-lock &amp; source-tag install</summary>
 
-For a strict production lock, install from a fully hashed requirements file (`refdesk==0.3.1 --hash=sha256:<digest>` and every dependency, e.g. from `uv pip compile --generate-hashes`):
+For a strict production lock, install from a fully hashed requirements file (`refdesk==0.3.2 --hash=sha256:<digest>` and every dependency, e.g. from `uv pip compile --generate-hashes`):
 
 ```bash
 pip install --require-hashes -r requirements.txt
@@ -56,7 +56,7 @@ pip install --require-hashes -r requirements.txt
 To install directly from the signed Git tag:
 
 ```bash
-uv tool install --from git+https://github.com/datatovalue/refdesk@v0.3.1 refdesk
+uv tool install --from git+https://github.com/datatovalue/refdesk@v0.3.2 refdesk
 ```
 
 </details>
@@ -66,7 +66,7 @@ uv tool install --from git+https://github.com/datatovalue/refdesk@v0.3.1 refdesk
 Run the real gateway against the seeded Acme Commerce warehouse, synthetic data in a local DuckDB. No GCP account, credentials or BigQuery:
 
 ```bash
-git clone --branch v0.3.1 https://github.com/datatovalue/refdesk && cd refdesk
+git clone --branch v0.3.2 https://github.com/datatovalue/refdesk && cd refdesk
 uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python -e ".[dev,eval]"
 .venv/bin/python -m evals serve --groups group:default/marketing
 ```
@@ -78,7 +78,7 @@ It prints a loopback MCP URL (`http://127.0.0.1:8765/mcp`) and a generated beare
 Clone the release tag to run the bundled examples, offline SQL policy checks, and smoke test:
 
 ```bash
-git clone --branch v0.3.1 https://github.com/datatovalue/refdesk && cd refdesk
+git clone --branch v0.3.2 https://github.com/datatovalue/refdesk && cd refdesk
 uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python -e ".[dev,eval]"
 .venv/bin/pytest -q
@@ -155,7 +155,9 @@ Only `tier_a_safe` specs reach automation, and only after a maintainer adds `ref
 
 - **Zero BigQuery write IAM** — Cloud Run holds `roles/bigquery.jobUser` and `roles/bigquery.dataViewer` only; telemetry and feedback flow via Cloud Logging sinks.
 - **Fail-closed 4-gate SQL shield** — GoogleSQL lexer, scope-aware `sqlglot` AST resolution, Cedar-subset or YAML policies, and free BigQuery dry-run byte caps run before any scan.
-- **Operator-owned policy tags** — Refdesk never creates or changes taxonomies; a column with `expected_policy_tag` is never served. The opt-in `bigquery.strict_flat_schema` deny-only profile serves only contracted flat scalar columns (no STRUCT, ARRAY or JSON) with every cache off; publish nested data as curated flat views. `refdesk verify-tags [--canary]` checks the tags read-only and, run as the reader, proves they deny it. Tier A demand needs a column the live probe found untagged on a physical table.
+- **Explicit personal-data labels** — every contracted column must declare `personalData` (ODCS) or `personal_data` (`gateway.yaml`); an unlabelled column is refused to every caller, whatever its groups (`policy.unlabelled_personal_data`). Label non-personal columns `none`.
+- **Reviewed descriptions** — `list_tables` and `describe_table` describe declared tables only with their contract's reviewed text, never BigQuery's live table or column descriptions, which anyone who can alter a table could use to plant instructions.
+- **Operator-owned policy tags** — Refdesk never creates or changes taxonomies; a column with `expected_policy_tag` is never served. The opt-in `bigquery.strict_flat_schema` deny-only profile serves only contracted flat scalar columns (no STRUCT, ARRAY or JSON) with every cache off; publish nested data as curated flat views. `refdesk verify-tags [--canary]` checks the tags read-only and, run as the reader, proves they deny it. `refdesk verify-isolation`, run as the reader, proves each served view is readable while the physical tables behind it (found from the view's own dry run and job, so a SQLMesh snapshot swap is followed) are refused by BigQuery IAM and by the gateway, for every combination of the groups that decide each table's access (`INDETERMINATE` past 12 such groups, never a pass); `scripts/smoke_test.py --forbid-table` checks the live gateway refuses them too. Tier A demand needs a column the live probe found untagged on a physical table.
 - **Per-user identity** — Static Bearer keys authenticate shared connectors; per-user `actor_id` attribution needs OAuth 2.1 / OIDC JWTs, from the Cloudflare Worker front door (15-minute access tokens, no refresh tokens by default) or directly from Microsoft Entra ID or Okta, which are pilot recipes not yet verified end to end with any client. See [Authentication](https://refdesk.dev/docs/authentication/).
 - **Redacted BigQuery errors** — callers of the public gateway (`refdesk serve`) get a fixed sentence per error class and a request reference; telemetry gets the error type and reason code; BigQuery's own message, which can quote columns, tags or schemas, never leaves the gateway. The local maintainer server `refdesk triage-mcp` is not redacted.
 - **Where data goes** — Authorized rows go to the MCP client that asked for them. Query telemetry and feedback stay in your GCP project by default, and refused SQL text is not logged unless you turn on `telemetry.log_refused_sql`. Optional outbound paths are off until you configure them: data-free alert emails, GitHub issue filing and the Slack shipped-change notifier.
