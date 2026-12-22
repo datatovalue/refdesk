@@ -18,7 +18,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from refdesk.config import ColumnSpec, GatewayConfig, PolicyRule, TableSpec, is_flat_scalar_type
+from refdesk.config import (
+    ColumnSpec,
+    GatewayConfig,
+    PolicyRule,
+    TableSpec,
+    dataset_key,
+    is_flat_scalar_type,
+    physical_key,
+)
 from refdesk.telemetry import tool_visible
 
 
@@ -34,8 +42,8 @@ class PolicyEngine:
         self.config = config
         self.dataset_rules = [r for r in config.policies if r.resource_kind == "dataset"]
         self.column_rules = [r for r in config.policies if r.resource_kind == "column"]
-        self.allowed_datasets = {(p.lower(), d.lower()) for p, d in config.allowed_datasets}
-        self.declared_tables = {t.fq_name.lower() for t in config.tables}
+        self.allowed_datasets = {dataset_key(p, d) for p, d in config.allowed_datasets}
+        self.declared_tables = {t.physical_key for t in config.tables}
 
     def _principal_matches(self, rule: PolicyRule, groups: set[str]) -> bool:
         if not rule.principal_groups:
@@ -43,16 +51,25 @@ class PolicyEngine:
         return bool(groups.intersection(rule.principal_groups))
 
     def _table_matches(self, rule: PolicyRule, table: TableSpec) -> bool:
+        """Whether `rule` names `table`. A Stringline ID (`dataset:...`) matches its declaration's `dataset_id`, case
+        aside. A warehouse name (`project.dataset.table`, `dataset.table` or a `dataset_id` alias) keeps its dataset
+        and table spelling: BigQuery names are case-sensitive, so a `permit` on `curated.orders` never grants
+        `curated.Orders`. A `forbid` still holds for any spelling (fail closed): a dataset with case-insensitive names
+        reads both as one table."""
         if rule.resource_id is None:
             return True
-        target = rule.resource_id.lower()
-        return target in {table.dataset_id.lower(), table.fq_name.lower(), table.short_name.lower()}
+        target = rule.resource_id
+        names = {table.dataset_id, table.physical_key, table.short_name}
+        if ":" in target or rule.effect == "forbid":
+            return target.lower() in {name.lower() for name in names}
+        parts = target.split(".")
+        return (physical_key(*parts) if len(parts) == 3 else target) in names
 
     def can_access_table(self, actor_groups: tuple[str, ...] | list[str], table: TableSpec) -> PolicyDecision:
         groups = set(actor_groups)
 
         # Hard boundary: table's dataset MUST be in allowed_datasets regardless of policies.
-        if (table.project.lower(), table.dataset.lower()) not in self.allowed_datasets:
+        if dataset_key(table.project, table.dataset) not in self.allowed_datasets:
             return PolicyDecision(
                 allowed=False,
                 rule_id="gateway.allowed_datasets",
@@ -76,7 +93,7 @@ class PolicyEngine:
 
         # Simple standalone mode only: no estate and no dataset rules at all.
         if not self.config.stringline_root and not self.dataset_rules:
-            if self.config.default_allow_dataset or table.fq_name.lower() in self.declared_tables:
+            if self.config.default_allow_dataset or table.physical_key in self.declared_tables:
                 return PolicyDecision(allowed=True, rule_id="gateway.default_allow_dataset", reason="Allowed by dataset allowlist.")
 
         reason = f"Groups {sorted(groups) or ['<none>']} are not permitted to query `{table.short_name}`."
@@ -127,7 +144,7 @@ class PolicyEngine:
         groups might read it. Only the rules that name no principal can say so: the `allowed_datasets` boundary, a
         `forbid` with no principal groups and no `unless_groups`, and for a column `gateway_denial`. An unscoped export
         (no groups) uses it to leave out what no caller can read."""
-        if (table.project.lower(), table.dataset.lower()) not in self.allowed_datasets:
+        if dataset_key(table.project, table.dataset) not in self.allowed_datasets:
             return self.can_access_table((), table)
         everyone = [r for r in self.config.policies if r.effect == "forbid" and not r.principal_groups and not r.unless_groups]
         for rule in everyone:
@@ -181,4 +198,6 @@ class PolicyEngine:
         return blocked
 
     def visible_tables(self, actor_groups: tuple[str, ...] | list[str]) -> list[TableSpec]:
-        return [t for t in self.config.tables if self.can_access_table(actor_groups, t).allowed]
+        """The effective declarations (`GatewayConfig.physical_tables`) the caller may query: a contract a
+        `gateway.yaml` overlay of the same table supersedes is never listed, so it never prints a second row."""
+        return [t for t in self.config.physical_tables().values() if self.can_access_table(actor_groups, t).allowed]

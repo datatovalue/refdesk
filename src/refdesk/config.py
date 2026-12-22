@@ -123,6 +123,18 @@ def parse_freshness_sla_seconds(raw: str) -> int | None:
     return int(match.group(1)) * _FRESHNESS_UNIT_SECONDS[match.group(2)[0].lower()] or None
 
 
+def dataset_key(project: str, dataset: str) -> tuple[str, str]:
+    """A BigQuery dataset's identity: the project ID lowercased (GCP project IDs are lowercase) and the dataset spelled
+    exactly. BigQuery dataset and table names are case-sensitive, so `curated` and `Curated` can be two datasets."""
+    return project.lower(), dataset
+
+
+def physical_key(project: str, dataset: str, table: str) -> str:
+    """A BigQuery table's identity, `project.dataset.table` with only the project lowercased (see `dataset_key`):
+    `curated.Orders` and `curated.orders` can be two tables, so they are never one key."""
+    return f"{project.lower()}.{dataset}.{table}"
+
+
 @dataclass(frozen=True)
 class TableSpec:
     """An approved BigQuery table or authorized view."""
@@ -148,6 +160,10 @@ class TableSpec:
     @property
     def short_name(self) -> str:
         return f"{self.dataset}.{self.table}"
+
+    @property
+    def physical_key(self) -> str:
+        return physical_key(self.project, self.dataset, self.table)
 
     @property
     def freshness_sla_seconds(self) -> int | None:
@@ -468,39 +484,57 @@ class GatewayConfig:
         return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
     def table_lookup(self) -> dict[str, TableSpec]:
-        """Map multiple convenient identifiers -> TableSpec. A declared table's physical `project.dataset.table` always
-        names that table: no other table's display alias (a `dataset_id` that reads the same) can take it over."""
+        """Map multiple convenient identifiers, lowercased, -> TableSpec, for display lookups (`find_table`). A declared
+        table's physical `project.dataset.table` always names that table: no other table's display alias (a
+        `dataset_id` that reads the same) can take it over."""
         out: dict[str, TableSpec] = {}
         for t in self.tables:
             out[t.short_name.lower()] = t
             out[t.dataset_id.lower()] = t
             if t.dataset == self.default_dataset and t.project == self.data_project:
                 out[t.table.lower()] = t
-        out.update(self.physical_tables())
+        out.update((t.fq_name.lower(), t) for t in self.physical_tables().values())
         return out
 
     def physical_tables(self) -> dict[str, TableSpec]:
-        """Each declared physical table by its lowercased `project.dataset.table`, in first-declaration order, holding
-        its last declaration: a `gateway.yaml` overlay of the same table overrides its Stringline contract. Keyed by
-        warehouse identity only, never by a display alias such as `dataset_id`, which may read like another table."""
+        """Each declared physical table by its `physical_key` (dataset and table spelled exactly), in first-declaration
+        order, holding its last declaration: a `gateway.yaml` overlay of the same table overrides its Stringline
+        contract. Keyed by warehouse identity only, never by a display alias such as `dataset_id`, which may read like
+        another table."""
         out: dict[str, TableSpec] = {}
         for t in self.tables:
-            out[t.fq_name.lower()] = t
+            out[t.physical_key] = t
         return out
 
     def find_physical(self, project: str, dataset: str, table: str) -> TableSpec | None:
-        """The declaration of the physical table `project.dataset.table`, case aside (see `physical_tables`)."""
-        key = f"{project}.{dataset}.{table}".lower()
-        return next((t for t in reversed(self.tables) if t.fq_name.lower() == key), None)
+        """The effective declaration of the physical table `project.dataset.table` (see `physical_tables`)."""
+        key = physical_key(project, dataset, table)
+        return next((t for t in reversed(self.tables) if t.physical_key == key), None)
+
+    def find_case_variant(self, project: str, dataset: str, table: str) -> TableSpec | None:
+        """A declared table whose name differs from `project.dataset.table` in letter case only. In a dataset with
+        case-insensitive names both spellings read that table, so a caller who names the undeclared spelling must
+        never bypass the declared table's contract and rules."""
+        key = physical_key(project, dataset, table).lower()
+        return next((t for t in reversed(self.tables) if t.physical_key.lower() == key), None)
 
     def find_table(self, name: str, *, allow_unique_name: bool = False) -> TableSpec | None:
-        key = (name or "").strip().strip("`").lower()
+        """The declared table `name` names, for display lookups: its physical name spelled exactly first (1- and 2-part
+        names resolved as SQL resolves them), since `curated.Orders` and `curated.orders` can be two tables; then any
+        alias in `table_lookup`, case aside."""
+        cleaned = (name or "").strip().strip("`")
+        parts = cleaned.split(".")
+        qualified = {1: (self.data_project, self.default_dataset), 2: (self.data_project,), 3: ()}.get(len(parts))
+        if qualified is not None and all(parts) and (exact := self.find_physical(*qualified, *parts)) is not None:
+            return exact
+        key = cleaned.lower()
         found = self.table_lookup().get(key)
         if found is not None or not allow_unique_name or "." in key or not key:
             return found
         # For metadata inspection (`describe_table`), resolve an unambiguous 1-part table name
         # declared outside `default_dataset` rather than fabricating a nonexistent table in it.
-        matches = [t for t in self.tables if t.table.lower() == key]
+        tables = list(self.physical_tables().values())
+        matches = [t for t in tables if t.table == cleaned] or [t for t in tables if t.table.lower() == key]
         return matches[0] if len(matches) == 1 else None
 
 

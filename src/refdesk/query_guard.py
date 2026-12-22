@@ -58,7 +58,7 @@ from sqlglot.errors import SqlglotError
 from sqlglot.optimizer.scope import Scope, traverse_scope, walk_in_scope
 from sqlglot.tokens import Token, TokenType
 
-from refdesk.config import GatewayConfig, MetricSpec, TableSpec, is_flat_scalar_type
+from refdesk.config import GatewayConfig, MetricSpec, TableSpec, dataset_key, is_flat_scalar_type, physical_key
 from refdesk.policy import PolicyEngine
 from refdesk.telemetry import tool_visible
 
@@ -1145,7 +1145,7 @@ def check_ast_and_policies(
     `now_utc` (default: now) is the instant CURRENT_DATE/DATETIME/TIMESTAMP bounds are evaluated at; pass the one
     given to `pin_current_date` so both agree.
     """
-    allowed_ds = {(p.lower(), d.lower()) for p, d in config.allowed_datasets}
+    allowed_ds = {dataset_key(p, d) for p, d in config.allowed_datasets}
     specs: dict[TableKey, TableSpec] = {}
     reads: dict[TableKey, tuple[str, ...]] = {}
 
@@ -1156,7 +1156,7 @@ def check_ast_and_policies(
                 f"Query named tables only; wildcard and metadata tables are not allowed: `{proj}.{ds}.{tbl}`.",
                 error_class="wildcard_or_metadata",
             )
-        if (proj.lower(), ds.lower()) not in allowed_ds:
+        if dataset_key(proj, ds) not in allowed_ds:  # BigQuery dataset names are case-sensitive
             raise QueryRejected(
                 # Never the allowlist itself: it names datasets this caller may hold no grant on.
                 f"Table `{proj}.{ds}.{tbl}` is outside the approved datasets for this gateway.",
@@ -1165,9 +1165,18 @@ def check_ast_and_policies(
             )
 
         # By warehouse identity: never a table whose `dataset_id` alias reads like this one's name.
-        spec = config.find_physical(proj, ds, tbl) or TableSpec(
-            dataset_id=f"{ds}.{tbl}", project=proj, dataset=ds, table=tbl
-        )
+        spec = config.find_physical(proj, ds, tbl)
+        if spec is None and config.find_case_variant(proj, ds, tbl) is not None:
+            # A dataset with case-insensitive names reads this spelling as the declared table: never let it bypass
+            # that table's contract and rules as an undeclared one. A case-sensitive dataset holds two tables.
+            raise QueryRejected(
+                f"Table `{ds}.{tbl}` differs only in letter case from a declared table. BigQuery dataset and table "
+                "names are case-sensitive: name the table exactly as it is declared.",
+                error_class="policy_denied",
+                policy_rule="gateway.table_name_case",
+                denied_resource=f"{ds}.{tbl}",
+            )
+        spec = spec or TableSpec(dataset_id=f"{ds}.{tbl}", project=proj, dataset=ds, table=tbl)
         decision = policy_engine.can_access_table(actor_groups, spec)
         if not decision.allowed:
             raise QueryRejected(
@@ -1574,12 +1583,12 @@ def check_dry_run(
             error_class="outside_dataset",
         )
 
-    allowed_direct = {(p.lower(), d.lower()) for p, d in config.allowed_datasets}
-    allowed_with_views = allowed_direct | {(p.lower(), d.lower()) for p, d in config.authorized_view_upstream_datasets}
+    allowed_direct = {dataset_key(p, d) for p, d in config.allowed_datasets}
+    allowed_with_views = allowed_direct | {dataset_key(p, d) for p, d in config.authorized_view_upstream_datasets}
     direct_all_allowed = bool(
         ast_facts
         and ast_facts.direct_tables
-        and all((p.lower(), d.lower()) in allowed_direct for p, d, _ in ast_facts.direct_tables)
+        and all(dataset_key(p, d) in allowed_direct for p, d, _ in ast_facts.direct_tables)
     )
     permitted_set = allowed_with_views if direct_all_allowed else allowed_direct
     # The dry run also lists the base tables behind views, which the caller may not know exist. A refusal names
@@ -1589,7 +1598,7 @@ def check_dry_run(
     def all_typed(refs: list[tuple[str, str, str]]) -> bool:
         return all((p.lower(), d.lower(), t.lower()) in typed for p, d, t in refs)
 
-    outside = [(p, d, t) for p, d, t in facts.referenced_tables if (p.lower(), d.lower()) not in permitted_set]
+    outside = [(p, d, t) for p, d, t in facts.referenced_tables if dataset_key(p, d) not in permitted_set]
     if outside and all_typed(outside):
         names = ", ".join(sorted(f"{p}.{d}.{t}" for p, d, t in outside))
         raise QueryRejected(
@@ -1813,7 +1822,7 @@ def executable_metric(metric: MetricSpec, config: GatewayConfig) -> ExecutableMe
     table = config.find_table(metric.source_tables[0])
     if table is None or not table.columns:
         raise fail(f"its source table `{metric.source_tables[0]}` is not a declared table with a column contract.")
-    if (table.project.lower(), table.dataset.lower()) not in {(p.lower(), d.lower()) for p, d in config.allowed_datasets}:
+    if dataset_key(table.project, table.dataset) not in {dataset_key(p, d) for p, d in config.allowed_datasets}:
         raise fail(f"its source table `{table.fq_name}` is outside allowed_datasets.")
     try:
         check_table_name(table.fq_name)
@@ -1860,9 +1869,7 @@ def executable_metric(metric: MetricSpec, config: GatewayConfig) -> ExecutableMe
         facts = analyze_sql_ast(sample, config.data_project, config.default_dataset)
     except QueryRejected as exc:
         raise fail(f"its compiled query fails the SQL guard: {exc}") from None
-    if [tuple(part.lower() for part in key) for key in facts.direct_tables] != [
-        tuple(part.lower() for part in compiled.table_key)
-    ]:
+    if [physical_key(*key) for key in facts.direct_tables] != [physical_key(*compiled.table_key)]:
         raise fail("its compiled query does not read exactly its source table.")
     return compiled
 

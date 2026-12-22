@@ -26,7 +26,7 @@ from google.auth import exceptions as gauth_exc
 from google.cloud import bigquery
 from sqlglot import exp
 
-from refdesk.config import COLUMN_IDENTIFIER, ColumnSpec, GatewayConfig, TableSpec, is_flat_scalar_type
+from refdesk.config import COLUMN_IDENTIFIER, ColumnSpec, GatewayConfig, TableSpec, dataset_key, is_flat_scalar_type
 from refdesk.query_guard import QueryRejected, check_table_name
 
 PASS, DRIFT, INDETERMINATE, FAIL = "PASS", "DRIFT", "INDETERMINATE", "FAIL"
@@ -82,14 +82,15 @@ def tables_to_verify(config: GatewayConfig) -> list[TableSpec]:
     """Declared tables with a column that expects a policy tag; under the strict profile, also every declared
     physical table in `allowed_datasets`. Each physical table once, in declaration order, as the declaration the
     gateway serves (`physical_tables`: the last one, so a `gateway.yaml` overlay over a Stringline table wins, and
-    never another table whose `dataset_id` reads like this one's name)."""
-    allowed = {(p.lower(), d.lower()) for p, d in config.allowed_datasets}
+    never another table whose `dataset_id` reads like this one's name). Dataset and table keep their spelling:
+    `curated.Orders` and `curated.orders` are two tables, each verified."""
+    allowed = {dataset_key(p, d) for p, d in config.allowed_datasets}
     out: list[TableSpec] = []
     for table in config.physical_tables().values():
         tagged = any(c.expected_policy_tag for c in table.columns)
         strict = (
             config.strict_flat_schema and table.physical_type == "table"
-            and (table.project.lower(), table.dataset.lower()) in allowed
+            and dataset_key(table.project, table.dataset) in allowed
         )
         if tagged or strict:
             out.append(table)

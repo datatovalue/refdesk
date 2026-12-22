@@ -54,7 +54,14 @@ from starlette.requests import Request
 from starlette.responses import PlainTextResponse
 
 from refdesk.auth import AuthMiddleware, parse_keys_json, transport_allowed_hosts
-from refdesk.config import FeedbackConfig, GatewayConfig, TableSpec, is_flat_scalar_type, load_gateway_config
+from refdesk.config import (
+    FeedbackConfig,
+    GatewayConfig,
+    TableSpec,
+    is_flat_scalar_type,
+    load_gateway_config,
+    physical_key,
+)
 from refdesk.feedback import RELATED_TABLE_INPUT_PATTERN, FeedbackRejected, RateLimiter, build_feedback_event
 from refdesk.mcp_common import (
     GATEWAY_TOOLSETS,
@@ -198,6 +205,11 @@ _PROVIDER_ERROR_TEXT = {
     ),
     "other": "BigQuery could not run the query.",
 }
+# A `MetadataTimeout`: the query itself never ran, so its size is not the cause.
+_METADATA_TIMEOUT_TEXT = (
+    "BigQuery did not return table metadata this server checks before every query in time; the query did not run. "
+    "Try again shortly."
+)
 
 
 VIEW_METADATA_NOTE = (
@@ -264,6 +276,11 @@ def _tool_annotations(read_only: bool) -> ToolAnnotations:
         idempotent_hint=read_only,
         open_world_hint=False,
     )
+
+
+class MetadataTimeout(Exception):
+    """A required `tables.get` (the strict profile's live schema read before a query) did not answer within
+    TABLE_METADATA_TIMEOUT_S. No job ran, so it is never answered like a query-job timeout."""
 
 
 class ResponseTooLarge(Exception):
@@ -701,7 +718,7 @@ class GatewayRuntime:
         unreadable table out of telemetry, for a caller that logs its own single event for the call; `fresh` reads
         BigQuery even when a cached copy is still within its TTL. `required` is for a read the call cannot do without:
         a missing table, API, credential or deadline error propagates to the caller's classified error handling
-        instead of degrading to contract-only metadata."""
+        instead of degrading to contract-only metadata, and a timeout as `MetadataTimeout`."""
         now = time.monotonic()
         with self._lock:  # never held across the BigQuery call below
             cached = self._table_meta_cache.get(fq_name)
@@ -716,6 +733,8 @@ class GatewayRuntime:
         except (gexc.GoogleAPIError, gauth_exc.GoogleAuthError, TimeoutError) as exc:
             # API, credential (e.g. no ADC) and deadline failures (`RetryError` once the retry deadline passes)
             # degrade to contract-only metadata; other exceptions propagate.
+            if required and isinstance(exc, TimeoutError):
+                raise MetadataTimeout(fq_name) from exc  # never the query-job timeout handler's text
             if required:
                 raise
             if not log_failure:
@@ -822,7 +841,7 @@ class GatewayRuntime:
         for spec in self.policy.visible_tables(groups):
             if strict and not spec.columns:
                 continue
-            seen_fq.add(spec.fq_name.lower())
+            seen_fq.add(spec.physical_key)
             live = self._live_table_meta(spec.fq_name) or {}
             is_view = spec.physical_type == "view" or bool(live.get("is_view"))
             partition, _ = self._visible_layout(spec, live, self._strict_served(spec, groups, live) if strict else set())
@@ -852,7 +871,7 @@ class GatewayRuntime:
                 try:
                     for item in self.bq.list_tables(f"{proj}.{ds}"):
                         fq = f"{proj}.{ds}.{item.table_id}"
-                        if fq.lower() in seen_fq:
+                        if physical_key(proj, ds, item.table_id) in seen_fq:
                             continue
                         spec = TableSpec(dataset_id=f"{ds}.{item.table_id}", project=proj, dataset=ds, table=item.table_id)
                         if not self.policy.can_access_table(groups, spec).allowed:
@@ -1501,8 +1520,8 @@ class GatewayRuntime:
 
             # Layer 2: AST table & column extraction
             ast_facts = analyze_sql_ast(pinned_sql, self.config.data_project, self.config.default_dataset)
-            if metric is not None and [tuple(part.lower() for part in key) for key in ast_facts.direct_tables] != [
-                tuple(part.lower() for part in metric.table_key)
+            if metric is not None and [physical_key(*key) for key in ast_facts.direct_tables] != [
+                physical_key(*metric.table_key)
             ]:
                 # Unreachable for a compiled metric: it names its one table. Refused rather than trusted.
                 raise QueryRejected("The compiled metric query does not read exactly its declared table.", "internal")
@@ -1587,6 +1606,10 @@ class GatewayRuntime:
             log_query_error(err_cls, _provider_reason(exc, err_cls))
             raise ToolError(self._provider_error_text(err_cls)) from exc
 
+        except MetadataTimeout as exc:
+            log_query_error("timeout", "A table metadata read timed out before the query ran; no job was started.")
+            raise ToolError(self._provider_error_text("timeout", _METADATA_TIMEOUT_TEXT)) from exc
+
         except TimeoutError as exc:  # concurrent.futures.TimeoutError is TimeoutError on Python 3.11+
             # Only the request is known: `cancel()` does not wait for BigQuery to stop the job.
             if joined:  # the request that started the shared job owns its cancellation
@@ -1661,10 +1684,11 @@ class GatewayRuntime:
         restricted = {c.name.lower() for c, _ in self.policy.restricted_columns(groups, spec)}
         return {c.name.lower() for c in spec.columns} - restricted - live.get("bq_container_columns", frozenset())
 
-    def _provider_error_text(self, error_class: str) -> str:
-        """The caller's text for a BigQuery error of `error_class`: a fixed sentence per class and the request's
-        correlation ID, never BigQuery's own message."""
-        text = f"BigQuery error ({error_class}): {_PROVIDER_ERROR_TEXT.get(error_class, _PROVIDER_ERROR_TEXT['other'])}"
+    def _provider_error_text(self, error_class: str, sentence: str | None = None) -> str:
+        """The caller's text for a BigQuery error of `error_class`: a fixed sentence per class (or `sentence`) and the
+        request's correlation ID, never BigQuery's own message."""
+        sentence = sentence or _PROVIDER_ERROR_TEXT.get(error_class, _PROVIDER_ERROR_TEXT["other"])
+        text = f"BigQuery error ({error_class}): {sentence}"
         if error_class == "policy_denied":
             text += self._access_request_offer()  # "." or "; if they need access, ... `report_feedback` ..."
         rid = sanitize_control_and_bidi(current_rid.get())[:64]
@@ -1927,10 +1951,10 @@ def create_mcp_server(config: GatewayConfig, bq_client: Any | None = None, *, cu
     def list_tables(cursor: Cursor = "") -> Annotated[CallToolResult, ListTablesOutput]:
         def discover() -> tuple[Any, ...]:
             listing = rt.list_tables()
-            visible = sorted(spec.fq_name.lower() for spec in rt.policy.visible_tables(rt._groups()))
+            visible = sorted(spec.physical_key for spec in rt.policy.visible_tables(rt._groups()))
             header = {name: value for name, value in listing.items() if name != "tables"}
-            return (
-                listing["tables"], lambda entry: entry["fq_name"].lower(), listing_revision([visible, header]),
+            return (  # keyed by the exact name: `curated.Orders` and `curated.orders` are two tables
+                listing["tables"], lambda entry: entry["fq_name"], listing_revision([visible, header]),
                 lambda tables, next_cursor: _with_cursor({**listing, "tables": tables}, next_cursor),
             )
 

@@ -21,6 +21,7 @@ import yaml
 from google.api_core import exceptions as gexc
 from google.auth import exceptions as gauth_exc
 from google.cloud import bigquery
+from mcp.extensions.skills.catalog import SkillCatalog
 from mcp.server.mcpserver.exceptions import ToolError
 from test_demand import ACME
 from test_mcp_scoping import VERSIONS, Wire, gateway
@@ -417,10 +418,13 @@ def orders_table(card_tags=(TAG,), *, drop=(), extra=()):
 
 class TagWarehouse:
     """`tables.get` and `query` for verify-tags. `tables` maps a name to a Table or an exception; `denied` holds the
-    columns the canary identity may not read; every query job and its config are recorded."""
+    columns the canary identity may not read, `failing` those whose job fails with a non-denial error after a dry run
+    that ran, and `oversized` those whose dry run reports more bytes than any cap; every query job and its config are
+    recorded."""
 
-    def __init__(self, tables, denied=()):
+    def __init__(self, tables, denied=(), *, failing=(), oversized=()):
         self.tables, self.denied = dict(tables), set(denied)
+        self.failing, self.oversized = set(failing), set(oversized)
         self.queries: list[tuple[str, bigquery.QueryJobConfig, str]] = []
         self.get_table_calls: list[str] = []
 
@@ -447,9 +451,11 @@ class TagWarehouse:
         def result(timeout=None, max_results=None):
             if column in self.denied:
                 raise denial
+            if column in self.failing:
+                raise gexc.InternalServerError(f"Backend error {MARKER}")
             return iter([(f"{MARKER}-cell-value",)])
 
-        return SimpleNamespace(total_bytes_processed=128, result=result)
+        return SimpleNamespace(total_bytes_processed=2**60 if column in self.oversized else 128, result=result)
 
 
 def _checks(report, kind=None):
@@ -534,20 +540,39 @@ def test_verify_tags_with_nothing_to_verify_does_not_pass(tmp_path):
     assert (code, report["status"], report["checks"]) == (1, "indeterminate", [])
 
 
-@pytest.mark.parametrize(("denied", "status", "reason"), [
-    ({"card_number"}, "PASS", "tag_enforced"),
-    ({"card_number", "order_date"}, "FAIL", "broken_grant"),
-    (set(), "DRIFT", "tag_not_enforced"),
-    ({"order_date"}, "DRIFT", "tag_not_enforced"),
+def _canary_doc_result(sibling: str, tagged: str) -> str:
+    """The Result cell of the security page's canary table row with this Sibling cell and a Tagged column cell that
+    starts with `tagged`."""
+    page = (ROOT / "site" / "src" / "content" / "docs" / "docs" / "security-and-limits.mdx").read_text(encoding="utf-8")
+    table = page.split("| Sibling | Tagged column | Result |\n| --- | --- | --- |\n", 1)[1].split("\n\n", 1)[0]
+    rows = [[cell.strip() for cell in line.strip().strip("|").split("|")] for line in table.splitlines()]
+    (result,) = [r for s, t, r in rows if s == sibling and t.startswith(tagged)]
+    return result
+
+
+# Each row: the canary identity's denied columns, how the tagged column's job goes otherwise (it `fails` after a dry run
+# that ran, or is skipped because the dry run reports more bytes than the cap), the docs row for it and the verdict.
+@pytest.mark.parametrize(("denied", "job", "doc_row", "status", "reason"), [
+    ({"card_number"}, None, ("readable (dry run and job)", "denied in both"), "PASS", "tag_enforced"),
+    ({"card_number", "order_date"}, None, ("denied in both", "denied in both"), "FAIL", "broken_grant"),
+    (set(), None, ("any, or none", "its job read it"), "DRIFT", "tag_not_enforced"),
+    ({"order_date"}, None, ("any, or none", "its job read it"), "DRIFT", "tag_not_enforced"),
+    (set(), "fails", ("any outcome", "an error in either phase"), "INDETERMINATE", "probe_error"),
+    (set(), "over_cap", ("any outcome", "an error in either phase"), "INDETERMINATE", "probe_error"),
 ])
-def test_verify_tags_canary_matrix(tmp_path, denied, status, reason):
+def test_verify_tags_canary_matrix(tmp_path, denied, job, doc_row, status, reason):
     config = strict_config(tmp_path, strict=False)
-    bq = TagWarehouse({ORDERS: orders_table()}, denied=denied)
+    bq = TagWarehouse({ORDERS: orders_table()}, denied=denied, failing={"card_number"} if job == "fails" else (),
+                      oversized={"card_number"} if job == "over_cap" else ())
     code, report = run_verify(config, bq, canary=True)
     (canary,) = [c for c in report["checks"] if c["kind"] == "canary"]
     assert (canary["field"], canary["status"], canary["reason"], canary["sibling"]) == (
         "card_number", status, reason, "order_date")
-    assert code == {"PASS": 0, "FAIL": 2, "DRIFT": 2}[status]
+    assert code == {"PASS": 0, "FAIL": 2, "DRIFT": 2, "INDETERMINATE": 1}[status]
+    if job:  # the dry run read the tagged column but no job did: the tag is unproven either way
+        assert canary["tagged_outcome"] == "ok/error"
+    # The security page documents this outcome with this verdict (`verify_tags.canary_verdict`).
+    assert _canary_doc_result(*doc_row).startswith(f"`{status}` `{reason}`")
     # Each column is probed by a dry run and by a real bounded LIMIT 1 job, BigQuery's cache off for both.
     by_column = {}
     for sql, job_config, column in bq.queries:
@@ -556,7 +581,8 @@ def test_verify_tags_canary_matrix(tmp_path, denied, status, reason):
         assert "`acme-dwh`.`curated`.`orders_daily`" in sql and "`order_date` >= DATE_SUB(CURRENT_DATE()" in sql
         if not job_config.dry_run:
             assert job_config.maximum_bytes_billed == int(config.triage.max_bytes_billed_gib * 2**30)
-    assert by_column == {"order_date": [True, False], "card_number": [True, False]}
+    # A job the dry run's byte estimate rules out is never sent.
+    assert by_column == {"order_date": [True, False], "card_number": [True] if job == "over_cap" else [True, False]}
     assert MARKER not in json.dumps(report)  # no cell value and no provider message is ever reported
 
 
@@ -1065,3 +1091,129 @@ def test_a_strict_metadata_read_a_query_needs_fails_with_the_classified_error_an
     assert [t["table"] for t in rt.list_tables()["tables"]] == ["curated.orders_daily"]
     assert [c["name"] for c in rt.describe_table("orders_daily")["columns"]] == [
         "order_date", "orders", "sessions", "net_revenue_eur"]
+
+
+# --- R3 regressions ---------------------------------------------------------------------------------------------------
+
+UPPER = "acme-dwh.curated.Orders_Daily"
+# A second physical table whose name differs from orders_daily's in letter case only: BigQuery keeps both apart.
+UPPER_TABLE = {
+    "id": "curated.Orders_Daily", "project": "acme-dwh", "dataset": "curated", "table": "Orders_Daily",
+    "description": "Daily refunds.",
+    "columns": [{"name": "order_date", "type": "DATE", "description": "Date"},
+                {"name": "refund_eur", "type": "NUMERIC", "description": "Refunds"}],
+}
+UPPER_LIVE = {UPPER: {"order_date": "DATE", "refund_eur": "NUMERIC"}}
+UPPER_REF = SimpleNamespace(project="acme-dwh", dataset_id="curated", table_id="Orders_Daily")
+
+
+def test_tables_whose_names_differ_only_in_letter_case_are_two_tables(tmp_path):
+    config = strict_config(tmp_path, tables=[UPPER_TABLE])
+    assert [t.fq_name for t in config.physical_tables().values()] == [ORDERS, RAW, UPPER]
+    assert config.find_physical("ACME-DWH", "curated", "Orders_Daily").fq_name == UPPER  # only the project ID folds
+    assert config.find_physical("acme-dwh", "curated", "ORDERS_DAILY") is None
+    for orders_name, upper_name in ((ORDERS, UPPER), ("curated.orders_daily", "curated.Orders_Daily"),
+                                    ("orders_daily", "Orders_Daily")):
+        assert (config.find_table(orders_name).fq_name, config.find_table(upper_name).fq_name) == (ORDERS, UPPER)
+
+    # Each name reads its own table under its own contract, and the strict live check reads that table.
+    def metadata_reads(sql, ref):
+        bq = PerTableLive(UPPER_LIVE, referenced_tables=[ref])
+        GatewayRuntime(config, bq_client=bq).run_query(sql)
+        return [c["table"] for c in bq.get_table_calls]
+
+    assert metadata_reads(f"SELECT refund_eur FROM curated.Orders_Daily WHERE {WINDOW}", UPPER_REF) == [UPPER]
+    assert metadata_reads(f"SELECT net_revenue_eur FROM orders_daily WHERE {WINDOW}", ORDERS_REF) == [ORDERS]
+    rt = GatewayRuntime(config, bq_client=PerTableLive(UPPER_LIVE))
+    with pytest.raises(ToolError, match="Query rejected"):  # not in orders_daily's contract
+        rt.run_query(f"SELECT refund_eur FROM orders_daily WHERE {WINDOW}")
+    assert [rt.describe_table(name)["fq_name"] for name in ("orders_daily", "Orders_Daily")] == [ORDERS, UPPER]
+
+    # A permit on orders_daily never grants Orders_Daily.
+    gated = dataclasses.replace(
+        config, policies=tuple(p for p in config.policies if p.rule_id != "yaml.allow_Orders_Daily"))
+    engine = PolicyEngine(gated)
+    assert engine.can_access_table(ANALYTICS, gated.find_physical("acme-dwh", "curated", "orders_daily")).allowed
+    assert not engine.can_access_table(ANALYTICS, gated.find_physical("acme-dwh", "curated", "Orders_Daily")).allowed
+    with pytest.raises(ToolError, match="not permitted to query `curated.Orders_Daily`"):
+        GatewayRuntime(gated, bq_client=PerTableLive(UPPER_LIVE)).run_query(
+            f"SELECT refund_eur FROM curated.Orders_Daily WHERE {WINDOW}")
+
+    # verify-tags checks each of the two tables.
+    warehouse = TagWarehouse({
+        ORDERS: orders_table(), UPPER: _table([_flat("order_date", "DATE"), _flat("refund_eur", "NUMERIC")], name=UPPER),
+    })
+    code, report = run_verify(config, warehouse)
+    assert warehouse.get_table_calls == [ORDERS, RAW, UPPER]
+    by_table = {(c["table"], c["field"]): c["status"] for c in report["checks"]}
+    assert by_table[(UPPER, "refund_eur")] == "PASS" and by_table[(ORDERS, "card_number")] == "PASS"
+
+
+@pytest.mark.parametrize("name", ["curated.ORDERS_DAILY", "Orders_Daily", "`acme-dwh.curated.orders_Daily`"])
+def test_a_declared_table_named_in_another_letter_case_is_refused_never_read_as_undeclared(tmp_path, caplog, name):
+    config = strict_config(tmp_path, strict=False)
+    # A dataset-wide grant lets analytics read undeclared tables, which carry no contract and no column rules.
+    grant = config_mod.PolicyRule("yaml.analytics_dataset", "permit", "dataset", None, principal_groups=ANALYTICS)
+    config = dataclasses.replace(config, policies=(grant, *config.policies))
+    bq = SchemaFake()
+    rt = GatewayRuntime(config, bq_client=bq)
+    with caplog.at_level(logging.INFO, logger="refdesk"):
+        with pytest.raises(ToolError, match="differs only in letter case from a declared table"):
+            # Where dataset names ignore case, this is orders_daily's personal column, past its contract and rules.
+            rt.run_query(f"SELECT buyer_email_hash FROM {name} WHERE {WINDOW}")
+        with pytest.raises(ToolError, match="outside the approved datasets"):
+            rt.run_query(f"SELECT orders FROM CURATED.orders_daily WHERE {WINDOW}")  # another dataset
+    assert bq.executed_sql == [] and bq.get_table_calls == []
+    refusals = [e for e in _events(caplog) if e["event"] in ("policy_denied", "query_rejected")]
+    assert [(e["error_class"], e.get("policy_rule")) for e in refusals] == [
+        ("policy_denied", "gateway.table_name_case"), ("outside_dataset", None)]
+    # The declared spelling is still served.
+    rt.run_query(f"SELECT orders FROM curated.orders_daily WHERE {WINDOW}")
+
+
+def test_a_tagged_overlay_supersedes_its_contract_in_every_export(tmp_path):
+    overlay = [{
+        "project": "acme-analytics", "dataset": "curated_mart", "table": "orders_daily", "id": "dataset:commerce/orders_daily",
+        "description": "Daily orders.", "partition_field": "order_date", "require_partition_filter": False,
+        "columns": [
+            {"name": "order_date", "type": "DATE", "description": "UTC order date", "expected_policy_tag": TAG},
+            {"name": "orders", "type": "INT64", "description": "Orders"},
+        ],
+    }]
+    config = load_gateway_config(acme_estate(tmp_path, strict=True, tables=overlay))
+    assert [t.fq_name for t in config.tables].count(ACME_ORDERS) == 2  # the Stringline contract and its overlay
+    engine = semantic.SemanticEngine(config, PolicyEngine(config))
+    assert [t.fq_name for t in engine.policy_engine.visible_tables(ANALYTICS)].count(ACME_ORDERS) == 1
+    for skill in (engine.export_claude_skill(), engine.export_claude_skill(actor_groups=ANALYTICS)):
+        approved = skill.split("## Approved Tables", 1)[1]
+        (row,) = [line for line in approved.splitlines() if line.startswith("| `curated_mart.orders_daily`")]
+        assert row.split("|")[3].strip() == "—"  # the overlay tags the partition field: no caller is served it
+        assert "order_date" not in skill
+    (tables_md,) = [text for path, text in SkillCatalog(engine.build_skill_bundle()).files.items()
+                    if path.endswith("/references/tables.md")]
+    assert tables_md.count(ACME_ORDERS) == 1
+
+
+def test_a_strict_metadata_read_that_times_out_is_a_timeout_with_its_reference_not_a_job_timeout(tmp_path, caplog):
+    class Slow(SchemaFake):
+        def get_table(self, fq_name, retry=None, timeout=None):
+            self.get_table_calls.append({"table": fq_name, "retry": retry, "timeout": timeout})
+            raise TimeoutError(f"read timed out {MARKER}")
+
+    bq = Slow()
+    rt = GatewayRuntime(strict_config(tmp_path), bq_client=bq)
+    token = refdesk.server.current_rid.set("rid-strict-timeout")
+    try:
+        with caplog.at_level(logging.INFO, logger="refdesk"):
+            with pytest.raises(ToolError) as refused:
+                rt.run_query(f"SELECT orders FROM orders_daily WHERE {WINDOW}")
+    finally:
+        refdesk.server.current_rid.reset(token)
+    message = str(refused.value)
+    assert message.startswith("BigQuery error (timeout): ") and message.endswith(" Reference: rid-strict-timeout.")
+    assert "did not finish within" not in message and "Narrow the date range" not in message
+    assert "the query did not run" in message and MARKER not in message + caplog.text
+    assert [c["timeout"] for c in bq.get_table_calls] == [refdesk.server.TABLE_METADATA_TIMEOUT_S]
+    assert bq.executed_sql == []  # no dry run and no job
+    (failure,) = [e for e in _events(caplog) if e["event"] == "query_error"]
+    assert failure["error_class"] == "timeout" and failure.get("job_id") is None
