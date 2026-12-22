@@ -1132,6 +1132,18 @@ class PolicyFacts:
         return list(self.specs.values())
 
 
+def _refusal_rule(rule_id: str, message: str, *, case_variant: bool) -> dict[str, str]:
+    """The telemetry of a layer 3 table refusal. A name that differs only in letter case from a declared table not
+    served to the caller gets the refusal any unknown table gets, so it never confirms the declaration; only the rule
+    and the logged reason say why."""
+    if not case_variant:
+        return {"policy_rule": rule_id}
+    return {
+        "policy_rule": "gateway.table_name_case",
+        "log_reason": f"{message} (differs only in letter case from a declared table not served to this caller)",
+    }
+
+
 def check_ast_and_policies(
     ast_facts: AstFacts,
     config: GatewayConfig,
@@ -1166,48 +1178,43 @@ def check_ast_and_policies(
 
         # By warehouse identity: never a table whose `dataset_id` alias reads like this one's name.
         spec = config.find_physical(proj, ds, tbl)
-        if spec is None and (declared := config.find_case_variant(proj, ds, tbl)) is not None:
-            # A dataset with case-insensitive names reads this spelling as the declared table: never let it bypass
-            # that table's contract and rules as an undeclared one. A case-sensitive dataset holds two tables.
-            if policy_engine.can_access_table(actor_groups, declared).allowed:
-                raise QueryRejected(
-                    f"Table `{ds}.{tbl}` differs only in letter case from a declared table. BigQuery dataset and table "
-                    "names are case-sensitive: name the table exactly as it is declared.",
-                    error_class="policy_denied",
-                    policy_rule="gateway.table_name_case",
-                    denied_resource=f"{ds}.{tbl}",
-                )
-            # A caller who may not query the declared table gets the answer any table it may not query gets, so the
-            # refusal never confirms a hidden declaration; only telemetry keeps the diagnosis.
-            spelled = TableSpec(dataset_id=f"{ds}.{tbl}", project=proj, dataset=ds, table=tbl)
-            decision = policy_engine.can_access_table(actor_groups, spelled)
-            if decision.allowed:  # e.g. a permit on exactly this spelling: still never past the declared table
-                decision = policy_engine.default_denial(actor_groups, spelled)
+        declared = config.find_case_variant(proj, ds, tbl) if spec is None else None
+        # A dataset with case-insensitive names reads a case variant as the declared table: never let it bypass that
+        # table's contract and rules as an undeclared one. A case-sensitive dataset holds two tables. Only a caller the
+        # declared table is served to (`list_tables` lists it, `describe_table` describes it) is told the spelling.
+        if declared is not None and policy_engine.can_access_table(actor_groups, declared).allowed and (
+            declared.columns or not config.strict_flat_schema
+        ):
             raise QueryRejected(
-                decision.reason,
+                f"Table `{ds}.{tbl}` differs only in letter case from a declared table. BigQuery dataset and table "
+                "names are case-sensitive: name the table exactly as it is declared.",
                 error_class="policy_denied",
                 policy_rule="gateway.table_name_case",
-                denied_resource=spelled.dataset_id,
-                log_reason=f"{decision.reason} (differs only in letter case from a declared table the caller may not "
-                           "query)",
+                denied_resource=f"{ds}.{tbl}",
             )
         spec = spec or TableSpec(dataset_id=f"{ds}.{tbl}", project=proj, dataset=ds, table=tbl)
         decision = policy_engine.can_access_table(actor_groups, spec)
+        if declared is not None and decision.allowed and not config.strict_flat_schema:
+            # e.g. a grant on exactly this spelling: still never past the declared table
+            decision = policy_engine.default_denial(actor_groups, spec)
         if not decision.allowed:
             raise QueryRejected(
                 decision.reason,
                 error_class="policy_denied",
-                policy_rule=decision.rule_id,
                 denied_resource=spec.dataset_id,
+                **_refusal_rule(decision.rule_id, decision.reason, case_variant=declared is not None),
             )
         if config.strict_flat_schema and not spec.columns:
             # The strict profile serves contracted columns only: a table without a column contract has none.
-            raise QueryRejected(
+            message = (
                 f"Table `{spec.short_name}` has no column contract; this server serves only the contracted flat columns "
-                "of declared tables.",
+                "of declared tables."
+            )
+            raise QueryRejected(
+                message,
                 error_class="uncontracted_column",
-                policy_rule="bigquery.strict_flat_schema",
                 denied_resource=spec.dataset_id,
+                **_refusal_rule("bigquery.strict_flat_schema", message, case_variant=declared is not None),
             )
         specs[key] = spec
 

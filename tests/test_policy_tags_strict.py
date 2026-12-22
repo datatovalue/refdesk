@@ -1219,6 +1219,13 @@ SECRET_TABLE = {
 }
 
 
+def _refusal(runtime: GatewayRuntime, table: str) -> str:
+    """What the caller reads when `run_query` refuses a query of `table`."""
+    with pytest.raises(ToolError) as refused:
+        runtime.run_query(f"SELECT order_date FROM {table} WHERE {WINDOW}")
+    return str(refused.value)
+
+
 def test_a_case_variant_of_a_hidden_table_is_refused_like_a_table_that_does_not_exist(tmp_path, caplog):
     granted = strict_config(tmp_path, tables=[SECRET_TABLE])
     hidden = dataclasses.replace(  # analytics, the default group, holds no grant on secret_daily
@@ -1226,13 +1233,8 @@ def test_a_case_variant_of_a_hidden_table_is_refused_like_a_table_that_does_not_
     bq = SchemaFake()
     rt = GatewayRuntime(hidden, bq_client=bq)
 
-    def refusal(runtime, table):
-        with pytest.raises(ToolError) as refused:
-            runtime.run_query(f"SELECT order_date FROM {table} WHERE {WINDOW}")
-        return str(refused.value)
-
     with caplog.at_level(logging.INFO, logger="refdesk"):
-        variant, missing = refusal(rt, "curated.SECRET_DAILY"), refusal(rt, "curated.nothing_daily")
+        variant, missing = _refusal(rt, "curated.SECRET_DAILY"), _refusal(rt, "curated.nothing_daily")
     # One answer, whether or not a declaration hides behind the spelling.
     assert variant.replace("SECRET_DAILY", "<table>") == missing.replace("nothing_daily", "<table>")
     assert "letter case" not in variant and "secret_daily" not in variant
@@ -1241,4 +1243,28 @@ def test_a_case_variant_of_a_hidden_table_is_refused_like_a_table_that_does_not_
     denials = [(e["denied_resource"], e["policy_rule"]) for e in _events(caplog) if e["event"] == "policy_denied"]
     assert denials == [("curated.SECRET_DAILY", "gateway.table_name_case"), ("curated.nothing_daily", "policy.default_deny")]
     # A caller who may query the declared table is told how to spell it.
-    assert "differs only in letter case" in refusal(GatewayRuntime(granted, bq_client=SchemaFake()), "curated.SECRET_DAILY")
+    assert "differs only in letter case" in _refusal(GatewayRuntime(granted, bq_client=SchemaFake()), "curated.SECRET_DAILY")
+
+
+@pytest.mark.parametrize("dataset_grant", [False, True], ids=["table-permit", "dataset-grant"])
+def test_a_case_variant_of_a_table_the_strict_profile_hides_is_refused_like_a_table_that_does_not_exist(
+    tmp_path, caplog, dataset_grant
+):
+    # raw_events is permitted to analytics but has no column contract, so the profile never serves it: `list_tables`
+    # omits it and `describe_table` reports it missing. A case variant must not confirm it either.
+    config = strict_config(tmp_path)
+    if dataset_grant:  # an unknown table then passes policy and meets the profile's own refusal
+        grant = config_mod.PolicyRule("yaml.analytics_dataset", "permit", "dataset", None, principal_groups=ANALYTICS)
+        config = dataclasses.replace(config, policies=(grant, *config.policies))
+    listed = GatewayRuntime(config, bq_client=SchemaFake()).list_tables()["tables"]
+    assert "curated.raw_events" not in [t["table"] for t in listed]
+    bq = SchemaFake()
+    rt = GatewayRuntime(config, bq_client=bq)
+    with caplog.at_level(logging.INFO, logger="refdesk"):
+        variant, missing = _refusal(rt, "curated.RAW_EVENTS"), _refusal(rt, "curated.nothing_daily")
+    assert variant.replace("RAW_EVENTS", "<table>") == missing.replace("nothing_daily", "<table>")
+    assert "letter case" not in variant and "raw_events" not in variant
+    assert bq.executed_sql == [] and bq.get_table_calls == []
+    denials = [(e["denied_resource"], e["policy_rule"]) for e in _events(caplog) if e["event"] == "policy_denied"]
+    unknown_rule = "bigquery.strict_flat_schema" if dataset_grant else "policy.default_deny"
+    assert denials == [("curated.RAW_EVENTS", "gateway.table_name_case"), ("curated.nothing_daily", unknown_rule)]
