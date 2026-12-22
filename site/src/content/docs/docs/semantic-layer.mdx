@@ -55,6 +55,29 @@ metrics:
     caveats: "Sum numerator and denominator before dividing; never average daily rates."
 ```
 
+## One estate in several environments
+
+A Stringline estate usually names its production project in contract `bigqueryProject` properties, Ossie source identifiers, metric `source_tables` and Cedar resources. To serve the same estate from another project, map each declared project to the one this deployment reads:
+
+```yaml
+bigquery:
+  billing_project: "acme-dev-mcp"
+  data_project: "acme-prod"              # the estate's own project; the map makes it acme-dev
+  default_dataset: "curated_mart"
+  allowed_datasets: ["acme-prod.curated_mart"]
+  project_map:
+    acme-prod: acme-dev
+```
+
+`REFDESK_PROJECT_MAP='{"acme-prod":"acme-dev"}'`, which Terraform's `project_map` variable sets, overrides `bigquery.project_map`; `{}` turns the YAML map off. A blank value fails the load.
+
+- Refdesk rewrites every project reference before any access check: `data_project`, `allowed_datasets`, `authorized_view_upstream_datasets`, contracts, standalone `tables`, metric `source_tables`, 3-part policy `resource_id`s (a `forbid` stays bound to its table) and `shipped.yaml` entries. Stringline `dataset:...` IDs and `dataset.table` names carry no project and stay as written.
+- Declare tables in the source project. A table, policy, metric source or shipped entry that already names a target project (`acme-dev.curated_mart.orders_daily`) fails the load: it could collide with a mapped table, or be served through a mapped dataset that never allowed it. Only `data_project` and the dataset lists may name a target outright, as a `gateway.dev.yaml` does.
+- An unqualified declaration, or a contract without `bigqueryProject`, sits in `data_project`. When `REFDESK_DATA_PROJECT` names the target that the file's `data_project` maps to, as Terraform sets it, it keeps the file's project, so a `gateway.yaml` overlay still overlays its contract.
+- The map itself fails the load on a project ID that is not ASCII letters, digits, `-` and `_`, a source given twice in any letter case, two sources with one target, and chained (`{a: b, b: c}`) or swapped entries. An identity entry (`acme-prod: acme-prod`) is a no-op.
+
+`refdesk inspect` prints the map, and warns on stderr and under `warnings` about every served table outside `data_project`: a valid cross-project read, or a project nobody mapped.
+
 ## Group-filtered metrics
 
 Before a metric appears in `list_metrics`, `get_metric`, MCP resources or `export-skill --groups`, Refdesk parses its SQL with `sqlglot` against its `source_tables`:

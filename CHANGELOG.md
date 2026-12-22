@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.3.3
+
+One estate served from several environments, `refdesk inspect` warnings for tables outside the data project, and Secret Manager replicas for organizations that restrict resource locations.
+
+- **`bigquery.project_map` and `REFDESK_PROJECT_MAP`.** A map of source to target project (`acme-prod: acme-dev`) rewrites every project reference before any access check: `data_project`, `allowed_datasets`, `authorized_view_upstream_datasets`, Stringline contracts and Ossie sources, standalone `tables`, `metrics[].source_tables`, 3-part policy `resource_id`s and `shipped.yaml` entries, also where `notify-shipped` and `spec-check` read them. `REFDESK_PROJECT_MAP`, a JSON object, overrides the YAML map, which is still validated. The load fails on a project ID that is not 1-128 ASCII letters, digits, `-` or `_`, a null or non-mapping map, a blank or non-object `REFDESK_PROJECT_MAP` (`{}` turns the map off), a source given twice in any letter case (JSON included), two sources with one target, and chained or swapped entries. It also fails when a table, policy, metric source or shipped entry already names a target project, which could collide with a mapped table or be served through a mapped dataset. An identity entry is a no-op. Unqualified declarations keep the file's `data_project` when `REFDESK_DATA_PROJECT` names the target it maps to, as Terraform sets it. `spec-check` ignores `REFDESK_PROJECT_MAP` and reviews `project_map` like the other settings.
+- **`refdesk inspect` warns about cross-project tables.** Its JSON carries `project_map` and `warnings`, one per served table outside `data_project`, each also printed to stderr as `Warning: ...`. Cross-project reads stay valid: the exit code stays `0`.
+- **Terraform `secret_replica_locations`.** Empty (the default) keeps automatic replication on the gateway keys and actor hash salt secrets. A list of locations (`["europe-west4"]`) uses user-managed replication with one replica each, for organizations whose `constraints/gcp.resourceLocations` policy rejects automatic replication. Changing it on an existing secret replaces the secret.
+- **Terraform `project_map`.** Reaches Cloud Run as `REFDESK_PROJECT_MAP` only when non-empty; the plan applies the gateway's validation rules.
+
+### Upgrading
+
+No configuration change is required. Scripts that parse `refdesk inspect` get two new keys, `project_map` and `warnings`. Setting `secret_replica_locations` on an existing deployment replaces both secrets: add the keys (and in OAuth mode the salt) again, then deploy a new revision.
+
+Install it from PyPI:
+
+```sh
+uv tool install refdesk==0.3.3
+# or
+pip install refdesk==0.3.3
+```
+
 ## 0.3.2
 
 Pilot blockers: unlabelled columns fail closed for everyone, declared tables serve only reviewed descriptions, and `refdesk verify-isolation` proves served views do not expose the tables behind them.

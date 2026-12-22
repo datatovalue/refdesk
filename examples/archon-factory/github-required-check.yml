@@ -34,14 +34,14 @@ jobs:
           python-version: "3.12"
 
       # Before checkout: nothing from the PR is on disk yet. Pin the exact PyPI release. For a strict lock, install a
-      # requirements file holding refdesk==0.3.2 --hash=sha256:<digest> and every dependency with its hash, kept
+      # requirements file holding refdesk==0.3.3 --hash=sha256:<digest> and every dependency with its hash, kept
       # outside the estate's PR-controlled tree (--require-hashes), or the Git source pin
-      # git+https://github.com/datatovalue/refdesk@<full commit sha of v0.3.2>.
-      - name: Install refdesk 0.3.2
+      # git+https://github.com/datatovalue/refdesk@<full commit sha of v0.3.3>.
+      - name: Install refdesk 0.3.3
         working-directory: /tmp
         run: |
           python3 -I -m venv /tmp/refdesk-checker
-          /tmp/refdesk-checker/bin/python -I -m pip install --disable-pip-version-check "refdesk==0.3.2"
+          /tmp/refdesk-checker/bin/python -I -m pip install --disable-pip-version-check "refdesk==0.3.3"
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
