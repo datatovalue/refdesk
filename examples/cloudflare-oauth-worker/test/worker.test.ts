@@ -1935,6 +1935,32 @@ describe("consent page details", () => {
     await expectRedirectRefused(await call(env, `/authorize?${query}`, {}, new Browser()));
   });
 
+  it("refuses an overlong callback on authorization errors without redirecting, while allowing a 2,048-character one", async () => {
+    const env = makeEnv();
+    const base = "http://127.0.0.1/callback?pad=";
+    const boundary = `${base}${"a".repeat(2048 - base.length)}`;
+    expect(boundary).toHaveLength(2048);
+    const { client_id: clientId } = (await (await register(env, [boundary])).json()) as { client_id: string };
+
+    // A dynamic port pushes the requested callback over 2,048 chars; even with missing PKCE, answer 400 locally.
+    const overlong = await authorizeQuery(clientId, "verifier");
+    overlong.set("redirect_uri", boundary.replace("http://127.0.0.1/", "http://127.0.0.1:54321/"));
+    overlong.delete("code_challenge");
+    overlong.delete("code_challenge_method");
+    await expectRedirectRefused(await call(env, `/authorize?${overlong}`, {}, new Browser()));
+
+    // A valid 2,048-char callback still receives the 302 OAuth error redirect, even though error params make Location longer.
+    const validBoundary = await authorizeQuery(clientId, "verifier");
+    validBoundary.set("redirect_uri", boundary);
+    validBoundary.delete("code_challenge");
+    validBoundary.delete("code_challenge_method");
+    const response = await call(env, `/authorize?${validBoundary}`, {}, new Browser());
+    expect(response.status).toBe(302);
+    const location = response.headers.get("Location") ?? "";
+    expect(location.length).toBeGreaterThan(2048);
+    expect(new URL(location).searchParams.get("error")).toBe("invalid_request");
+  });
+
   it("says a registered client's name was never checked once DCR is off", async () => {
     const env = makeEnv();
     const clientId = await registerClient(env);

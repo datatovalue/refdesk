@@ -454,6 +454,9 @@ ${loopback}<p>You will sign in with ${signIn}. ${receives}</p>
 }
 
 async function showConsent(request: Request, oauth: OAuthHelpers, config: Config): Promise<Response> {
+  // Enforce the length cap on the requested redirect_uri before parseAuthRequest can turn a later error into a 302.
+  const requestedRedirect = new URL(request.url).searchParams.get("redirect_uri");
+  if (requestedRedirect !== null && redirectTooLong(requestedRedirect)) return redirectNotAllowed();
   let authRequest;
   try {
     authRequest = await oauth.parseAuthRequest(request);
