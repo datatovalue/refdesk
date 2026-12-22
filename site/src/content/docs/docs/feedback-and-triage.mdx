@@ -19,7 +19,7 @@ Fields (`dev.refdesk.feedback.v1`, see [Open Schemas](/docs/schemas/)):
 - **Context:** `impact` (`blocked`, `worked_around`, `friction`), `goal` (≤ 300 characters), `missing_entity`, `stuck_metric`, `expected_vs_actual`, `related_tables`, `related_job_id`, `suggested_grain`.
 - **Added by Refdesk** from server context, never from arguments: `client`, `actor_id`, `actor_groups`, `rid`, `trace_id`. `feedback.requester_identity` can drop these keys or add a verified email; see [Requester email](/docs/authentication/#requester-email).
 
-Refdesk rejects a submission before logging it when any text field holds an email address, a common API token, JWT or database URI, or four or more tabs or pipes (a pasted result table), when a `related_tables` entry is blank or holds anything but letters, digits, `_`, `.` and `-` (one enclosing pair of backticks is fine; a stray backtick is not), and when a `(client, actor_id)` exceeds `feedback.rate_limit_per_hour` (default `10`).
+Refdesk rejects a submission before logging it when any text field holds an email address, a common API token, JWT or database URI, or four or more tabs or pipes (a pasted result table), when a `related_tables` entry is blank or holds anything but letters, digits, `_`, `.` and `-` (surrounding whitespace and one enclosing pair of backticks are fine and are not stored; a stray backtick is not), and when a `(client, actor_id)` exceeds `feedback.rate_limit_per_hour` (default `10`).
 
 ## Read the inbox: `refdesk triage`
 

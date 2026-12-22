@@ -20,12 +20,18 @@ _SECRET_RE = re.compile(
     r"|\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis)(?:\+\w+)?://[^\s]+"
     r")"
 )
-_TABLE_REF_RE = re.compile(r"[A-Za-z0-9_.-]{1,256}")
+_TABLE_REF = r"[A-Za-z0-9_.-]{1,256}"
+_TABLE_REF_RE = re.compile(_TABLE_REF)
 # BigQuery TRIM() removes Unicode White_Space; Python's str.strip() would also remove U+001C..U+001F.
 WHITE_SPACE = (
     "\t\n\x0b\x0c\r \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
     "\u2028\u2029\u202f\u205f\u3000"
 )
+# The MCP input contract for one `related_tables` entry: exactly the strings `unquote_table_ref` turns into a valid
+# reference. \uXXXX escapes, because JSON Schema (ECMA-262), pydantic's Rust regex and Python `re` read those alike;
+# their `\s` classes differ.
+_WHITE_SPACE_CLASS = "[" + "".join(f"\\u{ord(c):04x}" for c in WHITE_SPACE) + "]"
+RELATED_TABLE_INPUT_PATTERN = f"^{_WHITE_SPACE_CLASS}*(?:{_TABLE_REF}|`{_TABLE_REF}`){_WHITE_SPACE_CLASS}*$"
 _JOB_ID_RE = re.compile(r"^[A-Za-z0-9_:-]{1,128}$")
 _URGENCY_VALUES = frozenset({"low", "normal", "high"})
 _IMPACT_VALUES = frozenset({"", "blocked", "worked_around", "friction"})

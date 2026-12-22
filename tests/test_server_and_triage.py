@@ -490,13 +490,16 @@ def test_ticket_snippet_commands_are_shell_safe():
         telemetry=TelemetryEvidence(unique_actors=1, related_events_30d=1),
         warehouse_matches=[],
     )
-    (export,) = [c["snippet"] for c in ticket.to_dict()["proposed_changes"] if "export-skill" in c["snippet"]]
-    # Pasted into a shell, `<` and `>` would redirect files; the audience is a real group the operator replaces.
-    assert "<" not in export and ">" not in export
-    assert shlex.split(export, comments=True) == [
+    (change,) = [c for c in ticket.to_dict()["proposed_changes"] if "export-skill" in c["snippet"]]
+    export = change["snippet"]
+    # Interactive zsh treats `#` as a comment only with INTERACTIVE_COMMENTS on (off by default), so a quote in a
+    # trailing comment would open a string; `<` and `>` would redirect files. The snippet is the bare command, and
+    # the audience note lives in the action.
+    assert shlex.split(export, comments=False) == [
         "refdesk", "export-skill", "--config", "gateway.yaml", "--groups", "group:default/analytics", "--out", "SKILL.md",
     ]
-    assert "audience groups" in export
+    assert not set(export) & set("<>#'\"\n")
+    assert "group:default/analytics" in change["action"] and "audience groups" in change["action"]
 
 
 def test_response_size_truncation_is_not_an_empty_warehouse_result(caplog):

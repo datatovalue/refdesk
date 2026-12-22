@@ -52,7 +52,7 @@ from starlette.responses import PlainTextResponse
 
 from refdesk.auth import AuthMiddleware, parse_keys_json, transport_allowed_hosts
 from refdesk.config import FeedbackConfig, GatewayConfig, TableSpec, load_gateway_config
-from refdesk.feedback import FeedbackRejected, RateLimiter, build_feedback_event
+from refdesk.feedback import RELATED_TABLE_INPUT_PATTERN, FeedbackRejected, RateLimiter, build_feedback_event
 from refdesk.mcp_common import (
     GATEWAY_TOOLSETS,
     MAX_ERROR_BYTES,
@@ -1655,7 +1655,8 @@ def create_mcp_server(config: GatewayConfig, bq_client: Any | None = None, *, cu
     # With feedback disabled the server advertises only read-only tools; GatewayRuntime.report_feedback
     # still refuses direct calls.
     if config.feedback.enabled:
-        related_table = Annotated[str, Field(pattern=r"^[A-Za-z0-9_.-]{1,256}$")]
+        # Accepts what the feedback normalizer accepts; the stored event (feedback.v1) holds the unquoted reference.
+        related_table = Annotated[str, Field(pattern=RELATED_TABLE_INPUT_PATTERN)]
 
         @mcp.tool(
             title="Report feedback",
@@ -1705,7 +1706,8 @@ def create_mcp_server(config: GatewayConfig, bq_client: Any | None = None, *, cu
                     max_length=10,
                     description=(
                         "Only the table(s) the request is about: where a missing column belongs, or the source tables "
-                        "a missing metric would be computed from. Not every table you inspected. As dataset.table."
+                        "a missing metric would be computed from. Not every table you inspected. As dataset.table, "
+                        "optionally in one pair of backticks."
                     ),
                 ),
             ] = [],

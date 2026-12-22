@@ -23,6 +23,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Annotated, Any, Literal, get_args, get_origin
 
+import jsonschema
 import pydantic_core
 import pytest
 from mcp.server.mcpserver import MCPServer
@@ -1085,7 +1086,7 @@ def test_the_restricted_note_on_a_paged_table_with_uncontracted_columns_classifi
 
 RELATED_TABLES_DESCRIPTION = (
     "Only the table(s) the request is about: where a missing column belongs, or the source tables a missing metric "
-    "would be computed from. Not every table you inspected. As dataset.table."
+    "would be computed from. Not every table you inspected. As dataset.table, optionally in one pair of backticks."
 )
 
 
@@ -1096,6 +1097,44 @@ def test_report_feedback_says_which_tables_belong_in_related_tables(version):
     related = tools["report_feedback"]["inputSchema"]["properties"]["related_tables"]
     assert related["description"] == RELATED_TABLES_DESCRIPTION
     assert related["maxItems"] == 10
+
+
+RELATED_TABLES_ACCEPTED = {  # sent: stored
+    "curated_mart.orders_daily": "curated_mart.orders_daily",
+    " \t`curated_mart.customers`　\x85": "curated_mart.customers",
+}
+# Blank, a stray backtick, and characters BigQuery TRIM keeps (U+001F) or that ECMA-262 `\s` would strip (U+FEFF).
+RELATED_TABLES_REJECTED = (
+    "", "   ", "`curated_mart.orders_daily", "curated_mart.orders_daily`", "``curated_mart.orders_daily``",
+    "\x1fcurated_mart.orders_daily", "﻿curated_mart.orders_daily",
+)
+FEEDBACK_EVENT_SCHEMA = jsonschema.Draft202012Validator(
+    json.loads((ROOT / "schemas" / "feedback.v1.schema.json").read_text(encoding="utf-8"))
+)
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_related_tables_reach_the_feedback_normalizer_through_tools_call(monkeypatch, version):
+    built = []
+    original = server_module.build_feedback_event
+    monkeypatch.setattr(server_module, "build_feedback_event", lambda **kwargs: built.append(original(**kwargs)) or built[-1])
+    arguments = VALID_ARGS["report_feedback"]
+    with _wire(_gateway(GATEWAY_PROFILES["default"]), version) as wire:
+        _success(_call(wire, "report_feedback", {**arguments, "related_tables": list(RELATED_TABLES_ACCEPTED)}))
+        for sent in RELATED_TABLES_REJECTED:
+            reply = _call(wire, "report_feedback", {**arguments, "related_tables": ["curated_mart.orders_daily", sent]})
+            assert _tool_error(reply).startswith("Invalid arguments for report_feedback: related_tables.1: "), repr(sent)
+        tools = {tool["name"]: tool for tool in _listed_tools(wire)}
+    # A client that checks the advertised schema before calling agrees with the server on every case.
+    item = jsonschema.Draft202012Validator(tools["report_feedback"]["inputSchema"]["properties"]["related_tables"]["items"])
+    assert all(item.is_valid(sent) for sent in RELATED_TABLES_ACCEPTED)
+    assert not any(item.is_valid(sent) for sent in RELATED_TABLES_REJECTED)
+    (payload,) = built  # rejected calls never reach the event builder
+    assert payload.cloudevent["data"]["related_tables"] == list(RELATED_TABLES_ACCEPTED.values())
+    FEEDBACK_EVENT_SCHEMA.validate(payload.cloudevent)
+    # The stored event still requires the unquoted reference.
+    quoted = {**payload.cloudevent, "data": {**payload.cloudevent["data"], "related_tables": ["`curated_mart.customers`"]}}
+    assert not FEEDBACK_EVENT_SCHEMA.is_valid(quoted)
 
 
 @pytest.mark.parametrize("version", VERSIONS)
