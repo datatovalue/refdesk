@@ -215,6 +215,49 @@ def test_dm_requesters_drops_forged_feedback_ids(estate, monkeypatch):
     assert bq.calls[0][1].query_parameters[0].values == [FB_OK, FB_FORGED, FB_BAD_EMAIL]
 
 
+def test_requesters_read_through_the_view_match_the_bare_column_cluster(tmp_path):
+    """The live read path: the v_feedback_requesters view, the explicit SELECT in fetch_requester_emails, and the
+    notifier's re-derived key all carry related_tables. An entry still keyed on the pre-0.2.1 entity cluster fails
+    closed and is counted."""
+    import dataclasses
+    import datetime as dt
+
+    from collections import Counter
+
+    from evals.warehouse import sink
+    from evals.warehouse.client import LocalBigQueryClient
+    from refdesk import evidence
+    from refdesk.config import load_gateway_config
+    from refdesk.shipped import ShippedEntry
+
+    now = dt.datetime(2026, 12, 15, 5, 30, tzinfo=dt.timezone.utc)
+    wh = LocalBigQueryClient(now_utc=now)
+    try:
+        config = dataclasses.replace(load_gateway_config(ACME / "gateway.yaml"), billing_project=wh.project)
+        fixture = json.loads((ACME / "sample_feedback_discount_code.json").read_text())
+        record = {"event": "feedback", "feedback_id": fixture["id"], **fixture["data"],
+                  "requester_email": "asker@example.com", "severity": "INFO", "logger": "refdesk"}
+        with wh._lock:
+            sink.insert_event(wh._con, wh.project, "mcp_feedback", timestamp=now - dt.timedelta(days=3),
+                              insert_id="live-requester", payload=record)
+        rows = evidence.fetch_requester_emails(wh, config, [fixture["id"]])
+        assert [(r["feedback_id"], r["missing_entity"], list(r["related_tables"])) for r in rows] == [
+            (fixture["id"], "discount_code", ["curated_mart.orders_daily"])]
+        for entry_id, recipients, dropped in (
+            ("dc_434e31678e645ee0", ["asker@example.com"], 0),
+            (S.cluster_key("entity:discount_code"), [], 1),
+        ):
+            entry = ShippedEntry(id=entry_id, shipped=now.date(), change_type="expose_existing_column",
+                                 tables=("curated_mart.orders_daily",), column="discount_code",
+                                 feedback_ids=(fixture["id"],))
+            counts: Counter = Counter()
+            assert notify.requester_recipients(entry, rows, counts) == recipients
+            assert counts["dropped_cluster_mismatch"] == dropped
+        assert wh.faults == []
+    finally:
+        wh.close()
+
+
 def test_dm_without_a_slack_user_is_counted(estate, monkeypatch):
     _ship(estate, feedback_ids=[FB_OK])
     monkeypatch.setenv("SLACK_TOKEN", TOKEN)

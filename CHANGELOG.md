@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.2.1
+
+Demand-cluster parity, privacy-first defaults, exact NUMERIC values, OAuth and Host hardening, and honest copy.
+
+- **Bare-column demand.** A report naming a bare column (`missing_entity: discount_code`) with exactly one related table now clusters with that table's column (`column:curated_mart.orders_daily.discount_code`), joining its policy denials, in `v_demand_clusters` and in Refdesk alike. `v_feedback_requesters` projects `related_tables`, so `notify-shipped` keys requesters the same way. `report_feedback` now refuses a blank `related_tables` entry or a stray backtick instead of dropping or rewriting it, so a stored report keys like the one sent; its tool schema now accepts an entry in one pair of backticks or with surrounding whitespace, which is stored unquoted and trimmed.
+- **Strict config Booleans.** `feedback.enabled`, `telemetry.*` switches, `tables[].require_partition_filter` and the new `auth.allow_static_keys_with_oauth` accept only YAML `true`/`false`; a quoted `"false"`, `0` or `null` fails the load. A present `feedback`, `telemetry` or `auth` section must be a mapping (`null` fails the load, as in 0.2.0); omitted or `{}` means the defaults. ODCS `requirePartitionFilter` accepts Booleans or `"true"`/`"false"`.
+- **SQL-free failure telemetry.** `telemetry.log_refused_sql` is off by default, and parser, provider and internal failure reasons no longer quote SQL unless it is on. Gate 4 refusals no longer name upstream tables the caller cannot see.
+- **Exact NUMERIC.** `run_query` returns `NUMERIC` and `BIGNUMERIC` cells as exact fixed-point strings, as BigQuery's REST API does.
+- **OAuth only by default.** With `REFDESK_OAUTH_*` set, static keys are ignored unless `auth.allow_static_keys_with_oauth: true`. New optional `REFDESK_OAUTH_REQUIRED_SCOPES` enforces scopes (403 `insufficient_scope`); `REFDESK_OAUTH_SCOPES` stays discovery-only.
+- **Host first.** With allowed hosts configured, a request without exactly one allowed `Host` gets `421` before discovery, `405`, challenges or token checks. Without a resource or allowed hosts, OAuth discovery returns `404` and challenges reflect no host. `refdesk serve` trusts forwarded headers from loopback unless `REFDESK_FORWARDED_ALLOW_IPS` is set.
+- **Scoped skill export.** `export-skill` without `--groups` warns on stderr when policies exist; docs pass `--groups`.
+- **Docs and site.** Alpha status, catalog-defined metric SQL, the supported Cedar subset, host-prompted feedback approval, where data goes, hard per-job versus approximate daily cost limits, what `data_as_of_utc` means, and a homepage `gateway.yaml` that loads and governs as shown.
+
+### Upgrading from 0.2.0
+
+1. **Re-apply the BigQuery views before upgrading the CLI.** The 0.2.1 CLI reads `related_tables` from `v_feedback_requesters`. Clusters for bare-column reports get a new `cluster_key`; records that stored the old `entity:` key keep it, and `notify-shipped` notifies nobody for an entry whose key no longer matches.
+2. **Opt in to mixed authentication.** If static keys must keep working on an OAuth deployment, set `auth.allow_static_keys_with_oauth: true` before rolling out.
+3. **Parse NUMERIC strings.** Clients that do arithmetic on `NUMERIC` or `BIGNUMERIC` cells must parse the strings.
+
+Refused SQL text is no longer logged by default; set `telemetry.log_refused_sql: true` to keep it.
+
+Install it from PyPI:
+
+```sh
+uv tool install refdesk==0.2.1
+# or
+pip install refdesk==0.2.1
+```
+
 ## 0.2.0
 
 Skills over MCP, OAuth Client ID Metadata Documents, connection diagnostics, and untrusted-text hardening.

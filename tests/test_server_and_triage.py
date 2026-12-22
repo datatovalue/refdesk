@@ -12,6 +12,7 @@ from concurrent.futures import TimeoutError as FuturesTimeoutError
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -476,6 +477,31 @@ def test_ticket_synthesizer_classifies_all_five_root_causes(
     assert "## 4. Acceptance Test SQL" in md
 
 
+def test_ticket_snippet_commands_are_shell_safe():
+    import shlex
+
+    ticket = synthesize_ticket(
+        config=load_gateway_config(OBS_CONFIG),
+        feedback=FeedbackInput(
+            feedback_id="fb_1234567890abcdef", kind="missing_metric", urgency="normal",
+            summary="Need a canonical engaged reader conversion rate.", stuck_metric="engaged_reader_conversion_rate",
+            related_tables=("obs_curated.granted_page_views_daily",),
+        ),
+        telemetry=TelemetryEvidence(unique_actors=1, related_events_30d=1),
+        warehouse_matches=[],
+    )
+    (change,) = [c for c in ticket.to_dict()["proposed_changes"] if "export-skill" in c["snippet"]]
+    export = change["snippet"]
+    # Interactive zsh treats `#` as a comment only with INTERACTIVE_COMMENTS on (off by default), so a quote in a
+    # trailing comment would open a string; `<` and `>` would redirect files. The snippet is the bare command, and
+    # the audience note lives in the action.
+    assert shlex.split(export, comments=False) == [
+        "refdesk", "export-skill", "--config", "gateway.yaml", "--groups", "group:default/analytics", "--out", "SKILL.md",
+    ]
+    assert not set(export) & set("<>#'\"\n")
+    assert "group:default/analytics" in change["action"] and "audience groups" in change["action"]
+
+
 def test_response_size_truncation_is_not_an_empty_warehouse_result(caplog):
     rt = GatewayRuntime(load_gateway_config(OBS_CONFIG), bq_client=FakeBQClient(rows=[{"blob": "x" * 100_001}]))
     with caplog.at_level(logging.INFO, logger="refdesk"):
@@ -837,7 +863,7 @@ def _no_cache(cfg: GatewayConfig) -> GatewayConfig:
     return replace(cfg, limits=replace(cfg.limits, result_cache_s=0))
 
 
-def test_package_declares_runtime_dependencies_and_reports_version_0_2_0():
+def test_package_declares_runtime_dependencies_and_reports_version_0_2_1():
     import tomllib
 
     import refdesk
@@ -849,7 +875,7 @@ def test_package_declares_runtime_dependencies_and_reports_version_0_2_0():
     assert "jsonschema>=4.20" in project["dependencies"]
     targets = pyproject["tool"]["hatch"]["build"]["targets"]
     assert targets["wheel"]["force-include"] == {"schemas": "refdesk/_schemas"}
-    assert project["dynamic"] == ["version"] and refdesk.__version__ == "0.2.0"
+    assert project["dynamic"] == ["version"] and refdesk.__version__ == "0.2.1"
     # PEP 639 license metadata (hatchling 1.27 writes License-Expression) and an sdist without tests, evals or examples.
     assert pyproject["build-system"]["requires"] == ["hatchling>=1.27,<2"]
     assert (project["license"], project["license-files"]) == ("MIT", ["LICENSE"])
@@ -1528,3 +1554,161 @@ def test_config_digest_encodes_values_json_cannot():
         tables=(TableSpec(dataset_id="curated.orders", project="acme-dwh", dataset="curated", table="orders", freshness=date(2026, 12, 17)),),
     )
     assert re.fullmatch(r"[0-9a-f]{64}", cfg.config_digest)
+
+
+# --- 0.2.1: literal-free failure telemetry, exact NUMERIC on the wire, Gate 4 non-disclosure ---------------------
+
+MARKER = "zq9-marker@example.com"  # a literal a refused query might carry; it must never reach telemetry by default
+PARSE_ERROR_SQL = f"SELECT provider_category FROM request_activity_daily WHERE path = '{MARKER}' GROUP"
+
+
+def _sql_logging(enabled: bool) -> GatewayConfig:
+    cfg = load_gateway_config(OBS_CONFIG)  # the fixture opts in with `log_refused_sql: true`
+    return replace(cfg, telemetry=replace(cfg.telemetry, log_refused_sql=enabled))
+
+
+def _failure_events(caplog) -> list[dict]:
+    return [e for e in _events(caplog) if e["event"] in ("query_rejected", "query_error", "policy_denied")]
+
+
+def test_refused_sql_logging_is_off_by_default():
+    from refdesk.config import TelemetryConfig
+
+    assert TelemetryConfig().log_refused_sql is False
+    assert load_gateway_config(ROOT / "examples/standalone/gateway.yaml").telemetry.log_refused_sql is False
+    assert load_gateway_config(OBS_CONFIG).telemetry.log_refused_sql is True  # the fixture's explicit opt-in
+
+
+MARKER_SQL = ("SELECT provider_category FROM request_activity_daily WHERE observation_date >= DATE '2026-11-01' "
+              f"AND provider_category = '{MARKER}'")
+
+
+@pytest.mark.parametrize(("sql", "result_error"), [
+    pytest.param(PARSE_ERROR_SQL, None, id="parser"),
+    pytest.param(MARKER_SQL, gexc.BadRequest(
+        f"Bad double value: '{MARKER}'", errors=[{"reason": "invalidQuery", "message": f"Bad double value: '{MARKER}'"}]),
+        id="provider"),
+    pytest.param(MARKER_SQL, RuntimeError(f"driver choked on {MARKER}"), id="internal"),
+])
+def test_failure_telemetry_quotes_no_sql_unless_opted_in(caplog, sql, result_error):
+    for enabled in (False, True):
+        caplog.clear()
+        rt = GatewayRuntime(_sql_logging(enabled), bq_client=FakeBQClient(result_error=result_error))
+        with caplog.at_level(logging.INFO, logger="refdesk"), pytest.raises(ToolError):
+            rt.run_query(sql)
+        (event,) = _failure_events(caplog)
+        assert event["error_class"] and event["reason"]
+        serialized = json.dumps(event)
+        if enabled:
+            assert MARKER in serialized and event["sql"] == sql[:4000]
+        else:
+            assert MARKER not in serialized and "zq9" not in serialized and "sql" not in event
+            assert event["sql_fingerprint"] == sql_fingerprint(sql)  # fingerprints stay, independently
+
+
+def test_safe_failure_reasons_keep_their_policy_and_recovery_signals(caplog):
+    rt = GatewayRuntime(_sql_logging(False), bq_client=FakeBQClient(result_error=gexc.BadRequest(
+        f"Unrecognized name: {MARKER}", errors=[{"reason": "invalidQuery", "message": f"Unrecognized name: {MARKER}"}])))
+    with caplog.at_level(logging.INFO, logger="refdesk"):
+        with pytest.raises(ToolError):
+            rt.run_query("SELECT secret_col FROM request_activity_daily WHERE observation_date >= DATE '2026-11-01'")
+        with pytest.raises(ToolError):
+            rt.run_query(REQUEST_SQL.replace("provider_category", "provider_category AS p"))
+    denial, provider = _failure_events(caplog)
+    assert denial["error_class"] == "uncontracted_column" and "secret_col" in denial["reason"]
+    assert "request_activity_daily" in denial["reason"] and "Permitted columns" in denial["reason"]
+    assert provider["reason"] == "BigQuery BadRequest (invalidQuery); error_class missing_column."
+    assert provider["error_class"] == "missing_column"
+
+
+def test_refused_sql_opt_in_is_capped_at_4000_characters(caplog):
+    long_sql = PARSE_ERROR_SQL.replace("GROUP", "AND path = '" + "x" * 5000 + "' GROUP")
+    rt = GatewayRuntime(_sql_logging(True), bq_client=FakeBQClient())
+    with caplog.at_level(logging.INFO, logger="refdesk"), pytest.raises(ToolError):
+        rt.run_query(long_sql)
+    (event,) = _failure_events(caplog)
+    assert event["sql"] == long_sql[:4000] and len(event["reason"]) <= 500
+
+
+def test_sql_echoing_rejections_all_carry_a_log_reason():
+    """Every QueryRejected whose message interpolates SQL text (`.sql(...)` or a parser exception) sets log_reason."""
+    import ast as pyast
+
+    source = (ROOT / "src/refdesk/query_guard.py").read_text()
+    echoing = []
+    for node in pyast.walk(pyast.parse(source)):
+        if not (isinstance(node, pyast.Call) and getattr(node.func, "id", "") in ("QueryRejected", "_unsupported")):
+            continue
+        message = node.args[0] if node.args else None
+        quotes_sql = isinstance(message, pyast.JoinedStr) and any(
+            isinstance(part, pyast.Call) and getattr(part.func, "attr", "") == "sql"
+            or isinstance(part, pyast.Name) and part.id == "exc"
+            for value in message.values if isinstance(value, pyast.FormattedValue) for part in pyast.walk(value.value)
+        )
+        if quotes_sql:
+            echoing.append((node.lineno, {kw.arg for kw in node.keywords}))
+    assert len(echoing) >= 7
+    assert [line for line, keywords in echoing if "log_reason" not in keywords] == []
+
+
+@pytest.mark.parametrize(("value", "wire"), [
+    (Decimal("123456789012345.678901234"), "123456789012345.678901234"),
+    (Decimal("1.50"), "1.50"),
+    (Decimal("1E+5"), "100000"),
+    (Decimal("-0.000000001"), "-0.000000001"),
+    (Decimal("9" * 38 + "." + "9" * 38), "9" * 38 + "." + "9" * 38),  # BIGNUMERIC scale
+    (Decimal("0"), "0"),
+    (Decimal("NaN"), "NaN"),
+    (Decimal("Infinity"), "Infinity"),
+    (Decimal("-Infinity"), "-Infinity"),
+])
+def test_jsonable_serializes_decimal_as_an_exact_fixed_point_string(value, wire):
+    from refdesk.query_guard import jsonable
+
+    assert jsonable(value) == wire
+    assert jsonable({"a": [value, None, 2, 2.5, True]}) == {"a": [wire, None, 2, 2.5, True]}
+
+
+def test_numeric_cells_reach_the_caller_exactly_fresh_and_cached(monkeypatch):
+    _freeze_now(monkeypatch, NOW)
+    row = {"revenue": Decimal("123456789012345.678901234"), "rates": [Decimal("0.10"), Decimal("2E-9")],
+           "nested": {"m": Decimal("7.000")}, "missing": None, "count": 3, "ratio": 0.25}
+    rt = GatewayRuntime(load_gateway_config(OBS_CONFIG), bq_client=FakeBQClient(rows=[row]))
+    fresh = rt.run_query(REQUEST_SQL)
+    cached = rt.run_query(REQUEST_SQL)
+    expected = {"revenue": "123456789012345.678901234", "rates": ["0.10", "0.000000002"], "nested": {"m": "7.000"},
+                "missing": None, "count": 3, "ratio": 0.25}
+    assert (fresh["served_from"], cached["served_from"]) == ("bigquery", "refdesk_cache")
+    assert fresh["rows"] == [expected] == cached["rows"]
+
+
+def test_numeric_strings_count_toward_the_response_size_cap(caplog):
+    rows = [{"n": Decimal("1." + "1" * 70)} for _ in range(5000)]
+    rt = GatewayRuntime(load_gateway_config(OBS_CONFIG), bq_client=FakeBQClient(rows=rows))
+    res = rt.run_query(REQUEST_SQL, max_rows=1000)
+    assert res["truncated_reason"] == "response_size_cap" and 0 < len(res["rows"]) < 1000
+    assert all(r == {"n": "1." + "1" * 70} for r in res["rows"])
+    assert estimate_tool_result_bytes(res, stamp_reserve=rt.stamp_reserve) <= MAX_RESULT_BYTES
+
+
+HIDDEN_BASE = SimpleNamespace(project="acme-observatory", dataset_id="obs_secret_upstream", table_id="hidden_base_tbl")
+
+
+def test_gate4_names_no_upstream_table_in_the_tool_result_or_telemetry(caplog):
+    rt = GatewayRuntime(load_gateway_config(OBS_CONFIG), bq_client=FakeBQClient(referenced_tables=[HIDDEN_BASE]))
+    with caplog.at_level(logging.INFO, logger="refdesk"), pytest.raises(ToolError) as raised:
+        rt.run_query(REQUEST_SQL)
+    (event,) = _failure_events(caplog)
+    assert (event["error_class"], event["denied_resource"]) == ("outside_dataset", "upstream_outside_allowed_datasets")
+    for text in (str(raised.value), json.dumps(event)):
+        assert "obs_secret_upstream" not in text and "hidden_base_tbl" not in text
+
+
+def test_check_query_dry_run_names_no_upstream_table(monkeypatch, capsys):
+    from refdesk import cli
+
+    monkeypatch.setattr(cli.bigquery, "Client", lambda **kwargs: FakeBQClient(referenced_tables=[HIDDEN_BASE]))
+    code = cli.cmd_check_query(SimpleNamespace(config=str(OBS_CONFIG), sql=REQUEST_SQL, groups="", dry_run=True))
+    out = json.loads(capsys.readouterr().out)
+    assert code == 1 and out["denied_resource"] == "upstream_outside_allowed_datasets"
+    assert "obs_secret_upstream" not in json.dumps(out) and "hidden_base_tbl" not in json.dumps(out)

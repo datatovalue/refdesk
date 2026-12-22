@@ -686,6 +686,126 @@ def test_demand_cluster_keys_match_refdesk(wh):
     assert {r["demand_type"] for r in clusters.values()} == {"column", "metric", "query"}
 
 
+def _insert_live(wh, event: dict, insert_id: str, *, ago: dt.timedelta = dt.timedelta(hours=1)) -> None:
+    """One sink row as the gateway logs it; `live-` ids are deleted again by the `wh` fixture."""
+    payload = {**event, "severity": "INFO", "logger": "refdesk"}
+    with wh._lock:
+        sink.insert_event(wh._con, wh.project, wh._routes[event["event"]], timestamp=NOW - ago,
+                          insert_id=f"live-{insert_id}", payload=payload)
+
+
+def test_the_bare_column_sample_joins_its_denials_in_one_cluster(wh):
+    fixture = json.loads((ROOT / "examples/acme-commerce/sample_feedback_discount_code.json").read_text())
+    _insert_live(wh, {"event": "feedback", "feedback_id": fixture["id"], **fixture["data"]}, "sample-fb")
+    _insert_live(wh, {"event": "policy_denied", "client": "claude_ai", "actor_id": fixture["data"]["actor_id"],
+                      "policy_rule": "contract.uncontracted_column", "error_class": "uncontracted_column",
+                      "denied_resource": "curated_mart.orders_daily.discount_code"}, "sample-denial")
+    clusters = {(r["demand_type"], r["target"]): dict(r.items())
+                for r in run(wh, f"SELECT * FROM {TELEMETRY}.v_demand_clusters`")}
+    discount = clusters[("column", "curated_mart.orders_daily.discount_code")]
+    assert discount["cluster_key"] == "dc_434e31678e645ee0"
+    assert (discount["feedback_count_28d"], discount["denial_count_28d"]) == (4, 9)
+    assert fixture["id"] in discount["feedback_ids"]
+    assert ("entity", "discount_code") not in clusters
+    assert not [r for r in clusters.values() if r["demand_type"] == "entity" and fixture["id"] in r["feedback_ids"]]
+    assert wh.faults == []
+
+
+def test_view_and_refdesk_key_bare_columns_identically(wh):
+    from test_spec import RELATED_TABLE_CASES
+
+    from refdesk.spec import natural_key
+
+    expected = {}
+    for n, (entity, metric, tables, _) in enumerate(RELATED_TABLE_CASES):
+        if isinstance(tables, str):
+            continue  # BigQuery's JSON_VALUE_ARRAY gives NULL for a scalar; DuckDB raises. The writer logs lists only.
+        feedback_id = f"fb_{n + 0xA000:016x}"
+        event = {"event": "feedback", "feedback_id": feedback_id, "client": "claude_ai", "kind": "data_gap",
+                 "urgency": "normal", "summary": "Parity case for the bare-column rule.",
+                 "missing_entity": entity, "stuck_metric": metric}
+        if tables is not None:
+            event["related_tables"] = tables
+        _insert_live(wh, event, f"parity-{n:03d}")
+        expected[feedback_id] = cluster_key(natural_key(feedback_id=feedback_id, missing_entity=entity,
+                                                        stuck_metric=metric, related_tables=tables))
+    actual = {}
+    for row in run(wh, f"SELECT cluster_key, feedback_ids FROM {TELEMETRY}.v_demand_clusters`"):
+        for feedback_id in row["feedback_ids"]:
+            if feedback_id in expected:
+                actual[feedback_id] = row["cluster_key"]
+    assert actual == expected
+    assert wh.faults == []
+
+
+def test_trim_removes_what_bigquery_trim_removes(wh):
+    white = "".join(c for c in map(chr, range(0x110000)) if c.isspace() and c not in "\x1c\x1d\x1e\x1f")
+    value = bigquery.ScalarQueryParameter("v", "STRING", f"{white}a b{white}")
+    assert rows(wh, "SELECT TRIM(@v), LTRIM(@v), RTRIM(@v), TRIM('\x1fa\x1f'), TRIM('__a__', '_')",
+                query_parameters=[value]) == [("a b", f"a b{white}", f"{white}a b", "\x1fa\x1f", "a")]
+    assert wh.faults == []
+
+
+# The same report through the live writer (report_feedback -> sink -> v_demand_clusters) and through
+# `--feedback-json` (cluster_from_feedback). The live writer refuses what it could only store by changing the key.
+LIVE_AND_FILE_TABLES = [
+    (["curated_mart.orders_daily"], True),
+    ([" `acme-analytics.curated_mart.orders_daily`\t"], True),
+    (["curated_mart.orders_daily", "staging.customer_events"], True),
+    (["curated_mart.orders_daily", ""], False),
+    (["curated_mart.orders_daily", "   "], False),
+    (["`curated_mart.orders_daily"], False),
+    (["``curated_mart.orders_daily``"], False),
+    (["`curated_mart.orders_daily\n`"], False),
+    (["\x1fcurated_mart.orders_daily"], False),
+]
+
+
+@pytest.mark.parametrize(("tables", "accepted"), LIVE_AND_FILE_TABLES)
+def test_live_feedback_and_the_file_path_key_a_report_alike(wh, tmp_path, tables, accepted):
+    import dataclasses
+
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    from refdesk import cli
+    from refdesk.config import load_gateway_config
+    from refdesk.server import GatewayRuntime
+    from refdesk.spec import cluster_from_feedback
+
+    summary = f"Need discount codes on daily orders ({tmp_path.name})."
+    report = {"kind": "data_gap", "summary": summary, "missing_entity": "discount_code", "related_tables": tables}
+    path = tmp_path / "feedback.json"
+    path.write_text(json.dumps({"id": "fb_00000000000000ab", "data": report}))
+    file_key = cluster_from_feedback(cli._read_feedback_json(str(path))[0]).cluster_key
+
+    config = dataclasses.replace(load_gateway_config(ROOT / "examples/acme-commerce/gateway.yaml"),
+                                 billing_project=wh.project)
+    runtime = GatewayRuntime(config, bq_client=wh)
+    wh.attach_logging()
+    try:
+        with wh.sink_scope():
+            if accepted:
+                feedback_id = runtime.report_feedback(**report)["feedback_id"]
+            else:
+                with pytest.raises(ToolError, match="related_tables"):
+                    runtime.report_feedback(**report)
+    finally:
+        wh.detach_logging()
+
+    stored = rows(wh, "SELECT feedback_id FROM `acme-analytics-mcp.mcp_feedback.v_feedback` "
+                      f"WHERE summary = '{summary}'")
+    live = {fid: row["cluster_key"]
+            for row in run(wh, f"SELECT cluster_key, feedback_ids FROM {TELEMETRY}.v_demand_clusters`")
+            for fid in row["feedback_ids"]}
+    if accepted:
+        assert stored == [(feedback_id,)]
+        assert live[feedback_id] == file_key
+    else:
+        assert stored == []  # no row the view could key differently from the file path
+        assert file_key == cluster_key("entity:discount_code")
+    assert wh.faults == []
+
+
 def _terraform_copy(tmp_path: Path) -> Path:
     dest = tmp_path / "terraform"
     dest.mkdir()

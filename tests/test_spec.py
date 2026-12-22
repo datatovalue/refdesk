@@ -88,6 +88,84 @@ def test_natural_key_matches_view_rules(kwargs, natural):
     assert S.natural_key(**kwargs) == natural
 
 
+DISCOUNT = "column:curated_mart.orders_daily.discount_code"
+# (missing_entity, stuck_metric, related_tables, natural): the bare-column rule and every way it must not guess.
+# tests/test_evals_warehouse.py runs the same rows through the installed v_demand_clusters view.
+RELATED_TABLE_CASES = [
+    ("discount_code", "", ["curated_mart.orders_daily"], DISCOUNT),
+    ("discount_code", "", ["acme-analytics.curated_mart.orders_daily"], DISCOUNT),
+    ("  Discount_Code ", "", ["  Curated_Mart.ORDERS_DAILY  "], DISCOUNT),
+    ("discount_code", "", ["`acme-analytics.curated_mart.orders_daily`"], DISCOUNT),
+    ("discount_code", "", [" `curated_mart.orders_daily` "], DISCOUNT),
+    ("discount_code", "AOV", ["curated_mart.orders_daily"], DISCOUNT),
+    ("discount_code", "AOV", None, "metric:aov"),
+    ("staging.customer_events.discount_code", "", ["curated_mart.orders_daily"],
+     "column:staging.customer_events.discount_code"),
+    ("discount_code", "", None, "entity:discount_code"),
+    ("discount_code", "", [], "entity:discount_code"),
+    ("discount_code", "", [""], "entity:discount_code"),
+    ("discount_code", "", ["   "], "entity:discount_code"),
+    ("discount_code", "", [None], "entity:discount_code"),
+    ("discount_code", "", ["curated_mart.orders_daily", "curated_mart.orders_daily"], "entity:discount_code"),
+    ("discount_code", "", ["curated_mart.orders_daily", ""], "entity:discount_code"),
+    ("discount_code", "", ["curated_mart.orders_daily", "staging.customer_events"], "entity:discount_code"),
+    ("discount_code", "", "curated_mart.orders_daily", "entity:discount_code"),
+    ("discount_code", "", ["`curated_mart`.`orders_daily`"], "entity:discount_code"),
+    ("discount_code", "", ["`curated_mart.orders_daily"], "entity:discount_code"),
+    ("discount_code", "", ["``curated_mart.orders_daily``"], "entity:discount_code"),
+    ("discount_code", "", ["curated_mart.or`ders_daily"], "entity:discount_code"),
+    ("discount_code", "", ["curated_mart..orders_daily"], "entity:discount_code"),
+    ("discount_code", "", ["curated mart.orders_daily"], "entity:discount_code"),
+    ("discount_code", "", ["orders_daily"], "entity:discount_code"),
+    ("discount_code", "", ["a.b.c.d"], "entity:discount_code"),
+    ("discount_code", "", ["acme_analytics!.curated_mart.orders_daily"], "entity:discount_code"),
+    # BigQuery TRIM removes Unicode White_Space (tabs, newlines, NBSP, ideographic space), not U+001C..U+001F.
+    ("discount_code", "", ["\tcurated_mart.orders_daily\t"], DISCOUNT),
+    (" Discount_Code\n", "", ["\tCurated_Mart.ORDERS_DAILY\u3000"], DISCOUNT),
+    ("\xa0discount_code", "", [" `curated_mart.orders_daily`\x85"], DISCOUNT),
+    ("discount_code", "", ["\x1fcurated_mart.orders_daily"], "entity:discount_code"),
+    ("discount code", "", ["curated_mart.orders_daily"], "entity:discount_code"),
+    ("orders_daily.discount_code", "", ["curated_mart.orders_daily"], "entity:orders_daily_discount_code"),
+    ("1st_code", "", ["curated_mart.orders_daily"], "entity:1st_code"),
+    ("discount-code", "", ["curated_mart.orders_daily"], "entity:discount_code"),
+    ("", "", ["curated_mart.orders_daily"], "feedback:fb_00000000000000aa"),
+]
+
+
+@pytest.mark.parametrize(("entity", "metric", "tables", "natural"), RELATED_TABLE_CASES)
+def test_natural_key_qualifies_a_bare_column_by_its_only_related_table(entity, metric, tables, natural):
+    kwargs = {"feedback_id": "fb_00000000000000aa", "missing_entity": entity, "stuck_metric": metric}
+    assert S.natural_key(**kwargs, related_tables=tables) == natural
+    if isinstance(tables, list):
+        assert S.natural_key(**kwargs, related_tables=tuple(tables)) == natural
+
+
+@pytest.mark.parametrize("tables", [{"curated_mart.orders_daily": 1}, 42, b"curated_mart.orders_daily",
+                                    iter(["curated_mart.orders_daily"]), [["curated_mart.orders_daily"]]])
+def test_natural_key_never_qualifies_from_a_malformed_related_tables(tables):
+    assert S.natural_key(missing_entity="discount_code", related_tables=tables) == "entity:discount_code"
+
+
+def test_the_shipped_discount_code_sample_clusters_with_its_denials():
+    from refdesk import cli
+
+    feedback, _ = cli._read_feedback_json(str(ACME / "sample_feedback_discount_code.json"))
+    cluster = S.cluster_from_feedback(feedback)
+    assert (cluster.demand_type, cluster.target) == ("column", "curated_mart.orders_daily.discount_code")
+    assert cluster.cluster_key == "dc_434e31678e645ee0"
+
+
+@pytest.mark.parametrize("tables", ['"curated_mart.orders_daily"', '{"a": 1}', "[1]", '["a.b", null]'])
+def test_feedback_json_refuses_a_malformed_related_tables(tmp_path, tables):
+    from refdesk import cli
+
+    path = tmp_path / "fb.json"
+    path.write_text('{"data": {"kind": "data_gap", "summary": "Need discount codes.", '
+                    f'"missing_entity": "discount_code", "related_tables": {tables}}}}}')
+    with pytest.raises(SystemExit, match="related_tables"):
+        cli._read_feedback_json(str(path))
+
+
 @pytest.mark.parametrize("kwargs", [{}, {"feedback_id": ""}, {"feedback_id": None, "missing_entity": None},
                                     {"missing_entity": "  ", "stuck_metric": "_"}])
 def test_natural_key_refuses_empty_feedback_fallback(kwargs):
@@ -107,6 +185,15 @@ def test_query_natural_key():
 def test_view_sql_still_uses_the_mirrored_rules():
     views = (ROOT / "terraform/views.tf").read_text()
     assert r"r'^(?:[a-z0-9-]+\.)?([a-z0-9_]+\.[a-z0-9_]+\.[a-z0-9_]+)$'" in views
+    assert "IF(ARRAY_LENGTH(related_tables) = 1, COALESCE(" in views
+    assert ("REGEXP_EXTRACT(LOWER(TRIM(related_tables[SAFE_OFFSET(0)])), "
+            r"r'^(?:[a-z0-9-]+\.)?([a-z0-9_]+\.[a-z0-9_]+)$')") in views
+    assert ("REGEXP_EXTRACT(LOWER(TRIM(related_tables[SAFE_OFFSET(0)])), "
+            r"r'^`(?:[a-z0-9-]+\.)?([a-z0-9_]+\.[a-z0-9_]+)`$')") in views
+    assert ("IF(rel_table IS NOT NULL AND REGEXP_CONTAINS(entity, r'^[a-z_][a-z0-9_]*$'), "
+            "CONCAT(rel_table, '.', entity), NULL)") in views
+    assert S._REL_TABLE.pattern == r"(?:[a-z0-9-]+\.)?([a-z0-9_]+\.[a-z0-9_]+)"
+    assert S._BARE_COLUMN.pattern == "[a-z_][a-z0-9_]*"
     assert "TRIM(REGEXP_REPLACE(LOWER(IFNULL(stuck_metric, '')), r'[^a-z0-9]+', '_'), '_')" in views
     assert "CONCAT('query:', sql_fingerprint, ':', IFNULL(client, ''))" in views
     assert "CONCAT('dc_', SUBSTR(TO_HEX(SHA256(natural_key)), 1, 16))" in views

@@ -167,6 +167,20 @@ def test_script_sum_template_adds_saved_values():
         _render("${sum:a.rows.0.n+b.rows.1.n}", None, saved)
 
 
+def test_script_sum_adds_numeric_wire_strings_exactly():
+    """NUMERIC cells arrive as fixed-point strings (refdesk 0.2.1): they add as Decimals, never through float."""
+    saved = {"a": {"rows": [{"r": "0.10"}, {"r": "123456789012345.678901234"}, {"r": True}, {"r": "1e5"},
+                            {"r": "1,000"}, {"r": "NaN"}, {"r": " 1.0"}]},
+             "b": {"rows": [{"r": "0.20"}, {"r": 2}, {"r": 0.5}]}}
+    assert _render("${sum:a.rows.0.r+b.rows.0.r}", None, saved) == "0.30"  # 0.1 + 0.2 as floats is 0.30000000000000004
+    assert _render("${sum:a.rows.1.r+b.rows.1.r}", None, saved) == "123456789012347.678901234"
+    assert _render("total ${sum:a.rows.0.r+b.rows.2.r}", None, saved) == "total 0.60"
+    assert _render("${sum:b.rows.1.r+b.rows.2.r}", None, saved) == 2.5  # JSON numbers keep their arithmetic
+    for bad in (2, 3, 4, 5, 6):
+        with pytest.raises(HarnessError, match="numbers"):
+            _render(f"${{sum:a.rows.{bad}.r+b.rows.0.r}}", None, saved)
+
+
 def test_prompts_render_the_secret_canary_and_refuse_any_other_variable():
     assert render_prompt("curl -H 'Authorization: Bearer ${secret_canary}' x") == f"curl -H 'Authorization: Bearer {secret_canary()}' x"
     assert render_prompt("${secret_canary}") == secret_canary() and render_prompt("plain") == "plain"

@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import re
 import shlex
+import shutil
 from dataclasses import replace
 from pathlib import Path
 
@@ -510,6 +511,35 @@ def test_readme_documents_the_live_inbox_and_a_quickstart_zsh_can_run():
     assert "second terminal" in lines[lines.index(smoke) - 1]
 
 
+def test_the_homepage_gateway_yaml_loads_and_governs_as_advertised(tmp_path):
+    landing = (ROOT / "site" / "src" / "pages" / "index.astro").read_text(encoding="utf-8")
+    (literal,) = re.findall(r"const gatewayYaml = `(.*?)`;", landing, flags=re.S)
+    path = tmp_path / "gateway.yaml"
+    path.write_text(literal, encoding="utf-8")
+    cfg = load_gateway_config(path)
+    (table,) = cfg.tables
+    assert table.fq_name == "acme-dwh.curated.orders_daily"
+    engine = PolicyEngine(cfg)
+    analytics, privacy, other = ("group:default/analytics",), ("group:default/analytics", "group:default/privacy"), ("group:default/sales",)
+    assert engine.can_access_table(analytics, table).allowed
+    assert not engine.can_access_table(other, table).allowed
+    assert not engine.can_access_table((), table).allowed
+    email_hash = next(c for c in table.columns if c.name == "buyer_email_hash")
+    assert not engine.can_access_column(analytics, table, email_hash).allowed
+    assert engine.can_access_column(privacy, table, email_hash).allowed
+    semantic = SemanticEngine(cfg, engine)
+    assert [m["name"] for m in semantic.list_metrics(analytics)] == ["conversion_rate"]
+    assert semantic.list_metrics(other) == []
+
+
+def test_security_policy_supports_the_running_release_series():
+    from refdesk import __version__
+
+    major, minor = __version__.split(".")[:2]
+    text = (ROOT / "SECURITY.md").read_text(encoding="utf-8")
+    assert re.findall(r"The latest (\d+\.\d+)\.x release gets security fixes\.", text) == [f"{major}.{minor}"]
+
+
 def test_release_version_and_pypi_install_agree_across_package_site_docs_and_release_workflow():
     from refdesk import __version__
 
@@ -527,7 +557,7 @@ def test_release_version_and_pypi_install_agree_across_package_site_docs_and_rel
         assert f"{pin} --hash=sha256:" in text and "pip install --require-hashes -r requirements.txt" in text
         # The Git tag stays as the source install, and the clone for the bundled examples and tests.
         assert f"uv tool install --from git+https://github.com/datatovalue/refdesk@{tag} refdesk" in text
-        assert f"git clone --branch {tag} " in text and 'uv pip install --python .venv/bin/python -e ".[dev]"' in text
+        assert f"git clone --branch {tag} " in text and 'uv pip install --python .venv/bin/python -e ".[dev,eval]"' in text
         assert "not on PyPI" not in text
     changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
     assert f"uv tool install {pin}" in changelog and f"pip install {pin}" in changelog
@@ -557,7 +587,7 @@ def test_cli_version_flag_prints_the_package_version(capsys, flag):
     with pytest.raises(SystemExit) as exc:
         main([flag])
     assert exc.value.code == 0
-    assert capsys.readouterr().out == f"refdesk {__version__}\n" == "refdesk 0.2.0\n"
+    assert capsys.readouterr().out == f"refdesk {__version__}\n" == "refdesk 0.2.1\n"
 
 
 def test_docs_site_ships_crawl_share_and_not_found_settings():
@@ -700,3 +730,160 @@ def test_actor_id_mode_supports_only_hashed_at_load(tmp_path: Path, mode):
     with pytest.raises(ValueError, match="actor_id_mode"):
         load_gateway_config(_standalone_with(tmp_path, telemetry={"actor_id_mode": mode}))
     assert load_gateway_config(_standalone_with(tmp_path, telemetry={"actor_id_mode": "hashed"})).telemetry.actor_id_mode == "hashed"
+
+
+# --- Strict gateway booleans ---------------------------------------------------------------------------------------
+
+GATEWAY_BOOLEANS = [
+    ("feedback", "enabled", True),
+    ("telemetry", "enabled", True),
+    ("telemetry", "log_refused_sql", False),
+    ("telemetry", "log_sql_fingerprint", True),
+    ("auth", "allow_static_keys_with_oauth", False),
+]
+
+
+def _standalone_edited(tmp_path: Path, edit) -> Path:
+    doc = yaml.safe_load(STANDALONE_CONFIG.read_text(encoding="utf-8"))
+    edit(doc)
+    path = tmp_path / "gateway.yaml"
+    path.write_text(yaml.safe_dump(doc), encoding="utf-8")
+    return path
+
+
+@pytest.mark.parametrize(("section", "key", "default"), GATEWAY_BOOLEANS)
+@pytest.mark.parametrize("bad", ["false", "true", "no", 0, 1, None, [], {}, 1.0])
+def test_gateway_booleans_accept_only_yaml_booleans(tmp_path, section, key, default, bad):
+    path = _standalone_edited(tmp_path, lambda doc: doc.update({section: {**(doc.get(section) or {}), key: bad}}))
+    with pytest.raises(ValueError, match=rf"`{section}\.{key}` must be true or false"):
+        load_gateway_config(path)
+
+
+@pytest.mark.parametrize(("section", "key", "default"), GATEWAY_BOOLEANS)
+def test_gateway_booleans_keep_true_false_and_default_only_when_omitted(tmp_path, section, key, default):
+    def read(cfg):
+        return getattr(cfg, key) if section == "auth" else getattr(getattr(cfg, section), key)
+
+    for value in (True, False):
+        path = _standalone_edited(tmp_path, lambda doc: doc.update({section: {**(doc.get(section) or {}), key: value}}))
+        assert read(load_gateway_config(path)) is value
+    omitted = _standalone_edited(tmp_path, lambda doc: (doc.get(section) or {}).pop(key, None))
+    assert read(load_gateway_config(omitted)) is default
+
+
+@pytest.mark.parametrize("section", ["feedback", "telemetry", "auth"])
+@pytest.mark.parametrize("bad", [None, False, "off", ["enabled"], 0])
+def test_a_present_non_mapping_section_fails_the_load(tmp_path, section, bad):
+    # `feedback: null` failed the 0.2.0 load too; it must not quietly turn collection on with the defaults.
+    with pytest.raises(ValueError, match=rf"`{section}` must be a mapping"):
+        load_gateway_config(_standalone_edited(tmp_path, lambda doc: doc.update({section: bad})))
+
+
+@pytest.mark.parametrize("section", ["feedback", "telemetry", "auth"])
+@pytest.mark.parametrize("edit", ["omitted", "empty"])
+def test_an_omitted_or_empty_section_is_all_defaults(tmp_path, section, edit):
+    def change(doc):
+        if edit == "omitted":
+            doc.pop(section, None)
+        else:
+            doc[section] = {}
+
+    cfg = load_gateway_config(_standalone_edited(tmp_path, change))
+    assert cfg.feedback.enabled is True and cfg.telemetry.log_refused_sql is False
+    assert cfg.allow_static_keys_with_oauth is False
+
+
+def test_table_require_partition_filter_is_strict(tmp_path):
+    def set_flag(value):
+        return lambda doc: doc["tables"][0].update(require_partition_filter=value)
+
+    for bad in ("false", "true", 0, 1, None):
+        with pytest.raises(ValueError, match=r"`tables\[1\]\.require_partition_filter` must be true or false"):
+            load_gateway_config(_standalone_edited(tmp_path, set_flag(bad)))
+    for value in (True, False):
+        assert load_gateway_config(_standalone_edited(tmp_path, set_flag(value))).tables[0].require_partition_filter is value
+    omitted = _standalone_edited(tmp_path, lambda doc: doc["tables"][0].pop("require_partition_filter", None))
+    assert load_gateway_config(omitted).tables[0].require_partition_filter is False
+
+
+def _acme_with_partition_flag(tmp_path: Path, value: str | None) -> Path:
+    root = tmp_path / "acme"
+    shutil.copytree(ROOT / "examples/acme-commerce", root)
+    contract = root / "contracts/commerce/orders_daily.odcs.yaml"
+    line = '  - {property: requirePartitionFilter, value: "true", vendor: acme}\n'
+    text = contract.read_text(encoding="utf-8")
+    assert text.count(line) == 1
+    replacement = "" if value is None else f"  - {{property: requirePartitionFilter, value: {value}, vendor: acme}}\n"
+    contract.write_text(text.replace(line, replacement), encoding="utf-8")
+    return root / "gateway.yaml"
+
+
+def _orders_daily(cfg):
+    return next(t for t in cfg.tables if t.table == "orders_daily")
+
+
+@pytest.mark.parametrize(("value", "expected"), [
+    ('"true"', True), ('"false"', False), ("true", True), ("false", False), ('"TRUE"', True), ('"False"', False),
+    (None, False),
+])
+def test_odcs_require_partition_filter_keeps_strings_and_booleans(tmp_path, value, expected):
+    assert _orders_daily(load_gateway_config(_acme_with_partition_flag(tmp_path, value))).require_partition_filter is expected
+
+
+@pytest.mark.parametrize("value", ['"yes"', '"ture"', "1", "0", "null", '""', '" true"', "[true]"])
+def test_odcs_require_partition_filter_rejects_any_other_value(tmp_path, value):
+    with pytest.raises(ValueError, match=r"orders_daily\.odcs\.yaml.*requirePartitionFilter"):
+        load_gateway_config(_acme_with_partition_flag(tmp_path, value))
+
+
+# --- Static keys alongside OAuth, proxy trust ----------------------------------------------------------------------
+
+
+def test_static_keys_with_oauth_is_a_reviewed_config_field(tmp_path):
+    from refdesk import spec as spec_mod
+
+    assert "allow_static_keys_with_oauth" in spec_mod._CONFIG_FIELDS
+    base = load_gateway_config(STANDALONE_CONFIG)
+    head = load_gateway_config(_standalone_edited(tmp_path, lambda doc: doc.update({"auth": {"allow_static_keys_with_oauth": True}})))
+    assert head.allow_static_keys_with_oauth is True
+    reasons = spec_mod._semantic_diff({}, base, head, None)
+    assert "changed:allow_static_keys_with_oauth" in reasons
+
+
+def test_serve_trusts_forwarded_headers_from_loopback_unless_configured(monkeypatch):
+    import argparse
+
+    import uvicorn
+
+    from refdesk import cli
+
+    calls = []
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kwargs: calls.append(kwargs))
+    monkeypatch.setattr("refdesk.server.build_asgi_app", lambda cfg: (object(), None))
+    args = argparse.Namespace(config=str(STANDALONE_CONFIG), host="127.0.0.1", port=8080)
+    monkeypatch.delenv("REFDESK_FORWARDED_ALLOW_IPS", raising=False)
+    cli.cmd_serve(args)
+    monkeypatch.setenv("REFDESK_FORWARDED_ALLOW_IPS", "10.0.0.0/8")
+    cli.cmd_serve(args)
+    assert [(call["proxy_headers"], call["forwarded_allow_ips"]) for call in calls] == [(True, "127.0.0.1"), (True, "10.0.0.0/8")]
+
+
+@pytest.mark.parametrize(("env", "expected"), [
+    ({}, ["--port", "8080", "--forwarded-allow-ips", "*"]),
+    ({"PORT": "9000", "REFDESK_FORWARDED_ALLOW_IPS": "169.254.1.1, 10.0.0.0/8"},
+     ["--port", "9000", "--forwarded-allow-ips", "169.254.1.1, 10.0.0.0/8"]),
+])
+def test_dockerfile_cmd_quotes_its_expansions(tmp_path, env, expected):
+    import os
+    import subprocess
+
+    (tmp_path / "a-file-a-glob-would-match").write_text("", encoding="utf-8")
+    cmd = next(line for line in (ROOT / "Dockerfile").read_text(encoding="utf-8").splitlines() if line.startswith("CMD "))
+    script = cmd.removeprefix("CMD ").replace("exec uvicorn", "printf '%s\\n'", 1)
+    clean = {k: v for k, v in os.environ.items() if k not in ("PORT", "REFDESK_FORWARDED_ALLOW_IPS")}
+    argv = subprocess.run(
+        ["/bin/sh", "-c", script], cwd=tmp_path, env={**clean, **env}, capture_output=True, text=True, check=True
+    ).stdout.splitlines()
+    assert argv[argv.index("--port"):argv.index("--port") + 2] == expected[:2]
+    assert argv[argv.index("--forwarded-allow-ips"):] == expected[2:]
+    assert "--proxy-headers" in argv

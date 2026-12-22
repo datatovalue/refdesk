@@ -9,8 +9,8 @@ const pillars = [
   {
     num: "1",
     title: "Control & Safety",
-    full: "Read-only gateway with group and column policies, PII blocks, and zero BigQuery write IAM. Assistants only read the datasets and columns each team is approved to see.",
-    short: "Read-only gateway, group and column policies, PII blocks, and zero BigQuery write IAM.",
+    full: "Read-only gateway with Cedar-subset or YAML policies (dataset permits and forbids, personalData column forbids) and zero BigQuery write IAM. Assistants only read the datasets and columns each group is permitted.",
+    short: "Read-only gateway, Cedar-subset or YAML dataset and PII column rules, and zero BigQuery write IAM.",
     href: "/docs/security-and-limits/",
     linkLabel: "Security & policies →",
     icon: "shield",
@@ -18,8 +18,8 @@ const pillars = [
   {
     num: "2",
     title: "Shared Definitions & Business Logic",
-    full: "One source of truth for metrics, concepts, and contracts in Stringline or standalone YAML so every chat calculates revenue, margin, and churn the exact same way.",
-    short: "One source of truth for metrics, concepts, and contracts (Stringline or YAML) so every chat calculates the same number.",
+    full: "Catalog-defined metric SQL, concepts, and contracts in Stringline or standalone YAML. Assistants retrieve each formula with get_metric or skills; run_query does not enforce it.",
+    short: "Catalog-defined metric SQL, concepts, and contracts (Stringline or YAML), retrieved with get_metric or skills.",
     href: "/docs/semantic-layer/",
     linkLabel: "Semantic layer →",
     icon: "layers",
@@ -27,8 +27,8 @@ const pillars = [
   {
     num: "3",
     title: "Cost Minimization",
-    full: "Free BigQuery dry-run byte caps, partition-span rules, row and 64 KiB wire caps, and daily per-user or project quotas stop runaway scans before a query runs.",
-    short: "Free dry-run byte caps, partition-span rules, row and size caps, and daily quotas enforced before a query runs.",
+    full: "A hard per-job maximum_bytes_billed cap, free dry-run estimates, partition-span rules, and row and 64 KiB wire caps. Optional daily quotas are approximate and shared by the gateway's service account.",
+    short: "Hard per-job bytes-billed cap, free dry-run estimates, partition-span rules, and row and size caps.",
     href: "/docs/security-and-limits/#cost-caps",
     linkLabel: "Cost caps →",
     icon: "gauge",
@@ -45,8 +45,8 @@ const pillars = [
   {
     num: "5",
     title: "Frictionless Feedback",
-    full: "One user-confirmed report_feedback card right where someone gets stuck. Refdesk blocks PII, tokens, and pasted row dumps, with zero external relay.",
-    short: "One user-confirmed report_feedback card right where someone gets stuck—blocking PII and row dumps with zero external relay.",
+    full: "One report_feedback call right where someone gets stuck, which MCP hosts can show as an approval card. Pattern checks reject email addresses, tokens, and pasted row dumps; records stay in your project by default.",
+    short: "One report_feedback call where someone gets stuck; hosts can prompt for approval, and pattern checks reject emails and row dumps.",
     href: "/docs/feedback-and-triage/",
     linkLabel: "Feedback & triage →",
     icon: "feedback",

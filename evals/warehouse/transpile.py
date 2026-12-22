@@ -478,6 +478,19 @@ def _fix_like(node: exp.Like) -> None:
         node.replace(exp.Escape(this=node.copy(), expression=exp.Literal.string("\\")))
 
 
+# Unicode White_Space: what GoogleSQL TRIM, LTRIM and RTRIM remove when given no characters.
+_WHITE_SPACE = (
+    "\t\n\x0b\x0c\r \x85\xa0            "
+    "    　"
+)
+
+
+def _fix_trim(node: exp.Trim) -> None:
+    # DuckDB's one-argument TRIM, LTRIM and RTRIM remove spaces only.
+    if node.args.get("expression") is None:
+        node.set("expression", exp.Literal.string(_WHITE_SPACE))
+
+
 def _decimal(value: exp.Expression) -> exp.Expression:
     return exp.cast(value.copy(), exp.DataType.build(f"DECIMAL({_NUMERIC_PARAMS[0]}, {_NUMERIC_PARAMS[1]})"))
 
@@ -557,6 +570,8 @@ def rewrite_for_duckdb(tree: exp.Expression, numeric: frozenset[int] = frozenset
         _fix_array_agg(node)
     for node in list(tree.find_all(exp.Like)):
         _fix_like(node)
+    for node in list(tree.find_all(exp.Trim)):
+        _fix_trim(node)
     for node in tree.find_all(exp.DataType):
         if node.this == exp.DataType.Type.DECIMAL and not node.expressions:  # NUMERIC is DECIMAL(38, 9)
             node.set("expressions", [exp.DataTypeParam(this=exp.Literal.number(n)) for n in _NUMERIC_PARAMS])

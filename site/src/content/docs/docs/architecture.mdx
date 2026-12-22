@@ -42,7 +42,7 @@ Commands and recipes: [Demand & Factory](/docs/demand-and-factory/).
 
 ## Stateless Streamable HTTP
 
-Refdesk runs on `mcp>=2.3` with `subscriptions=False` and plain JSON responses:
+Refdesk runs on the MCP Python SDK (`mcp[skills]>=2.4.0,<2.5`) with `subscriptions=False` and plain JSON responses:
 
 - `GET /health` returns `200 ok` for Cloud Run startup probes.
 - `POST /mcp` handles authenticated JSON-RPC requests and closes after each response.
@@ -72,5 +72,6 @@ BigQuery's `tables.get` reports `num_rows = 0` and the DDL timestamp for logical
 ## What leaves your GCP project
 
 - **To the MCP client and its model provider:** table and metric descriptions for the caller's groups, and rows from permitted `run_query` calls, capped at `max_rows` (default `1,000`) and at 64 KiB per tool result.
-- **Nothing else by default:** refused SQL, SQL fingerprints, telemetry and `report_feedback` payloads stay in `mcp_telemetry` and `mcp_feedback` in `billing_project`.
+- **Nothing else by default:** SQL fingerprints, telemetry and `report_feedback` payloads stay in `mcp_telemetry` and `mcp_feedback` in `billing_project`. Refused SQL text is not logged at all unless `telemetry.log_refused_sql: true` (off by default).
+- **Optional outbound paths, off until configured:** data-free alert emails (below), GitHub issues filed by `synth-ticket --create-github-issue` or `triage-mcp --enable-issue-writes`, and the `notify-shipped` Slack notifier.
 - **Alert emails:** Cloud Monitoring alerts carry only the `kind` and `urgency` labels and the project ID, never feedback text, SQL or rows. Set `alert_emails = []` in Terraform to send none.

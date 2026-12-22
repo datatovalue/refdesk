@@ -166,6 +166,7 @@ locals {
         requester_email,
         LOWER(TRIM(IFNULL(missing_entity, ''))) AS missing_entity,
         LOWER(TRIM(IFNULL(stuck_metric, ''))) AS stuck_metric,
+        related_tables,
         timestamp
       FROM `${var.billing_project_id}.mcp_feedback.v_feedback`
       WHERE timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 180 DAY)
@@ -177,13 +178,23 @@ locals {
         SELECT
           timestamp, feedback_id, client, NULLIF(actor_id, '') AS actor_id, kind, urgency, impact, summary,
           LOWER(TRIM(IFNULL(missing_entity, ''))) AS entity,
-          TRIM(REGEXP_REPLACE(LOWER(IFNULL(stuck_metric, '')), r'[^a-z0-9]+', '_'), '_') AS metric_slug
+          TRIM(REGEXP_REPLACE(LOWER(IFNULL(stuck_metric, '')), r'[^a-z0-9]+', '_'), '_') AS metric_slug,
+          -- `dataset.table` of a report's only related table (plain or in one enclosing backtick pair). Duplicate and
+          -- invalid entries count toward the length, so two or more tables never pick one.
+          IF(ARRAY_LENGTH(related_tables) = 1, COALESCE(
+            REGEXP_EXTRACT(LOWER(TRIM(related_tables[SAFE_OFFSET(0)])), r'^(?:[a-z0-9-]+\.)?([a-z0-9_]+\.[a-z0-9_]+)$'),
+            REGEXP_EXTRACT(LOWER(TRIM(related_tables[SAFE_OFFSET(0)])), r'^`(?:[a-z0-9-]+\.)?([a-z0-9_]+\.[a-z0-9_]+)`$')
+          ), NULL) AS rel_table
         FROM `${var.billing_project_id}.mcp_feedback.v_feedback`
         WHERE timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 28 DAY)
       ),
       fb_keyed AS (
         SELECT *,
-          REGEXP_EXTRACT(entity, r'^(?:[a-z0-9-]+\.)?([a-z0-9_]+\.[a-z0-9_]+\.[a-z0-9_]+)$') AS col_ref,
+          -- An explicit `dataset.table.column` wins; a bare column name is qualified by the only related table.
+          COALESCE(
+            REGEXP_EXTRACT(entity, r'^(?:[a-z0-9-]+\.)?([a-z0-9_]+\.[a-z0-9_]+\.[a-z0-9_]+)$'),
+            IF(rel_table IS NOT NULL AND REGEXP_CONTAINS(entity, r'^[a-z_][a-z0-9_]*$'), CONCAT(rel_table, '.', entity), NULL)
+          ) AS col_ref,
           TRIM(REGEXP_REPLACE(entity, r'[^a-z0-9]+', '_'), '_') AS entity_slug
         FROM fb
       ),

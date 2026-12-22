@@ -35,6 +35,8 @@ from refdesk.config import (
     load_gateway_config,
     load_schema,
 )
+from refdesk.feedback import WHITE_SPACE as _WHITE_SPACE
+from refdesk.feedback import unquote_table_ref
 from refdesk.policy import PolicyEngine
 
 SPEC_VERSION = 1
@@ -54,11 +56,8 @@ MAX_RELATED_TABLES = 10
 
 # Natural keys: the Python twin of `v_demand_clusters` (terraform/views.tf). The view row is canonical.
 _COL_REF = re.compile(r"(?:[a-z0-9-]+\.)?([a-z0-9_]+\.[a-z0-9_]+\.[a-z0-9_]+)")
-# BigQuery TRIM() removes Unicode White_Space; Python's str.strip() would also remove U+001C..U+001F.
-_WHITE_SPACE = (
-    "\t\n\x0b\x0c\r \x85\xa0            "
-    "    　"
-)
+_REL_TABLE = re.compile(r"(?:[a-z0-9-]+\.)?([a-z0-9_]+\.[a-z0-9_]+)")
+_BARE_COLUMN = re.compile(r"[a-z_][a-z0-9_]*")
 
 # Tier reasons. Each failed gate adds one; Tier A means the list is empty.
 R_DEMAND_TYPE = "demand_type_not_eligible"
@@ -129,8 +128,28 @@ def _slug(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")
 
 
-def natural_key(*, feedback_id: str | None = "", missing_entity: str | None = "", stuck_metric: str | None = "") -> str:
-    """The natural key `v_demand_clusters` gives one feedback row: column, then metric, then entity, then the id.
+def _related_table(related_tables: Any) -> str | None:
+    """The view's `rel_table`: `dataset.table` of the only entry of `related_tables`, plain or in one enclosing
+    backtick pair. Anything but a list or tuple of exactly one entry (duplicates and invalid entries count) is None,
+    so a scalar string never turns into a table and two tables never pick one."""
+    if not isinstance(related_tables, (list, tuple)) or len(related_tables) != 1:
+        return None
+    ref = related_tables[0]
+    if not isinstance(ref, str):
+        return None
+    match = _REL_TABLE.fullmatch(unquote_table_ref(ref).lower())
+    return match.group(1) if match else None
+
+
+def natural_key(
+    *,
+    feedback_id: str | None = "",
+    missing_entity: str | None = "",
+    stuck_metric: str | None = "",
+    related_tables: Any = None,
+) -> str:
+    """The natural key `v_demand_clusters` gives one feedback row: an explicit `dataset.table.column`, then a bare
+    column name qualified by the row's only related table, then metric, then entity, then the id.
 
     NULL and empty inputs are the same, as in the view's IFNULL. A row that falls through to the feedback-id key
     must have an id: an empty one would merge unrelated reports, so it raises ValueError.
@@ -138,6 +157,8 @@ def natural_key(*, feedback_id: str | None = "", missing_entity: str | None = ""
     entity = (missing_entity or "").strip(_WHITE_SPACE).lower()
     if match := _COL_REF.fullmatch(entity):
         return f"column:{match.group(1)}"
+    if _BARE_COLUMN.fullmatch(entity) and (table := _related_table(related_tables)):
+        return f"column:{table}.{entity}"
     if metric := _slug(stuck_metric or ""):
         return f"metric:{metric}"
     if entity_slug := _slug(entity):
@@ -340,6 +361,7 @@ def cluster_from_feedback(feedback: Any, *, timestamp: datetime | None = None) -
     """A one-report cluster for a single feedback event (`refdesk spec --feedback-json` / `--feedback-id`)."""
     natural = natural_key(
         feedback_id=feedback.feedback_id, missing_entity=feedback.missing_entity, stuck_metric=feedback.stuck_metric,
+        related_tables=feedback.related_tables,
     )
     demand_type, target = natural.split(":", 1)
     actor = bool((feedback.actor_id or "").strip())
@@ -1296,7 +1318,7 @@ def _ossie_sources(config: GatewayConfig) -> dict[str, tuple[str, str, str]]:
 _CONFIG_FIELDS = (
     "server_name", "org", "billing_project", "data_project", "location", "default_dataset", "allowed_datasets",
     "authorized_view_upstream_datasets", "instructions_extra", "codeowners", "limits", "feedback", "telemetry",
-    "default_groups", "allowed_hosts", "default_allow_dataset", "triage", "demand", "whats_new", "concepts",
+    "default_groups", "allowed_hosts", "allow_static_keys_with_oauth", "default_allow_dataset", "triage", "demand", "whats_new", "concepts",
     "policies",
 )
 

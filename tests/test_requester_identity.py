@@ -62,8 +62,10 @@ FEEDBACK = jsonschema.Draft202012Validator(
 
 
 def _config(mode: str):
+    """The observatory with one requester-identity mode. These tests compare static-key and OAuth callers of one
+    deployment, so they opt in to accepting static keys alongside OAuth."""
     cfg = load_gateway_config(OBS_CONFIG)
-    return replace(cfg, feedback=replace(cfg.feedback, requester_identity=mode))
+    return replace(cfg, feedback=replace(cfg.feedback, requester_identity=mode), allow_static_keys_with_oauth=True)
 
 
 def _emitted(caplog) -> list[str]:

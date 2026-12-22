@@ -481,8 +481,12 @@ def synthesize_ticket(
         proposed.append(
             {
                 "file": "skills/ (regenerated via `refdesk export-skill`)",
-                "action": "Re-export companion Claude Skill and redeploy gateway catalog",
-                "snippet": "refdesk export-skill --config gateway.yaml --out SKILL.md",
+                # The snippet is only the command, safe to paste into any shell; the audience note stays in prose.
+                "action": (
+                    "Re-export companion Claude Skill for its audience (replace group:default/analytics with the "
+                    "skill's audience groups, comma-separated) and redeploy gateway catalog"
+                ),
+                "snippet": "refdesk export-skill --config gateway.yaml --groups group:default/analytics --out SKILL.md",
             }
         )
         acceptance_sql = (

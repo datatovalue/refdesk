@@ -108,13 +108,31 @@ TableKey = tuple[str, str, str]  # (project, dataset, table) as written, default
 
 
 class QueryRejected(ValueError):
-    """The query violated a gateway rule; message is safe to show to the model."""
+    """The query violated a gateway rule; message is safe to show to the model.
 
-    def __init__(self, message: str, error_class: str = "other", policy_rule: str | None = None, denied_resource: str | None = None):
+    `log_reason` replaces the message in telemetry when raw SQL logging is off: set it wherever the message quotes
+    the caller's SQL (parser excerpts, SQL fragments), which can carry literals such as an email address.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        error_class: str = "other",
+        policy_rule: str | None = None,
+        denied_resource: str | None = None,
+        *,
+        log_reason: str | None = None,
+    ):
         super().__init__(message)
         self.error_class = error_class
         self.policy_rule = policy_rule
         self.denied_resource = denied_resource
+        self.log_reason = log_reason
+
+    @property
+    def telemetry_reason(self) -> str:
+        """The message without any quoted SQL: what telemetry records when `log_refused_sql` is off."""
+        return self.log_reason if self.log_reason is not None else str(self)
 
 
 @dataclass(frozen=True)
@@ -306,10 +324,13 @@ def check_sql_text(sql: str, max_chars: int = 100_000) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _unsupported(message: str) -> QueryRejected:
+def _unsupported(message: str, *, log_reason: str | None = None) -> QueryRejected:
+    """`log_reason` is the message without SQL text, for messages that quote the caller's SQL."""
+    suffix = " Use plain SELECT ... FROM ... over approved tables."
     return QueryRejected(
-        f"Unsupported SQL construct: {message} Use plain SELECT ... FROM ... over approved tables.",
+        f"Unsupported SQL construct: {message}{suffix}",
         error_class="unsupported_construct",
+        log_reason=None if log_reason is None else f"Unsupported SQL construct: {log_reason}{suffix}",
     )
 
 
@@ -546,7 +567,8 @@ class _Analyzer:
     def _table_key(self, table: exp.Table) -> TableKey:
         parts = [s for p in table.parts for s in p.name.split(".")]
         if not parts or any(not p for p in parts):
-            raise _unsupported(f"malformed table name `{table.sql(dialect='bigquery')}`.")
+            raise _unsupported(f"malformed table name `{table.sql(dialect='bigquery')}`.",
+                               log_reason="malformed table name.")
         if len(parts) == 1:
             return (self.default_project, self.default_dataset, parts[0])
         if len(parts) == 2:
@@ -571,7 +593,8 @@ class _Analyzer:
             names = {_source_alias(item).lower()}
             if isinstance(item, exp.Table):
                 if not isinstance(item.this, (exp.Identifier, exp.Dot)):
-                    raise _unsupported(f"`{item.sql(dialect='bigquery')}` is not a plain table name.")
+                    raise _unsupported(f"`{item.sql(dialect='bigquery')}` is not a plain table name.",
+                                       log_reason="a FROM item is not a plain table name.")
                 names = {item.alias_or_name.lower()}
                 if not item.args.get("db") and item.name.lower() in ctes:
                     cte_scope = ctes[item.name.lower()]
@@ -583,7 +606,8 @@ class _Analyzer:
                     source = _RealTable(item, self._table_key(item), real_names, generated)
                     reals.append(source)
                 else:
-                    raise _unsupported(f"table `{item.sql(dialect='bigquery')}` could not be resolved in its scope.")
+                    raise _unsupported(f"table `{item.sql(dialect='bigquery')}` could not be resolved in its scope.",
+                                       log_reason="a table could not be resolved in its scope.")
                 accounted.add(id(item))
             elif isinstance(item, exp.Subquery):
                 source = _query_output_columns(item.this, item.alias_column_names)
@@ -803,7 +827,8 @@ class _Analyzer:
         # Fail closed: every table and SELECT in the tree must belong to exactly the scopes analysed above.
         for table in self.tree.find_all(exp.Table):
             if id(table) not in accounted_tables:
-                raise _unsupported(f"table reference `{table.sql(dialect='bigquery')}` is not in a FROM or JOIN clause.")
+                raise _unsupported(f"table reference `{table.sql(dialect='bigquery')}` is not in a FROM or JOIN clause.",
+                                   log_reason="a table reference is not in a FROM or JOIN clause.")
         for select in self.tree.find_all(exp.Select):
             if id(select) not in scope_selects:
                 raise _unsupported("a nested SELECT could not be scoped.")
@@ -833,7 +858,8 @@ class _Analyzer:
             self._record_reads(scope)
         for node in self.tree.find_all(exp.Column, exp.Star):
             if id(node) not in owned:
-                raise _unsupported(f"`{node.sql(dialect='bigquery')}` is outside every SELECT scope.")
+                raise _unsupported(f"`{node.sql(dialect='bigquery')}` is outside every SELECT scope.",
+                                   log_reason="a column reference is outside every SELECT scope.")
 
         position = {id(t): i for i, t in enumerate(self.tree.find_all(exp.Table))}
         reals = sorted((r for s in self.scopes for r in self._clause(s).reals), key=lambda r: position[id(r.node)])
@@ -867,7 +893,8 @@ def analyze_sql_ast(sql: str, default_project: str, default_dataset: str) -> Ast
     try:
         statements = sqlglot.parse(sql, read="bigquery")
     except Exception as exc:
-        raise QueryRejected(f"SQL parse error: {exc}", error_class="syntax_error") from exc
+        raise QueryRejected(f"SQL parse error: {exc}", error_class="syntax_error",
+                            log_reason=f"SQL parse error ({type(exc).__name__}).") from exc
 
     statements = [s for s in statements if s is not None]
     if len(statements) != 1:
@@ -887,7 +914,7 @@ def analyze_sql_ast(sql: str, default_project: str, default_dataset: str) -> Ast
             raise _unsupported("the query has no SELECT scope.")
         return _Analyzer(tree, scopes, default_project, default_dataset).run()
     except (SqlglotError, RecursionError) as exc:
-        raise _unsupported(f"{exc}.") from exc
+        raise _unsupported(f"{exc}.", log_reason=f"the query could not be analysed ({type(exc).__name__}).") from exc
 
 
 # ---------------------------------------------------------------------------
@@ -1517,20 +1544,42 @@ def check_dry_run(
         and all((p.lower(), d.lower()) in allowed_direct for p, d, _ in ast_facts.direct_tables)
     )
     permitted_set = allowed_with_views if direct_all_allowed else allowed_direct
+    # The dry run also lists the base tables behind views, which the caller may not know exist. A refusal names
+    # tables only when the query itself names every one of them; otherwise it names none.
+    typed = {(p.lower(), d.lower(), t.lower()) for p, d, t in (ast_facts.direct_tables if ast_facts else ())}
 
-    outside = [f"{p}.{d}.{t}" for p, d, t in facts.referenced_tables if (p.lower(), d.lower()) not in permitted_set]
+    def all_typed(refs: list[tuple[str, str, str]]) -> bool:
+        return all((p.lower(), d.lower(), t.lower()) in typed for p, d, t in refs)
+
+    outside = [(p, d, t) for p, d, t in facts.referenced_tables if (p.lower(), d.lower()) not in permitted_set]
+    if outside and all_typed(outside):
+        names = ", ".join(sorted(f"{p}.{d}.{t}" for p, d, t in outside))
+        raise QueryRejected(
+            f"Only approved datasets can be queried; not allowed: {names}.",
+            error_class="outside_dataset",
+            denied_resource=names,
+        )
     if outside:
         raise QueryRejected(
-            f"Only approved datasets can be queried; not allowed: {', '.join(sorted(outside))}.",
+            "The query reads a table outside the approved datasets that it does not name itself, for example "
+            "through a view. Ask the data team to review the view's upstream datasets.",
             error_class="outside_dataset",
-            denied_resource=", ".join(sorted(outside)),
+            denied_resource="upstream_outside_allowed_datasets",
         )
 
-    special = [t for _, _, t in facts.referenced_tables if _is_metadata_name(t)]
+    special = [(p, d, t) for p, d, t in facts.referenced_tables if _is_metadata_name(t)]
+    if special and all_typed(special):
+        raise QueryRejected(
+            "Query named tables only; wildcard and metadata tables are not allowed: "
+            f"{', '.join(sorted(t for _, _, t in special))}.",
+            error_class="wildcard_or_metadata",
+        )
     if special:
         raise QueryRejected(
-            f"Query named tables only; wildcard and metadata tables are not allowed: {', '.join(sorted(special))}.",
+            "The query reads a wildcard or metadata table that it does not name itself, for example through a view. "
+            "Query named tables only.",
             error_class="wildcard_or_metadata",
+            denied_resource="upstream_wildcard_or_metadata",
         )
 
     max_bytes = config.limits.dry_run_cap
@@ -1628,10 +1677,12 @@ def label_value(text: str) -> str:
 
 
 def jsonable(value):
+    """A BigQuery cell as JSON. NUMERIC and BIGNUMERIC (`Decimal`) become exact fixed-point strings, as BigQuery's own
+    REST API returns them; a float would round past 15-17 significant digits."""
     if isinstance(value, (datetime.date, datetime.datetime, datetime.time)):
         return value.isoformat()
     if isinstance(value, decimal.Decimal):
-        return float(value)
+        return format(value, "f") if value.is_finite() else str(value)
     if isinstance(value, bytes):
         return value.hex()
     if isinstance(value, dict):

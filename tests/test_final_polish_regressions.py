@@ -1,4 +1,4 @@
-"""Regression tests for all 7 Astra re-review items (semantic scoping, USING derived keys, triage, timeout, Bearer RFC 6750)."""
+"""Regression tests for semantic scoping, USING-derived keys, triage, the query timeout and RFC 6750 Bearer tokens."""
 from __future__ import annotations
 
 import json

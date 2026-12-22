@@ -10,7 +10,7 @@ description: Three-stage Terraform rollout on Cloud Run and BigQuery, isolated b
 Separate `billing_project_id` (for example `acme-analytics-mcp`) from `data_project_id` (`acme-analytics`):
 
 - Refdesk runs BigQuery jobs in `billing_project_id` and reads approved datasets in `data_project_id`.
-- Terraform sets daily byte caps (`QueryUsagePerDay`, `QueryUsagePerUserPerDay`) on `billing_project_id` through the Cloud Quotas API.
+- Terraform sets daily byte caps (`QueryUsagePerDay`, `QueryUsagePerUserPerDay`) on `billing_project_id` through the Cloud Quotas API. BigQuery enforces them approximately, and every caller shares them, because all queries run as the gateway's one service account. The hard limit per query is the job's `maximum_bytes_billed` (`bigquery.limits.max_bytes_billed_gib`). The Billing Budget only sends alert emails; it never stops jobs.
 - A precondition refuses `enable_query_quotas = true` when `billing_project_id == data_project_id`, so gateway quotas never throttle dbt, Dataform or ingestion jobs in the warehouse project.
 
 ## Example `terraform.tfvars`
@@ -78,7 +78,7 @@ From the Refdesk repository root, place your estate directory inside the build c
 gcloud builds submit \
   --project=acme-analytics-mcp \
   --config=cloudbuild.yaml \
-  --substitutions=_REGION=europe-west4,_REPO=refdesk,_IMAGE=gateway,_TAG=v0.2.0,_ESTATE_DIR=./estate
+  --substitutions=_REGION=europe-west4,_REPO=refdesk,_IMAGE=gateway,_TAG=v0.2.1,_ESTATE_DIR=./estate
 ```
 
 Deploy Cloud Run with that image, run the smoke test, then send one permitted `run_query` and one `report_feedback` so Cloud Logging creates both sink tables:
@@ -86,10 +86,10 @@ Deploy Cloud Run with that image, run the smoke test, then send one permitted `r
 ```bash
 cd terraform
 terraform apply -var-file=terraform.tfvars \
-  -var="gateway_image_uri=europe-west4-docker.pkg.dev/acme-analytics-mcp/refdesk/gateway:v0.2.0"
+  -var="gateway_image_uri=europe-west4-docker.pkg.dev/acme-analytics-mcp/refdesk/gateway:v0.2.1"
 
 export REFDESK_URL="$(terraform output -raw mcp_endpoint_url)"
-REFDESK_KEY="<smoke-test-key>" ../scripts/smoke_test.py
+REFDESK_KEY="<smoke-test-key>" ../scripts/smoke_test.py   # static-key smoke test
 
 # Seed mcp_feedback (use a table from your own estate)
 curl -fsS "$REFDESK_URL" \
@@ -99,7 +99,7 @@ curl -fsS "$REFDESK_URL" \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"report_feedback","arguments":{"kind":"feature_request","summary":"Stage 2 sink seed verification.","related_tables":["curated_mart.orders_daily"]}}}'
 ```
 
-`scripts/smoke_test.py --with-data` defaults to the synthetic `examples/acme-commerce` tables. For your own estate, set `REFDESK_SMOKE_SQL`, `REFDESK_SMOKE_PII_SQL` and `REFDESK_SMOKE_TABLE` to an allowed query, a query that `global.personal_data_restricted` denies and a table to name in the feedback record (see [Getting Started](/docs/getting-started/#4-run-the-gateway-and-smoke-test)), or run the plain smoke test plus your own `run_query` call.
+`scripts/smoke_test.py` is a static-key-only smoke test: besides the key, it requires the OAuth discovery path to return `404`. Run it before turning on OAuth. Once OAuth is configured with `REFDESK_OAUTH_RESOURCE` or allowed hosts, discovery answers `200` and the script fails, even when `auth.allow_static_keys_with_oauth: true` keeps the static key working (see [Authentication](/docs/authentication/#upgrading-a-mixed-deployment-from-020)). Then check discovery and a signed-in client, and use an opted-in static key only for authenticated `POST /mcp` probes such as the `curl` call above. `--with-data` defaults to the synthetic `examples/acme-commerce` tables. For your own estate, set `REFDESK_SMOKE_SQL`, `REFDESK_SMOKE_PII_SQL` and `REFDESK_SMOKE_TABLE` to an allowed query, a query that `global.personal_data_restricted` denies and a table to name in the feedback record (see [Getting Started](/docs/getting-started/#4-run-the-gateway-and-smoke-test)), or run the plain smoke test plus your own `run_query` call.
 
 ### Stage 3 — BigQuery views
 
@@ -107,11 +107,21 @@ After 1–2 minutes, Cloud Logging has created `mcp_telemetry.run_googleapis_com
 
 ```bash
 terraform apply -var-file=terraform.tfvars \
-  -var="gateway_image_uri=europe-west4-docker.pkg.dev/acme-analytics-mcp/refdesk/gateway:v0.2.0" \
+  -var="gateway_image_uri=europe-west4-docker.pkg.dev/acme-analytics-mcp/refdesk/gateway:v0.2.1" \
   -var="create_ri_views=true"
 ```
 
 `v_feedback_requesters` holds requester emails only when [requester email](/docs/authentication/#requester-email) is on.
+
+## Upgrading from 0.2.0
+
+0.2.1 changes three things a running deployment can observe:
+
+1. **Demand views first.** `v_feedback_requesters` now projects `related_tables`, and `v_demand_clusters` keys a report that names a bare column (`missing_entity: discount_code`) with exactly one related table under that table's column (`column:curated_mart.orders_daily.discount_code`), so it joins the policy denials for that column. Re-apply Stage 3 before upgrading the CLI that runs `notify-shipped` or `demand`: the 0.2.1 CLI selects `related_tables` and fails against the 0.2.0 view. Clusters keyed this way get a new `cluster_key`; issues, specs and `shipped.yaml` entries that recorded the old `entity:` key keep it, and `notify-shipped` notifies nobody for an entry whose key no longer matches.
+2. **Static keys with OAuth.** A deployment with `REFDESK_OAUTH_*` set now accepts only OAuth tokens. Set `auth.allow_static_keys_with_oauth: true` first if static keys must keep working (see [Authentication](/docs/authentication/#upgrading-a-mixed-deployment-from-020)).
+3. **Exact NUMERIC values.** `run_query` returns `NUMERIC` and `BIGNUMERIC` cells as exact fixed-point JSON strings (`"1234.50"`), as BigQuery's REST API does, instead of JSON numbers rounded through a float. Clients that do arithmetic on those cells must parse them.
+
+Refused SQL text is also no longer logged by default; set `telemetry.log_refused_sql: true` to keep it.
 
 ## Connect Claude for Teams
 

@@ -15,5 +15,7 @@ COPY ${ESTATE_DIR}/ /app/config/
 RUN pip install --no-cache-dir . && refdesk inspect --config /app/config/gateway.yaml
 ENV REFDESK_CONFIG=/app/config/gateway.yaml
 USER refdesk
-# Cloud Run sets PORT; --proxy-headers lets DNS-rebinding Host validation see the public hostname.
-CMD exec uvicorn refdesk.server:app --host 0.0.0.0 --port ${PORT:-8080} --proxy-headers --forwarded-allow-ips='*'
+# Cloud Run sets PORT. --proxy-headers takes only the scheme and client address from X-Forwarded-Proto/For; Host checks
+# and OAuth discovery always read the Host header, never X-Forwarded-Host. Cloud Run's front end is the container's only
+# peer, so any forwarder is trusted by default; set REFDESK_FORWARDED_ALLOW_IPS to narrow that behind another proxy.
+CMD exec uvicorn refdesk.server:app --host 0.0.0.0 --port "${PORT:-8080}" --proxy-headers --forwarded-allow-ips "${REFDESK_FORWARDED_ALLOW_IPS:-*}"

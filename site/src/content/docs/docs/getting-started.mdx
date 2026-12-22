@@ -7,23 +7,23 @@ Once installed, catalog inspection, skill export and local policy checks run com
 
 ## 1. Install and run tests
 
-Requires Python 3.11+. Install the CLI from PyPI with [`uv`](https://docs.astral.sh/uv/) (or `pip install refdesk==0.2.0`):
+Requires Python 3.11+. Install the CLI from PyPI with [`uv`](https://docs.astral.sh/uv/) (or `pip install refdesk==0.2.1`):
 
 ```bash
-uv tool install refdesk==0.2.0
+uv tool install refdesk==0.2.1
 refdesk --version
 # or run it once without installing
-uvx refdesk@0.2.0 --help
+uvx refdesk@0.2.1 --help
 ```
 
-For a strict production lock, install from a fully hashed requirements file (`refdesk==0.2.0 --hash=sha256:<digest>` and every dependency, for example from `uv pip compile --generate-hashes`) with `pip install --require-hashes -r requirements.txt`. To install from source, use the Git tag: `uv tool install --from git+https://github.com/datatovalue/refdesk@v0.2.0 refdesk`.
+For a strict production lock, install from a fully hashed requirements file (`refdesk==0.2.1 --hash=sha256:<digest>` and every dependency, for example from `uv pip compile --generate-hashes`) with `pip install --require-hashes -r requirements.txt`. To install from source, use the Git tag: `uv tool install --from git+https://github.com/datatovalue/refdesk@v0.2.1 refdesk`.
 
 The commands below use the bundled examples, so clone the tag and install it with its test dependencies:
 
 ```bash
-git clone --branch v0.2.0 https://github.com/datatovalue/refdesk && cd refdesk
+git clone --branch v0.2.1 https://github.com/datatovalue/refdesk && cd refdesk
 uv venv --python 3.12 .venv
-uv pip install --python .venv/bin/python -e ".[dev]"
+uv pip install --python .venv/bin/python -e ".[dev,eval]"
 .venv/bin/pytest -q
 ```
 
@@ -38,9 +38,11 @@ uv pip install --python .venv/bin/python -e ".[dev]"
 Export a companion Claude skill as Markdown or as an uploadable `.zip` holding `<slug>/SKILL.md` (when running over HTTP, Refdesk also serves a group- and selector-scoped `skill://<slug>/SKILL.md` natively via `io.modelcontextprotocol/skills`):
 
 ```bash
-.venv/bin/refdesk export-skill --config examples/standalone/gateway.yaml --out SKILL.md
-.venv/bin/refdesk export-skill --config examples/standalone/gateway.yaml --zip refdesk-skill.zip
+.venv/bin/refdesk export-skill --config examples/standalone/gateway.yaml --groups group:default/analytics --out SKILL.md
+.venv/bin/refdesk export-skill --config examples/standalone/gateway.yaml --groups group:default/analytics --zip refdesk-skill.zip
 ```
+
+`--groups` exports only what those groups may use. Without it, the skill lists every configured metric and concept and every declared table in `allowed_datasets`, and the command prints a warning on stderr when the config has policies.
 
 ## 3. Check allowed and blocked queries
 

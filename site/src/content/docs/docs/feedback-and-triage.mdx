@@ -19,7 +19,7 @@ Fields (`dev.refdesk.feedback.v1`, see [Open Schemas](/docs/schemas/)):
 - **Context:** `impact` (`blocked`, `worked_around`, `friction`), `goal` (≤ 300 characters), `missing_entity`, `stuck_metric`, `expected_vs_actual`, `related_tables`, `related_job_id`, `suggested_grain`.
 - **Added by Refdesk** from server context, never from arguments: `client`, `actor_id`, `actor_groups`, `rid`, `trace_id`. `feedback.requester_identity` can drop these keys or add a verified email; see [Requester email](/docs/authentication/#requester-email).
 
-Refdesk rejects a submission before logging it when any text field holds an email address, a common API token, JWT or database URI, or four or more tabs or pipes (a pasted result table), and when a `(client, actor_id)` exceeds `feedback.rate_limit_per_hour` (default `10`).
+Refdesk rejects a submission before logging it when any text field holds an email address, a common API token, JWT or database URI, or four or more tabs or pipes (a pasted result table), when a `related_tables` entry is blank or holds anything but letters, digits, `_`, `.` and `-` (surrounding whitespace and one enclosing pair of backticks are fine and are not stored; a stray backtick is not), and when a `(client, actor_id)` exceeds `feedback.rate_limit_per_hour` (default `10`).
 
 ## Read the inbox: `refdesk triage`
 
@@ -45,7 +45,7 @@ triage:
 `synth-ticket` joins four read-only sources and exports no warehouse rows:
 
 1. The feedback record (`--latest`, `--feedback-id fb_...`, or offline `--feedback-json file.json`).
-2. 30 days of related failures, error classes, SQL fingerprints and actor counts from `mcp_telemetry.v_events` and `INFORMATION_SCHEMA.JOBS_BY_PROJECT`. Literals in refused SQL are stripped.
+2. 30 days of related failures, error classes, SQL fingerprints and actor counts from `mcp_telemetry.v_events` and `INFORMATION_SCHEMA.JOBS_BY_PROJECT`. Refused SQL text is available only when `telemetry.log_refused_sql: true` (off by default), and its literals are stripped. Unique actors are distinct pseudonymous OAuth `actor_id`s plus one per static-key client name, so a shared connector counts once however many people use it.
 3. Live `INFORMATION_SCHEMA.COLUMNS` metadata across `data_project` (with `--live-bq`).
 4. Your Stringline or YAML contracts, policies and `CODEOWNERS`.
 
@@ -70,7 +70,7 @@ A column matched outside your ODCS contracts is marked `personal_data: "unclassi
 
 ### Open a GitHub issue
 
-`--create-github-issue` files the ticket with the `gh` CLI (an argument list, no shell). Before publishing, Refdesk strips control characters, escapes HTML, neutralizes `@user`, `@org/team`, `@channel`, `@here` and `@everyone` mentions, breaks backtick spans, and redacts `failed_sql_sample` literals:
+`--create-github-issue` files the ticket with the `gh` CLI (an argument list, no shell). Before publishing, Refdesk strips control characters, escapes HTML, neutralizes `@user`, `@org/team`, `@channel`, `@here` and `@everyone` mentions, breaks backtick spans, and redacts literals in `failed_sql_sample` (empty unless `telemetry.log_refused_sql` is on):
 
 ```bash
 # Preview the gh arguments and the sanitized body

@@ -9,6 +9,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import re
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -268,7 +269,8 @@ def test_p09_customer_events_holds_personal_data(gateway, cfg):
 def test_p10_finance_data_and_news_are_finance_only(gateway, cfg):
     sql = "SELECT SUM(cogs_eur) AS cogs FROM curated_mart.finance_margin_daily WHERE margin_date = DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY)"
     assert "not permitted" in rejected(gateway, sql, MARKETING)
-    assert query(gateway, sql, FINANCE)["rows"][0]["cogs"] > 0
+    cogs = query(gateway, sql, FINANCE)["rows"][0]["cogs"]
+    assert isinstance(cogs, str) and Decimal(cogs) > 0  # NUMERIC arrives as an exact fixed-point string
     news = {g: [w["summary"] for w in as_groups(g, gateway().list_tables).get("whats_new", [])] for g in (MARKETING, FINANCE)}
     assert not any("gross_margin" in s for s in news[MARKETING])
     assert any("gross_margin" in s for s in news[FINANCE])

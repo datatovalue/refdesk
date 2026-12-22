@@ -379,6 +379,7 @@ def requester_recipients(entry: ShippedEntry, rows: list[dict[str, Any]], counts
         try:
             key = spec_mod.cluster_key(spec_mod.natural_key(
                 feedback_id=feedback_id, missing_entity=row.get("missing_entity"), stuck_metric=row.get("stuck_metric"),
+                related_tables=row.get("related_tables"),
             ))
         except (ValueError, AttributeError, TypeError):
             key = None
