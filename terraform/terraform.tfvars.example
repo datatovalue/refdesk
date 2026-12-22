@@ -38,7 +38,8 @@ grant_triage_metadata_viewer = true
 # oauth_audience = "https://mcp.acme.example/mcp"
 
 # Optional: pin Secret Manager replicas when an org policy (constraints/gcp.resourceLocations) rejects automatic
-# replication. Changing this on an existing secret replaces it: add its secret versions again afterwards.
+# replication. Changing this on an existing secret replaces it and destroys its versions: export them first, add them
+# back afterwards (the salt with the same value). See README.md, "Secret replication".
 # secret_replica_locations = ["europe-west4"]
 
 # Optional: serve an estate whose contracts name another environment's project (sets REFDESK_PROJECT_MAP).

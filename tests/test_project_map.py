@@ -27,7 +27,7 @@ from refdesk import config as config_mod
 from refdesk import spec as spec_mod
 from refdesk import verify_isolation as vi
 from refdesk.auth import current_actor_groups
-from refdesk.config import GatewayConfig, load_gateway_config
+from refdesk.config import GatewayConfig, TableSpec, load_gateway_config
 from refdesk.policy import PolicyEngine
 from refdesk.server import GatewayRuntime
 from refdesk.shipped import add_entry, entry_visible
@@ -295,6 +295,7 @@ def _load_map(tmp_path: Path, project_map, monkeypatch=None, env: str | None = N
     {"acme-prod": "acme-dev", "acme-dev": "acme-test"},
     {"acme-prod": "acme-dev", "acme-dev": "acme-prod"},
     {"acme-prod": "acme-prod", "acme-other": "acme-prod"},
+    {"acme-prod": "ACME-PROD", "acme-other": "acme-prod"},
 ])
 def test_shared_targets_case_duplicates_chains_and_swaps_fail_closed(tmp_path, monkeypatch, project_map):
     with pytest.raises(ValueError, match="bigquery.project_map"):
@@ -319,6 +320,104 @@ def test_an_identity_entry_is_a_no_op(tmp_path):
     cfg = _load_map(tmp_path / "identity", {"acme-prod": "acme-prod"})
     assert cfg.project_map == {"acme-prod": "acme-prod"}
     assert dataclasses.replace(cfg, project_map={}) == base
+
+
+def test_an_identity_entry_in_another_letter_case_rewrites_no_spelling(tmp_path):
+    bigquery = {"allowed_datasets": ["acme-prod.curated"], "authorized_view_upstream_datasets": ["acme-prod.staging"]}
+    base = load_gateway_config(standalone(tmp_path / "base", bigquery=bigquery, policies=POLICIES))
+    cfg = load_gateway_config(standalone(
+        tmp_path / "identity", bigquery={**bigquery, "project_map": {"acme-prod": "ACME-PROD"}}, policies=POLICIES))
+    assert cfg.project_map == {"acme-prod": "ACME-PROD"}
+    assert cfg.data_project == "acme-prod"
+    assert (cfg.allowed_datasets, cfg.authorized_view_upstream_datasets) == (
+        (("acme-prod", "curated"),), (("acme-prod", "staging"),))
+    assert [t.fq_name for t in cfg.tables] == ["acme-prod.curated.orders"]
+    assert dataclasses.replace(cfg, project_map={}) == base
+
+
+DUPLICATE_KEY_GATEWAY = """\
+bigquery:
+  billing_project: acme-refdesk
+  data_project: acme-prod
+  default_dataset: curated
+  allowed_datasets: [acme-prod.curated]
+  project_map:
+    acme-prod: acme-dev
+    acme-prod: acme-test
+tables:
+  - project: acme-prod
+    dataset: curated
+    table: orders
+    columns: [{name: orders, type: INT64, personal_data: none}]
+"""
+
+
+@pytest.mark.parametrize("env", [None, "{}", '{"acme-prod": "acme-dev"}'])
+def test_a_source_given_twice_in_gateway_yaml_fails_even_under_an_environment_map(tmp_path, monkeypatch, env):
+    """PyYAML would keep the last of two keys; the loader refuses the second before any map is built, whatever
+    REFDESK_PROJECT_MAP says."""
+    if env is not None:
+        monkeypatch.setenv("REFDESK_PROJECT_MAP", env)
+    path = tmp_path / "gateway.yaml"
+    path.write_text(DUPLICATE_KEY_GATEWAY, encoding="utf-8")
+    with pytest.raises(ValueError, match=r"gateway\.yaml line 8: bigquery\.project_map gives key 'acme-prod' twice"):
+        load_gateway_config(path)
+    path.write_text(DUPLICATE_KEY_GATEWAY.replace("    acme-prod: acme-test\n", ""), encoding="utf-8")
+    assert load_gateway_config(path).tables[0].fq_name == ("acme-prod" if env == "{}" else "acme-dev") + ".curated.orders"
+
+
+@pytest.mark.parametrize("replace, message", [
+    # Quoting does not make a second key.
+    (("    acme-prod: acme-test\n", '    "acme-prod": acme-test\n'), r"line 8: bigquery\.project_map gives key 'acme-prod'"),
+    # A key merged in with `<<` and given again.
+    (("  project_map:\n    acme-prod: acme-dev\n    acme-prod: acme-test\n",
+      "  base_map: &base {acme-prod: acme-dev}\n  project_map:\n    <<: *base\n    acme-prod: acme-test\n"),
+     r"bigquery\.project_map gives key 'acme-prod'"),
+    # A second `project_map:` under `bigquery`.
+    (("    acme-prod: acme-test\n", "  project_map: {acme-prod: acme-test}\n"),
+     r"line 8: bigquery gives key 'project_map' twice"),
+    # A second top-level `bigquery:`.
+    (("    acme-prod: acme-test\n", "bigquery: {billing_project: acme-refdesk, default_dataset: curated}\n"),
+     r"line 8: the top level gives key 'bigquery' twice"),
+])
+def test_every_route_to_a_second_project_map_entry_fails_the_load(tmp_path, monkeypatch, replace, message):
+    monkeypatch.setenv("REFDESK_PROJECT_MAP", "{}")
+    path = tmp_path / "gateway.yaml"
+    path.write_text(DUPLICATE_KEY_GATEWAY.replace(*replace), encoding="utf-8")
+    # The merge case also adds `base_map`, not a gateway.yaml key: the duplicate must fail before the unknown key.
+    with pytest.raises(ValueError, match=message):
+        load_gateway_config(path)
+
+
+def test_a_repeated_key_outside_the_project_map_still_keeps_the_last(tmp_path):
+    path = tmp_path / "gateway.yaml"
+    path.write_text(
+        DUPLICATE_KEY_GATEWAY.replace("    acme-prod: acme-test\n", "")
+        + "server: {name: First}\nserver: {name: Second}\n",
+        encoding="utf-8",
+    )
+    assert load_gateway_config(path).server_name == "Second"
+
+
+def test_yaml_anchors_aliases_and_merge_keys_still_load(tmp_path):
+    path = tmp_path / "gateway.yaml"
+    path.write_text(
+        "bigquery:\n"
+        "  billing_project: acme-refdesk\n"
+        "  data_project: acme-prod\n"
+        "  default_dataset: curated\n"
+        "  allowed_datasets: [acme-prod.curated]\n"
+        "tables:\n"
+        "  - &orders {project: acme-prod, dataset: curated, table: orders,\n"
+        "             columns: [&count {name: orders, type: INT64, personal_data: none}]}\n"
+        "  - <<: *orders\n"
+        "    table: orders_by_day\n"
+        "    columns: [*count]\n",
+        encoding="utf-8",
+    )
+    cfg = load_gateway_config(path)
+    assert [(t.fq_name, [c.name for c in t.columns]) for t in cfg.tables] == [
+        ("acme-prod.curated.orders", ["orders"]), ("acme-prod.curated.orders_by_day", ["orders"])]
 
 
 @pytest.mark.parametrize("bad", [
@@ -393,6 +492,29 @@ def test_two_datasets_that_map_to_one_fail_the_load(tmp_path, setting):
     assert getattr(ok, setting) == (("acme-dev", "curated"),)
 
 
+@pytest.mark.parametrize("allowed, upstream", [
+    (["acme-prod.curated", "acme-prod.staging"], ["acme-dev.staging"]),
+    (["acme-prod.curated", "acme-dev.staging"], ["acme-prod.staging"]),
+])
+def test_a_direct_and_an_upstream_dataset_that_map_to_one_fail_the_load(tmp_path, allowed, upstream):
+    """Checked separately, each list is fine, but the upstream-only dataset would merge into a directly allowed one."""
+    bigquery = {"project_map": MAP, "allowed_datasets": allowed, "authorized_view_upstream_datasets": upstream}
+    with pytest.raises(ValueError, match=(
+        r"`bigquery.allowed_datasets` and `bigquery.authorized_view_upstream_datasets`: "
+        r"`acme-(prod|dev)\.staging` and `acme-(prod|dev)\.staging` both map to `acme-dev\.staging`"
+    )):
+        load_gateway_config(standalone(tmp_path, bigquery=bigquery))
+
+
+def test_one_source_dataset_may_sit_in_both_dataset_lists(tmp_path):
+    cfg = load_gateway_config(standalone(tmp_path, bigquery={
+        "project_map": MAP, "allowed_datasets": ["acme-prod.curated", "acme-prod.staging"],
+        "authorized_view_upstream_datasets": ["ACME-PROD.staging", "acme-prod.raw"],
+    }))
+    assert cfg.allowed_datasets == (("acme-dev", "curated"), ("acme-dev", "staging"))
+    assert cfg.authorized_view_upstream_datasets == (("acme-dev", "staging"), ("acme-dev", "raw"))
+
+
 # --- Policies, metrics and shipped entries follow their tables ----------------------------------------------------
 
 POLICIES = [
@@ -418,6 +540,67 @@ def test_an_unmapped_three_part_policy_naming_the_target_project_fails_the_load(
     policies = [*POLICIES, {"id": "yaml.dev_forbid", "effect": "forbid", "resource_id": "acme-dev.curated.orders"}]
     with pytest.raises(ValueError, match="Policy `yaml.dev_forbid` resource `acme-dev.curated.orders` names project"):
         load_gateway_config(standalone(tmp_path, bigquery={"project_map": MAP}, policies=policies))
+
+
+# A table whose 3-part `id` is an alias, not its physical name: rules may name it by that alias.
+ALIASED_ORDERS = {
+    "id": "acme-prod.curated.orders_v1", "project": "acme-prod", "dataset": "curated", "table": "orders",
+    "description": "Daily orders.",
+    "columns": [
+        {"name": "order_date", "type": "DATE", "personal_data": "none"},
+        {"name": "email", "type": "STRING", "personal_data": "direct"},
+    ],
+}
+ALIAS_PERMIT = {"id": "yaml.orders_read", "effect": "permit", "resource_id": "acme-prod.curated.orders",
+                "groups": [*ANALYTICS, *MARKETING]}
+
+
+def _aliased(tmp_path: Path, project_map, policies) -> tuple[TableSpec, PolicyEngine, str]:
+    """The aliased table, its policy engine, and the project it should land in."""
+    bigquery = {"project_map": project_map} if project_map else {}
+    cfg = load_gateway_config(standalone(tmp_path, bigquery=bigquery, tables=[ALIASED_ORDERS], policies=policies))
+    (orders,) = cfg.tables
+    return orders, PolicyEngine(cfg), project_map["acme-prod"] if project_map else "acme-prod"
+
+
+@pytest.mark.parametrize("project_map", [None, MAP])
+def test_a_dataset_forbid_on_a_three_part_id_alias_stays_enforced(tmp_path, project_map):
+    forbid = {"id": "yaml.marketing_never_v1", "effect": "forbid", "resource_id": "acme-prod.curated.orders_v1",
+              "groups": list(MARKETING)}
+    orders, engine, project = _aliased(tmp_path, project_map, [ALIAS_PERMIT, forbid])
+    assert engine.can_access_table(ANALYTICS, orders).rule_id == "yaml.orders_read"
+    denied = engine.can_access_table(MARKETING, orders)
+    assert (denied.allowed, denied.rule_id) == (False, "yaml.marketing_never_v1")
+    assert (orders.fq_name, orders.dataset_id) == (f"{project}.curated.orders", f"{project}.curated.orders_v1")
+
+
+@pytest.mark.parametrize("project_map", [None, MAP])
+def test_a_column_forbid_on_a_three_part_id_alias_stays_enforced(tmp_path, project_map):
+    forbid = {"id": "yaml.no_email_v1", "effect": "forbid", "resource_kind": "column",
+              "resource_id": "acme-prod.curated.orders_v1", "columns": ["email"]}
+    orders, engine, project = _aliased(tmp_path, project_map, [ALIAS_PERMIT, forbid])
+    assert [(c.name, d.rule_id) for c, d in engine.restricted_columns(ANALYTICS, orders)] == [
+        ("email", "yaml.no_email_v1")]
+    assert (orders.fq_name, orders.dataset_id) == (f"{project}.curated.orders", f"{project}.curated.orders_v1")
+
+
+def test_a_three_part_id_alias_naming_the_target_project_fails_the_load(tmp_path):
+    """Unmapped, the alias matches no rule. Mapped, the `permit` on `acme-prod.curated.orders` would become
+    `acme-dev.curated.orders` and grant the unrelated table that only carries that name as its alias."""
+    vault = {"id": "acme-dev.curated.orders", "project": "acme-shared", "dataset": "vault", "table": "secret",
+             "columns": [{"name": "token", "type": "STRING", "personal_data": "none"}]}
+    tables = [{**ALIASED_ORDERS, "id": "curated.orders"}, vault]
+    bigquery = {"allowed_datasets": ["acme-prod.curated", "acme-shared.vault"]}
+    permit = {**ALIAS_PERMIT, "groups": list(ANALYTICS)}
+    unmapped = load_gateway_config(standalone(tmp_path / "unmapped", bigquery=bigquery, tables=tables, policies=[permit]))
+    secret = next(t for t in unmapped.tables if t.table == "secret")
+    assert not PolicyEngine(unmapped).can_access_table(ANALYTICS, secret).allowed
+    with pytest.raises(ValueError, match=(
+        r"Table `acme-shared\.vault\.secret` id `acme-dev\.curated\.orders` names project `acme-dev`, "
+        r"which `project_map` maps `acme-prod` to"
+    )):
+        load_gateway_config(standalone(
+            tmp_path / "mapped", bigquery={**bigquery, "project_map": MAP}, tables=tables, policies=[permit]))
 
 
 METRIC = {"name": "orders_total", "sql": "SUM(orders)", "executable": True, "date_field": "order_date"}

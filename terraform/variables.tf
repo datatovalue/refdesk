@@ -248,9 +248,10 @@ variable "actor_hash_salt_secret_id" {
 }
 
 variable "secret_replica_locations" {
-  description = "Secret Manager replica locations for the gateway keys secret and, with oauth_issuer set, the actor hash salt secret. Empty (the default) uses automatic replication. Non-empty uses user-managed replication with one replica per GCP location (for example [\"europe-west4\"]), for organizations whose constraints/gcp.resourceLocations policy rejects automatic replication. Changing replication on an existing secret replaces the secret (ForceNew), so its secret versions must be added again."
+  description = "Secret Manager replica locations for the gateway keys secret and, with oauth_issuer set, the actor hash salt secret. Empty (the default) uses automatic replication. Non-empty uses user-managed replication with one replica per GCP location (for example [\"europe-west4\"]), for organizations whose constraints/gcp.resourceLocations policy rejects automatic replication. Changing replication on an existing secret replaces the secret (ForceNew) and destroys its versions: export them before applying, then add them again, the actor hash salt with the same value (a new salt changes every pseudonymous actor_id). New Cloud Run instances cannot start until both are back, since they read version latest."
   type        = list(string)
   default     = []
+  nullable    = false
 
   validation {
     condition     = alltrue([for location in var.secret_replica_locations : can(regex("^[a-z][a-z0-9-]{1,62}$", location))])
@@ -267,6 +268,7 @@ variable "project_map" {
   description = "Optional map rewriting the BigQuery project IDs a shared estate declares (for example { \"acme-prod\" = \"acme-dev\" }) when deploying it to another environment. Passed to Cloud Run as REFDESK_PROJECT_MAP (JSON) only when non-empty; it then overrides bigquery.project_map in gateway.yaml."
   type        = map(string)
   default     = {}
+  nullable    = false
 
   # The gateway's own rules (config.normalize_project_map), so a map it would refuse at startup fails the plan instead.
   validation {

@@ -1061,3 +1061,38 @@ run "reject_invalid_project_map_ids" {
 
   expect_failures = [var.project_map]
 }
+
+run "null_secret_replica_locations_means_automatic_replication" {
+  command = plan
+
+  variables {
+    oauth_issuer             = "https://mcp.acme.example"
+    oauth_jwks_uri           = "https://mcp.acme.example/.well-known/jwks.json"
+    oauth_audience           = "https://mcp.acme.example/mcp"
+    secret_replica_locations = null
+  }
+
+  assert {
+    condition = alltrue([
+      for secret in [google_secret_manager_secret.gateway_keys, google_secret_manager_secret.actor_hash_salt[0]] : (
+        length(one(secret.replication).auto) == 1 && length(one(secret.replication).user_managed) == 0
+      )
+    ])
+    error_message = "secret_replica_locations = null must fall back to the default (automatic replication), not fail on iterating null."
+  }
+}
+
+run "null_project_map_sets_no_environment_map" {
+  command = plan
+
+  variables {
+    project_map = null
+  }
+
+  assert {
+    condition = !contains([
+      for env in one(one(google_cloud_run_v2_service.gateway[0].template).containers).env : env.name
+    ], "REFDESK_PROJECT_MAP")
+    error_message = "project_map = null must fall back to the default (no REFDESK_PROJECT_MAP), not fail on iterating null."
+  }
+}

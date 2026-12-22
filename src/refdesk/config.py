@@ -583,7 +583,8 @@ def normalize_project_map(raw: Any, setting: str) -> dict[str, str]:
     Fails closed on anything that is not a mapping (a YAML `project_map:` with nothing under it too), a key or value
     that is not a project ID (`PROJECT_MAP_ID`), a source given twice in any letter case, two sources with one target,
     and a chained or swapped map: a non-identity entry's target may not be another entry's source, nor its source
-    another entry's target. An identity entry (`acme-prod: acme-prod`) is a no-op."""
+    another entry's target. An identity entry (`acme-prod: acme-prod`, in any letter case) is a no-op that still
+    counts as its target's one source."""
     if not isinstance(raw, dict):
         raise ValueError(f"`{setting}` must be a mapping of source project -> target project (got {raw!r:.80}).")
     out: dict[str, str] = {}
@@ -652,14 +653,15 @@ def _load_project_map(bq_cfg: dict[str, Any]) -> dict[str, str]:
 
 
 class _ProjectMapper:
-    """Rewrites every project reference of a loaded config with a project map, failing closed. A declaration that
+    """Rewrites a loaded config's table, dataset and policy project references with a project map, failing closed
+    (`billing_project`, policy-tag taxonomies, metric SQL and free text stay as written). A declaration that
     already names a mapped target project (a key of `sources_of`) fails the load: once mapped, it could collide with a
     mapped table, or be served through a mapped `allowed_datasets` entry it was never allowed by."""
 
     def __init__(self, project_map: dict[str, str]):
-        self.project_map = {src.lower(): dst for src, dst in project_map.items()}
-        # Identity entries map nothing, so their projects are not targets.
-        self.sources_of = {dst.lower(): src for src, dst in self.project_map.items() if src != dst.lower()}
+        # Identity entries (`acme-prod: ACME-PROD` too) map nothing: they rewrite no spelling and name no target.
+        self.project_map = {src.lower(): dst for src, dst in project_map.items() if src.lower() != dst.lower()}
+        self.sources_of = {dst.lower(): src for src, dst in self.project_map.items()}
 
     def project(self, project: str) -> str:
         return self.project_map.get(project.lower(), project)
@@ -672,29 +674,39 @@ class _ProjectMapper:
                 "with, or be served as, a mapped one."
             )
 
-    def datasets(self, pairs: tuple[tuple[str, str], ...], setting: str) -> tuple[tuple[str, str], ...]:
-        """Each `(project, dataset)` mapped; two entries from different projects that map to one dataset fail."""
-        owners: dict[tuple[str, str], str] = {}
+    def datasets(
+        self, pairs: tuple[tuple[str, str], ...], setting: str, owners: dict[tuple[str, str], tuple[str, str]]
+    ) -> tuple[tuple[str, str], ...]:
+        """Each `(project, dataset)` mapped. `owners` (mapped dataset -> pre-map project and setting) is shared by
+        `allowed_datasets` and `authorized_view_upstream_datasets`, so two entries from different projects that map to
+        one dataset fail across both lists too: an upstream-only dataset must never merge into a directly allowed one.
+        The same dataset of the same pre-map project may sit in both lists."""
         out: list[tuple[str, str]] = []
         for project, dataset in pairs:
             mapped = (self.project(project), dataset)
-            other = owners.setdefault(dataset_key(*mapped), project)
+            other, other_setting = owners.setdefault(dataset_key(*mapped), (project, setting))
             if other.lower() != project.lower():
+                where = f"`{setting}`" if other_setting == setting else f"`{other_setting}` and `{setting}`"
                 raise ValueError(
-                    f"`{setting}`: `{other}.{dataset}` and `{project}.{dataset}` both map to "
+                    f"{where}: `{other}.{dataset}` and `{project}.{dataset}` both map to "
                     f"`{mapped[0]}.{dataset}`. List the dataset once, in its source project."
                 )
             out.append(mapped)
         return tuple(dict.fromkeys(out))
 
     def tables(self, tables: list[TableSpec]) -> list[TableSpec]:
-        """Each table in its mapped project. Two declarations from different projects that map to one table fail; an
-        overlay of the same table from the same project stays an overlay."""
+        """Each table in its mapped project, and a 3-part `id` alias (`acme-prod.curated.orders_v1`) with it, since a
+        policy may name the table by that alias. Two declarations from different projects that map to one table fail;
+        an overlay of the same table from the same project stays an overlay."""
         owners: dict[str, str] = {}
         out: list[TableSpec] = []
         for t in tables:
             self._refuse_target(t.project, f"Table `{t.fq_name}` (declared, or inherited from `data_project`)")
-            mapped = t if self.project(t.project) == t.project else dataclasses.replace(t, project=self.project(t.project))
+            # An alias naming a target could, once its rules are rewritten, be matched by a mapped table's `permit`.
+            dataset_id = self.table_ref(t.dataset_id, f"Table `{t.fq_name}` id")
+            project = self.project(t.project)
+            mapped = t if (project, dataset_id) == (t.project, t.dataset_id) else dataclasses.replace(
+                t, project=project, dataset_id=dataset_id)
             other = owners.setdefault(mapped.physical_key.lower(), t.project)
             if other.lower() != t.project.lower():
                 raise ValueError(
@@ -1075,13 +1087,42 @@ def _load_whats_new(raw: dict[str, Any]) -> WhatsNewConfig:
     return WhatsNewConfig(**_section(raw, "whats_new", {f.name for f in dataclasses.fields(WhatsNewConfig)}))
 
 
+class _GatewayYamlLoader(yaml.SafeLoader):
+    """SafeLoader that refuses a key given twice on the way to `bigquery.project_map`, which PyYAML would resolve
+    last-wins: a second source (directly or through a `<<` merge), `project_map:` or `bigquery:` must never silently
+    pick one target. Elsewhere in gateway.yaml a repeated key still keeps the last, as before."""
+
+    def construct_document(self, node):
+        current, path = node, []
+        # At the top level only `bigquery` is checked, inside it only `project_map`, and inside the map every key.
+        for name in ("bigquery", "project_map", None):
+            if not isinstance(current, yaml.MappingNode):
+                break
+            self.flatten_mapping(current)  # resolves `<<` merges in place, as construction would
+            seen: dict[str, yaml.Node] = {}
+            for key_node, value_node in current.value:
+                if not isinstance(key_node, yaml.ScalarNode) or name not in (None, key_node.value):
+                    continue
+                if key_node.value in seen:
+                    raise ValueError(
+                        f"gateway.yaml line {key_node.start_mark.line + 1}: {'.'.join(path) or 'the top level'} gives "
+                        f"key {key_node.value!r:.80} twice, and YAML would silently keep the last. List it once."
+                    )
+                seen[key_node.value] = value_node
+            if name is None or name not in seen:
+                break
+            current = seen[name]
+            path.append(name)
+        return super().construct_document(node)
+
+
 def load_gateway_config(config_path: str | Path) -> GatewayConfig:
     """Load gateway.yaml, optionally merging a Stringline estate and the `shipped.yaml` next to it."""
     from refdesk.shipped import load_shipped
     from refdesk.stringline_loader import PolicyParseError, load_stringline_estate
 
     path = Path(config_path).resolve()
-    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    raw = yaml.load(path.read_text(encoding="utf-8"), Loader=_GatewayYamlLoader)  # a SafeLoader subclass
     raw = _known_keys({} if raw is None else raw, _TOP_LEVEL_KEYS, "gateway.yaml")
     base_dir = path.parent
 
@@ -1119,8 +1160,10 @@ def load_gateway_config(config_path: str | Path) -> GatewayConfig:
         setting="bigquery.authorized_view_upstream_datasets",
     )
     if project_map:
-        allowed_datasets = mapper.datasets(allowed_datasets, "bigquery.allowed_datasets")
-        upstream_datasets = mapper.datasets(upstream_datasets, "bigquery.authorized_view_upstream_datasets")
+        dataset_owners: dict[tuple[str, str], tuple[str, str]] = {}
+        allowed_datasets = mapper.datasets(allowed_datasets, "bigquery.allowed_datasets", dataset_owners)
+        upstream_datasets = mapper.datasets(
+            upstream_datasets, "bigquery.authorized_view_upstream_datasets", dataset_owners)
 
     lim_raw = _mapping(bq_cfg, "limits", _LIMITS_KEYS, "bigquery.limits")
     cap_gib = lim_raw.get("max_bytes_billed_gib", 10)

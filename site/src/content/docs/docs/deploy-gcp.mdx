@@ -47,8 +47,8 @@ If approved views in `curated_mart` read tables in `staging`, also list `"acme-a
 - `min_instances` (default `0`, range `0`–`10`): set `1` to keep a warm instance for shared Claude Data dashboards.
 - `max_instances` (default `3`, range `1`–`50`): at or above `min_instances`.
 - `grant_upstream_metadata_viewer` (default `false`): lets `run_query` read upstream modification times for `data_as_of_utc` on authorized views. It adds only `roles/bigquery.metadataViewer` on the datasets in `authorized_dataset_grants` and keeps their view grants.
-- `secret_replica_locations` (default `[]`, automatic replication): Secret Manager replica locations such as `["europe-west4"]`, for an organization policy on `constraints/gcp.resourceLocations` that rejects automatic replication. Changing it replaces both secrets, so add their versions again.
-- `project_map` (default `{}`): serves an estate written for another project, such as `{ "acme-prod" = "acme-dev" }`, by setting `REFDESK_PROJECT_MAP`. See [One estate in several environments](/docs/semantic-layer/#one-estate-in-several-environments).
+- `secret_replica_locations` (default `[]`, automatic replication): Secret Manager replica locations such as `["europe-west4"]`, for an organization policy on `constraints/gcp.resourceLocations` that rejects automatic replication. Changing it on an existing deployment replaces both secrets and destroys their versions: follow [Upgrading to 0.3.3](#upgrading-to-033) to export them first.
+- `project_map` (default `{}`): serves an estate written for another project, such as `{ "acme-prod" = "acme-dev" }`, by setting `REFDESK_PROJECT_MAP`. HCL keeps the last of two identical keys without an error, unlike `REFDESK_PROJECT_MAP` and `gateway.yaml`, so list each source once. See [One estate in several environments](/docs/semantic-layer/#one-estate-in-several-environments).
 
 ## Three-stage rollout
 
@@ -191,7 +191,19 @@ oauth_require_group_map = true
 
 ## Upgrading to 0.3.3
 
-No configuration change is required. `refdesk inspect` adds `project_map` and `warnings` to its JSON and prints each warning on stderr. Setting `secret_replica_locations` on an existing deployment replaces both secrets: add the keys (and in OAuth mode the salt) again with `gcloud secrets versions add`, then deploy a new revision.
+No configuration change is required. `refdesk inspect` adds `project_map` and `warnings` to its JSON and prints each warning on stderr.
+
+Setting or changing `secret_replica_locations` on an existing deployment replaces both secrets, and `terraform apply` destroys their versions, the only copies. Until both are back, new Cloud Run instances cannot start, because they read version `latest`. Before applying, export each current version to a file only you can read, outside the repository:
+
+```bash
+KEYS_FILE="$(mktemp)" SALT_FILE="$(mktemp)"
+gcloud secrets versions access latest --secret=refdesk-keys \
+  --project=acme-analytics-mcp --out-file="$KEYS_FILE"
+gcloud secrets versions access latest --secret=refdesk-actor-hash-salt \
+  --project=acme-analytics-mcp --out-file="$SALT_FILE"   # OAuth mode only
+```
+
+Then run `terraform apply`, add both versions back with `gcloud secrets versions add <secret> --project=acme-analytics-mcp --data-file=<file>`, deploy a new revision, and `rm -f "$KEYS_FILE" "$SALT_FILE"`. Re-add the salt with the same value: a new one, as `openssl rand` would make, changes every pseudonymous `actor_id` in telemetry and feedback.
 
 ## Upgrading to 0.3.2
 

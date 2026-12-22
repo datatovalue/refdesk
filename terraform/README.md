@@ -65,8 +65,11 @@ secret_replica_locations = ["europe-west4"]
 ```
 
 Each location gets one user-managed replica. Changing replication on an existing secret replaces the secret
-(`ForceNew`), which drops its versions: add the keys (and the salt) again with `gcloud secrets versions add`, then
-deploy a new revision.
+(`ForceNew`) and destroys its versions, and new Cloud Run instances cannot start until both secrets have a version
+again (they read `latest`). Before `terraform apply`, export the current versions with
+`gcloud secrets versions access latest --secret=<secret> --out-file=<file>`. Afterwards add them back with
+`gcloud secrets versions add`, the salt with the same value (a new salt changes every pseudonymous `actor_id`), then
+deploy a new revision. See [Upgrading to 0.3.3](https://refdesk.dev/docs/deploy-gcp/#upgrading-to-033).
 
 ## One estate, several environments (`project_map`)
 
@@ -80,8 +83,9 @@ project_map     = { "acme-prod" = "acme-dev" }
 
 The map reaches Cloud Run as `REFDESK_PROJECT_MAP` (JSON) only when non-empty, and then overrides
 `bigquery.project_map` in `gateway.yaml`. Like the gateway, the plan refuses invalid project IDs, two sources that
-map to one target, and chained or swapped entries. `refdesk inspect` warns about every served table that stays
-outside the data project. See
+map to one target, and chained or swapped entries. HCL itself keeps the last of two identical keys without an
+error, unlike `REFDESK_PROJECT_MAP` JSON and `gateway.yaml`, so list each source once. `refdesk inspect` warns about
+every served table that stays outside the data project. See
 [One estate in several environments](https://refdesk.dev/docs/semantic-layer/#one-estate-in-several-environments).
 
 ## Tests
