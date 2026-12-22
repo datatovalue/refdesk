@@ -52,7 +52,7 @@ refdesk spec --config gateway.yaml --cluster-key dc_434e31678e645ee0 --live-bq -
 
 | Tier | When | What happens |
 | --- | --- | --- |
-| `tier_a_safe` | `expose_existing_column` of an allowlisted, probed, positively untagged, non-personal column on a physical table the default groups see; or `add_canonical_metric` whose names collide with nothing and that reads only contracted tables | A maintainer may add `refdesk:factory-ready` |
+| `tier_a_safe` | `expose_existing_column` of an allowlisted, probed, positively untagged column labelled `personalData: none` on a physical table the default groups see; or `add_canonical_metric` whose names collide with nothing and that reads only contracted tables | A maintainer may add `refdesk:factory-ready` |
 | `tier_b_human` | Everything else, with `tier_reasons` | A person plans and implements it |
 
 ## Check a spec and a change

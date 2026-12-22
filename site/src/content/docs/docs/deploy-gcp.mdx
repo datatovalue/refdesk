@@ -84,7 +84,7 @@ From the Refdesk repository root, place your estate directory inside the build c
 gcloud builds submit \
   --project=acme-analytics-mcp \
   --config=cloudbuild.yaml \
-  --substitutions=_REGION=europe-west4,_REPO=refdesk,_IMAGE=gateway,_TAG=v0.3.1,_ESTATE_DIR=./estate
+  --substitutions=_REGION=europe-west4,_REPO=refdesk,_IMAGE=gateway,_TAG=v0.3.2,_ESTATE_DIR=./estate
 ```
 
 Deploy Cloud Run with that image, run the smoke test, then send one permitted `run_query` and one `report_feedback` so Cloud Logging creates both sink tables:
@@ -92,7 +92,7 @@ Deploy Cloud Run with that image, run the smoke test, then send one permitted `r
 ```bash
 cd terraform
 terraform apply -var-file=terraform.tfvars \
-  -var="gateway_image_uri=europe-west4-docker.pkg.dev/acme-analytics-mcp/refdesk/gateway:v0.3.1"
+  -var="gateway_image_uri=europe-west4-docker.pkg.dev/acme-analytics-mcp/refdesk/gateway:v0.3.2"
 
 export REFDESK_URL="$(terraform output -raw mcp_endpoint_url)"
 REFDESK_KEY="<smoke-test-key>" ../scripts/smoke_test.py   # static-key smoke test
@@ -107,13 +107,25 @@ curl -fsS "$REFDESK_URL" \
 
 `scripts/smoke_test.py` is a static-key-only smoke test: besides the key, it requires the OAuth discovery path to return `404`. Run it before turning on OAuth. Once OAuth is configured with `REFDESK_OAUTH_RESOURCE` or allowed hosts, discovery answers `200` and the script fails, even when `auth.allow_static_keys_with_oauth: true` keeps the static key working (see [Authentication](/docs/authentication/#upgrading-a-mixed-deployment-from-020)). Then check discovery and a signed-in client, and use an opted-in static key only for authenticated `POST /mcp` probes such as the `curl` call above. `--with-data` defaults to the synthetic `examples/acme-commerce` tables. For your own estate, set `REFDESK_SMOKE_SQL`, `REFDESK_SMOKE_PII_SQL` and `REFDESK_SMOKE_TABLE` to an allowed query, a query that `global.personal_data_restricted` denies and a table to name in the feedback record (see [Getting Started](/docs/getting-started/#4-run-the-gateway-and-smoke-test)), or run the plain smoke test plus your own `run_query` call. For a metrics-only server (`server.disable_run_query: true`), run the plain smoke test with `--metrics-only`: it expects `run_metric`, fails if `run_query` is offered, and does not require `report_feedback`, which `feedback.enabled: false` removes. `--with-data` cannot be combined with it, since its checks use `run_query`; call `run_metric` and `report_feedback` yourself instead.
 
+Then prove the reader can query each served view but not the tables behind it. Run `refdesk verify-isolation` as the reader service account and the smoke test with `--forbid-table` for each upstream table (see [`refdesk verify-isolation`](/docs/security-and-limits/#refdesk-verify-isolation)):
+
+```bash
+gcloud auth application-default login \
+  --impersonate-service-account="$(terraform output -raw reader_service_account_email)"
+refdesk verify-isolation --config ../estate/gateway.yaml   # exit 0 only when every check passes
+
+REFDESK_KEY="<smoke-test-key>" ../scripts/smoke_test.py --forbid-table acme-analytics.staging.customer_events
+```
+
+Re-run both after every publication that swaps the physical table behind a view, such as a SQLMesh snapshot: `verify-isolation` reads the current base tables from each view's dry run, so it needs no snapshot name.
+
 ### Stage 3 — BigQuery views
 
 After 1–2 minutes, Cloud Logging has created `mcp_telemetry.run_googleapis_com_stdout` and `mcp_feedback.run_googleapis_com_stdout`. Then create the views: `v_events`, `v_adoption_daily`, `v_recurring_queries`, `v_metric_and_table_gaps`, `v_friction_sessions` and `v_demand_clusters` in `mcp_telemetry`; `v_feedback`, `v_feedback_inbox` and `v_feedback_requesters` in `mcp_feedback`.
 
 ```bash
 terraform apply -var-file=terraform.tfvars \
-  -var="gateway_image_uri=europe-west4-docker.pkg.dev/acme-analytics-mcp/refdesk/gateway:v0.3.1" \
+  -var="gateway_image_uri=europe-west4-docker.pkg.dev/acme-analytics-mcp/refdesk/gateway:v0.3.2" \
   -var="create_ri_views=true"
 ```
 
@@ -174,6 +186,12 @@ oauth_require_group_map = true
 - The host of an explicit `oauth_resource` joins the Cloud Run host in `REFDESK_ALLOWED_HOSTS`. Point that domain at the service with a [Cloud Run domain mapping](https://cloud.google.com/run/docs/mapping-custom-domains) or a load balancer. A resource copied from `oauth_audience` never widens the list, because behind the Worker that host is the Worker's, so a direct IdP whose audience is the public URL still sets `oauth_resource` to it, as the Okta recipe does. Without it, requests to that host get `421` before discovery or sign-in.
 - `oauth_scopes` must not list `offline_access`, which a protected resource should not advertise.
 - The plan fails if `oauth_require_group_map` is set without `oauth_group_map`, or `oauth_subject_claim = "oid"` without `oauth_required_scopes`.
+
+## Upgrading to 0.3.2
+
+1. **Label every column.** A contracted column without an explicit personal-data label is now refused to every caller, whatever its groups. Before deploying, give every column `personalData: none` (ODCS `customProperties`) or `personal_data: "none"` (`gateway.yaml`) unless it carries personal data, and run `refdesk inspect` to check the catalog still lists them.
+2. **Reviewed descriptions.** `list_tables` and `describe_table` describe declared tables only with their contract's descriptions. A table or column whose contract has none now reads an empty description; write the reviewed text into the contract.
+3. **Isolation.** Run [`refdesk verify-isolation`](/docs/security-and-limits/#refdesk-verify-isolation) as the reader service account (Stage 2 above) to prove each view's base tables stay refused.
 
 ## Upgrading from 0.2.0
 

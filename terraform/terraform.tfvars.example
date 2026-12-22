@@ -15,7 +15,7 @@ approved_datasets = ["curated_mart"]
 
 # Stage 1 leaves the image empty; set it after `gcloud builds submit` (see https://refdesk.dev/docs/deploy-gcp/).
 gateway_image_uri = ""
-# gateway_image_uri = "europe-west4-docker.pkg.dev/acme-analytics-mcp/refdesk/gateway:v0.3.1"
+# gateway_image_uri = "europe-west4-docker.pkg.dev/acme-analytics-mcp/refdesk/gateway:v0.3.2"
 
 # true: anyone may reach Cloud Run and Refdesk authenticates each request (Bearer keys or OAuth 2.1 JWTs).
 # false: callers also need roles/run.invoker (Cloud Run IAM) or must come through IAP.

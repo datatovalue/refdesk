@@ -40,9 +40,9 @@ tables:
     partition_field: "order_date"
     require_partition_filter: true
     columns:
-      - {name: order_date, type: DATE, description: "UTC order date"}
-      - {name: orders, type: INT64, description: "Non-cancelled order count"}
-      - {name: sessions, type: INT64, description: "Site sessions"}
+      - {name: order_date, type: DATE, personal_data: "none", description: "UTC order date"}
+      - {name: orders, type: INT64, personal_data: "none", description: "Non-cancelled order count"}
+      - {name: sessions, type: INT64, personal_data: "none", description: "Site sessions"}
       - {name: customer_email, type: STRING, personal_data: "direct", description: "Restricted PII"}
 
 metrics:
