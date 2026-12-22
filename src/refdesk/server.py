@@ -445,8 +445,8 @@ class RunMetricOutput(_Output):
     display_name: str
     value: bool | int | float | str | None = Field(
         description=(
-            "The metric's value; NUMERIC and BIGNUMERIC as exact decimal strings. For a period with no rows the formula "
-            "decides: SUM, AVG, MIN, MAX and SAFE_DIVIDE give null, COUNT and COUNTIF give 0, COALESCE its fallback."
+            "The metric's value; NUMERIC and BIGNUMERIC as exact decimal strings. For a period with no rows it is "
+            "whatever the whole formula returns: SUM(x) returns null, COUNT(*) returns 0, COALESCE(SUM(x), 0) returns 0."
         ),
     )
     start_date: str

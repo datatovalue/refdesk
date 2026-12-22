@@ -15,7 +15,8 @@ EXPECTED_TOOLS = {
     "get_concept", "run_query", "report_feedback",
 }
 # --metrics-only: a server with `server.disable_run_query` runs approved metrics and offers no free-form SQL.
-METRICS_ONLY_TOOLS = (EXPECTED_TOOLS - {"run_query"}) | {"run_metric"}
+# report_feedback is optional there: `feedback.enabled: false` leaves it unregistered on a healthy server.
+METRICS_ONLY_TOOLS = (EXPECTED_TOOLS - {"run_query", "report_feedback"}) | {"run_metric"}
 PERSONAL_DATA_RULE = "global.personal_data_restricted"
 # --with-data defaults target the synthetic examples/acme-commerce estate; a key in group:default/analytics can read
 # both tables, and global.personal_data_restricted still denies it customer_email. Override them for your own estate.
@@ -147,7 +148,8 @@ def main():
     )
     parser.add_argument(
         "--metrics-only", action="store_true",
-        help="expect a metrics-only server (server.disable_run_query): run_metric offered and run_query absent; "
+        help="expect a metrics-only server (server.disable_run_query): run_metric offered, run_query absent and "
+             "report_feedback optional; "
              "not combinable with --with-data, whose queries use run_query",
     )
     args = parser.parse_args()

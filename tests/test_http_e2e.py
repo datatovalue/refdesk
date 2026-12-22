@@ -716,6 +716,11 @@ def test_smoke_test_script_has_a_metrics_only_expectation(monkeypatch, capsys):
     exit_code, report = _run_smoke_test(monkeypatch, capsys, metrics_only, ["--metrics-only"])
     assert exit_code == 0, report
     assert len(report) == 8 and all(line.startswith("PASS") for line in report), report
+    # With feedback.enabled: false the server leaves report_feedback unregistered; that is still a healthy server.
+    no_feedback = replace(metrics_only, feedback=replace(metrics_only.feedback, enabled=False))
+    exit_code, report = _run_smoke_test(monkeypatch, capsys, no_feedback, ["--metrics-only"])
+    assert exit_code == 0, report
+    assert len(report) == 8 and all(line.startswith("PASS") for line in report), report
 
     # The default expectation still wants free-form SQL, so it fails a metrics-only server ...
     exit_code, report = _run_smoke_test(monkeypatch, capsys, metrics_only, [])

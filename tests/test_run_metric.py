@@ -528,7 +528,8 @@ def test_numeric_values_stay_exact_decimal_strings(estate):
     assert as_groups(MARKETING, GatewayRuntime(cfg, bq_client=empty).run_metric, "net_revenue", *NOV)["value"] is None
     # The formula, not run_metric, decides what an empty period gives: COUNT gives 0, so null is not promised.
     described = refdesk.server.RunMetricOutput.model_fields["value"].description
-    assert "COUNT and COUNTIF give 0" in described and "null when no rows matched" not in described
+    assert "COUNT(*) returns 0" in described and "COALESCE(SUM(x), 0) returns 0" in described
+    assert "null when no rows matched" not in described and "SAFE_DIVIDE" not in described
 
 
 def test_a_value_too_large_to_return_is_an_error_fresh_or_cached_never_a_null(estate, events):
