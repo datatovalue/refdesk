@@ -68,14 +68,17 @@ Each location gets one user-managed replica. Changing replication on an existing
 (`ForceNew`) and destroys all its versions, and new Cloud Run instances cannot start until the versions they read
 are back. Before `terraform apply`:
 
-1. Check which versions the service reads: the `version` in both `secret_key_ref` blocks (`latest`, or the number
-   you pinned, see [Secret versions](#secret-versions)). With `latest`, instances started before the last
+1. List every serving revision from `status.traffic[].revisionName` (`gcloud run services describe`) and inspect each
+   with `gcloud run revisions describe <revision> --format=yaml` to record every secret and `version` (`latest`, or a
+   pinned number, see [Secret versions](#secret-versions)). With `latest`, instances started before the last
    `gcloud secrets versions add` may still hold the version before it.
-2. Export each version in use: `gcloud secrets versions access <latest-or-number> --secret=<secret> --out-file=<file>`.
+2. Export each distinct version in use to its own file:
+   `gcloud secrets versions access <latest-or-number> --secret=<secret> --out-file=<file>`.
 3. After the apply, add the exported bytes back with `gcloud secrets versions add`, the one `latest` should resolve
    to last. The salt must come back unchanged: a new salt changes every pseudonymous `actor_id`.
-4. The recreated secret numbers its versions from `1` again: point each pinned `version` at the restored version's
-   new number, apply, and deploy a new revision.
+4. The recreated secret numbers its versions from `1` again, and existing Cloud Run revisions are immutable: point
+   each pinned `version` at the restored version's new number, apply, and route traffic to replacement revisions
+   using the corrected pins.
 
 See [Upgrading to 0.3.3](https://refdesk.dev/docs/deploy-gcp/#upgrading-to-033).
 
