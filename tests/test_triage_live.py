@@ -797,6 +797,27 @@ def test_uncontracted_probe_match_requires_privacy_and_grain_review(on_target):
     assert len(ticket.proposed_changes) == (1 if on_target else 2)
 
 
+@pytest.mark.parametrize(("contract_label", "proposed"), [
+    ("unclassified", "unclassified"),  # the upstream contract's own label: personal data, never rewritten as `none`
+    ("", "none"),                      # contracted upstream without a label
+    (None, "none"),                    # not contracted upstream at all
+])
+def test_an_upstream_contracts_unclassified_label_is_carried_into_the_proposed_contract(contract_label, proposed):
+    upstream = TableSpec(
+        "upstream.source", TARGET.project, "upstream", "source", contract_file="contracts/source.odcs.yaml",
+        columns=() if contract_label is None else (ColumnSpec("cache_hit_count", "INT64", personal_data=contract_label),),
+    )
+    config = replace(CONFIG, tables=(TARGET, upstream))
+    matches, _ = probe_bigquery_columns_live(
+        FakeBigQuery([dict(COLUMN, table_schema="upstream", table_name="source")]), config, ["cache_hit_count"])
+    assert [match.personal_data for match in matches] == ["unclassified"]  # shown as before, labelled or not
+    ticket = _ticket(matches, config=config)
+    assert ticket.root_cause == "unexposed_existing_column"
+    _model, contract = ticket.proposed_changes
+    assert contract["snippet"].endswith(f"          - property: personalData\n            value: {proposed}")
+    assert "verify PII/privacy status" in ticket.to_markdown()
+
+
 def test_confirmed_privacy_classification_still_restricts_synthesis():
     target = replace(TARGET, columns=(ColumnSpec("cache_hit_count", personal_data="pii"),))
     config = replace(CONFIG, tables=(target,), policies=(PolicyRule(

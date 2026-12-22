@@ -226,7 +226,7 @@ def test_a_guard_refusal_for_another_reason_is_indeterminate(tmp_path):
     )
     config = dataclasses.replace(config, tables=(*config.tables, base))
     status, reason, error_class, detail = vi().gateway_verdict(
-        config, PolicyEngine(config), [ANALYTICS], ("acme-dwh", "sqlmesh__serving", "v_orders__hash1"))
+        config, PolicyEngine(config), ("acme-dwh", "sqlmesh__serving", "v_orders__hash1"))
     assert (status, reason, error_class) == ("INDETERMINATE", "gateway_refused_other", "missing_partition_filter")
     assert detail == "for groups group:default/analytics"
 
@@ -524,6 +524,69 @@ def test_phase3_asks_about_every_combination_of_groups_not_only_each_alone(tmp_p
     gateway = next(c for c in report["checks"] if c["kind"] == "gateway")
     assert code == 2 and (gateway["status"], gateway["reason"]) == ("FAIL", "gateway_allowed_underlying")
     assert gateway["detail"] == f"allowed for groups {admin}, {privacy}"
+
+
+# Admin is granted every table unless also in privacy, and contractors are refused: only admin and privacy together,
+# without contractors, reach a base table. None, each group alone and all of them together are refused.
+ADMIN, PRIVACY, CONTRACTORS = "group:default/admin", "group:default/privacy", "group:default/contractors"
+ADMIN_UNLESS_PRIVACY = (
+    {"id": "yaml.admin_everything", "effect": "permit", "resource_kind": "dataset", "groups": [ADMIN]},
+    {"id": "yaml.admin_needs_privacy", "effect": "forbid", "resource_kind": "dataset", "groups": [ADMIN],
+     "unless_groups": [PRIVACY]},
+    {"id": "yaml.no_contractors", "effect": "forbid", "resource_kind": "dataset", "groups": [CONTRACTORS]},
+)
+
+
+def _gateway(report):
+    return next(c for c in report["checks"] if c["kind"] == "gateway")
+
+
+def test_phase3_combines_only_the_groups_deciding_a_tables_access_however_many_the_estate_names(tmp_path):
+    """13 named groups, but only 3 decide the base table's access: every combination of those 3 finds admin+privacy."""
+    teams = [{"id": f"yaml.team_{i}", "effect": "permit", "resource_kind": "dataset", "resource_id": "serving.v_orders",
+              "groups": [f"group:default/team{i:02d}"]} for i in range(9)]  # rules on another table
+    path = _edit(_config(tmp_path), _serve_upstream(*ADMIN_UNLESS_PRIVACY, *teams))
+    code, report = run(path, IsolationWarehouse({VIEW: [HASH1]}))
+    assert len(report["groups"]) == 13
+    gateway = _gateway(report)
+    assert code == 2 and (gateway["status"], gateway["reason"]) == ("FAIL", "gateway_allowed_underlying")
+    assert gateway["detail"] == f"allowed for groups {ADMIN}, {PRIVACY}"
+
+
+def test_phase3_never_passes_when_too_many_groups_decide_a_tables_access_to_ask_every_combination(tmp_path):
+    """13 groups decide the base table's access: none, each alone and all together are refused, yet admin+privacy is
+    served. Without every combination asked the result is INDETERMINATE, never PASS."""
+    teams = [{"id": f"yaml.no_team_{i}", "effect": "forbid", "resource_kind": "dataset",
+              "groups": [f"group:default/team{i:02d}"]} for i in range(10)]
+    path = _edit(_config(tmp_path), _serve_upstream(*ADMIN_UNLESS_PRIVACY, *teams))
+    code, report = run(path, IsolationWarehouse({VIEW: [HASH1]}))
+    gateway = _gateway(report)
+    assert (code, report["status"]) == (1, "indeterminate")
+    assert (gateway["status"], gateway["reason"], gateway["error_class"]) == (
+        "INDETERMINATE", "gateway_group_search_incomplete", "policy_denied")
+    assert gateway["detail"].startswith("13 groups decide access to it, more than the 12")
+    # Outside the allowlist the same table is refused for every caller, whatever the groups: no search is needed.
+    (tmp_path / "boundary").mkdir()
+    path = _edit(_config(tmp_path / "boundary"), lambda doc: doc["policies"].extend([*ADMIN_UNLESS_PRIVACY, *teams]))
+    code, report = run(path, IsolationWarehouse({VIEW: [HASH1]}))
+    assert code == 0 and (_gateway(report)["status"], _gateway(report)["error_class"]) == ("PASS", "outside_dataset")
+
+
+def test_a_three_part_view_name_resolves_its_project_in_any_case_before_another_tables_alias(tmp_path):
+    """A project ID is case-insensitive: `ACME-DWH.serving.v_orders` is the physical view, not the `id` of another."""
+    legacy, upper = "acme-dwh.serving.v_orders_legacy", VIEW.replace("acme-dwh", "ACME-DWH")
+
+    def alias_in_another_case(doc):
+        doc["tables"].insert(0, {**doc["tables"][0], "id": upper, "table": "v_orders_legacy"})
+
+    path = _edit(_config(tmp_path), alias_in_another_case)
+    bq = IsolationWarehouse({VIEW: [HASH1], legacy: [HASH2]})
+    code, report = run(path, bq, views=[upper])
+    assert code == 0 and _rows(report)[0] == ("view", VIEW, "PASS", "view_readable")
+    assert {table for _, _, table in bq.queries} == {VIEW, HASH1}  # the legacy view is never read
+    # Dataset and table names are case-sensitive: another spelling is no declared view.
+    code, report = run(path, bq, views=["acme-dwh.serving.V_ORDERS"])
+    assert code == 1 and _rows(report) == [("view", "acme-dwh.serving.V_ORDERS", "INDETERMINATE", "view_not_declared")]
 
 
 def test_phase3_passes_a_policy_refusal_only_when_every_group_is_refused(tmp_path):

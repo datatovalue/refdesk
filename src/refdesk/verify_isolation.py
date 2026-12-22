@@ -13,8 +13,10 @@ BigQuery's cache off and every real job capped at `bigquery.limits.max_bytes_bil
 2. direct: each base table, and each `--forbid-table`, gets `SELECT 1 FROM <table> LIMIT 1` as a dry run and a job.
    Both must be denied access. Either one running is FAIL `direct_table_readable`; any other error is INDETERMINATE.
 3. gateway: the same SQL through the gateway's guard (Layers 1-4) must be refused as `outside_dataset`, which holds
-   for every caller, or else as `policy_denied` for every combination of the groups the estate names (default groups,
-   every policy principal and `unless` group) and any `--groups`. Allowed for any is FAIL `gateway_allowed_underlying`.
+   for every caller, or else as `policy_denied` for every combination of the groups that decide the table's access
+   (each principal and `unless` group of a dataset rule naming it) and any `--groups`. Allowed for any is FAIL
+   `gateway_allowed_underlying`. Past 12 such groups only none, each alone and all together are asked: refused for
+   all of them is INDETERMINATE `gateway_group_search_incomplete`, never PASS.
 
 No row value and no provider message is ever reported. Refdesk never changes a view, a table or an IAM binding.
 """
@@ -92,10 +94,11 @@ def probe_sql(key: TableKey, where: str = "") -> str:
 
 def views_to_verify(config: GatewayConfig, names: Sequence[str]) -> tuple[list[TableSpec], list[Check]]:
     """(declared tables to verify, a finding for each name that resolves to no single one). With no `names`, every
-    declared view. A name resolves by warehouse identity first, `project.dataset.table` or `dataset.table`, as the
-    guard resolves a query's tables; by `dataset_id` alias only when no physical table has that name, so one table's
-    alias never shadows another table's name. Each is the effective declaration (`GatewayConfig.physical_tables`,
-    overlays applied); a name that matches tables in more than one project is ambiguous, never the first one found."""
+    declared view. A name resolves by warehouse identity first, as the guard resolves a query's tables:
+    `project.dataset.table` through `GatewayConfig.find_physical` (the project in any letter case, the dataset and table
+    spelled exactly), `dataset.table` exactly; by `dataset_id` alias only when no physical table has that name, so one
+    table's alias never shadows another table's name. Each is the effective declaration (`physical_tables`, overlays
+    applied); a `dataset.table` that matches tables in more than one project is ambiguous, never the first one found."""
     declared = list(config.physical_tables().values())
     if not names:
         return [t for t in declared if t.physical_type == "view"], []
@@ -103,7 +106,9 @@ def views_to_verify(config: GatewayConfig, names: Sequence[str]) -> tuple[list[T
     problems: list[Check] = []
     for name in names:
         wanted = name.strip("`")
-        matches = [t for t in declared if wanted in (t.fq_name, t.short_name)] or [
+        parts = wanted.split(".")
+        physical = config.find_physical(*parts) if len(parts) == 3 else None
+        matches = [physical] if physical else [t for t in declared if t.short_name == wanted] or [
             t for t in declared if t.dataset_id == wanted
         ]
         if not matches:
@@ -155,28 +160,45 @@ def direct_verdict(phases: Phases) -> tuple[str, str]:
 
 
 def phase3_groups(config: GatewayConfig, groups: Sequence[str] = ()) -> tuple[str, ...]:
-    """Every group Phase 3 runs the guard as: each group the estate names (`spec.estate_groups`: the default groups,
-    every policy principal and every `unless` group) and each of `groups`."""
+    """Every group Phase 3 may run the guard as: each group the estate names (`spec.estate_groups`: the default
+    groups, every policy principal and every `unless` group) and each of `groups`. Each table combines only the ones
+    that decide its access (`deciding_groups`)."""
     return tuple(sorted(set(estate_groups(config)) | set(groups)))
 
 
-def group_sets(groups: Sequence[str]) -> list[tuple[str, ...]]:
-    """The group sets Phase 3 asks the guard about: every combination of `groups`, from none (a caller in no named
-    group) to all of them. Past `_ALL_COMBINATIONS_UP_TO` groups: none, each alone and all of them together."""
+def deciding_groups(config: GatewayConfig, engine: PolicyEngine, key: TableKey,
+                    groups: Sequence[str] = ()) -> tuple[str, ...]:
+    """The groups Phase 3 combines for the table `key`: each group a dataset rule naming it mentions
+    (`PolicyEngine.deciding_groups`, also for the declared table an undeclared spelling differs from in letter case
+    only, which the guard checks too) and each of `groups`. `SELECT 1` reads no column, so of the guard's group rules
+    it meets only `can_access_table`: a caller's other groups never change the answer."""
+    spec = config.find_physical(*key) or TableSpec(
+        dataset_id=f"{key[1]}.{key[2]}", project=key[0], dataset=key[1], table=key[2])  # as the guard builds it
+    found = set(groups) | engine.deciding_groups(spec)
+    if (variant := config.find_case_variant(*key)) is not None:
+        found |= engine.deciding_groups(variant)
+    return tuple(sorted(found))
+
+
+def group_sets(groups: Sequence[str]) -> tuple[list[tuple[str, ...]], bool]:
+    """(the group sets Phase 3 asks the guard about, in order; whether they are every combination of `groups`). First
+    none (a caller in no named group), each alone and all together, which find a served table at any scale; then, for
+    up to `_ALL_COMBINATIONS_UP_TO` groups, every other combination."""
     groups = tuple(groups)
-    if len(groups) <= _ALL_COMBINATIONS_UP_TO:
-        return [combo for size in range(len(groups) + 1) for combo in itertools.combinations(groups, size)]
-    return [(), *((g,) for g in groups), groups]
+    complete = len(groups) <= _ALL_COMBINATIONS_UP_TO
+    every = [c for size in range(len(groups) + 1) for c in itertools.combinations(groups, size)] if complete else []
+    return list(dict.fromkeys([(), *((g,) for g in groups), groups, *every])), complete
 
 
 def gateway_verdict(
-    config: GatewayConfig, engine: PolicyEngine, sets: Sequence[tuple[str, ...]], key: TableKey,
+    config: GatewayConfig, engine: PolicyEngine, key: TableKey, groups: Sequence[str] = (),
 ) -> tuple[str, str, str, str]:
     """(status, reason, refusal class, detail) of the guard's answer to `SELECT 1 FROM <key> LIMIT 1` for each group
-    set in `sets`, run through the same layers as the gateway's `run_query`; Layer 4 gets the dry-run facts such a
-    query would report. `outside_dataset` holds for every caller, so it passes at once. Any other answer is per group
-    set: one set allowed is FAIL, one refused for a reason that is not isolation is INDETERMINATE, and only every set
-    refused as `policy_denied` passes."""
+    set of the groups that decide the table's access and `groups` (`deciding_groups`), run through the same layers as
+    the gateway's `run_query`; Layer 4 gets the dry-run facts such a query would report. `outside_dataset` holds for
+    every caller, so it passes at once. Any other answer is per group set: one set allowed is FAIL, one refused for a
+    reason that is not isolation is INDETERMINATE, and every set refused as `policy_denied` passes only when the sets
+    were every combination; past `_ALL_COMBINATIONS_UP_TO` groups it is INDETERMINATE `gateway_group_search_incomplete`."""
     sql = probe_sql(key)
     try:
         check_sql_text(sql, max_chars=config.limits.max_sql_chars)
@@ -193,17 +215,24 @@ def gateway_verdict(
             return exc.error_class
         return ""
 
+    deciding = deciding_groups(config, engine, key, groups)
+    sets, complete = group_sets(deciding)
     other: tuple[str, tuple[str, ...]] | None = None
-    for groups in sets:
-        error_class = refusal(groups)
+    for combo in sets:
+        error_class = refusal(combo)
         if error_class == "outside_dataset":
             return PASS, "gateway_refused", error_class, ""
         if not error_class:
-            return FAIL, "gateway_allowed_underlying", "", f"allowed for groups {', '.join(groups) or '(none)'}"
+            return FAIL, "gateway_allowed_underlying", "", f"allowed for groups {', '.join(combo) or '(none)'}"
         if error_class not in _ISOLATING_REFUSALS and other is None:
-            other = (error_class, groups)
+            other = (error_class, combo)
     if other is not None:
         return INDETERMINATE, "gateway_refused_other", other[0], f"for groups {', '.join(other[1]) or '(none)'}"
+    if not complete:
+        return INDETERMINATE, "gateway_group_search_incomplete", "policy_denied", (
+            f"{len(deciding)} groups decide access to it, more than the {_ALL_COMBINATIONS_UP_TO} whose every "
+            "combination is asked; refused for none, each alone and all together"
+        )
     return PASS, "gateway_refused", "policy_denied", ""
 
 
@@ -238,9 +267,8 @@ def verify_isolation(
     forbid_tables: Sequence[str] = (),
     groups: Sequence[str] = (),
 ) -> list[Check]:
-    """Every check of every view and `--forbid-table`; the guard's for every group set of `phase3_groups(config,
-    groups)`."""
-    sets = group_sets(phase3_groups(config, groups))
+    """Every check of every view and `--forbid-table`; the guard's for the group sets of each table's
+    `deciding_groups` and `groups`."""
     engine = PolicyEngine(config)
     cap = config.limits.max_bytes_billed
     targets, checks = views_to_verify(config, views)
@@ -252,7 +280,7 @@ def verify_isolation(
     def isolation(view: str, key: TableKey) -> list[Check]:
         if key not in probed:
             result = probe(bq, probe_sql(key), cap=cap, purpose="verify_isolation")
-            probed[key] = (result.phases, result.detail, gateway_verdict(config, engine, sets, key))
+            probed[key] = (result.phases, result.detail, gateway_verdict(config, engine, key, groups))
         phases, detail, (g_status, g_reason, g_class, g_detail) = probed[key]
         status, reason = direct_verdict(phases)
         return [

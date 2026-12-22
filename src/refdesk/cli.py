@@ -66,7 +66,8 @@ def cmd_inspect(args: argparse.Namespace) -> int:
             "owner": t.owner,
             "permitted_for_default_groups": pe.can_access_table(cfg.default_groups, t).allowed,
         }
-        for t in cfg.tables
+        # The declarations the gateway serves: a `gateway.yaml` overlay supersedes its table's ODCS contract.
+        for t in cfg.physical_tables().values()
     ]
     payload = {
         "server_name": cfg.server_name,

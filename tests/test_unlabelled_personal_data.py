@@ -349,6 +349,33 @@ def test_inspect_names_every_unlabelled_column(tmp_path, capsys, loader):
         assert out["unlabelled_column_count"] == len(expected)
 
 
+@pytest.mark.parametrize(("overlay_label", "expected"), [("none", []), ("omitted", ["promo_code"])])
+def test_inspect_counts_only_the_declaration_the_gateway_serves(tmp_path, capsys, overlay_label, expected):
+    """A `gateway.yaml` overlay supersedes its table's ODCS contract: labelled there, the column is served and not
+    counted; unlabelled in both, it is one column, counted once."""
+    path = _acme(tmp_path, "omitted", strict=False)
+    promo = {"name": "promo_code", "type": "STRING", "description": "Promotion code."}
+    if overlay_label != "omitted":
+        promo["personal_data"] = overlay_label
+    doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+    doc["tables"] = [{
+        "project": "acme-analytics", "dataset": "curated_mart", "table": "orders_daily",
+        "id": "dataset:commerce/orders_daily", "columns": [
+            {"name": "order_date", "type": "DATE", "personal_data": "none", "description": "UTC order date"},
+            {"name": "orders", "type": "INT64", "personal_data": "none", "description": "Orders"},
+            promo,
+        ],
+    }]
+    path.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+    assert [t.fq_name for t in load_gateway_config(path).tables].count(ACME_ORDERS) == 2  # contract and overlay
+    with pytest.raises(SystemExit) as exit_info:
+        cli.main(["inspect", "--config", str(path)])
+    assert exit_info.value.code == 0
+    out = json.loads(capsys.readouterr().out)
+    assert [t["unlabelled_columns"] for t in out["tables"] if t["fq_name"] == ACME_ORDERS] == [expected]
+    assert out["unlabelled_column_count"] == len(expected)
+
+
 def _ticket(config, orders, *, telemetry=None, matches=None):
     from refdesk.triage import ColumnLocation, FeedbackInput, TelemetryEvidence, synthesize_ticket
 
@@ -384,6 +411,30 @@ def test_triage_proposes_labelling_an_unlabelled_column_never_a_group_permit(tmp
     assert change["file"] != "policies/*.cedar" and change["snippet"].startswith("      - name: <column>\n")
 
 
+@pytest.mark.parametrize("loader", LOADERS)
+def test_triage_keeps_the_label_proposal_beside_a_policy_review_under_mixed_telemetry(tmp_path, loader):
+    """Another rule in telemetry is reviewed in policies/*.cedar beside the label, never instead of it."""
+    from refdesk.triage import TelemetryEvidence
+
+    config, orders = _config(tmp_path, loader, "omitted", strict=False)
+    other = "global.personal_data_restricted"
+    for rules, matches in (
+        ((RULE, other), []),     # both rules in telemetry, no warehouse match
+        ((RULE, other), None),   # both rules, and the live target column contracted without a label
+        ((other,), None),        # only the other rule, but the live target column is unlabelled
+    ):
+        ticket = _ticket(config, orders, telemetry=TelemetryEvidence(policy_rules_hit=rules), matches=matches)
+        assert ticket.root_cause == "policy_restricted"
+        assert ticket.title.startswith("Label column `promo_code`")
+        label, review = ticket.proposed_changes
+        if loader == "standalone":
+            assert label["file"] == "gateway.yaml" and "        personal_data: none\n" in label["snippet"]
+        else:
+            assert label["file"] == orders.contract_file
+            assert "          - property: personalData\n            value: none\n" in label["snippet"]
+        assert review["file"] == "policies/*.cedar" and f"`{other}`" in review["action"]
+
+
 def test_triage_expose_snippets_label_the_new_column_so_it_is_served(tmp_path):
     from refdesk.triage import ColumnLocation, FeedbackInput, TelemetryEvidence, synthesize_ticket
 
@@ -393,14 +444,17 @@ def test_triage_expose_snippets_label_the_new_column_so_it_is_served(tmp_path):
         feedback_id="fb_0123456789abcdef", kind="data_gap", urgency="normal", summary="We need the coupon.",
         missing_entity="coupon", related_tables=("curated.orders_daily",),
     )
-    found = ColumnLocation("acme-dwh", "curated", "orders_daily", "coupon", "STRING", "curated", "unclassified")
+    # As the probe reports a column no contract labels.
+    found = ColumnLocation("acme-dwh", "curated", "orders_daily", "coupon", "STRING", "curated", "unclassified",
+                           labelled=False)
     ticket = synthesize_ticket(config=config, feedback=on_target, telemetry=TelemetryEvidence(), warehouse_matches=[found])
     assert ticket.root_cause == "unexposed_existing_column"
     (contract,) = ticket.proposed_changes
     assert contract["snippet"].endswith(label)
     # Found upstream, outside every declared table: the contract snippet labels the column too.
     anywhere = dataclasses.replace(on_target, related_tables=())
-    upstream = ColumnLocation("acme-dwh", "staging", "orders_raw", "coupon", "STRING", "staging", "unclassified")
+    upstream = ColumnLocation("acme-dwh", "staging", "orders_raw", "coupon", "STRING", "staging", "unclassified",
+                              labelled=False)
     ticket = synthesize_ticket(config=config, feedback=anywhere, telemetry=TelemetryEvidence(), warehouse_matches=[upstream])
     assert ticket.root_cause == "unexposed_existing_column"
     _model, contract = ticket.proposed_changes

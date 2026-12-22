@@ -99,6 +99,15 @@ class PolicyEngine:
 
         return self.default_denial(actor_groups, table)
 
+    def deciding_groups(self, table: TableSpec) -> set[str]:
+        """Every group a dataset rule naming `table` mentions, as a principal or an `unless` group: the only groups
+        `can_access_table` looks at for this table, so a caller's other groups never change its answer."""
+        found: set[str] = set()
+        for rule in self.dataset_rules:
+            if self._table_matches(rule, table):
+                found.update(rule.principal_groups, rule.unless_groups)
+        return found
+
     def default_denial(self, actor_groups: tuple[str, ...] | list[str], table: TableSpec) -> PolicyDecision:
         """The denial of a table no rule permits these groups to query (`policy.default_deny`)."""
         groups = set(actor_groups)
