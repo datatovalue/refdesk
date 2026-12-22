@@ -42,8 +42,8 @@ _API_ERRORS = (gexc.GoogleAPIError, gauth_exc.GoogleAuthError, TimeoutError)
 
 @dataclass(frozen=True)
 class Check:
-    kind: str                                   # "metadata" | "canary"
-    table: str                                  # fully qualified table name
+    kind: str                                   # "metadata" | "canary" | "client"
+    table: str                                  # fully qualified table name; "" for a "client" finding
     field: str                                  # column name; "" for a finding about the whole table
     status: str                                 # one of STATUSES
     reason: str
@@ -72,20 +72,28 @@ def _error_detail(exc: BaseException) -> str:
     return f"{type(exc).__name__} ({code if isinstance(code, str) and code.isalpha() else 'unknown'})"
 
 
+def client_unavailable(exc: BaseException) -> list[Check]:
+    """The report of a run whose BigQuery client could not be built (no ADC, a bad project): nothing was verified."""
+    return [Check("client", "", "", INDETERMINATE, "client_unavailable", detail=_error_detail(exc))]
+
+
 def tables_to_verify(config: GatewayConfig) -> list[TableSpec]:
     """Declared tables with a column that expects a policy tag; under the strict profile, also every declared
-    physical table in `allowed_datasets`. Each fully qualified name once, in declaration order."""
+    physical table in `allowed_datasets`. Each fully qualified name once, in declaration order, as the declaration
+    the gateway serves: `table_lookup` keeps the last one, so a `gateway.yaml` overlay over a Stringline table wins."""
     allowed = {(p.lower(), d.lower()) for p, d in config.allowed_datasets}
-    out: dict[str, TableSpec] = {}
-    for table in config.tables:
+    effective = config.table_lookup()
+    out: list[TableSpec] = []
+    for fq in dict.fromkeys(t.fq_name.lower() for t in config.tables):
+        table = effective[fq]
         tagged = any(c.expected_policy_tag for c in table.columns)
         strict = (
             config.strict_flat_schema and table.physical_type == "table"
             and (table.project.lower(), table.dataset.lower()) in allowed
         )
         if tagged or strict:
-            out.setdefault(table.fq_name.lower(), table)
-    return list(out.values())
+            out.append(table)
+    return out
 
 
 def _field_tags(resource: dict[str, Any]) -> tuple[str, ...]:
@@ -258,7 +266,9 @@ def run_probe(bq: Any, config: GatewayConfig, sql: str) -> tuple[str, str]:
         except _API_ERRORS as exc:
             steps.append(DENIED if _denied(exc) else ERROR)
             details.append(f"job: {_error_detail(exc)}")
-    if ERROR in steps:
+    if steps == [ERROR, OK]:
+        outcome = OK  # the job read the column: a failed dry run before it hides nothing, a tagged column drifted
+    elif ERROR in steps:
         outcome = ERROR
     elif len(set(steps)) == 1:
         outcome = steps[0]

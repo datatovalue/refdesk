@@ -45,7 +45,7 @@ Runs a free dry-run (`use_query_cache=False`):
 - Requires every physical table BigQuery resolves, including base tables behind views, to be in `allowed_datasets`, or in `authorized_view_upstream_datasets` when the SQL reads only approved views directly.
 - Blocks wildcard tables and `INFORMATION_SCHEMA` / `__TABLES__` reads.
 - Rejects `dry_run_bytes` above the cap (`bytes_cap`).
-- Under `bigquery.strict_flat_schema`, requires the dry run's result schema to be flat scalar fields only: a nested or repeated result field is refused (`unsupported_construct`), and a dry run that reports no result schema fails closed (`internal`).
+- Under `bigquery.strict_flat_schema`, requires the dry run's result schema to be flat scalar fields only: a nested or repeated result field is refused (`unsupported_construct`), and a dry run that reports no result schema fails closed (`internal`). The executed job's own result schema is checked the same way before any row is read, so a view or table changed after the dry run cannot return a container.
 
 ## Cedar or YAML policies
 
@@ -121,9 +121,9 @@ Free text from BigQuery metadata or feedback submissions can carry terminal esca
 
 ### BigQuery errors
 
-A BigQuery error never reaches the caller verbatim, nor telemetry: its message can quote column names, policy tags, schemas or the query's literals. This holds for every deployment, with or without the strict profile:
+A BigQuery error never reaches the caller verbatim, nor telemetry: its message can quote column names, policy tags, schemas or the query's literals. This holds for every public gateway (`refdesk serve` and the hosted MCP endpoint), with or without the strict profile. It does not apply to the local maintainer server `refdesk triage-mcp`, which runs as the operator against their own telemetry and may show BigQuery's message:
 
-- **The caller** gets `BigQuery error (<class>): <fixed text>`, one sentence per error class (`missing_column`, `missing_table`, `policy_denied`, `bytes_cap`, `timeout`, `syntax_error`, `missing_partition_filter`, `cte_shadowing`, `other`), and `Reference: <rid>`, the request's telemetry `rid`, which an operator can look up.
+- **The caller** gets `BigQuery error (<class>): <fixed text>`, one sentence per error class (`missing_column`, `missing_table`, `policy_denied`, `bytes_cap`, `timeout`, `syntax_error`, `missing_partition_filter`, `cte_shadowing`, `other`), and `Reference: <rid>`, the request's telemetry `rid`, which an operator can look up. A Google API or credential error outside a job call (a `RetryError` once its deadline passes, missing or expired credentials) is classified and answered the same way.
 - **Telemetry** records the exception type, BigQuery's `reason` code and the class (`BigQuery Forbidden (accessDenied); error_class policy_denied.`), even with `telemetry.log_refused_sql: true`. Metadata lookups that fail (`table_inspect`, `found: false`) are recorded the same way.
 - **Refdesk's own refusals** (gates 1–4, the throttle, row and size caps) keep their specific recovery messages: they quote only what the caller sent or the catalog it may see.
 
@@ -235,7 +235,9 @@ bigquery:
 
 The profile serves an explicitly published, flat interface and nothing else:
 
-- **Flat scalar columns only:** `STRING`, `BYTES`, `INT64`, `FLOAT64`, `NUMERIC`, `BIGNUMERIC`, `BOOL`, `DATE`, `DATETIME`, `TIME`, `TIMESTAMP`, `GEOGRAPHY` and `INTERVAL`. A column declared `STRUCT`/`RECORD`, `ARRAY`, `JSON` or `RANGE`, or with a missing or unrecognized type, is denied in `run_query` and `run_metric` and left out of `describe_table` and skills. `describe_table` also hides a contracted column that the live table holds as a container, and gate 4 refuses a nested or repeated result field.
+- **Flat scalar columns only:** `STRING`, `BYTES`, `INT64`, `FLOAT64`, `NUMERIC`, `BIGNUMERIC`, `BOOL`, `DATE`, `DATETIME`, `TIME`, `TIMESTAMP`, `GEOGRAPHY` and `INTERVAL`. A column declared `STRUCT`/`RECORD`, `ARRAY`, `JSON` or `RANGE`, or with a missing or unrecognized type, is denied in `run_query` and `run_metric` and left out of `describe_table` and skills. A contract column without a type, in `gateway.yaml` or a Stringline contract, has an unknown type, never an assumed `STRING`. `describe_table` also hides a contracted column that the live table holds as a container, and gate 4 refuses a nested or repeated result field in the dry run and again in the executed job's schema.
+- **Live input types:** before the dry run, `run_query` and `run_metric` read each table's live schema fresh, past the metadata cache. A query that reads a column the live table holds as a container, or does not hold at all, is refused (`unsupported_construct`) even through a scalar expression such as `TO_JSON_STRING(...)`. A table whose schema cannot be read is refused (`internal`).
+- **Layout names only served columns:** `list_tables` and `describe_table` name a partition or clustering field only when it is a column the caller is served. A hidden, tagged, container or uncontracted field is left out: the partition field reads `null`.
 - **Contracted tables only:** a declared table without a column contract is not listed, described or offered in skills, its live schema is never read, and `run_query` refuses it (`uncontracted_column`). Standalone discovery of undeclared tables is off.
 - **Fresh results only:** no result cache, no singleflight and no BigQuery cache (see [Caching](#caching)).
 
@@ -257,13 +259,13 @@ refdesk verify-tags --config gateway.yaml                  # metadata only (tabl
 refdesk verify-tags --config gateway.yaml --canary --json  # run it as the deployment reader
 ```
 
-A read-only operator command, never part of the gateway, so no privileged credential sits in the serving path. It checks every declared table with an `expected_policy_tag` and, under the strict profile, every declared physical table in `allowed_datasets`. Each field is:
+A read-only operator command, never part of the gateway, so no privileged credential sits in the serving path. It checks every declared table with an `expected_policy_tag` and, under the strict profile, every declared physical table in `allowed_datasets`. A table declared more than once is checked as the gateway serves it, the last declaration: a `gateway.yaml` overlay over a Stringline table wins. Each field is:
 
 - **`PASS`:** the field exists and its `policyTags.names` is exactly the expected tag; under the strict profile, a contracted flat column that is untagged and flat.
 - **`DRIFT`:** a missing table or field, no tag, a different tag (one in the same taxonomy included), a tag on a column the contract serves, a contracted flat column the warehouse holds as a container, or, under the strict profile, a physical column outside the contract.
 - **`INDETERMINATE`:** metadata it cannot read (an API or permission error, a timeout), a view where a physical table is expected, or a data policy (masking) on the field, which it cannot evaluate.
 
-Each finding names the table, field, `table_etag` and `table_modified_utc`. Errors appear as their type and BigQuery reason code, never their message. Exit `0` only when there was something to check and all of it passed, `2` on any `DRIFT` or `FAIL`, `1` otherwise (`INDETERMINATE`, or nothing to verify).
+Each finding names the table, field, `table_etag` and `table_modified_utc`. Errors appear as their type and BigQuery reason code, never their message. A BigQuery client it cannot build (no Application Default Credentials, for example) is one `INDETERMINATE` finding, `client_unavailable`, in text or `--json`. Exit `0` only when there was something to check and all of it passed, `2` on any `DRIFT` or `FAIL`, `1` otherwise (`INDETERMINATE`, or nothing to verify).
 
 `--canary` proves the tags bite for the identity that runs it. Run it with the reader's credentials (for example by impersonating the Cloud Run service account), never with an identity that holds Fine-Grained Reader. `testIamPermissions` is not used: it answers for the caller, not the reader. For each table with tagged columns, a permitted sibling column (contracted, untagged and flat, non-personal first) and each tagged column get a dry run and a real `SELECT <column> FROM <table> LIMIT 1` job, each with `use_query_cache=False`, capped at `triage.max_bytes_billed_gib` and limited to about a day of partitions. No cell value is kept or printed.
 
@@ -271,7 +273,7 @@ Each finding names the table, field, `table_etag` and `table_modified_utc`. Erro
 | --- | --- | --- |
 | readable | denied (`accessDenied`) | `PASS` `tag_enforced` |
 | denied | denied | `FAIL` `broken_grant`: the denial proves nothing about the tag |
-| any | readable (dry run or job) | `DRIFT` `tag_not_enforced` |
+| any | readable (dry run or job; a job that reads after a failed dry run counts) | `DRIFT` `tag_not_enforced` |
 | error (quota, byte cap, ...) or no permitted sibling | any other outcome | `INDETERMINATE` |
 
 ## Demand-to-change invariants
@@ -280,7 +282,7 @@ A spec reaches an automated change only through these checks, and each fails clo
 
 - **Identifiers only.** A `spec.v1` holds keys, names and counts. Issue titles, bodies and labels come from fixed templates, so no feedback text, SQL or email reaches GitHub.
 - **Tier A is narrow.** Only `expose_existing_column` and `add_canonical_metric` can be Tier A (`demand.tier_a_change_types`); `materialize_recurring_query` is always Tier B. A column must be in `demand.allow_expose_columns`, probed live, scalar, positively untagged, not PII-named, not classified personal, not named by a policy, and on a table the default groups already see. A metric must collide with no existing name, display name or synonym, and read only contracted tables.
-- **Tags fail closed.** The live probe reads the target column's policy tags with `tables.get`. Only a physical table whose field carries no tag and no data policy is positively untagged; a tagged column (`policy_tagged`), a view, whose schema carries no tags, and metadata it cannot read (`policy_tags_unknown`) stay Tier B. A protected column's name and schema facts are withheld from the spec and its issue. The spec records only the positive observation, `"policy_tags": []`; a spec without it stays Tier B on offline rederivation.
+- **Tags fail closed.** The live probe reads the target column's policy tags with `tables.get`. Only a physical table whose field carries no tag and no data policy is positively untagged; a tagged column (`policy_tagged`, a tag on any nested field of a `RECORD` included, whatever its sibling fields carry), a view, whose schema carries no tags, and metadata it cannot read (`policy_tags_unknown`) stay Tier B. A protected column's name and schema facts are withheld from the spec and its issue. The spec records only the positive observation, `"policy_tags": []`; a spec without it stays Tier B on offline rederivation.
 - **A person starts the factory.** A maintainer adds `refdesk:factory-ready`; `demand.auto_factory_ready` defaults to `false`.
 - **`spec-check --stage pre`** re-derives the tier from the estate and a fresh metadata-only probe (`--live-bq`). It trusts the spec's own probe only with `--offline-trust-spec`.
 - **`spec-check --stage post`** reads both commits as git trees. Only the spec's `target.files`, `shipped.yaml` and an empty `shipped.yaml.lock` may change; renames, deletions, symlinks, gitlinks and mode changes are refused. Both estates must load with strict YAML, and every group must see the same tables, columns and metrics as before, apart from the one change. With `--head HEAD` the worktree must be clean.

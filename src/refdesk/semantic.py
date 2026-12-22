@@ -306,15 +306,20 @@ class SemanticEngine:
             )
         return self._resolve_table(".".join(parts)) if len(parts) <= 3 else None
 
-    def _restricted_names(self, groups: tuple[str, ...], spec: TableSpec) -> set[str]:
+    def _restricted_names(self, groups: tuple[str, ...] | None, spec: TableSpec) -> set[str]:
+        """Lowercased columns of `spec` these groups may not read; with no groups, those no caller may read."""
+        if groups is None:
+            return {c.name.lower() for c in spec.columns if self.policy_engine.unconditional_denial(spec, c)}
         return {c.name.lower() for c, _ in self.policy_engine.restricted_columns(groups, spec)}
 
-    def _column_allowed_on_spec(self, groups: tuple[str, ...], spec: TableSpec, col_name: str) -> bool:
+    def _column_allowed_on_spec(self, groups: tuple[str, ...] | None, spec: TableSpec, col_name: str) -> bool:
         col = col_name.lower()
         return col not in self._restricted_names(groups, spec) and (not spec.columns or col in spec.column_map())
 
-    def is_metric_visible(self, metric: MetricSpec, actor_groups: ActorGroups) -> bool:
-        """A metric is visible only if `run_query` would accept its reads for these groups.
+    def is_metric_visible(self, metric: MetricSpec, actor_groups: ActorGroups | None) -> bool:
+        """A metric is visible only if `run_query` would accept its reads for these groups. With no groups (an unscoped
+        export), only the rules that hold for every caller apply (`PolicyEngine.unconditional_denial`): a metric that
+        reads a column or table no caller may read is never visible.
 
         - Every declared source table and any table read inside a nested subquery must be permitted.
         - Local lexical bindings (CTEs, derived subqueries, UNNEST aliases) are resolved before
@@ -324,13 +329,13 @@ class SemanticEngine:
         - A metric without source tables is visible only if its SQL is a pure constant/scalar
           expression with no column, relation, subquery, wildcard, or aggregate reads.
         """
-        groups = tuple(actor_groups)
+        groups = None if actor_groups is None else tuple(actor_groups)
         expr = _parse_metric_expr(metric.sql_expression)
         if expr is None:
             return False  # an expression we cannot parse could read anything
 
         if not metric.source_tables:
-            if not self.policy_engine.visible_tables(groups):
+            if groups is not None and not self.policy_engine.visible_tables(groups):
                 return False
             # Source-less metrics may only be data-independent constants (including constant
             # scalar subqueries like `(SELECT 1)`): no warehouse tables, wildcards, aggregates,
@@ -497,7 +502,7 @@ class SemanticEngine:
                         continue
                     # Projection `*` on a scope reading a real table with restricted or contracted columns.
                     reals = [spec for _, spec in scope_reals.get(id(sc), [])]
-                    if any(self.policy_engine.restricted_columns(groups, s) or s.columns for s in reals):
+                    if any(self._restricted_names(groups, s) or s.columns for s in reals):
                         return False
                 elif isinstance(node, exp.Column):
                     parts = tuple(p.name.lower() for p in node.parts if p.name)
@@ -531,7 +536,7 @@ class SemanticEngine:
                     # Whole-row reference to a real table alias/name in scope chain (checked before outer locals).
                     kind_wr, wr_specs = find_qualified_source(sc, col_name)
                     if kind_wr == "real":
-                        if any(self.policy_engine.restricted_columns(groups, s) or s.columns for s in wr_specs):
+                        if any(self._restricted_names(groups, s) or s.columns for s in wr_specs):
                             return False
                         continue
 
@@ -788,9 +793,7 @@ class SemanticEngine:
         """
         groups = None if actor_groups is None else tuple(actor_groups)
         if groups is None:
-            allowed = {(p.lower(), d.lower()) for p, d in self.config.allowed_datasets}
-            metrics = list(self.config.metrics)
-            tables = self._served([t for t in self.config.tables if (t.project.lower(), t.dataset.lower()) in allowed])
+            metrics, tables = self._unscoped()
             concepts = list(self.config.concepts)
             datasets = [d for _, d in self.config.allowed_datasets]
         else:
@@ -944,9 +947,21 @@ class SemanticEngine:
         """`tables` without those the strict flat-schema profile never serves: a table without a column contract."""
         return [t for t in tables if t.columns] if self.config.strict_flat_schema else list(tables)
 
-    def _servable(self, groups: tuple[str, ...], spec: TableSpec) -> bool:
-        """Whether run_query would read `spec` for `groups` at all (its policy, and the strict profile's contract)."""
-        return self.policy_engine.can_access_table(groups, spec).allowed and bool(self._served([spec]))
+    def _servable(self, groups: tuple[str, ...] | None, spec: TableSpec) -> bool:
+        """Whether run_query would read `spec` for `groups` at all (its policy, and the strict profile's contract); with
+        no groups, whether some caller might (no rule denies it to everyone)."""
+        allowed = (
+            self.policy_engine.unconditional_denial(spec) is None if groups is None
+            else self.policy_engine.can_access_table(groups, spec).allowed
+        )
+        return allowed and bool(self._served([spec]))
+
+    def _unscoped(self) -> tuple[list[MetricSpec], list[TableSpec]]:
+        """The metrics and declared tables `export_claude_skill` lists for no groups in particular: everything inside
+        `allowed_datasets` except what no caller may read (an unconditional forbid, a policy-tagged column, a column or
+        table the strict profile never serves), so the canonical SQL it prints never names such a column."""
+        metrics = [m for m in self.config.metrics if self.is_metric_visible(m, None)]
+        return metrics, [t for t in self.config.tables if self._servable(None, t)]
 
     def _unlisted_names(
         self, groups: tuple[str, ...] | None, visible_tools: frozenset[str] | None,
@@ -967,8 +982,8 @@ class SemanticEngine:
                 listed.update(names)
                 if groups is not None:
                     mandatory_hidden.update(column.name for column, _ in self.policy_engine.restricted_columns(groups, t))
-                else:  # no groups: still never a column the gateway serves to no one (policy tag, strict profile)
-                    mandatory_hidden.update(c.name for c in t.columns if self.policy_engine.gateway_denial(t, c))
+                else:  # no groups: still never a column no caller may read (policy tag, strict profile, forbid for all)
+                    mandatory_hidden.update(c.name for c in t.columns if self.policy_engine.unconditional_denial(t, c))
             else:
                 hidden_objects.update(names)
         granted = (

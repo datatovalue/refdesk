@@ -11,6 +11,7 @@ import importlib
 import json
 import logging
 import re
+import shutil
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,11 +19,13 @@ from types import SimpleNamespace
 import pytest
 import yaml
 from google.api_core import exceptions as gexc
+from google.auth import exceptions as gauth_exc
 from google.cloud import bigquery
 from mcp.server.mcpserver.exceptions import ToolError
 from test_demand import ACME
 from test_mcp_scoping import VERSIONS, Wire, gateway
 from test_server_and_triage import FakeBQClient, _events
+from test_spec import _column_cluster
 from test_triage_live import FakeBigQuery
 
 import refdesk.server
@@ -55,8 +58,9 @@ def verify_tags():
     return importlib.import_module("refdesk.verify_tags")
 
 
-def write_config(tmp_path, *, strict=True, cache_s=0, extra=None) -> Path:
-    """The standalone example plus container columns, a policy-tagged column and a table without a column contract."""
+def write_config(tmp_path, *, strict=True, cache_s=0, extra=None, columns=(), table_keys=None) -> Path:
+    """The standalone example plus container columns, a policy-tagged column and a table without a column contract;
+    `columns` are more orders_daily columns and `table_keys` more (or, set to None, fewer) orders_daily keys."""
     doc = json.loads(json.dumps(STANDALONE))
     doc["bigquery"]["limits"]["result_cache_s"] = cache_s
     if strict is not None:
@@ -68,7 +72,13 @@ def write_config(tmp_path, *, strict=True, cache_s=0, extra=None) -> Path:
         {"name": "items", "type": "ARRAY<STRING>", "description": "Basket item ids"},
         {"name": "payload", "type": "JSON", "description": "Raw event payload"},
         {"name": "card_number", "type": "STRING", "description": "Card number", "expected_policy_tag": TAG},
+        *columns,
     ]
+    for key, value in (table_keys or {}).items():
+        if value is None:
+            orders.pop(key, None)
+        else:
+            orders[key] = value
     doc["tables"].append({"id": "curated.raw_events", "table": "raw_events", "description": "Raw landing table."})
     doc["policies"].insert(1, {
         "id": "yaml.allow_raw", "effect": "permit", "resource_kind": "dataset", "resource_id": "curated.raw_events",
@@ -92,18 +102,30 @@ def _field(name: str, field_type: str) -> bigquery.SchemaField:
 
 
 class SchemaFake(FakeBQClient):
-    """A FakeBQClient whose dry runs report the result schema, as BigQuery's do, and whose tables have typed fields."""
+    """A FakeBQClient whose dry runs and executed jobs report their result schema, as BigQuery's do (`executed`
+    defaults to the dry run's `output`), and whose tables have typed fields."""
 
-    def __init__(self, *, output=(("orders", "INT64", "NULLABLE"),), live=None, **kwargs):
+    def __init__(self, *, output=(("orders", "INT64", "NULLABLE"),), executed=None, live=None, **kwargs):
         kwargs.setdefault("referenced_tables", [ORDERS_REF])
         kwargs.setdefault("rows", [{"orders": 3}])
         super().__init__(**kwargs)
         self.output, self.live = output, dict(LIVE if live is None else live)
+        self.executed = output if executed is None else executed
 
     def query(self, sql, job_config=None):
         job = super().query(sql, job_config=job_config)
-        if getattr(job_config, "dry_run", False) and self.output is not None:
-            job.schema = [bigquery.SchemaField(n, t, mode=m) for n, t, m in self.output]
+        if getattr(job_config, "dry_run", False):
+            if self.output is not None:
+                job.schema = [bigquery.SchemaField(n, t, mode=m) for n, t, m in self.output]
+        elif self.executed is not None:
+            rows_of = job.result
+
+            def result(timeout=None, max_results=None):
+                rows = rows_of(timeout=timeout, max_results=max_results)
+                rows.schema = [bigquery.SchemaField(n, t, mode=m) for n, t, m in self.executed]
+                return rows
+
+            job.result = result
         return job
 
     def get_table(self, fq_name, retry=None, timeout=None):
@@ -215,7 +237,8 @@ def test_strict_profile_never_reuses_a_result_and_bypasses_the_bigquery_cache(tm
     assert len(_executions(bq)) == 2 and all(c.use_query_cache is False for c in _executions(bq))
     assert not rt._inflight
 
-    metric_bq = SchemaFake(rows=[{"metric_value": Decimal("0.25")}], output=(("metric_value", "FLOAT64", "NULLABLE"),))
+    metric_bq = SchemaFake(rows=[{"metric_value": Decimal("0.25")}], output=(("metric_value", "FLOAT64", "NULLABLE"),),
+                           live=dict(LIVE, sessions="INT64"))  # conversion_rate reads `sessions`: flat here
     metric_rt = GatewayRuntime(strict_config(tmp_path), bq_client=metric_bq)
     for _ in range(2):
         assert metric_rt.run_metric("conversion_rate", "2026-11-01", "2026-11-30")["value"] == "0.25"
@@ -326,12 +349,19 @@ def test_api_errors_outside_a_job_and_in_metadata_are_redacted(tmp_path, caplog,
     def denied(*args, **kwargs):
         raise gexc.Forbidden(f"Access Denied: Table {MARKER}")
 
-    with caplog.at_level(logging.INFO, logger="refdesk"):
-        with pytest.raises(ToolError, match="Internal query execution error"):
-            rt.run_query(f"SELECT orders FROM orders_daily WHERE {WINDOW}")
-        monkeypatch.setattr(bq, "get_table", denied)
-        rt.list_tables()
+    token = refdesk.server.current_rid.set("rid-outside-job")
+    try:
+        with caplog.at_level(logging.INFO, logger="refdesk"):
+            # Classified like a job error, with the correlation ID: never "internal", never the message.
+            with pytest.raises(ToolError, match=r"^BigQuery error \(other\): .* Reference: rid-outside-job\.$"):
+                rt.run_query(f"SELECT orders FROM orders_daily WHERE {WINDOW}")
+            monkeypatch.setattr(bq, "get_table", denied)
+            GatewayRuntime(strict_config(tmp_path), bq_client=bq).list_tables()  # no metadata cached by the query
+    finally:
+        refdesk.server.current_rid.reset(token)
     assert MARKER not in caplog.text + json.dumps(_events(caplog))
+    (failure,) = [e for e in _events(caplog) if e["event"] == "query_error"]
+    assert failure["error_class"] == "other" and failure["reason"] == "BigQuery RetryError (unknown); error_class other."
     failures = [e for e in _events(caplog) if e["event"] == "table_inspect" and e["found"] is False]
     assert failures and all(e["reason"] == "BigQuery Forbidden (unknown); error_class other." for e in failures)
 
@@ -619,3 +649,270 @@ def test_new_fields_are_trailing_with_defaults_so_positional_construction_keeps_
     old = [getattr(config, f.name) for f in dataclasses.fields(GatewayConfig)[:-1]]
     assert GatewayConfig(*old).strict_flat_schema is False
     assert "strict_flat_schema" in config_mod._DIGEST_FIELDS
+
+
+# --- R1 regressions ---------------------------------------------------------------------------------------------------
+
+ACME_DIR = ROOT / "examples" / "acme-commerce"
+ACME_ORDERS = "acme-analytics.curated_mart.orders_daily"
+
+
+def acme_estate(tmp_path, *, strict: bool, tables=None) -> Path:
+    """A copy of the acme-commerce Stringline estate, with the strict profile on or off and `tables` as a
+    `gateway.yaml` overlay; returns its gateway.yaml."""
+    root = tmp_path / "estate"
+    shutil.copytree(ACME_DIR, root, ignore=shutil.ignore_patterns("shipped.yaml"))
+    path = root / "gateway.yaml"
+    doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+    doc["bigquery"]["strict_flat_schema"] = strict
+    doc["bigquery"]["limits"]["result_cache_s"] = 0
+    if tables is not None:
+        doc["tables"] = tables
+    path.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+    return path
+
+
+def test_an_omitted_column_type_is_unknown_never_string_in_both_loaders(tmp_path):
+    untyped = {"name": "untyped_note", "description": "A column whose contract gives no type"}
+    standalone = strict_config(tmp_path, columns=[untyped])
+    orders = standalone.find_table(ORDERS)
+    column = orders.column_map()["untyped_note"]
+    assert column.data_type == ""
+    assert PolicyEngine(standalone).gateway_denial(orders, column).rule_id == "bigquery.strict_flat_schema"
+    bq = SchemaFake(live=dict(LIVE, untyped_note="STRING"), output=(("untyped_note", "STRING", "NULLABLE"),))
+    rt = GatewayRuntime(standalone, bq_client=bq)
+    with pytest.raises(ToolError):
+        rt.run_query(f"SELECT untyped_note FROM orders_daily WHERE {WINDOW}")
+    assert _executions(bq) == []
+    assert "untyped_note" not in [c["name"] for c in rt.describe_table("orders_daily")["columns"]]
+
+    path = acme_estate(tmp_path / "stringline", strict=True)
+    contract = path.parent / "contracts" / "commerce" / "orders_daily.odcs.yaml"
+    text = contract.read_text(encoding="utf-8")
+    typed = "{name: channel, logicalType: string, physicalType: STRING, "
+    assert typed in text
+    contract.write_text(text.replace(typed, "{name: channel, "), encoding="utf-8")
+    estate = load_gateway_config(path)
+    orders = estate.find_table(ACME_ORDERS)
+    channel = orders.column_map()["channel"]
+    assert channel.data_type == ""
+    assert PolicyEngine(estate).gateway_denial(orders, channel).rule_id == "bigquery.strict_flat_schema"
+    assert PolicyEngine(estate).gateway_denial(orders, orders.column_map()["country"]) is None  # typed: served
+    relaxed = load_gateway_config(acme_estate(tmp_path / "relaxed", strict=False))
+    assert PolicyEngine(relaxed).gateway_denial(relaxed.find_table(ACME_ORDERS), channel) is None  # profile off
+
+
+def test_strict_profile_refuses_a_contracted_scalar_the_warehouse_holds_as_a_container(tmp_path, caplog):
+    label = {"name": "channel_label", "type": "STRING", "description": "Channel label"}
+    config = strict_config(tmp_path, columns=[label])
+    sql = f"SELECT TO_JSON_STRING(channel_label) AS label FROM orders_daily WHERE {WINDOW}"
+    scalar_out = (("label", "STRING", "NULLABLE"),)  # TO_JSON_STRING(...) is a STRING whatever it reads
+    bq = SchemaFake(live=dict(LIVE, channel_label="STRING"), output=scalar_out, rows=[{"label": "web"}])
+    rt = GatewayRuntime(config, bq_client=bq)
+    assert rt.run_query(sql)["rows"] == [{"label": "web"}]
+    # The warehouse swaps the column for a RECORD: a cached flat schema does not hide it, the live one is read.
+    bq.live["channel_label"] = "RECORD"
+    with caplog.at_level(logging.INFO, logger="refdesk"):
+        with pytest.raises(ToolError, match="not one flat scalar value in the warehouse"):
+            rt.run_query(sql)
+    assert len(_executions(bq)) == 1  # the refused query never ran
+    assert [(e["error_class"], e["policy_rule"]) for e in _events(caplog) if e["event"] == "query_rejected"] == [
+        ("unsupported_construct", "bigquery.strict_flat_schema")]
+    missing = SchemaFake(live={k: v for k, v in LIVE.items()}, output=scalar_out)  # not in the live table at all
+    with pytest.raises(ToolError):
+        GatewayRuntime(config, bq_client=missing).run_query(sql)
+    unreadable = SchemaFake(live=dict(LIVE, channel_label="STRING"), output=scalar_out, forbidden={ORDERS})
+    with pytest.raises(ToolError, match="could not read the live schema"):
+        GatewayRuntime(config, bq_client=unreadable).run_query(sql)
+    assert _executions(missing) == _executions(unreadable) == []
+    # The profile off keeps the earlier behaviour: the contract alone decides.
+    relaxed = strict_config(tmp_path, strict=False, columns=[label])
+    swapped = SchemaFake(live=dict(LIVE, channel_label="RECORD"), output=scalar_out, rows=[{"label": "web"}])
+    assert GatewayRuntime(relaxed, bq_client=swapped).run_query(sql)["rows"] == [{"label": "web"}]
+
+
+def test_strict_profile_checks_the_executed_job_schema_before_reading_a_row(tmp_path, caplog):
+    config = strict_config(tmp_path)
+    sql = f"SELECT orders FROM orders_daily WHERE {WINDOW}"
+    flat = (("orders", "INT64", "NULLABLE"),)
+    # A view changed between the dry run and the job: the dry run is flat, the job returns a RECORD.
+    changed = SchemaFake(output=flat, executed=(("orders", "RECORD", "NULLABLE"),), rows=[{"orders": {"x": MARKER}}])
+    with caplog.at_level(logging.INFO, logger="refdesk"):
+        with pytest.raises(ToolError, match="flat") as refused:
+            GatewayRuntime(config, bq_client=changed).run_query(sql)
+    assert MARKER not in str(refused.value) and MARKER not in caplog.text
+    assert [(e["error_class"], e["policy_rule"]) for e in _events(caplog) if e["event"] == "query_rejected"] == [
+        ("unsupported_construct", "bigquery.strict_flat_schema")]
+    repeated = SchemaFake(output=flat, executed=(("orders", "INT64", "REPEATED"),), rows=[{"orders": [MARKER]}])
+    with pytest.raises(ToolError):
+        GatewayRuntime(config, bq_client=repeated).run_query(sql)
+    schemaless = SchemaFake(output=flat, executed=(), rows=[{"orders": MARKER}])  # nothing proves the rows flat
+    with pytest.raises(ToolError, match="executed query reported no result schema"):
+        GatewayRuntime(config, bq_client=schemaless).run_query(sql)
+    relaxed = strict_config(tmp_path, strict=False)
+    assert GatewayRuntime(relaxed, bq_client=SchemaFake(output=flat, executed=(("orders", "RECORD", "NULLABLE"),))
+                          ).run_query(sql)["rows"] == [{"orders": 3}]
+
+
+class LayoutFake(SchemaFake):
+    """A SchemaFake whose orders_daily is partitioned on the tagged column and clustered on hidden ones."""
+
+    def get_table(self, fq_name, retry=None, timeout=None):
+        table = super().get_table(fq_name, retry=retry, timeout=timeout)
+        table.time_partitioning = SimpleNamespace(field="card_number")
+        table.clustering_fields = ["payload", "shard_key", "buyer_email_hash", "order_date"]
+        return table
+
+
+@pytest.mark.parametrize("contract_partition", [None, "buyer_email_hash"])
+def test_strict_discovery_never_names_a_hidden_partition_or_clustering_field(tmp_path, contract_partition):
+    # No partition filter required: the executable metric's date_field is then not the partition field.
+    keys = {"partition_field": contract_partition, "require_partition_filter": False}
+    config = strict_config(tmp_path, table_keys=keys)
+    rt = GatewayRuntime(config, bq_client=LayoutFake())
+    (listed,) = rt.list_tables()["tables"]
+    described = rt.describe_table("orders_daily")
+    assert listed["partition_field"] is None and described["partitioned_by"] is None
+    assert described["clustered_by"] == ["order_date"]
+    text = json.dumps(listed) + json.dumps(described)
+    for hidden in ("card_number", "payload", "shard_key", "buyer_email_hash"):
+        assert hidden not in text
+    # A served partition field is still named; the profile off shows the live layout as before.
+    served = GatewayRuntime(strict_config(tmp_path, table_keys={"partition_field": "order_date"}), bq_client=LayoutFake())
+    assert served.describe_table("orders_daily")["partitioned_by"] == "order_date"
+    relaxed = GatewayRuntime(strict_config(tmp_path, strict=False, table_keys=dict(keys, partition_field=None)),
+                             bq_client=LayoutFake())
+    assert relaxed.describe_table("orders_daily")["partitioned_by"] == "card_number"
+    assert relaxed.describe_table("orders_daily")["clustered_by"] == [
+        "payload", "shard_key", "buyer_email_hash", "order_date"]
+
+
+def test_verify_tags_checks_a_gateway_yaml_overlay_over_a_stringline_table(tmp_path):
+    overlay = [{
+        "project": "acme-analytics", "dataset": "curated_mart", "table": "orders_daily", "id": "commerce/orders_daily",
+        "columns": [
+            {"name": "order_date", "type": "DATE", "description": "UTC order date"},
+            {"name": "orders", "type": "INT64", "description": "Orders", "expected_policy_tag": TAG},
+        ],
+    }]
+    # Under the strict profile the Stringline declaration qualifies on its own, so it must not shadow the overlay.
+    config = load_gateway_config(acme_estate(tmp_path, strict=True, tables=overlay))
+    served = config.find_table(ACME_ORDERS)
+    assert served.column_map()["orders"].expected_policy_tag == TAG  # the gateway serves the overlay
+    (verified,) = [t for t in verify_tags().tables_to_verify(config) if t.fq_name == ACME_ORDERS]
+    assert verified is served
+    untagged = _table([_flat("order_date", "DATE"), _flat("orders", "INT64")], name=ACME_ORDERS)
+    code, report = run_verify(config, TagWarehouse({ACME_ORDERS: untagged}))
+    assert code == 2 and _checks(report, "metadata")[("orders", "tag_missing")] == "DRIFT"
+
+
+def test_verify_tags_canary_reports_drift_when_the_job_reads_after_a_failed_dry_run(tmp_path):
+    config = strict_config(tmp_path, strict=False)
+
+    class FlakyDryRun(TagWarehouse):
+        def query(self, sql, job_config=None, timeout=None):
+            if job_config.dry_run and "card_number" in sql:
+                self.queries.append((sql, job_config, "card_number"))
+                raise gexc.InternalServerError(f"Backend error {MARKER}")  # transient, not a denial
+            return super().query(sql, job_config=job_config, timeout=timeout)
+
+    code, report = run_verify(config, FlakyDryRun({ORDERS: orders_table()}), canary=True)
+    (canary,) = [c for c in report["checks"] if c["kind"] == "canary"]
+    assert (canary["status"], canary["reason"], canary["tagged_outcome"]) == ("DRIFT", "tag_not_enforced", "ok")
+    assert code == 2 and MARKER not in json.dumps(report)
+    # The same transient dry run before a job that is denied stays indeterminate: nothing was read.
+    denied = FlakyDryRun({ORDERS: orders_table()}, denied={"card_number"})
+    code, report = run_verify(config, denied, canary=True)
+    assert code == 1 and _checks(report, "canary") == {("card_number", "probe_error"): "INDETERMINATE"}
+
+
+def test_unscoped_export_skill_never_prints_a_metric_reading_a_column_no_caller_may_read(tmp_path):
+    def with_forbid(config):
+        base = config.metrics[0]
+        revenue = dataclasses.replace(base, metric_id="metric:revenue_total", name="revenue_total",
+                                      display_name="Revenue total", sql_expression="SUM(net_revenue_eur)",
+                                      executable=False, date_field="", synonyms=())
+        forbid = config_mod.PolicyRule("yaml.forbid_revenue_for_all", "forbid", "column", column_names=("net_revenue_eur",))
+        return dataclasses.replace(config, metrics=(*config.metrics, revenue), policies=(*config.policies, forbid))
+
+    config = with_forbid(_with_metrics(strict_config(tmp_path)))
+    skill = semantic.SemanticEngine(config, PolicyEngine(config)).export_claude_skill(actor_groups=None)
+    metrics_section = skill.split("## Canonical Metrics", 1)[1].split("## Approved Tables", 1)[0]
+    assert "conversion_rate" in metrics_section
+    for hidden in ("payload_events", "COUNT(payload)", "card_count", "card_number", "raw_volume", "SUM(bytes)",
+                   "revenue_total", "net_revenue_eur"):
+        assert hidden not in skill
+    # A forbid some groups are exempt from does not hide the metric from the operator's export.
+    conditional = dataclasses.replace(config, policies=tuple(
+        dataclasses.replace(r, unless_groups=("group:default/finance",)) if r.rule_id == "yaml.forbid_revenue_for_all"
+        else r for r in config.policies))
+    assert "revenue_total" in semantic.SemanticEngine(conditional, PolicyEngine(conditional)).export_claude_skill()
+    relaxed = _with_metrics(strict_config(tmp_path, strict=False))
+    relaxed_skill = semantic.SemanticEngine(relaxed, PolicyEngine(relaxed)).export_claude_skill()
+    assert "payload_events" in relaxed_skill and "raw_volume" in relaxed_skill  # containers served, profile off
+    assert "card_count" not in relaxed_skill and "card_number" not in relaxed_skill  # a tag denies everyone
+
+
+@pytest.mark.parametrize("as_json", [True, False])
+def test_verify_tags_cli_reports_a_client_it_cannot_build(tmp_path, monkeypatch, capsys, as_json):
+    path = write_config(tmp_path, strict=False)
+
+    def no_adc(**kwargs):
+        raise gauth_exc.DefaultCredentialsError(f"Your default credentials were not found {MARKER}")
+
+    monkeypatch.setattr(cli.bigquery, "Client", no_adc)
+    with pytest.raises(SystemExit) as exited:
+        cli.main(["verify-tags", "--config", str(path), "--canary", *(["--json"] if as_json else [])])
+    assert exited.value.code == 1
+    captured = capsys.readouterr()
+    assert "Traceback" not in captured.out + captured.err and MARKER not in captured.out + captured.err
+    if as_json:
+        report = json.loads(captured.out)
+        assert (report["status"], report["counts"]["INDETERMINATE"]) == ("indeterminate", 1)
+        assert report["checks"] == [{"kind": "client", "table": "", "field": "", "status": "INDETERMINATE",
+                                     "reason": "client_unavailable", "detail": "DefaultCredentialsError (unknown)"}]
+    else:
+        assert re.search(r"^INDETERMINATE +client .*client_unavailable", captured.out, re.M)
+        assert captured.out.rstrip().endswith("verify-tags: indeterminate (0 PASS, 0 DRIFT, 1 INDETERMINATE, 0 FAIL)")
+
+
+def test_a_record_with_one_tagged_child_stays_protected_whatever_its_siblings_carry():
+    record = {"name": "checkout_completes", "type": "RECORD", "fields": [
+        _flat("card", tags=(TAG,)), _flat("masked", dataPolicies=[{"name": "mask"}]), _flat("plain")]}
+    bq = FakeBigQuery([COLUMN_ROW], tables={WEB: _web_table(record)})
+    spec_table = next(t for t in ACME.tables if t.fq_name == WEB)
+    probe = evidence.probe_target_column(bq, ACME, spec_table, "checkout_completes")
+    (column,) = probe.columns
+    assert column.policy_tags == (TAG,)  # positive evidence of a tag, not "unknown"
+    spec = S.build_spec(_column_cluster(), ACME, probe=probe)
+    assert S.R_TAGGED in spec["tier_reasons"] and spec["risk_tier"] == S.TIER_B
+    assert spec["target"]["column"] == "" and spec["schema_facts"]["columns"] == []
+    published = S.dumps_spec(spec) + S.render_issue(spec)
+    assert "checkout_completes" not in published and TAG not in published
+    # No tag anywhere, but a data policy on a child: still unknown, never clear.
+    governed = {"name": "checkout_completes", "type": "RECORD", "fields": [
+        _flat("masked", dataPolicies=[{"name": "mask"}]), _flat("plain")]}
+    bq = FakeBigQuery([COLUMN_ROW], tables={WEB: _web_table(governed)})
+    (unknown,) = evidence.probe_target_column(bq, ACME, spec_table, "checkout_completes").columns
+    assert unknown.policy_tags is None
+
+
+@pytest.mark.parametrize("error", [
+    gexc.RetryError(f"Deadline of 60s exceeded {MARKER}", cause=None),
+    gauth_exc.RefreshError(f"invalid_grant: token for {MARKER} expired"),
+    gauth_exc.DefaultCredentialsError(f"Your default credentials were not found {MARKER}"),
+], ids=lambda e: type(e).__name__)
+def test_errors_outside_a_job_call_reach_the_caller_classified_with_their_reference(tmp_path, caplog, error):
+    rt = GatewayRuntime(strict_config(tmp_path, strict=False), bq_client=SchemaFake(result_error=error))
+    token = refdesk.server.current_rid.set("rid-provider-1")
+    try:
+        with caplog.at_level(logging.INFO, logger="refdesk"):
+            with pytest.raises(ToolError) as refused:
+                rt.run_query(f"SELECT orders FROM orders_daily WHERE {WINDOW}")
+    finally:
+        refdesk.server.current_rid.reset(token)
+    message = str(refused.value)
+    assert message.startswith("BigQuery error (") and message.endswith(" Reference: rid-provider-1.")
+    assert "Internal query execution error" not in message and MARKER not in message + caplog.text
+    (failure,) = [e for e in _events(caplog) if e["event"] == "query_error"]
+    assert failure["reason"].startswith(f"BigQuery {type(error).__name__} (unknown); error_class ")

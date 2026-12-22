@@ -546,7 +546,8 @@ def _load_standalone_tables(raw_tables: list[dict[str, Any]], default_project: s
         cols = tuple(
             ColumnSpec(
                 name=c["name"],
-                data_type=c.get("type", "STRING"),
+                # A missing type stays empty: unknown, so the strict flat profile never serves the column.
+                data_type=c.get("type") or "",
                 description=yaml_text(c.get("description")),
                 personal_data=str(c.get("personal_data", "none")),
                 classification=c.get("classification", ""),

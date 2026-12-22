@@ -388,7 +388,8 @@ def test_missing_gcp_credentials_degrade_catalog_tools_to_contract_metadata(capl
         jsonschema.validate(dict(event, logger="refdesk", severity="INFO"), tel_schema)
         assert event["reason"] == "BigQuery DefaultCredentialsError (unknown); error_class other."
 
-    with pytest.raises(ToolError, match="Internal query execution error"):  # run_query still fails loudly
+    # run_query still fails loudly, classified through the provider formatter like any BigQuery error.
+    with pytest.raises(ToolError, match=r"^BigQuery error \(other\): BigQuery could not run the query\.$"):
         rt.run_query(REQUEST_SQL)
 
 

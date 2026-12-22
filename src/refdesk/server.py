@@ -96,6 +96,7 @@ from refdesk.query_guard import (
     analyze_sql_ast,
     check_ast_and_policies,
     check_dry_run,
+    check_flat_output,
     check_sql_text,
     check_table_name,
     classify_error,
@@ -692,13 +693,14 @@ class GatewayRuntime:
         """Emit one telemetry event under this runtime's own `telemetry.enabled` setting."""
         safe_log(build, enabled=self.config.telemetry.enabled, attach_context=attach_context)
 
-    def _live_table_meta(self, fq_name: str, *, log_failure: bool = True) -> dict[str, Any] | None:
+    def _live_table_meta(self, fq_name: str, *, log_failure: bool = True, fresh: bool = False) -> dict[str, Any] | None:
         """Live BigQuery metadata for `fq_name`, or None when it is missing or unreadable. `log_failure=False` keeps an
-        unreadable table out of telemetry, for a caller that logs its own single event for the call."""
+        unreadable table out of telemetry, for a caller that logs its own single event for the call; `fresh` reads
+        BigQuery even when a cached copy is still within its TTL."""
         now = time.monotonic()
         with self._lock:  # never held across the BigQuery call below
             cached = self._table_meta_cache.get(fq_name)
-        if cached and (now - cached[0]) < self._metadata_ttl_s:
+        if cached and not fresh and (now - cached[0]) < self._metadata_ttl_s:
             return cached[1]
         try:
             t = self.bq.get_table(fq_name, retry=_TABLE_METADATA_RETRY, timeout=TABLE_METADATA_TIMEOUT_S)
@@ -814,6 +816,7 @@ class GatewayRuntime:
             seen_fq.add(spec.fq_name.lower())
             live = self._live_table_meta(spec.fq_name) or {}
             is_view = spec.physical_type == "view" or bool(live.get("is_view"))
+            partition, _ = self._visible_layout(spec, live, self._strict_served(spec, groups, live) if strict else set())
             entry = {
                 "table": spec.short_name,
                 "fq_name": spec.fq_name,
@@ -823,7 +826,7 @@ class GatewayRuntime:
                 "instructions": spec.instructions[:400],
                 "owner": spec.owner,
                 "freshness_sla": spec.freshness,
-                "partition_field": spec.partition_field or live.get("partitioned_by"),
+                "partition_field": partition,
                 "require_partition_filter": spec.require_partition_filter or bool(live.get("require_partition_filter")),
                 "rows": None if is_view else live.get("rows"),
                 "last_refreshed_utc": None if is_view else live.get("last_refreshed_utc"),
@@ -1039,6 +1042,7 @@ class GatewayRuntime:
             }
         )
         is_view = spec.physical_type == "view" or bool(live.get("is_view"))
+        partition, clustering = self._visible_layout(spec, live, {c.name.lower() for c in spec.columns} - restricted)
         out: dict[str, Any] = {
             "table": spec.short_name,
             "fq_name": spec.fq_name,
@@ -1050,9 +1054,9 @@ class GatewayRuntime:
             "freshness_sla": spec.freshness,
             "rows": None if is_view else live.get("rows"),
             "last_refreshed_utc": None if is_view else live.get("last_refreshed_utc"),
-            "partitioned_by": spec.partition_field or live.get("partitioned_by"),
+            "partitioned_by": partition,
             "require_partition_filter": spec.require_partition_filter or bool(live.get("require_partition_filter")),
-            "clustered_by": live.get("clustered_by", []),
+            "clustered_by": clustering,
             "columns": columns,
             "restricted_column_count": len(restricted),
             "uncontracted_column_count": uncontracted_count,
@@ -1399,6 +1403,10 @@ class GatewayRuntime:
             )
             result = job.result(timeout=self.config.limits.query_timeout_s, max_results=limit)
             query_ms = int((time.monotonic() - t0) * 1000)
+            if self.config.strict_flat_schema:
+                # The job's own schema, before any row is read: a view or table changed since the dry run can return
+                # a container the dry run did not.
+                check_flat_output(dry_run_output_fields(getattr(result, "schema", None)), "executed query")
 
             rows = []
             for idx, row in enumerate(result):
@@ -1493,6 +1501,8 @@ class GatewayRuntime:
             # Layer 3: Policy engine (dataset + column + SELECT * + partition filter), for every caller,
             # before any shared result can be reached.
             check_ast_and_policies(ast_facts, self.config, self.policy, groups, now_utc=now_utc)
+            if self.config.strict_flat_schema:
+                self._check_live_input_types(ast_facts)
 
             # BigQuery resolves 2-part `dataset.table` names against billing_project, not default_dataset.project.
             exec_sql = (
@@ -1593,15 +1603,69 @@ class GatewayRuntime:
             log_query_error("other", str(exc))
             raise ToolError(str(exc)) from exc
 
+        except (gexc.GoogleAPIError, gauth_exc.GoogleAuthError) as exc:
+            # A Google API or credential error outside a job call (`RetryError` once its deadline passes, no ADC, ...):
+            # classified and answered like a job error, with the correlation ID, never BigQuery's own message.
+            err_cls = classify_error(getattr(exc, "message", None) or str(exc) or type(exc).__name__)
+            log_query_error(err_cls, _provider_reason(exc, err_cls))
+            raise ToolError(self._provider_error_text(err_cls)) from exc
+
         except Exception as exc:
-            # A Google API or credential error outside a job call (`RetryError`, ...) can quote BigQuery's message too.
-            provider = isinstance(exc, (gexc.GoogleAPIError, gauth_exc.GoogleAuthError))
-            log_query_error(
-                "internal",
-                _provider_reason(exc, "internal") if provider
-                else f"{type(exc).__name__}: {exc}" if log_sql else type(exc).__name__,
-            )
+            log_query_error("internal", f"{type(exc).__name__}: {exc}" if log_sql else type(exc).__name__)
             raise ToolError("Internal query execution error.") from exc
+
+    def _check_live_input_types(self, ast_facts: AstFacts) -> None:
+        """`bigquery.strict_flat_schema`: every column the query reads is one flat scalar in the live table too, not only
+        in its contract, so a contracted STRING the warehouse holds as a RECORD cannot leave through a scalar
+        expression such as TO_JSON_STRING(...). Read fresh; a table whose schema cannot be read is refused."""
+        for key in ast_facts.direct_tables:
+            spec = self.config.find_table(".".join(key))
+            if spec is None:  # unreachable after Layer 3, which refuses a table without a column contract
+                raise QueryRejected("The query reads a table without a column contract.", "internal")
+            live = self._live_table_meta(spec.fq_name, fresh=True)
+            if live is None:
+                raise QueryRejected(
+                    f"This server could not read the live schema of `{spec.short_name}` to confirm the columns the query "
+                    "reads are flat; try again later.",
+                    error_class="internal",
+                    policy_rule="bigquery.strict_flat_schema",
+                    denied_resource=spec.dataset_id,
+                )
+            present = {c["name"].lower() for c in live.get("bq_columns", [])}
+            containers = live.get("bq_container_columns", frozenset())
+            # Every contract column Layer 3 may charge to this table: direct reads, USING keys, correlated names.
+            names = (
+                *ast_facts.table_columns.get(key, ()),
+                *(side.key for side in ast_facts.using_sides if key in side.tables),
+                *(ref.name for ref in ast_facts.conditional_refs if ref.table == key and not ref.whole_row),
+            )
+            contract = spec.column_map()
+            for column in dict.fromkeys(name.lower() for name in names if name.lower() in contract):
+                if column not in present or column in containers:
+                    raise QueryRejected(
+                        f"Column `{column[:MAX_TABLE_REF_CHARS]}` of `{spec.short_name}` is not one flat scalar value in "
+                        "the warehouse; this server reads and returns only flat scalar columns.",
+                        error_class="unsupported_construct",
+                        policy_rule="bigquery.strict_flat_schema",
+                        denied_resource=spec.dataset_id,
+                    )
+
+    def _visible_layout(self, spec: TableSpec, live: dict[str, Any], served: set[str]) -> tuple[str | None, list[str]]:
+        """(partition field, clustering fields) a catalog entry shows. Under `bigquery.strict_flat_schema` only columns
+        in `served`, the caller's visible flat contract columns, are named: never a hidden or uncontracted one."""
+        partition = spec.partition_field or live.get("partitioned_by")
+        clustering = list(live.get("clustered_by", []))
+        if not self.config.strict_flat_schema:
+            return partition, clustering
+        return (partition if partition and partition.lower() in served else None), [
+            c for c in clustering if c.lower() in served
+        ]
+
+    def _strict_served(self, spec: TableSpec, groups: tuple[str, ...], live: dict[str, Any]) -> set[str]:
+        """Lowercased contract columns of `spec` the strict profile serves these groups: permitted by policy (flat and
+        untagged in the contract) and not a container in the live table."""
+        restricted = {c.name.lower() for c, _ in self.policy.restricted_columns(groups, spec)}
+        return {c.name.lower() for c in spec.columns} - restricted - live.get("bq_container_columns", frozenset())
 
     def _provider_error_text(self, error_class: str) -> str:
         """The caller's text for a BigQuery error of `error_class`: a fixed sentence per class and the request's

@@ -205,7 +205,8 @@ class DryRunFacts:
 
 
 def dry_run_output_fields(schema: object) -> tuple[tuple[str, str, str], ...] | None:
-    """A dry-run job's result schema (`QueryJob.schema`) as DryRunFacts.output_fields; None when it has none."""
+    """A job's result schema (a dry run's `QueryJob.schema`, an executed job's `RowIterator.schema`) as
+    DryRunFacts.output_fields; None when it has none."""
     if not schema:
         return None
     return tuple(
@@ -1615,21 +1616,28 @@ def check_dry_run(
     if config.strict_flat_schema:
         # What leaves the warehouse, whatever the contract declares: a mistyped contract column, STRUCT(...),
         # ARRAY_AGG(...) or a JSON function result is a container in the dry run's result schema.
-        if not facts.output_fields:
-            raise QueryRejected(
-                "BigQuery's dry run reported no result schema, so this server cannot confirm the result is flat.",
-                error_class="internal",
-                policy_rule="bigquery.strict_flat_schema",
-            )
-        nested = next((name for name, kind, mode in facts.output_fields if not is_flat_scalar_type(kind, mode)), None)
-        if nested is not None:
-            raise QueryRejected(
-                f"Result column `{nested[:MAX_TABLE_REF_CHARS]}` is a STRUCT, ARRAY, JSON or other non-scalar value; this "
-                "server returns only flat scalar columns. Select flat columns, or aggregate to one scalar per column.",
-                error_class="unsupported_construct",
-                policy_rule="bigquery.strict_flat_schema",
-                log_reason="A result column is a STRUCT, ARRAY, JSON or other non-scalar value (strict_flat_schema).",
-            )
+        check_flat_output(facts.output_fields, "dry run")
+
+
+def check_flat_output(fields: tuple[tuple[str, str, str], ...] | None, stage: str) -> None:
+    """`bigquery.strict_flat_schema`: refuse a result schema (`dry_run_output_fields`) that is missing or holds a
+    container column. Checked on the dry run and again on the executed job's own schema, which a view or table changed
+    in between can make differ."""
+    if not fields:
+        raise QueryRejected(
+            f"BigQuery's {stage} reported no result schema, so this server cannot confirm the result is flat.",
+            error_class="internal",
+            policy_rule="bigquery.strict_flat_schema",
+        )
+    nested = next((name for name, kind, mode in fields if not is_flat_scalar_type(kind, mode)), None)
+    if nested is not None:
+        raise QueryRejected(
+            f"Result column `{nested[:MAX_TABLE_REF_CHARS]}` is a STRUCT, ARRAY, JSON or other non-scalar value; this "
+            "server returns only flat scalar columns. Select flat columns, or aggregate to one scalar per column.",
+            error_class="unsupported_construct",
+            policy_rule="bigquery.strict_flat_schema",
+            log_reason="A result column is a STRUCT, ARRAY, JSON or other non-scalar value (strict_flat_schema).",
+        )
 
 
 # ---------------------------------------------------------------------------

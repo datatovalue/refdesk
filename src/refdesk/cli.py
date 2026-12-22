@@ -457,8 +457,12 @@ def cmd_verify_tags(args: argparse.Namespace) -> int:
     from refdesk import verify_tags
 
     cfg = _load_config(args)
-    bq = bigquery.Client(project=cfg.billing_project, location=cfg.location)
-    checks = verify_tags.verify_tags(bq, cfg, canary=args.canary)
+    try:
+        bq = bigquery.Client(project=cfg.billing_project, location=cfg.location)
+    except Exception as exc:  # no ADC, a bad project: an INDETERMINATE report, never a traceback
+        checks = verify_tags.client_unavailable(exc)
+    else:
+        checks = verify_tags.verify_tags(bq, cfg, canary=args.canary)
     code, report = verify_tags.summarize(checks, cfg, canary=args.canary)
     sys.stdout.write(json.dumps(report, indent=2) + "\n" if args.json else verify_tags.render_text(report))
     return code

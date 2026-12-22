@@ -150,7 +150,8 @@ def _parse_odcs_contract(
             cols.append(
                 ColumnSpec(
                     name=str(prop["name"]),
-                    data_type=str(prop.get("physicalType") or prop.get("logicalType") or "STRING"),
+                    # A missing type stays empty (unknown), never a guessed STRING the strict flat profile would serve.
+                    data_type=str(prop.get("physicalType") or prop.get("logicalType") or ""),
                     description=str(prop.get("description", "")),
                     personal_data=pdata,
                     classification=str(prop.get("classification", "")),

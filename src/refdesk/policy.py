@@ -122,6 +122,29 @@ class PolicyEngine:
 
         return PolicyDecision(allowed=True, rule_id=ds_decision.rule_id, reason="Column permitted.")
 
+    def unconditional_denial(self, table: TableSpec, column: ColumnSpec | None = None) -> PolicyDecision | None:
+        """The denial of `table` (or of its `column`) that holds for every caller, whatever its groups; None when some
+        groups might read it. Only the rules that name no principal can say so: the `allowed_datasets` boundary, a
+        `forbid` with no principal groups and no `unless_groups`, and for a column `gateway_denial`. An unscoped export
+        (no groups) uses it to leave out what no caller can read."""
+        if (table.project.lower(), table.dataset.lower()) not in self.allowed_datasets:
+            return self.can_access_table((), table)
+        everyone = [r for r in self.config.policies if r.effect == "forbid" and not r.principal_groups and not r.unless_groups]
+        for rule in everyone:
+            if rule.resource_kind == "dataset" and self._table_matches(rule, table):
+                return PolicyDecision(False, rule.rule_id, f"Access to `{table.short_name}` is forbidden by policy.")
+        if column is None:
+            return None
+        if (denied := self.gateway_denial(table, column)) is not None:
+            return denied
+        for rule in everyone:
+            if rule.resource_kind != "column" or not self._table_matches(rule, table):
+                continue
+            personal = rule.personal_data_ne_none and column.personal_data.lower() not in ("", "none")
+            if personal or column.name.lower() in {c.lower() for c in rule.column_names}:
+                return PolicyDecision(False, rule.rule_id, f"Column `{table.table}.{column.name}` is restricted by policy.")
+        return None
+
     def gateway_denial(self, table: TableSpec, column: ColumnSpec) -> PolicyDecision | None:
         """The denial of a column no caller may read through this gateway, whatever its groups; None otherwise.
 
