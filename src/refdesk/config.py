@@ -467,6 +467,15 @@ class GatewayConfig:
                 f"{self.limits.result_cache_s!r}): a cached result could outlive a policy tag attached after it was "
                 "cached."
             )
+        spellings: dict[str, str] = {}
+        for key in self.physical_tables():  # one entry per exact spelling: an overlay of the same spelling is fine
+            if (other := spellings.setdefault(key.lower(), key)) != key:
+                # Fail closed: nothing here can tell a case-sensitive dataset (two tables) from one created with
+                # `is_case_insensitive` (one table, which two contracts and two sets of rules would then govern).
+                raise ValueError(
+                    f"Tables `{other}` and `{key}` differ only in letter case. A dataset with case-insensitive names "
+                    "reads both as one table under two declarations: declare one spelling."
+                )
         if any(metric.executable for metric in self.metrics):
             from refdesk.query_guard import check_executable_metrics  # query_guard imports this module
 

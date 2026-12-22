@@ -1095,58 +1095,34 @@ def test_a_strict_metadata_read_a_query_needs_fails_with_the_classified_error_an
 
 # --- R3 regressions ---------------------------------------------------------------------------------------------------
 
-UPPER = "acme-dwh.curated.Orders_Daily"
-# A second physical table whose name differs from orders_daily's in letter case only: BigQuery keeps both apart.
-UPPER_TABLE = {
-    "id": "curated.Orders_Daily", "project": "acme-dwh", "dataset": "curated", "table": "Orders_Daily",
+REFUNDS = "acme-dwh.curated.Refunds_Daily"
+# A declared table whose name has capitals: it is read, checked and verified by exactly that spelling.
+REFUNDS_TABLE = {
+    "id": "curated.Refunds_Daily", "project": "acme-dwh", "dataset": "curated", "table": "Refunds_Daily",
     "description": "Daily refunds.",
     "columns": [{"name": "order_date", "type": "DATE", "description": "Date"},
                 {"name": "refund_eur", "type": "NUMERIC", "description": "Refunds"}],
 }
-UPPER_LIVE = {UPPER: {"order_date": "DATE", "refund_eur": "NUMERIC"}}
-UPPER_REF = SimpleNamespace(project="acme-dwh", dataset_id="curated", table_id="Orders_Daily")
 
 
-def test_tables_whose_names_differ_only_in_letter_case_are_two_tables(tmp_path):
-    config = strict_config(tmp_path, tables=[UPPER_TABLE])
-    assert [t.fq_name for t in config.physical_tables().values()] == [ORDERS, RAW, UPPER]
-    assert config.find_physical("ACME-DWH", "curated", "Orders_Daily").fq_name == UPPER  # only the project ID folds
-    assert config.find_physical("acme-dwh", "curated", "ORDERS_DAILY") is None
-    for orders_name, upper_name in ((ORDERS, UPPER), ("curated.orders_daily", "curated.Orders_Daily"),
-                                    ("orders_daily", "Orders_Daily")):
-        assert (config.find_table(orders_name).fq_name, config.find_table(upper_name).fq_name) == (ORDERS, UPPER)
-
-    # Each name reads its own table under its own contract, and the strict live check reads that table.
-    def metadata_reads(sql, ref):
-        bq = PerTableLive(UPPER_LIVE, referenced_tables=[ref])
-        GatewayRuntime(config, bq_client=bq).run_query(sql)
-        return [c["table"] for c in bq.get_table_calls]
-
-    assert metadata_reads(f"SELECT refund_eur FROM curated.Orders_Daily WHERE {WINDOW}", UPPER_REF) == [UPPER]
-    assert metadata_reads(f"SELECT net_revenue_eur FROM orders_daily WHERE {WINDOW}", ORDERS_REF) == [ORDERS]
-    rt = GatewayRuntime(config, bq_client=PerTableLive(UPPER_LIVE))
-    with pytest.raises(ToolError, match="Query rejected"):  # not in orders_daily's contract
-        rt.run_query(f"SELECT refund_eur FROM orders_daily WHERE {WINDOW}")
-    assert [rt.describe_table(name)["fq_name"] for name in ("orders_daily", "Orders_Daily")] == [ORDERS, UPPER]
-
-    # A permit on orders_daily never grants Orders_Daily.
-    gated = dataclasses.replace(
-        config, policies=tuple(p for p in config.policies if p.rule_id != "yaml.allow_Orders_Daily"))
-    engine = PolicyEngine(gated)
-    assert engine.can_access_table(ANALYTICS, gated.find_physical("acme-dwh", "curated", "orders_daily")).allowed
-    assert not engine.can_access_table(ANALYTICS, gated.find_physical("acme-dwh", "curated", "Orders_Daily")).allowed
-    with pytest.raises(ToolError, match="not permitted to query `curated.Orders_Daily`"):
-        GatewayRuntime(gated, bq_client=PerTableLive(UPPER_LIVE)).run_query(
-            f"SELECT refund_eur FROM curated.Orders_Daily WHERE {WINDOW}")
-
-    # verify-tags checks each of the two tables.
+def test_a_declared_name_with_capitals_is_read_checked_and_verified_by_its_exact_spelling(tmp_path):
+    config = strict_config(tmp_path, tables=[REFUNDS_TABLE])
+    assert config.find_physical("ACME-DWH", "curated", "Refunds_Daily").fq_name == REFUNDS  # only the project folds
+    assert config.find_physical("acme-dwh", "curated", "refunds_daily") is None
+    refunds_ref = SimpleNamespace(project="acme-dwh", dataset_id="curated", table_id="Refunds_Daily")
+    bq = PerTableLive({REFUNDS: {"order_date": "DATE", "refund_eur": "NUMERIC"}}, referenced_tables=[refunds_ref])
+    rt = GatewayRuntime(config, bq_client=bq)
+    rt.run_query(f"SELECT refund_eur FROM curated.Refunds_Daily WHERE {WINDOW}")
+    assert [c["table"] for c in bq.get_table_calls] == [REFUNDS]  # the strict live check reads that table
+    assert rt.describe_table("Refunds_Daily")["fq_name"] == REFUNDS
+    with pytest.raises(ToolError, match="differs only in letter case from a declared table"):
+        rt.run_query(f"SELECT refund_eur FROM curated.refunds_daily WHERE {WINDOW}")
     warehouse = TagWarehouse({
-        ORDERS: orders_table(), UPPER: _table([_flat("order_date", "DATE"), _flat("refund_eur", "NUMERIC")], name=UPPER),
+        ORDERS: orders_table(), REFUNDS: _table([_flat("order_date", "DATE"), _flat("refund_eur", "NUMERIC")], name=REFUNDS),
     })
     code, report = run_verify(config, warehouse)
-    assert warehouse.get_table_calls == [ORDERS, RAW, UPPER]
-    by_table = {(c["table"], c["field"]): c["status"] for c in report["checks"]}
-    assert by_table[(UPPER, "refund_eur")] == "PASS" and by_table[(ORDERS, "card_number")] == "PASS"
+    assert warehouse.get_table_calls == [ORDERS, RAW, REFUNDS]
+    assert {(c["table"], c["field"]): c["status"] for c in report["checks"]}[(REFUNDS, "refund_eur")] == "PASS"
 
 
 @pytest.mark.parametrize("name", ["curated.ORDERS_DAILY", "Orders_Daily", "`acme-dwh.curated.orders_Daily`"])
@@ -1217,3 +1193,52 @@ def test_a_strict_metadata_read_that_times_out_is_a_timeout_with_its_reference_n
     assert bq.executed_sql == []  # no dry run and no job
     (failure,) = [e for e in _events(caplog) if e["event"] == "query_error"]
     assert failure["error_class"] == "timeout" and failure.get("job_id") is None
+
+
+# --- R4 regressions ---------------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize(("dataset", "table"), [
+    ("curated", "Orders_Daily"), ("Curated", "orders_daily"), ("CURATED", "ORDERS_DAILY"),
+])
+def test_declarations_whose_names_differ_only_in_letter_case_fail_the_load(tmp_path, dataset, table):
+    # In a case-sensitive dataset these are two tables; in one created with `is_case_insensitive` they are one table
+    # under two contracts and two sets of rules. Nothing in the configuration says which, so the load fails.
+    twin = dict(REFUNDS_TABLE, id=f"{dataset}.{table}", dataset=dataset, table=table)
+    message = rf"`acme-dwh\.curated\.orders_daily` and `acme-dwh\.{dataset}\.{table}` differ only in letter case"
+    with pytest.raises(ValueError, match=message):
+        strict_config(tmp_path, tables=[twin])
+    with pytest.raises(ValueError, match=message):  # without the strict profile too
+        strict_config(tmp_path, strict=False, tables=[twin])
+
+
+SECRET_TABLE = {
+    "id": "curated.secret_daily", "project": "acme-dwh", "dataset": "curated", "table": "secret_daily",
+    "description": "Finance only.",
+    "columns": [{"name": "order_date", "type": "DATE", "description": "Date"},
+                {"name": "margin_eur", "type": "NUMERIC", "description": "Margin"}],
+}
+
+
+def test_a_case_variant_of_a_hidden_table_is_refused_like_a_table_that_does_not_exist(tmp_path, caplog):
+    granted = strict_config(tmp_path, tables=[SECRET_TABLE])
+    hidden = dataclasses.replace(  # analytics, the default group, holds no grant on secret_daily
+        granted, policies=tuple(p for p in granted.policies if p.rule_id != "yaml.allow_secret_daily"))
+    bq = SchemaFake()
+    rt = GatewayRuntime(hidden, bq_client=bq)
+
+    def refusal(runtime, table):
+        with pytest.raises(ToolError) as refused:
+            runtime.run_query(f"SELECT order_date FROM {table} WHERE {WINDOW}")
+        return str(refused.value)
+
+    with caplog.at_level(logging.INFO, logger="refdesk"):
+        variant, missing = refusal(rt, "curated.SECRET_DAILY"), refusal(rt, "curated.nothing_daily")
+    # One answer, whether or not a declaration hides behind the spelling.
+    assert variant.replace("SECRET_DAILY", "<table>") == missing.replace("nothing_daily", "<table>")
+    assert "letter case" not in variant and "secret_daily" not in variant
+    assert bq.executed_sql == [] and bq.get_table_calls == []
+    # Only telemetry keeps the diagnosis.
+    denials = [(e["denied_resource"], e["policy_rule"]) for e in _events(caplog) if e["event"] == "policy_denied"]
+    assert denials == [("curated.SECRET_DAILY", "gateway.table_name_case"), ("curated.nothing_daily", "policy.default_deny")]
+    # A caller who may query the declared table is told how to spell it.
+    assert "differs only in letter case" in refusal(GatewayRuntime(granted, bq_client=SchemaFake()), "curated.SECRET_DAILY")

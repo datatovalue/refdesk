@@ -82,8 +82,7 @@ def tables_to_verify(config: GatewayConfig) -> list[TableSpec]:
     """Declared tables with a column that expects a policy tag; under the strict profile, also every declared
     physical table in `allowed_datasets`. Each physical table once, in declaration order, as the declaration the
     gateway serves (`physical_tables`: the last one, so a `gateway.yaml` overlay over a Stringline table wins, and
-    never another table whose `dataset_id` reads like this one's name). Dataset and table keep their spelling:
-    `curated.Orders` and `curated.orders` are two tables, each verified."""
+    never another table whose `dataset_id` reads like this one's name), by its exact dataset and table spelling."""
     allowed = {dataset_key(p, d) for p, d in config.allowed_datasets}
     out: list[TableSpec] = []
     for table in config.physical_tables().values():

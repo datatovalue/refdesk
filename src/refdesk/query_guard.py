@@ -1166,15 +1166,30 @@ def check_ast_and_policies(
 
         # By warehouse identity: never a table whose `dataset_id` alias reads like this one's name.
         spec = config.find_physical(proj, ds, tbl)
-        if spec is None and config.find_case_variant(proj, ds, tbl) is not None:
+        if spec is None and (declared := config.find_case_variant(proj, ds, tbl)) is not None:
             # A dataset with case-insensitive names reads this spelling as the declared table: never let it bypass
             # that table's contract and rules as an undeclared one. A case-sensitive dataset holds two tables.
+            if policy_engine.can_access_table(actor_groups, declared).allowed:
+                raise QueryRejected(
+                    f"Table `{ds}.{tbl}` differs only in letter case from a declared table. BigQuery dataset and table "
+                    "names are case-sensitive: name the table exactly as it is declared.",
+                    error_class="policy_denied",
+                    policy_rule="gateway.table_name_case",
+                    denied_resource=f"{ds}.{tbl}",
+                )
+            # A caller who may not query the declared table gets the answer any table it may not query gets, so the
+            # refusal never confirms a hidden declaration; only telemetry keeps the diagnosis.
+            spelled = TableSpec(dataset_id=f"{ds}.{tbl}", project=proj, dataset=ds, table=tbl)
+            decision = policy_engine.can_access_table(actor_groups, spelled)
+            if decision.allowed:  # e.g. a permit on exactly this spelling: still never past the declared table
+                decision = policy_engine.default_denial(actor_groups, spelled)
             raise QueryRejected(
-                f"Table `{ds}.{tbl}` differs only in letter case from a declared table. BigQuery dataset and table "
-                "names are case-sensitive: name the table exactly as it is declared.",
+                decision.reason,
                 error_class="policy_denied",
                 policy_rule="gateway.table_name_case",
-                denied_resource=f"{ds}.{tbl}",
+                denied_resource=spelled.dataset_id,
+                log_reason=f"{decision.reason} (differs only in letter case from a declared table the caller may not "
+                           "query)",
             )
         spec = spec or TableSpec(dataset_id=f"{ds}.{tbl}", project=proj, dataset=ds, table=tbl)
         decision = policy_engine.can_access_table(actor_groups, spec)
@@ -1593,10 +1608,12 @@ def check_dry_run(
     permitted_set = allowed_with_views if direct_all_allowed else allowed_direct
     # The dry run also lists the base tables behind views, which the caller may not know exist. A refusal names
     # tables only when the query itself names every one of them; otherwise it names none.
-    typed = {(p.lower(), d.lower(), t.lower()) for p, d, t in (ast_facts.direct_tables if ast_facts else ())}
+    # By exact dataset and table spelling: a base table that differs from a named view only in letter case is another
+    # table, which the query never named.
+    typed = {physical_key(*key) for key in (ast_facts.direct_tables if ast_facts else ())}
 
     def all_typed(refs: list[tuple[str, str, str]]) -> bool:
-        return all((p.lower(), d.lower(), t.lower()) in typed for p, d, t in refs)
+        return all(physical_key(*ref) in typed for ref in refs)
 
     outside = [(p, d, t) for p, d, t in facts.referenced_tables if dataset_key(p, d) not in permitted_set]
     if outside and all_typed(outside):

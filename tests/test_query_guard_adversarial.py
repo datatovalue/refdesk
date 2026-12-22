@@ -1116,8 +1116,19 @@ def test_gate4_names_outside_tables_the_query_typed(cfg):
     exc = _gate4(cfg, [TYPED], [TYPED])
     assert exc.error_class == "outside_dataset"
     assert exc.denied_resource == "other-proj.archive.orders_old" and "other-proj.archive.orders_old" in str(exc)
-    upper = _gate4(cfg, [TYPED], [tuple(part.upper() for part in TYPED)])  # the same names, typed in another case
-    assert upper.denied_resource == "other-proj.archive.orders_old"
+    project = _gate4(cfg, [TYPED], [(TYPED[0].upper(), *TYPED[1:])])  # project ids are case-insensitive
+    assert project.denied_resource == "other-proj.archive.orders_old"
+    # Dataset and table names are not: a table typed in another case is another table, which the query never named.
+    other_case = _gate4(cfg, [TYPED], [tuple(part.upper() for part in TYPED)])
+    assert other_case.denied_resource == "upstream_outside_allowed_datasets"
+    _names_none(other_case, TYPED)
+
+
+def test_gate4_never_names_an_upstream_that_differs_from_the_typed_view_only_in_letter_case(cfg):
+    shadow = (VIEW[0], VIEW[1].upper(), VIEW[2])  # outside every allowed dataset, behind the approved view
+    exc = _gate4(cfg, [shadow], [VIEW])
+    assert (exc.error_class, exc.denied_resource) == ("outside_dataset", "upstream_outside_allowed_datasets")
+    _names_none(exc, shadow)
 
 
 @pytest.mark.parametrize(("referenced", "direct"), [

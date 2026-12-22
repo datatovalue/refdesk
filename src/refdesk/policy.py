@@ -96,6 +96,11 @@ class PolicyEngine:
             if self.config.default_allow_dataset or table.physical_key in self.declared_tables:
                 return PolicyDecision(allowed=True, rule_id="gateway.default_allow_dataset", reason="Allowed by dataset allowlist.")
 
+        return self.default_denial(actor_groups, table)
+
+    def default_denial(self, actor_groups: tuple[str, ...] | list[str], table: TableSpec) -> PolicyDecision:
+        """The denial of a table no rule permits these groups to query (`policy.default_deny`)."""
+        groups = set(actor_groups)
         reason = f"Groups {sorted(groups) or ['<none>']} are not permitted to query `{table.short_name}`."
         # Only where `report_feedback` is registered (feedback enabled) and this caller's selectors show it.
         if self.config.feedback.enabled and tool_visible("report_feedback"):
