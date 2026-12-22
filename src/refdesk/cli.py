@@ -483,6 +483,26 @@ def cmd_verify_tags(args: argparse.Namespace) -> int:
     return code
 
 
+def cmd_verify_isolation(args: argparse.Namespace) -> int:
+    """Read-only: prove each declared view is readable while the physical tables behind it (found from the view's
+    own dry run, so a snapshot swap is followed) are refused by BigQuery IAM and by the gateway's guard."""
+    from refdesk import verify_isolation
+
+    cfg = _load_config(args)
+    groups = tuple(g.strip() for g in args.groups.split(",") if g.strip()) if args.groups else cfg.default_groups
+    try:
+        bq = bigquery.Client(project=cfg.billing_project, location=cfg.location)
+    except Exception as exc:  # no ADC, a bad project: an INDETERMINATE report, never a traceback
+        checks = verify_isolation.client_unavailable(exc)
+    else:
+        checks = verify_isolation.verify_isolation(
+            bq, cfg, views=args.view, forbid_tables=args.forbid_table, groups=groups,
+        )
+    code, report = verify_isolation.summarize(checks, groups)
+    sys.stdout.write(json.dumps(report, indent=2) + "\n" if args.json else verify_isolation.render_text(report))
+    return code
+
+
 def cmd_serve(args: argparse.Namespace) -> int:
     import uvicorn
     from refdesk.server import build_asgi_app
@@ -627,13 +647,31 @@ def main(argv: list[str] | None = None) -> None:
     p_vt.add_argument("--json", action="store_true", help="Print the report as JSON")
     p_vt.set_defaults(func=cmd_verify_tags)
 
+    p_vi = sub.add_parser(
+        "verify-isolation",
+        help="Read-only: prove declared views are readable while their underlying tables are refused (run as the gateway SA)",
+    )
+    p_vi.add_argument("--config", required=True)
+    p_vi.add_argument(
+        "--view", action="append", default=[], metavar="VIEW",
+        help="A declared view to verify, as project.dataset.table, dataset.table or its dataset_id (repeatable; "
+             "default: every declared view)",
+    )
+    p_vi.add_argument(
+        "--forbid-table", action="append", default=[], metavar="PROJECT.DATASET.TABLE",
+        help="Also prove this table is refused directly and by the gateway (repeatable)",
+    )
+    p_vi.add_argument("--groups", default="", help="Comma-separated actor groups for the guard (default: auth.default_groups)")
+    p_vi.add_argument("--json", action="store_true", help="Print the report as JSON")
+    p_vi.set_defaults(func=cmd_verify_isolation)
+
     p_srv = sub.add_parser("serve", help="Run the MCP gateway locally")
     p_srv.add_argument("--config", required=True)
     p_srv.add_argument("--host", default="127.0.0.1")
     p_srv.add_argument("--port", type=int, default=8765)
     p_srv.set_defaults(func=cmd_serve)
 
-    for p_bq in (p_ins, p_chk, p_triage, p_triage_mcp, p_demand, p_spec, p_sc, p_ns, p_tk, p_vt):
+    for p_bq in (p_ins, p_chk, p_triage, p_triage_mcp, p_demand, p_spec, p_sc, p_ns, p_tk, p_vt, p_vi):
         p_bq.add_argument(
             "--billing-project",
             type=_billing_project_id,

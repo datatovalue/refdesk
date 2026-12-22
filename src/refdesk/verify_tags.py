@@ -230,17 +230,25 @@ def _denied(exc: BaseException) -> bool:
 
 
 def run_probe(bq: Any, config: GatewayConfig, sql: str) -> tuple[Phases, str]:
-    """((dry run outcome, job outcome), detail) of one canary query: a dry run, then a real job capped at
-    `triage.max_bytes_billed_gib`, both with BigQuery's cache off. The job's single row is read and discarded; a job
-    skipped because the dry run reports more bytes than the cap is an ERROR."""
-    cap = int(config.triage.max_bytes_billed_gib * 2**30)
-    labels = {"source": "refdesk", "purpose": "verify_tags"}
+    """((dry run outcome, job outcome), detail) of one canary query, capped at `triage.max_bytes_billed_gib`."""
+    phases, detail, _dry = probe(bq, sql, cap=int(config.triage.max_bytes_billed_gib * 2**30), purpose="verify_tags")
+    return phases, detail
+
+
+def probe(bq: Any, sql: str, *, cap: int, purpose: str) -> tuple[Phases, str, Any | None]:
+    """((dry run outcome, job outcome), detail, the dry run's job or None) of one read-only probe query: a dry run,
+    then a real job, both capped at `cap` bytes with BigQuery's cache off. The job's single row is read and discarded;
+    a job skipped because the dry run reports more bytes than the cap is an ERROR."""
+    labels = {"source": "refdesk", "purpose": purpose}
     steps: list[str] = []
     details: list[str] = []
-    dry_bytes = 0
+    dry, dry_bytes = None, 0
     try:
         dry = bq.query(
-            sql, job_config=bigquery.QueryJobConfig(dry_run=True, use_query_cache=False, use_legacy_sql=False),
+            sql,
+            job_config=bigquery.QueryJobConfig(
+                dry_run=True, use_query_cache=False, use_legacy_sql=False, maximum_bytes_billed=cap,
+            ),
             timeout=CANARY_TIMEOUT_S,
         )
         dry_bytes = int(getattr(dry, "total_bytes_processed", 0) or 0)
@@ -267,7 +275,7 @@ def run_probe(bq: Any, config: GatewayConfig, sql: str) -> tuple[Phases, str]:
         except _API_ERRORS as exc:
             steps.append(DENIED if _denied(exc) else ERROR)
             details.append(f"job: {_error_detail(exc)}")
-    return (steps[0], steps[1]), "; ".join(details)
+    return (steps[0], steps[1]), "; ".join(details), dry
 
 
 def phase_text(phases: Phases) -> str:

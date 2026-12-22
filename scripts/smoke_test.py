@@ -5,6 +5,7 @@ import argparse
 import http.client
 import json
 import os
+import re
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -18,6 +19,10 @@ EXPECTED_TOOLS = {
 # report_feedback is optional there: `feedback.enabled: false` leaves it unregistered on a healthy server.
 METRICS_ONLY_TOOLS = (EXPECTED_TOOLS - {"run_query", "report_feedback"}) | {"run_metric"}
 PERSONAL_DATA_RULE = "global.personal_data_restricted"
+# --forbid-table: a fully qualified table, safe to put between backticks.
+FORBID_TABLE = re.compile(r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9_]+){2}")
+# The prefix of the gateway's own refusal (Layers 1-4), as opposed to a BigQuery or transport error.
+GUARD_REFUSAL = "Query rejected:"
 # --with-data defaults target the synthetic examples/acme-commerce estate; a key in group:default/analytics can read
 # both tables, and global.personal_data_restricted still denies it customer_email. Override them for your own estate.
 DATA_DEFAULTS = {
@@ -128,6 +133,23 @@ class Gateway:
             require(result.get("isError", False) is False, "MCP tool returned an error")
         return result
 
+    def refuses_table(self, table):
+        """run_query refuses `SELECT 1 FROM <table> LIMIT 1` with the gateway's own guard and returns no row. A
+        timeout or BigQuery error is not a refusal: it says nothing about whether the table is served."""
+        result = self.rpc("tools/call", {"name": "run_query", "arguments": {"sql": f"SELECT 1 FROM `{table}` LIMIT 1"}})
+        body = result.get("structuredContent")
+        require(not (isinstance(body, dict) and body.get("rows")), "run_query returned rows")
+        require(result.get("isError") is True, "run_query answered; expected a refusal")
+        content = result.get("content")
+        require(
+            isinstance(content, list) and any(
+                isinstance(item, dict) and item.get("type") == "text"
+                and isinstance(item.get("text"), str) and GUARD_REFUSAL in item["text"]
+                for item in content
+            ),
+            "run_query failed, but not with the gateway's query refusal",
+        )
+
 
 def check(label, probe):
     try:
@@ -152,9 +174,20 @@ def main():
              "report_feedback optional; "
              "not combinable with --with-data, whose queries use run_query",
     )
+    parser.add_argument(
+        "--forbid-table", action="append", default=[], metavar="PROJECT.DATASET.TABLE",
+        help="also prove run_query refuses `SELECT 1 FROM <table> LIMIT 1` with no rows, e.g. for the physical table "
+             "behind a served view (repeatable; pair it with `refdesk verify-isolation`)",
+    )
     args = parser.parse_args()
     if args.metrics_only and args.with_data:
         print("FAIL setup — --with-data runs run_query, which a metrics-only server does not offer")
+        return 1
+    if args.metrics_only and args.forbid_table:
+        print("FAIL setup — --forbid-table runs run_query, which a metrics-only server does not offer")
+        return 1
+    if not all(FORBID_TABLE.fullmatch(table) for table in args.forbid_table):
+        print("FAIL setup — --forbid-table takes a fully qualified project.dataset.table name")
         return 1
 
     url = os.environ.get("REFDESK_URL", "").rstrip("/")
@@ -244,6 +277,10 @@ def main():
         check("MCP tools/list", list_tools),
         check("MCP tools/call list_tables", list_tables),
     ])
+    results.extend(
+        check(f"Forbidden table refused: {table}", lambda table=table: gateway.refuses_table(table))
+        for table in args.forbid_table
+    )
     if args.with_data:
         def allowed_query():
             gateway.call_tool("run_query", {"sql": data["REFDESK_SMOKE_SQL"]})
