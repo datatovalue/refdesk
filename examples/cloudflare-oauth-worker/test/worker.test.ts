@@ -92,14 +92,45 @@ class MemoryKV {
   }
 }
 
-/** A MemoryKV whose next operation of one kind on a key under `prefix` fails once, as a KV outage would. */
-class FailingKV extends MemoryKV {
-  failNext?: { operation: "delete" | "list"; prefix: string };
+type KvOperation = "get" | "put" | "delete" | "list";
 
-  private failIfArmed(operation: "delete" | "list", key: string) {
+/**
+ * A MemoryKV whose next operation of one kind on a key under `prefix` fails once, as a KV outage would, and that can
+ * hold one put until the test releases it, as a slow request from another Worker version would.
+ */
+class FailingKV extends MemoryKV {
+  failNext?: { operation: KvOperation; prefix: string };
+  private held?: { prefix: string; reached: () => void; released: Promise<void> };
+
+  /** Hold the next put of a key under `prefix`: `reached` settles once it waits, and `release` lets it finish. */
+  holdNextPut(prefix: string) {
+    let reached!: () => void;
+    let release!: () => void;
+    const waiting = new Promise<void>((resolve) => { reached = resolve; });
+    this.held = { prefix, reached, released: new Promise<void>((resolve) => { release = resolve; }) };
+    return { reached: waiting, release };
+  }
+
+  private failIfArmed(operation: KvOperation, key: string) {
     if (this.failNext?.operation !== operation || !key.startsWith(this.failNext.prefix)) return;
     this.failNext = undefined;
     throw new Error("KV is unavailable");
+  }
+
+  override async get(key: string, options?: "text" | "json" | { type?: "text" | "json" }) {
+    this.failIfArmed("get", key);
+    return super.get(key, options);
+  }
+
+  override async put(key: string, value: string, options: { expirationTtl?: number; expiration?: number; metadata?: unknown } = {}) {
+    this.failIfArmed("put", key);
+    const held = this.held;
+    if (held && key.startsWith(held.prefix)) {
+      this.held = undefined;
+      held.reached();
+      await held.released;
+    }
+    return super.put(key, value, options);
   }
 
   override async delete(key: string) {
@@ -336,12 +367,12 @@ async function accessToken(env: Env, flow: Parameters<typeof redeemCode>[1], han
   return (await response.json()) as { access_token: string; expires_in: number; refresh_token?: string; scope: string };
 }
 
-function refreshAccessToken(env: Env, clientId: string, refreshToken: string | undefined) {
+function refreshAccessToken(env: Env, clientId: string, refreshToken: string | undefined, handler = worker) {
   expect(refreshToken).toEqual(expect.any(String));
   return call(env, "/token", {
     method: "POST",
     body: new URLSearchParams({ grant_type: "refresh_token", client_id: clientId, refresh_token: refreshToken ?? "" }),
-  });
+  }, undefined, handler);
 }
 
 // Issue old or malformed grant props through the real provider, before it gained our token exchange checks.
@@ -868,10 +899,13 @@ describe("POST /token", () => {
     const response = await refreshAccessToken(disabled, flow.clientId, original.refresh_token);
     expect(response.status).toBe(400);
     expect(await response.json()).toMatchObject({ error: "invalid_grant" });
-    // The provider revokes the grant with its tokens, so its access token stops too.
+    // The grant goes with its tokens, so its access token stops too.
     expect(env.kv.keys("grant:")).toHaveLength(0);
     expect(env.kv.keys("token:")).toHaveLength(0);
     await expectTokenRejected(await postMcp(disabled, original.access_token));
+    // Its revocation marker outlives any grant: the 30-day maximum refresh window plus a day.
+    const [marker] = env.kv.keys("revoked_grant:");
+    expect(env.kv.entries.get(marker)?.ttl).toBe(2_678_400);
 
     const reenabled = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "604800" }, env.kv);
     const revived = await refreshAccessToken(reenabled, flow.clientId, original.refresh_token);
@@ -881,56 +915,94 @@ describe("POST /token", () => {
     expect(network.refdesk).toHaveLength(0);
   });
 
-  it("answers a retryable error, not invalid_grant, when KV cannot delete the refused grant, and revokes it on the retry", async () => {
+  it.each([
+    ["the previous release", previousReleaseProvider],
+    ["this release with refresh on", worker],
+  ] as const)("keeps a grant revoked after a refresh that %s had already accepted writes it back, even once refresh is back on", async (_, olderVersion) => {
+    const kv = new FailingKV();
+    const enabled = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "604800" }, kv);
+    const flow = await signIn(enabled);
+    const original = await accessToken(enabled, flow, olderVersion);
+    const disabled = makeEnv({}, kv);
+
+    // During the rollout, the older version has read the grant and is about to write it back when the new one revokes it.
+    const staleWrite = kv.holdNextPut("grant:");
+    const inFlight = refreshAccessToken(enabled, flow.clientId, original.refresh_token, olderVersion);
+    await staleWrite.reached;
+    const refused = await refreshAccessToken(disabled, flow.clientId, original.refresh_token);
+    expect(refused.status).toBe(400);
+    expect(await refused.json()).toMatchObject({ error: "invalid_grant" });
+    expect(kv.keys("grant:")).toHaveLength(0);
+
+    staleWrite.release();
+    const stale = await inFlight;
+    expect(stale.status).toBe(200);
+    const revived = await stale.json() as typeof original;
+    expect(kv.keys("grant:")).toHaveLength(1); // the revoked grant is back in KV, with a new access token
+
+    const reenabled = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "604800" }, kv);
+    for (const refreshToken of [revived.refresh_token, original.refresh_token]) {
+      const response = await refreshAccessToken(reenabled, flow.clientId, refreshToken);
+      expect(response.status).toBe(400);
+      expect(await response.json()).toMatchObject({ error: "invalid_grant" });
+    }
+    expect(kv.keys("grant:")).toHaveLength(0);
+    expect(kv.keys("token:")).toHaveLength(0);
+    await expectTokenRejected(await postMcp(reenabled, revived.access_token));
+    expect(network.refdesk).toHaveLength(0);
+  });
+
+  it.each([
+    ["writing the revocation marker", { operation: "put", prefix: "revoked_grant:" }, true],
+    ["listing the access tokens", { operation: "list", prefix: "token:" }, true],
+    ["deleting an access token", { operation: "delete", prefix: "token:" }, true],
+    ["deleting the grant", { operation: "delete", prefix: "grant:" }, false],
+  ] as const)("answers a retryable 503 when KV fails %s, and the retry finishes the revocation", async (_, failure, accessTokenSurvives) => {
     const kv = new FailingKV();
     const env = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "604800" }, kv);
     const flow = await signIn(env);
     const original = await accessToken(env, flow);
     const disabled = makeEnv({}, kv);
 
-    kv.failNext = { operation: "delete", prefix: "grant:" };
+    kv.failNext = failure;
     const failed = await refreshAccessToken(disabled, flow.clientId, original.refresh_token);
     expect(failed.status).toBe(503);
     expect(failed.headers.get("Retry-After")).toBe("5");
     expect(await failed.json()).toMatchObject({ error: "temporarily_unavailable" });
-    expect(kv.keys("grant:")).toHaveLength(1); // nothing was revoked, and the client was not told it was
+    // The grant goes last, so the provider still hands the retry to the Worker instead of answering invalid_grant itself.
+    expect(kv.keys("grant:")).toHaveLength(1);
+    const access = await postMcp(disabled, original.access_token);
+    if (accessTokenSurvives) expect(access.status).toBe(200);
+    else await expectTokenRejected(access);
 
-    // The client retries while refresh is still off: now the grant and its tokens go, and only then invalid_grant.
     const retried = await refreshAccessToken(disabled, flow.clientId, original.refresh_token);
     expect(retried.status).toBe(400);
     expect(await retried.json()).toMatchObject({ error: "invalid_grant" });
+    expect(kv.keys("revoked_grant:")).toHaveLength(1);
     expect(kv.keys("grant:")).toHaveLength(0);
     expect(kv.keys("token:")).toHaveLength(0);
+    await expectTokenRejected(await postMcp(disabled, original.access_token));
 
     const reenabled = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "604800" }, kv);
     const revived = await refreshAccessToken(reenabled, flow.clientId, original.refresh_token);
     expect(revived.status).toBe(400);
     expect(await revived.json()).toMatchObject({ error: "invalid_grant" });
-    await expectTokenRejected(await postMcp(reenabled, original.access_token));
   });
 
-  it("deletes the refused grant before its access tokens, so a KV failure in between still leaves nothing to revive", async () => {
+  it("answers a retryable 503, not a refresh, when KV cannot say whether a grant was revoked", async () => {
     const kv = new FailingKV();
     const env = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "604800" }, kv);
     const flow = await signIn(env);
     const original = await accessToken(env, flow);
-    const disabled = makeEnv({}, kv);
 
-    kv.failNext = { operation: "list", prefix: "token:" };
-    const failed = await refreshAccessToken(disabled, flow.clientId, original.refresh_token);
+    kv.failNext = { operation: "get", prefix: "revoked_grant:" };
+    const failed = await refreshAccessToken(env, flow.clientId, original.refresh_token);
     expect(failed.status).toBe(503);
+    expect(failed.headers.get("Retry-After")).toBe("5");
     expect(await failed.json()).toMatchObject({ error: "temporarily_unavailable" });
-    expect(kv.keys("grant:")).toHaveLength(0); // the refresh token is already dead
-
-    // Turning refresh back on straight after the failure cannot revive it.
-    const reenabled = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "604800" }, kv);
-    const revived = await refreshAccessToken(reenabled, flow.clientId, original.refresh_token);
-    expect(revived.status).toBe(400);
-    expect(await revived.json()).toMatchObject({ error: "invalid_grant" });
-    // The unswept access token lasts only until its own 15-minute expiry.
-    expect((await postMcp(reenabled, original.access_token)).status).toBe(200);
-    advanceClock(901);
-    await expectTokenRejected(await postMcp(reenabled, original.access_token));
+    // Nothing was revoked, so the retry refreshes.
+    expect(kv.keys("grant:")).toHaveLength(1);
+    expect((await refreshAccessToken(env, flow.clientId, original.refresh_token)).status).toBe(200);
   });
 
   it("leaves a previous release's access token valid only until its own one-hour expiry, and refuses its refresh token", async () => {

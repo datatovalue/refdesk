@@ -489,6 +489,18 @@ run "reject_oauth_url_fragments" {
   expect_failures = [var.oauth_resource, var.oauth_authorization_servers]
 }
 
+# Brackets holding only hex digits and colons are not enough: the gateway parses the literal as an IPv6 address.
+run "reject_malformed_bracketed_ipv6_urls" {
+  command = plan
+
+  variables {
+    oauth_resource              = "https://[:::]/mcp"
+    oauth_authorization_servers = ["https://login.example.com/tenant", "https://[1::2::3]/tenant"]
+  }
+
+  expect_failures = [var.oauth_resource, var.oauth_authorization_servers]
+}
+
 run "accept_bracketed_ipv6_and_boundary_port_urls" {
   command = plan
 
@@ -497,7 +509,7 @@ run "accept_bracketed_ipv6_and_boundary_port_urls" {
     oauth_jwks_uri              = "https://acme.okta.com/oauth2/aus1a2b3c4d5e6f7g8h9/v1/keys"
     oauth_audience              = "https://[2001:db8::1]:8443/mcp"
     oauth_resource              = "https://[2001:db8::1]:8443/mcp"
-    oauth_authorization_servers = ["https://[2001:db8::2]/tenant", "https://login.example.com:65535/tenant"]
+    oauth_authorization_servers = ["https://[2001:db8::2]/tenant", "https://[::1]/tenant", "https://login.example.com:65535/tenant"]
   }
 
   assert {
@@ -512,7 +524,7 @@ run "accept_bracketed_ipv6_and_boundary_port_urls" {
     condition = one([
       for env in one(one(google_cloud_run_v2_service.gateway[0].template).containers).env : env.value
       if env.name == "REFDESK_OAUTH_AUTH_SERVERS"
-    ]) == "https://[2001:db8::2]/tenant,https://login.example.com:65535/tenant"
+    ]) == "https://[2001:db8::2]/tenant,https://[::1]/tenant,https://login.example.com:65535/tenant"
     error_message = "Authorization servers with an IPv6 host or the highest port must reach the gateway unchanged."
   }
 

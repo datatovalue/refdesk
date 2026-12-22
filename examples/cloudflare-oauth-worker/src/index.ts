@@ -19,6 +19,9 @@ const JWKS_PATH = "/.well-known/jwks.json";
 const ACCESS_TOKEN_TTL_SECONDS = 900;
 const DEFAULT_REFRESH_TOKEN_TTL_SECONDS = 0;
 const MIN_REFRESH_TOKEN_TTL_SECONDS = ACCESS_TOKEN_TTL_SECONDS + 60;
+const MAX_REFRESH_TOKEN_TTL_SECONDS = 2_592_000; // 30 days, in this and every earlier release.
+// A revoked grant's marker outlives any grant: a grant never lasts longer than the refresh window it was issued with.
+const REVOKED_GRANT_TTL_SECONDS = MAX_REFRESH_TOKEN_TTL_SECONDS + 86_400;
 const REFDESK_JWT_TTL_SECONDS = 60;
 const UPSTREAM_TIMEOUT_MS = 10_000;
 const CLOCK_TOLERANCE_SECONDS = 30;
@@ -184,12 +187,12 @@ function parseForwardRequesterEmail(raw: string | undefined, idp: IdentityProvid
 function parseRefreshTokenTtl(raw: string | undefined): number {
   if (raw === undefined || raw === "") return DEFAULT_REFRESH_TOKEN_TTL_SECONDS;
   const invalid = new ConfigError(
-    `REFRESH_TOKEN_TTL_SECONDS must be 0 or a whole number from ${MIN_REFRESH_TOKEN_TTL_SECONDS} to 2592000.`,
+    `REFRESH_TOKEN_TTL_SECONDS must be 0 or a whole number from ${MIN_REFRESH_TOKEN_TTL_SECONDS} to ${MAX_REFRESH_TOKEN_TTL_SECONDS}.`,
   );
   if (typeof raw !== "string" || /[^0-9]/.test(raw)) throw invalid;
   const seconds = Number(raw);
   // The provider requires at least 60 seconds of grant lifetime left when the access token expires.
-  if ((seconds > 0 && seconds < MIN_REFRESH_TOKEN_TTL_SECONDS) || seconds > 2592000) throw invalid;
+  if ((seconds > 0 && seconds < MIN_REFRESH_TOKEN_TTL_SECONDS) || seconds > MAX_REFRESH_TOKEN_TTL_SECONDS) throw invalid;
   return seconds;
 }
 
@@ -708,9 +711,16 @@ function createProvider(config: Config): OAuthProvider<Env> {
     accessTokenTTL: ACCESS_TOKEN_TTL_SECONDS,
     refreshTokenTTL: config.refreshTokenTtlSeconds,
     tokenExchangeCallback: async ({ grantType, props, env, userId, grantId }) => {
-      if (config.refreshTokenTtlSeconds === 0 && grantType === GrantType.REFRESH_TOKEN) {
-        // A refresh token from before refresh was turned off: revoked, so turning refresh back on cannot revive it.
-        return refuseDisabledRefresh(env, userId, grantId);
+      if (grantType === GrantType.REFRESH_TOKEN) {
+        if (config.refreshTokenTtlSeconds === 0) {
+          // A refresh token from before refresh was turned off: revoked, so turning refresh back on cannot revive it.
+          return revokeAndRefuse(env.OAUTH_KV, userId, grantId, "Refresh tokens are disabled. Sign in again to use Refdesk.");
+        }
+        // A refresh that a refresh-enabled version had already accepted can write a revoked grant back to KV after the
+        // revocation. Its marker outlives it, so this grant ends here instead.
+        if (await grantWasRevoked(env.OAUTH_KV, userId, grantId)) {
+          return revokeAndRefuse(env.OAUTH_KV, userId, grantId, "This session has ended. Sign in again to use Refdesk.");
+        }
       }
       if (isGrantProps(props, config.idp)) {
         const groups = resolveCurrentGroups(config, props);
@@ -724,38 +734,51 @@ function createProvider(config: Config): OAuthProvider<Env> {
 }
 
 /**
- * Refuse a refresh token while refresh is off, answering invalid_grant only once its grant is durably revoked. Nothing
- * checks a surviving grant once refresh is turned back on, and the provider's own revocation after invalid_grant logs
- * and swallows a KV failure while still answering the permanent error. A KV failure here answers a retryable 503
- * instead, so the client tries again while refresh is still off.
+ * Revoke a grant durably, then refuse it with invalid_grant. The provider's own revocation after invalid_grant logs and
+ * swallows a KV failure while still answering the permanent error, and nothing would check a surviving grant once
+ * refresh is turned back on. Here every step must succeed first, in this order:
+ *
+ * 1. A revoked_grant: marker, which refresh checks even if a stale write brings the grant back.
+ * 2. The grant's access tokens.
+ * 3. The grant itself, last: while it is still in KV, the provider passes a retry to this callback, which finishes the
+ *    job. Without the grant the provider answers invalid_grant before calling back, leaving any surviving access token.
+ *
+ * A KV failure at any step answers a retryable 503 instead, so the client tries again.
  */
-async function refuseDisabledRefresh(env: Env, userId: string, grantId: string): Promise<never> {
+async function revokeAndRefuse(kv: KVNamespace, userId: string, grantId: string, description: string): Promise<never> {
   try {
-    await revokeGrant(env.OAUTH_KV, userId, grantId);
+    await kv.put(`revoked_grant:${userId}:${grantId}`, "revoked", { expirationTtl: REVOKED_GRANT_TTL_SECONDS });
+    const prefix = `token:${userId}:${grantId}:`;
+    let cursor: string | undefined;
+    do {
+      const page = await kv.list({ prefix, cursor });
+      await Promise.all(page.keys.map((key) => kv.delete(key.name)));
+      cursor = page.list_complete ? undefined : page.cursor;
+    } while (cursor);
+    await kv.delete(`grant:${userId}:${grantId}`);
   } catch {
     console.warn("Could not revoke a refused Refdesk OAuth grant; answering temporarily_unavailable.");
-    throw new OAuthError("temporarily_unavailable", {
-      description: "Refdesk could not end this session. Try again shortly.",
-      statusCode: 503,
-      headers: { "Retry-After": "5" },
-    });
+    throw sessionNotEnded();
   }
-  throw new OAuthError("invalid_grant", { description: "Refresh tokens are disabled. Sign in again to use Refdesk." });
+  throw new OAuthError("invalid_grant", { description });
 }
 
-/**
- * Delete a grant and its access tokens, in the provider's KV layout (pinned version). The grant record goes first: once
- * it is gone its refresh token can never work again, even if sweeping the access tokens then fails.
- */
-async function revokeGrant(kv: KVNamespace, userId: string, grantId: string): Promise<void> {
-  await kv.delete(`grant:${userId}:${grantId}`);
-  const prefix = `token:${userId}:${grantId}:`;
-  let cursor: string | undefined;
-  do {
-    const page = await kv.list({ prefix, cursor });
-    await Promise.all(page.keys.map((key) => kv.delete(key.name)));
-    cursor = page.list_complete ? undefined : page.cursor;
-  } while (cursor);
+async function grantWasRevoked(kv: KVNamespace, userId: string, grantId: string): Promise<boolean> {
+  try {
+    return (await kv.get(`revoked_grant:${userId}:${grantId}`)) !== null;
+  } catch {
+    // Fail closed: refreshing a grant that may be revoked could bring it back.
+    console.warn("Could not check a Refdesk OAuth grant for revocation; answering temporarily_unavailable.");
+    throw sessionNotEnded();
+  }
+}
+
+function sessionNotEnded(): OAuthError {
+  return new OAuthError("temporarily_unavailable", {
+    description: "Refdesk could not check or end this session. Try again shortly.",
+    statusCode: 503,
+    headers: { "Retry-After": "5" },
+  });
 }
 
 // Settings are fixed for an isolate's lifetime, so parse and import them once per env.
