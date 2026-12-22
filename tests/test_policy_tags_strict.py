@@ -679,9 +679,10 @@ def test_new_fields_are_trailing_with_defaults_so_positional_construction_keeps_
     assert ColumnSpec("c", "STRING", "d", "none", "").expected_policy_tag == ""
     assert dataclasses.fields(S.ProbedColumn)[-1].name == "policy_tags"
     assert S.ProbedColumn("p", "d", "t", "c", "INT64").policy_tags is None  # unknown, never clear, by default
-    assert dataclasses.fields(GatewayConfig)[-1].name == "strict_flat_schema"
+    names = [f.name for f in dataclasses.fields(GatewayConfig)]
+    assert names[names.index("strict_flat_schema"):] == ["strict_flat_schema", "project_map"]  # 0.3.3 added one after
     config = strict_config(tmp_path, strict=False)
-    old = [getattr(config, f.name) for f in dataclasses.fields(GatewayConfig)[:-1]]
+    old = [getattr(config, f.name) for f in dataclasses.fields(GatewayConfig)[:names.index("strict_flat_schema")]]
     assert GatewayConfig(*old).strict_flat_schema is False
     assert "strict_flat_schema" in config_mod._DIGEST_FIELDS
 

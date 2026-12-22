@@ -230,8 +230,9 @@ def test_new_fields_are_trailing_with_defaults_so_positional_construction_keeps_
     assert (metric.executable, metric.date_field) == (False, "")
     assert dataclasses.fields(QueryLimits)[-1].name == "actor_requests_per_minute"
     assert QueryLimits(2**30, 10, 5, 30.0, 1000, None, 7, 0).actor_requests_per_minute is None
-    assert [f.name for f in dataclasses.fields(GatewayConfig)][-2:] == ["disable_run_query", "strict_flat_schema"]
-    old = [getattr(estate, f.name) for f in dataclasses.fields(GatewayConfig)[:-2]]
+    names = [f.name for f in dataclasses.fields(GatewayConfig)]
+    assert names[names.index("disable_run_query"):] == ["disable_run_query", "strict_flat_schema", "project_map"]
+    old = [getattr(estate, f.name) for f in dataclasses.fields(GatewayConfig)[:names.index("disable_run_query")]]
     assert GatewayConfig(*old).disable_run_query is False
 
 

@@ -36,6 +36,7 @@ from refdesk.config import (
     canonical_type,
     load_gateway_config,
     load_schema,
+    map_shipped_entries,
 )
 from refdesk.feedback import WHITE_SPACE as _WHITE_SPACE
 from refdesk.feedback import unquote_table_ref
@@ -1282,7 +1283,7 @@ def strict_yaml_load(text: str) -> Any:
 
 _CONFIG_ENV = (
     "REFDESK_BILLING_PROJECT", "REFDESK_DATA_PROJECT", "REFDESK_LOCATION", "REFDESK_DEFAULT_DATASET",
-    "REFDESK_ACTOR_HASH_SALT", "REFDESK_ALLOWED_HOSTS",
+    "REFDESK_ACTOR_HASH_SALT", "REFDESK_ALLOWED_HOSTS", "REFDESK_PROJECT_MAP",
 )
 
 
@@ -1311,7 +1312,7 @@ _CONFIG_FIELDS = (
     "server_name", "org", "billing_project", "data_project", "location", "default_dataset", "allowed_datasets",
     "authorized_view_upstream_datasets", "instructions_extra", "codeowners", "limits", "feedback", "telemetry",
     "default_groups", "allowed_hosts", "allow_static_keys_with_oauth", "default_allow_dataset", "triage", "demand", "whats_new", "concepts",
-    "policies", "disable_run_query", "strict_flat_schema",
+    "policies", "disable_run_query", "strict_flat_schema", "project_map",
 )
 
 
@@ -1509,7 +1510,10 @@ def _shipped_diff(spec: dict[str, Any], base_dir: Path, head_dir: Path, head: Ga
         return ["shipped_too_many_entries"]
     if not added:
         return ["shipped_entry_missing"]  # a passing change is announced through exactly one new entry
-    entry = added[0]
+    try:
+        (entry,) = map_shipped_entries(added, head.project_map)  # names head's tables, as the gateway reads them
+    except ValueError:
+        return ["shipped_invalid"]
     target = spec["target"]
     ok = entry.id == spec["cluster_key"] and entry.change_type == spec["change_type"]
     ok = ok and set(entry.feedback_ids) <= set(spec["feedback_ids"])
