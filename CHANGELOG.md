@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.3.1
+
+Hardening from a blind review of 0.3.0: misspelled settings fail the load, identity functions never reach BigQuery, ticket acceptance SQL passes the guard, demand counts only friction, `list_tables` reads metadata per page, and the OAuth Worker can turn off DCR and pin redirect hosts.
+
+- **Unknown `gateway.yaml` keys fail the load.** Every mapping is checked: the top level, `server`, `bigquery`, `bigquery.limits`, `stringline`, `auth`, `telemetry`, `feedback`, `triage`, `demand`, and each entry of `tables`, `tables[].columns`, `metrics`, `concepts`, `policies` and `allowed_datasets`. The error names the section, the unknown keys and the closest known key, so `max_bytes_billed_gb: 1` no longer leaves the 10 GiB default in force.
+- **`refdesk inspect` shows `effective_limits`**: the byte caps (in bytes and GiB), row and SQL limits, timeout, result cache, partition span, per-caller throttle, strict profile and `disable_run_query` the gateway actually enforces.
+- **Identity functions are refused.** `SESSION_USER()`, `SECURE_CONTEXT()`, `CURRENT_USER()` and `@@` system variables are `blocked_function` in the lexer, the AST and the full guard, wherever they appear (including a partition bound), so a query can no longer read the gateway's own service-account identity.
+- **Connector keys stay out of Cloud Build.** `.gcloudignore` excludes `keys.json`, `*.key.json`, `terraform/keys.json` and `.env` files, and the deploy guide writes the keys file to `/tmp` and deletes it after `gcloud secrets versions add`.
+- **Ticket acceptance SQL passes the guard.** Synthesized tickets bound a required partition filter to the last 7 dates (fewer under a smaller `max_partition_span_days`), never `SELECT *` a contracted table, and a `missing_metric` check names `get_metric` plus a formula placeholder that cannot pass before the metric exists. The feedback's `suggested_grain` is carried into `demand_evidence` and the ticket Markdown.
+- **Demand counts friction only.** `policy_denied` refusals count as failed queries, and healthy traffic (answered queries, successful lookups) on the feedback's tables no longer adds actors, related events or priority.
+- **`list_tables` reads metadata per page.** A cold page calls `tables.get` only for the tables it measures, not once per catalog table; cursors and the 64 KiB page contract are unchanged.
+- **OAuth Worker consent and registration.** The consent page shows the full redirect URI and the client ID and marks every client without a CIMD domain as unverified. Optional `DISABLE_DCR: "true"` stops advertising and serving `/register` (CIMD and existing clients keep working); optional `ALLOWED_REDIRECT_HOSTS` limits registration, `/authorize`, consent and the callback to exact redirect hostnames.
+- **Docs.** A credential-free 5-minute demo (`python -m evals serve`), the Terraform stack's release pin, and the landing diagram's cost claim (`Bounded dry-run caps`).
+
+### Upgrading
+
+1. **Configuration.** Run `refdesk inspect --config gateway.yaml` before deploying: a key the gateway never read before (a typo, or a setting from another tool) now fails the load with its name and section. Check `effective_limits` against the caps you meant to set.
+2. **Queries.** SQL that called `SESSION_USER()`, `SECURE_CONTEXT()`, `CURRENT_USER()` or read `@@` variables is now refused before BigQuery.
+3. **Triage.** Priorities can drop for feedback whose evidence was mostly healthy traffic on the same tables.
+
+Install it from PyPI:
+
+```sh
+uv tool install refdesk==0.3.1
+# or
+pip install refdesk==0.3.1
+```
+
 ## 0.3.0
 
 Executable metrics, operator-owned BigQuery policy tags with a strict flat-schema profile and `verify-tags`, a fail-closed Tier A tag probe, direct Entra ID and Okta pilots, and an OAuth Worker without refresh tokens by default.

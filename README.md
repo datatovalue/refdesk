@@ -35,19 +35,19 @@ acme-analytics · one day · example data
 
 ## Install
 
-Install from PyPI with [uv](https://docs.astral.sh/uv/) (or `pip install refdesk==0.3.0`):
+Install from PyPI with [uv](https://docs.astral.sh/uv/) (or `pip install refdesk==0.3.1`):
 
 ```bash
-uv tool install refdesk==0.3.0
+uv tool install refdesk==0.3.1
 refdesk --version
 # or run once without installing:
-uvx refdesk@0.3.0 --help
+uvx refdesk@0.3.1 --help
 ```
 
 <details>
 <summary>Production hash-lock &amp; source-tag install</summary>
 
-For a strict production lock, install from a fully hashed requirements file (`refdesk==0.3.0 --hash=sha256:<digest>` and every dependency, e.g. from `uv pip compile --generate-hashes`):
+For a strict production lock, install from a fully hashed requirements file (`refdesk==0.3.1 --hash=sha256:<digest>` and every dependency, e.g. from `uv pip compile --generate-hashes`):
 
 ```bash
 pip install --require-hashes -r requirements.txt
@@ -56,17 +56,29 @@ pip install --require-hashes -r requirements.txt
 To install directly from the signed Git tag:
 
 ```bash
-uv tool install --from git+https://github.com/datatovalue/refdesk@v0.3.0 refdesk
+uv tool install --from git+https://github.com/datatovalue/refdesk@v0.3.1 refdesk
 ```
 
 </details>
+
+## Try it in 5 minutes (no GCP account needed)
+
+Run the real gateway against the seeded Acme Commerce warehouse, synthetic data in a local DuckDB. No GCP account, credentials or BigQuery:
+
+```bash
+git clone --branch v0.3.1 https://github.com/datatovalue/refdesk && cd refdesk
+uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python -e ".[dev,eval]"
+.venv/bin/python -m evals serve --groups group:default/marketing
+```
+
+It prints a loopback MCP URL (`http://127.0.0.1:8765/mcp`) and a generated bearer key: add both to your MCP client as an HTTP server with an `Authorization: Bearer` header. Ask which channel drove the most net revenue last week and it answers from `curated_mart.orders_daily` through all four gates; ask for customer emails and it refuses `staging.customer_events` before anything runs. Each request prints as a telemetry JSON line in the serving terminal.
 
 ## Quickstart
 
 Clone the release tag to run the bundled examples, offline SQL policy checks, and smoke test:
 
 ```bash
-git clone --branch v0.3.0 https://github.com/datatovalue/refdesk && cd refdesk
+git clone --branch v0.3.1 https://github.com/datatovalue/refdesk && cd refdesk
 uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python -e ".[dev,eval]"
 .venv/bin/pytest -q

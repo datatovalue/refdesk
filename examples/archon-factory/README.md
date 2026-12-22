@@ -47,7 +47,7 @@ BigQuery probe and the record of what was approved all live with another user. T
 
 | Domain | Runs | Holds |
 | --- | --- | --- |
-| Archon user (untrusted: an AI node runs as it) | the shell around fetch-spec, preflight, implement, commit, check, review | `refdesk==0.3.0` from PyPI; a credential that can **read** the estate repository's contents. No GitHub write credential, no BigQuery identity, no write access to the state directory. |
+| Archon user (untrusted: an AI node runs as it) | the shell around fetch-spec, preflight, implement, commit, check, review | `refdesk==0.3.1` from PyPI; a credential that can **read** the estate repository's contents. No GitHub write credential, no BigQuery identity, no write access to the state directory. |
 | Publisher user `refdesk-publisher` | `fetch_spec.py` and `publish_pr.py`, through one sudo rule | A GitHub App installation with **contents: write** and **pull requests: write** only. It has **no workflows permission**, no administration and no secrets. A BigQuery identity with metadata access only (`roles/bigquery.metadataViewer` on the estate datasets, `roles/bigquery.jobUser` on the billing project) for the live probe. A private approval directory pinned in `/etc/refdesk-factory/config.json`. |
 | GitHub (enforced server-side) | Required check, rulesets, CODEOWNERS | The base branch protection the PR must pass |
 
@@ -121,12 +121,12 @@ In order, it:
 
    `tier-b-refused` runs the real preflight (`exec-code: true`). It needs `refdesk` on `PATH` and `gateway.yaml`
    at the repository root.
-3. **Archon host.** Install Refdesk 0.3.0 from PyPI for the Archon user, for example
-   `uv tool install refdesk==0.3.0`. Give it a read-only credential for the estate repository's contents and
+3. **Archon host.** Install Refdesk 0.3.1 from PyPI for the Archon user, for example
+   `uv tool install refdesk==0.3.1`. Give it a read-only credential for the estate repository's contents and
    nothing else: no GitHub write token and no BigQuery identity. Keep the Archon worktrees at the current tip of
    the base branch when a run starts; `fetch-spec` refuses a stale checkout.
 4. **Publisher user.** Create a local `config.json` with the protected base and estate paths, and a
-   `requirements.txt` that pins `refdesk==0.3.0 --hash=sha256:<digest>` and every dependency with its hash (for
+   `requirements.txt` that pins `refdesk==0.3.1 --hash=sha256:<digest>` and every dependency with its hash (for
    example from `uv pip compile --generate-hashes`), so the publisher installs exactly the files you reviewed.
 
    ```json
