@@ -48,11 +48,11 @@ refdesk spec --config gateway.yaml --cluster-key dc_434e31678e645ee0 --live-bq -
 refdesk spec --config gateway.yaml --cluster-key dc_434e31678e645ee0 --live-bq --create-issue
 ```
 
-`--live-bq` runs a metadata-only probe of the target column (`INFORMATION_SCHEMA.COLUMNS`, zero table rows); without it, a column cluster stays Tier B (`not_probed`). `--feedback-json file.json` builds a spec from one feedback report instead of a cluster. Filing is deduplicated: an open or closed issue that already carries the cluster key is reused. Issues get `refdesk:demand` plus `refdesk:tier-a` or `refdesk:tier-b`. If a required label is missing, Refdesk sets up the issue's labels and retries once.
+`--live-bq` runs a metadata-only probe of the target column (`INFORMATION_SCHEMA.COLUMNS` and the table's `tables.get` schema, zero table rows); without it, a column cluster stays Tier B (`not_probed`). The probe fails closed on policy tags: only a field of a physical table with no policy tag and no data policy counts as untagged. A tagged column stays Tier B (`policy_tagged`) and its name and schema facts are left out of the spec and the issue; a column on a view, whose schema carries no tags, or one whose metadata cannot be read stays Tier B (`policy_tags_unknown`). The spec records the positive observation as `"policy_tags": []` in `schema_facts.columns`. `--feedback-json file.json` builds a spec from one feedback report instead of a cluster. Filing is deduplicated: an open or closed issue that already carries the cluster key is reused. Issues get `refdesk:demand` plus `refdesk:tier-a` or `refdesk:tier-b`. If a required label is missing, Refdesk sets up the issue's labels and retries once.
 
 | Tier | When | What happens |
 | --- | --- | --- |
-| `tier_a_safe` | `expose_existing_column` of an allowlisted, probed, non-personal column on a table the default groups see; or `add_canonical_metric` whose names collide with nothing and that reads only contracted tables | A maintainer may add `refdesk:factory-ready` |
+| `tier_a_safe` | `expose_existing_column` of an allowlisted, probed, positively untagged, non-personal column on a physical table the default groups see; or `add_canonical_metric` whose names collide with nothing and that reads only contracted tables | A maintainer may add `refdesk:factory-ready` |
 | `tier_b_human` | Everything else, with `tier_reasons` | A person plans and implements it |
 
 ## Check a spec and a change
@@ -62,7 +62,7 @@ refdesk spec-check --config gateway.yaml --spec spec.json --stage pre --live-bq
 refdesk spec-check --config gateway.yaml --spec spec.json --stage post --base <base-sha> --head HEAD
 ```
 
-Exit `0` passes, `2` refuses, `1` means the check could not evaluate. Both stages print `{"status", "stage", "cluster_key", "reasons"}`. What each stage enforces: [Demand-to-change invariants](/docs/security-and-limits/#demand-to-change-invariants).
+Exit `0` passes, `2` refuses, `1` means the check could not evaluate. Both stages print `{"status", "stage", "cluster_key", "reasons"}`. `--stage pre --live-bq` re-reads the policy tags, so a tag attached since the spec was built refuses it. `--offline-trust-spec` and `--stage post` trust the spec's recorded `"policy_tags": []`; a spec built before this check lacks it and is refused (`gate:policy_tags_unknown`), so rebuild it with `refdesk spec --live-bq`. What each stage enforces: [Demand-to-change invariants](/docs/security-and-limits/#demand-to-change-invariants).
 
 ## Record what shipped
 

@@ -33,6 +33,7 @@ from refdesk.query_guard import (
     check_ast_and_policies,
     check_dry_run,
     check_sql_text,
+    dry_run_output_fields,
     jsonable,
     sql_fingerprint,
 )
@@ -137,6 +138,7 @@ def cmd_check_query(args: argparse.Namespace) -> int:
                 referenced_tables=[(t.project, t.dataset_id, t.table_id) for t in (dry.referenced_tables or [])],
                 referenced_routines=[str(r) for r in stats.get("referencedRoutines", [])],
                 bytes_processed=int(dry.total_bytes_processed or 0),
+                output_fields=dry_run_output_fields(getattr(dry, "schema", None)),
             )
             check_dry_run(facts, cfg, ast_facts=ast)
             out["status"] = "allowed_live_dry_run"
@@ -449,6 +451,23 @@ def _positive_int(value: str) -> int:
     return number
 
 
+def cmd_verify_tags(args: argparse.Namespace) -> int:
+    """Read-only: compare declared `expected_policy_tag`s (and, under the strict profile, every physical column)
+    with the live schema; with --canary, prove the tags deny this identity while a sibling column stays readable."""
+    from refdesk import verify_tags
+
+    cfg = _load_config(args)
+    try:
+        bq = bigquery.Client(project=cfg.billing_project, location=cfg.location)
+    except Exception as exc:  # no ADC, a bad project: an INDETERMINATE report, never a traceback
+        checks = verify_tags.client_unavailable(exc)
+    else:
+        checks = verify_tags.verify_tags(bq, cfg, canary=args.canary)
+    code, report = verify_tags.summarize(checks, cfg, canary=args.canary)
+    sys.stdout.write(json.dumps(report, indent=2) + "\n" if args.json else verify_tags.render_text(report))
+    return code
+
+
 def cmd_serve(args: argparse.Namespace) -> int:
     import uvicorn
     from refdesk.server import build_asgi_app
@@ -581,13 +600,25 @@ def main(argv: list[str] | None = None) -> None:
     p_tk.add_argument("--dry-run", action="store_true", help="Preview GitHub issue creation without publishing")
     p_tk.set_defaults(func=cmd_synth_ticket)
 
+    p_vt = sub.add_parser(
+        "verify-tags",
+        help="Read-only: check declared BigQuery policy tags against the live schema (--canary: prove enforcement)",
+    )
+    p_vt.add_argument("--config", required=True)
+    p_vt.add_argument(
+        "--canary", action="store_true",
+        help="Also run paired reader canaries (dry run + LIMIT 1 job, cache off); run as the deployment reader",
+    )
+    p_vt.add_argument("--json", action="store_true", help="Print the report as JSON")
+    p_vt.set_defaults(func=cmd_verify_tags)
+
     p_srv = sub.add_parser("serve", help="Run the MCP gateway locally")
     p_srv.add_argument("--config", required=True)
     p_srv.add_argument("--host", default="127.0.0.1")
     p_srv.add_argument("--port", type=int, default=8765)
     p_srv.set_defaults(func=cmd_serve)
 
-    for p_bq in (p_ins, p_chk, p_triage, p_triage_mcp, p_demand, p_spec, p_sc, p_ns, p_tk):
+    for p_bq in (p_ins, p_chk, p_triage, p_triage_mcp, p_demand, p_spec, p_sc, p_ns, p_tk, p_vt):
         p_bq.add_argument(
             "--billing-project",
             type=_billing_project_id,

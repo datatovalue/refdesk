@@ -27,7 +27,7 @@ acme-analytics · one day · example data
 | Capability | What it does |
 | :--- | :--- |
 | **Control & safety** | Enforces Cedar-subset or YAML policies (dataset permits and forbids, `personalData` column forbids) with zero BigQuery write IAM. |
-| **Shared metric SQL** | Serves catalog-defined metric SQL from [Stringline](https://github.com/datatovalue/stringline) or `gateway.yaml` through `get_metric` and Skills over MCP; `run_query` does not enforce it. |
+| **Shared metric SQL** | Serves catalog-defined metric SQL from [Stringline](https://github.com/datatovalue/stringline) or `gateway.yaml` through `get_metric` and Skills over MCP; `run_query` does not enforce it. Metrics you mark `executable` run exactly as written through `run_metric`, and `server.disable_run_query` makes that the only query path. |
 | **Hard cost caps** | Caps every job with BigQuery's `maximum_bytes_billed` after a free dry-run estimate, plus partition-span rules and row limits. |
 | **Zero-write telemetry** | Streams structured stdout JSON through Cloud Logging sinks into `mcp_telemetry` in your GCP project. |
 | **Confirmed feedback** | Captures data gaps through `report_feedback`, which MCP hosts can show as an approval card; pattern checks reject email addresses, secrets and pasted row dumps. |
@@ -35,19 +35,19 @@ acme-analytics · one day · example data
 
 ## Install
 
-Install from PyPI with [uv](https://docs.astral.sh/uv/) (or `pip install refdesk==0.2.1`):
+Install from PyPI with [uv](https://docs.astral.sh/uv/) (or `pip install refdesk==0.3.0`):
 
 ```bash
-uv tool install refdesk==0.2.1
+uv tool install refdesk==0.3.0
 refdesk --version
 # or run once without installing:
-uvx refdesk@0.2.1 --help
+uvx refdesk@0.3.0 --help
 ```
 
 <details>
 <summary>Production hash-lock &amp; source-tag install</summary>
 
-For a strict production lock, install from a fully hashed requirements file (`refdesk==0.2.1 --hash=sha256:<digest>` and every dependency, e.g. from `uv pip compile --generate-hashes`):
+For a strict production lock, install from a fully hashed requirements file (`refdesk==0.3.0 --hash=sha256:<digest>` and every dependency, e.g. from `uv pip compile --generate-hashes`):
 
 ```bash
 pip install --require-hashes -r requirements.txt
@@ -56,7 +56,7 @@ pip install --require-hashes -r requirements.txt
 To install directly from the signed Git tag:
 
 ```bash
-uv tool install --from git+https://github.com/datatovalue/refdesk@v0.2.1 refdesk
+uv tool install --from git+https://github.com/datatovalue/refdesk@v0.3.0 refdesk
 ```
 
 </details>
@@ -66,7 +66,7 @@ uv tool install --from git+https://github.com/datatovalue/refdesk@v0.2.1 refdesk
 Clone the release tag to run the bundled examples, offline SQL policy checks, and smoke test:
 
 ```bash
-git clone --branch v0.2.1 https://github.com/datatovalue/refdesk && cd refdesk
+git clone --branch v0.3.0 https://github.com/datatovalue/refdesk && cd refdesk
 uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python -e ".[dev,eval]"
 .venv/bin/pytest -q
@@ -142,8 +142,11 @@ Only `tier_a_safe` specs reach automation, and only after a maintainer adds `ref
 
 - **Zero BigQuery write IAM** — Cloud Run holds `roles/bigquery.jobUser` and `roles/bigquery.dataViewer` only; telemetry and feedback flow via Cloud Logging sinks.
 - **Fail-closed 4-gate SQL shield** — GoogleSQL lexer, scope-aware `sqlglot` AST resolution, Cedar-subset or YAML policies, and free BigQuery dry-run byte caps run before any scan.
+- **Operator-owned policy tags** — Refdesk never creates or changes taxonomies; a column with `expected_policy_tag` is never served. The opt-in `bigquery.strict_flat_schema` deny-only profile serves only contracted flat scalar columns (no STRUCT, ARRAY or JSON) with every cache off; publish nested data as curated flat views. `refdesk verify-tags [--canary]` checks the tags read-only and, run as the reader, proves they deny it. Tier A demand needs a column the live probe found untagged on a physical table.
+- **Per-user identity** — Static Bearer keys authenticate shared connectors; per-user `actor_id` attribution needs OAuth 2.1 / OIDC JWTs, from the Cloudflare Worker front door (15-minute access tokens, no refresh tokens by default) or directly from Microsoft Entra ID or Okta, which are pilot recipes not yet verified end to end with any client. See [Authentication](https://refdesk.dev/docs/authentication/).
+- **Redacted BigQuery errors** — callers of the public gateway (`refdesk serve`) get a fixed sentence per error class and a request reference; telemetry gets the error type and reason code; BigQuery's own message, which can quote columns, tags or schemas, never leaves the gateway. The local maintainer server `refdesk triage-mcp` is not redacted.
 - **Where data goes** — Authorized rows go to the MCP client that asked for them. Query telemetry and feedback stay in your GCP project by default, and refused SQL text is not logged unless you turn on `telemetry.log_refused_sql`. Optional outbound paths are off until you configure them: data-free alert emails, GitHub issue filing and the Slack shipped-change notifier.
-- **Cost limits** — `maximum_bytes_billed` is a hard per-job cap. Terraform's optional daily quotas are approximate and shared by the gateway's service account, and billing-budget alerts only send email; they do not stop jobs.
+- **Cost limits** — `maximum_bytes_billed` is a hard per-job cap. Terraform's optional daily quotas are approximate and shared by the gateway's service account, and billing-budget alerts only send email; they do not stop jobs. The optional `limits.actor_requests_per_minute` throttle is per instance, not a distributed budget.
 - **Bounded responses & checked diffs** — Every MCP result is capped at 64 KiB and `max_rows`; `spec-check --stage post` verifies git trees and keeps GitHub write tokens out of AI nodes.
 
 ## Docs & Layout

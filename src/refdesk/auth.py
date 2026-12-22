@@ -5,9 +5,10 @@
     Differentiated: {"claude_editorial": {"key": "<token>", "groups": ["group:default/editorial"]},
                      "claude_privacy":   {"key": "<token>", "groups": ["group:default/analytics", "group:default/privacy"]}}
 
-Static keys identify connectors. OAuth identifies individual users by a salted issuer/subject hash.
-OAuth discovery and challenges are enabled only when OAuth is configured. With OAuth configured, only OAuth tokens
-are accepted unless `auth.allow_static_keys_with_oauth: true` also enables the static keys.
+Static keys identify connectors. OAuth identifies individual users by a salted hash of the issuer and the configured
+subject claim (`sub`, or Entra's `oid`). OAuth discovery and challenges are enabled only when OAuth is configured.
+With OAuth configured, only OAuth tokens are accepted unless `auth.allow_static_keys_with_oauth: true` also enables
+the static keys.
 """
 from __future__ import annotations
 
@@ -51,11 +52,14 @@ _ENTRY_FIELDS = frozenset({"key", "groups"})
 _BEARER_TOKEN = re.compile(r"[A-Za-z0-9._~+/-]+=*")  # RFC 6750 b64token grammar for HTTP Authorization: Bearer
 _SCOPE_TOKEN = re.compile(r"[\x21\x23-\x5b\x5d-\x7e]+")  # RFC 6749 scope-token: printable ASCII except space, " and \
 _JWKS_TIMEOUT_S = 10
+# `sub` is the OIDC default. Entra's `oid` names the user (or a service principal) across every app in one tenant.
+_SUBJECT_CLAIMS = frozenset({"sub", "oid"})
+_TENANT_ID = re.compile(r"[\x21-\x7e]{1,128}")  # compared exactly to a verified `tid`; no whitespace to mistype
 _KNOWN_OAUTH_ENV_VARS = frozenset(
     f"REFDESK_OAUTH_{name}"
     for name in (
         "ISSUER", "AUDIENCE", "JWKS_URI", "AUTH_SERVERS", "RESOURCE", "GROUPS_CLAIM", "GROUP_MAP", "CLIENT_NAME",
-        "ALGORITHMS", "SCOPES", "REQUIRED_SCOPES",
+        "ALGORITHMS", "SCOPES", "REQUIRED_SCOPES", "SUBJECT_CLAIM", "TENANT_ID", "REQUIRE_GROUP_MAP",
     )
 )
 _log = logging.getLogger("refdesk.auth")
@@ -167,8 +171,15 @@ class OAuthConfig:
     client_name: str = "oauth"
     algorithms: tuple[str, ...] = _DEFAULT_ALGORITHMS
     leeway_s: int = 30
-    scopes_supported: tuple[str, ...] = ()   # discovery only: advertised in metadata, never enforced
-    required_scopes: tuple[str, ...] = ()    # every one must be granted by the token's `scope` (or `scp`) claim
+    # What a client requests: advertised in metadata and in an insufficient_scope challenge, never enforced.
+    scopes_supported: tuple[str, ...] = ()
+    # Every one must be granted by the token's `scope` (or `scp`) claim. A token value can differ from the scope a
+    # client requests (Entra grants `scp: mcp.access` for `https://<resource>/mcp.access`), so set both.
+    required_scopes: tuple[str, ...] = ()
+    # New fields go after these, so positional construction from 0.2.1 keeps its meaning.
+    subject_claim: str = "sub"           # "oid" requires a nonblank `oid`, never falling back to `sub`
+    tenant_id: str = ""                  # when set, a verified `tid` must equal it exactly
+    require_group_map: bool = False      # direct-IdP profiles: a nonempty map of Cedar groups, no claim pass-through
 
     def __post_init__(self):
         _require_https_url(self.issuer, "issuer")
@@ -202,6 +213,20 @@ class OAuthConfig:
             isinstance(scope, str) and _SCOPE_TOKEN.fullmatch(scope) for scope in self.required_scopes
         ):
             raise ValueError("OAuth required_scopes must be non-empty printable ASCII scope tokens without spaces.")
+        if not isinstance(self.subject_claim, str) or self.subject_claim not in _SUBJECT_CLAIMS:
+            raise ValueError('OAuth subject_claim must be "sub" or "oid".')
+        if self.subject_claim == "oid" and not self.required_scopes:
+            # Entra issues `oid` to service principals too: only a delegated scope proves a user's grant.
+            raise ValueError('OAuth subject_claim "oid" needs required_scopes (the delegated scope, such as mcp.access).')
+        if not isinstance(self.tenant_id, str) or (self.tenant_id and not _TENANT_ID.fullmatch(self.tenant_id)):
+            raise ValueError("OAuth tenant_id must be 1-128 printable ASCII characters without spaces, or empty.")
+        if type(self.require_group_map) is not bool:
+            raise ValueError("OAuth require_group_map must be a Boolean.")
+        if self.require_group_map:
+            if not self.group_map:
+                raise ValueError("OAuth require_group_map needs a non-empty group_map (REFDESK_OAUTH_GROUP_MAP).")
+            if not all(len(value) <= MAX_GROUP_CHARS and _CEDAR_GROUP.fullmatch(value) for value in self.group_map.values()):
+                raise ValueError("OAuth require_group_map needs every group_map value to be a Refdesk group: group:<ns>/<name>.")
 
 
 def load_oauth_config_from_env() -> OAuthConfig | None:
@@ -219,6 +244,11 @@ def load_oauth_config_from_env() -> OAuthConfig | None:
     group_map = json.loads(
         env.get("GROUP_MAP", "{}"), object_pairs_hook=lambda pairs: _reject_duplicate_fields(pairs, "REFDESK_OAUTH_GROUP_MAP")
     )
+    if env.get("REQUIRE_GROUP_MAP", "false") not in ("true", "false"):
+        raise ValueError('REFDESK_OAUTH_REQUIRE_GROUP_MAP must be "true" or "false".')
+    if "TENANT_ID" in env and not env["TENANT_ID"]:
+        # Set but empty would otherwise switch the tenant check off.
+        raise ValueError("REFDESK_OAUTH_TENANT_ID is empty; unset it to skip the tenant check.")
     return OAuthConfig(
         issuer=env.get("ISSUER", ""),
         audience=env.get("AUDIENCE", ""),
@@ -233,6 +263,9 @@ def load_oauth_config_from_env() -> OAuthConfig | None:
         required_scopes=(
             tuple(scope.strip() for scope in env["REQUIRED_SCOPES"].split(",")) if "REQUIRED_SCOPES" in env else ()
         ),
+        subject_claim=env.get("SUBJECT_CLAIM", "sub"),
+        tenant_id=env.get("TENANT_ID", ""),
+        require_group_map=env.get("REQUIRE_GROUP_MAP") == "true",
     )
 
 
@@ -337,19 +370,23 @@ class AuthMiddleware:
             audience=oauth.audience,
             issuer=oauth.issuer,
             leeway=oauth.leeway_s,
-            options={"require": ["exp", "sub", "iss", "aud"]},
+            options={"require": ["exp", oauth.subject_claim, "iss", "aud"]},
         )
         # PyJWT 2.10.0 can accept a partial match when issuer is passed as a string.
         if claims["iss"] != oauth.issuer:
             raise jwt.InvalidIssuerError()
-        # A token without a usable subject is invalid (401) before any scope or group decision.
-        subject = claims["sub"]
+        # A token without a usable subject in the configured claim is invalid (401) before any scope or group
+        # decision. With "oid" configured, a token without one never falls back to `sub`.
+        subject = claims[oauth.subject_claim]
         if not isinstance(subject, str) or not subject.strip():
+            raise jwt.InvalidTokenError()
+        # A pinned tenant is part of token validity too: a token from another tenant is 401, never insufficient_scope.
+        if oauth.tenant_id and claims.get("tid") != oauth.tenant_id:
             raise jwt.InvalidTokenError()
         return claims
 
     def _oauth_identity(self, claims: dict[str, Any], oauth: OAuthConfig) -> tuple[str, tuple[str, ...]]:
-        subject = claims["sub"]  # a nonblank string: _verify_jwt checked it
+        subject = claims[oauth.subject_claim]  # a nonblank string: _verify_jwt checked it
         raw_groups = claims.get(oauth.groups_claim)
         if isinstance(raw_groups, str):
             raw_groups = raw_groups.split()
@@ -448,9 +485,10 @@ class AuthMiddleware:
                         raise _InsufficientScope()
                 actor_id, groups = self._oauth_identity(claims, oauth)
             except _InsufficientScope:
-                challenge = self._challenge(
-                    scope, oauth, 'error="insufficient_scope"', f'scope="{" ".join(oauth.required_scopes)}"'
-                )
+                # Name what the client should request: the advertised scopes when configured (Entra's fully
+                # qualified scope), which can differ from the token values compared above (its short `scp`).
+                requestable = oauth.scopes_supported or oauth.required_scopes
+                challenge = self._challenge(scope, oauth, 'error="insufficient_scope"', f'scope="{" ".join(requestable)}"')
                 response = JSONResponse({"error": "insufficient_scope"}, status_code=403, headers={"WWW-Authenticate": challenge})
                 return await response(scope, receive, send)
             except jwt.PyJWKClientConnectionError:

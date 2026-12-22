@@ -14,7 +14,7 @@ from refdesk import evidence, issues
 from refdesk import spec as S
 from refdesk.config import load_gateway_config
 from refdesk.triage import FeedbackInput
-from test_triage_live import CONFIG, NOW, ROOT, FakeBigQuery, _bigquery_select, _parameters
+from test_triage_live import CONFIG, NOW, ROOT, FakeBigQuery, _bigquery_select, _parameters, physical_table
 
 DEMAND_VIEW = "billing-project.mcp_telemetry.v_demand_clusters"
 REQUESTERS_VIEW = "billing-project.mcp_feedback.v_feedback_requesters"
@@ -109,9 +109,12 @@ def test_synthesize_spec_for_a_live_column_cluster_probes_one_column():
     natural = "column:curated_mart.web_sessions_daily.checkout_completes"
     column = {"table_catalog": "acme-analytics", "table_schema": "curated_mart", "table_name": "web_sessions_daily",
               "column_name": "checkout_completes", "data_type": "INT64"}
-    bq = FakeBigQuery([_row(natural)], [column])
+    fq = "acme-analytics.curated_mart.web_sessions_daily"
+    bq = FakeBigQuery([_row(natural)], [column], tables={fq: physical_table(fq, checkout_completes="INT64")})
     build = evidence.synthesize_spec(bq, ACME, cluster_key=S.cluster_key(natural))
     assert build.spec["risk_tier"] == S.TIER_A, build.spec["tier_reasons"]
+    assert build.spec["schema_facts"]["columns"][0]["policy_tags"] == []  # read from tables.get, positively untagged
+    assert bq.get_table_calls == [(fq, 30)]
     assert build.spec["feedback_ids"] == [FB]
     assert "example.com" not in S.dumps_spec(build.spec) + S.render_issue(build.spec)
     sql, params = _parameters(bq.calls[1], cap=ACME_CAP)

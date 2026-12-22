@@ -21,7 +21,7 @@ Refdesk reads five layers directly, with no build step:
 | Stringline path | Standard | How Refdesk uses it |
 |---|---|---|
 | `contracts/**/*.odcs.yaml` | ODCS v3.2 | Table descriptions, queryable column allowlists, `personalData` flags, `partitionField`, `requirePartitionFilter`, `context.instructions` and freshness SLAs. |
-| `semantic/**/*.ossie.yaml` | Apache Ossie | Metric SQL (`canonical_sql`), synonyms, caveats, source tables and linked concepts. |
+| `semantic/**/*.ossie.yaml` | Apache Ossie | Metric SQL (`canonical_sql`), synonyms, caveats, source tables, linked concepts and the `run_metric` opt-in (`executable`, `date_field`). |
 | `context/**/*.md` | OKF v0.3 Markdown | Business definitions, `# Rules for agents` and `# Not to be confused with` warnings. |
 | `policies/*.cedar` | Cedar | Dataset `permit` / `forbid` rules and column `personalData` `forbid` rules. |
 | `CODEOWNERS` | GitHub CODEOWNERS | Fallback ticket owner in `refdesk synth-ticket`. |
@@ -63,13 +63,56 @@ Before a metric appears in `list_metrics`, `get_metric`, MCP resources or `expor
 - Asking `get_metric` or `get_concept` for a hidden metric or concept logs a `policy_denied` event and returns an access-denied message that reveals neither formula nor source tables.
 - When several visible metrics tie on a synonym, `get_metric` returns `ambiguous: true` and tells the agent to ask the user which one they mean.
 
+## Executable metrics (`run_metric`)
+
+A metric is discovery-only by default: `get_metric` serves its SQL and the agent writes its own `run_query`. Mark it `executable: true` with a `date_field`, and Refdesk registers `run_metric(metric_id, start_date, end_date)` (the `metric_query` toolset), which runs the metric's own SQL for a date range with no SQL from the agent:
+
+```yaml
+metrics:
+  - name: "conversion_rate"
+    sql: "SAFE_DIVIDE(SUM(orders), SUM(sessions))"
+    source_tables: ["acme-dwh.curated.orders_daily"]
+    executable: true          # true or false only; default false
+    date_field: "order_date"  # a contracted DATE column of the one source table
+```
+
+In an Ossie file, put the same two keys in the metric's `nonportable_extensions[].data` (`executable` as a Boolean or the string `"true"` / `"false"`). `run_metric` is registered only when at least one metric is executable.
+
+Refdesk compiles one query from the operator's text and the parsed dates, never from caller text: `` SELECT <sql> AS metric_value FROM `project`.`dataset`.`table` WHERE `date_field` >= DATE 'start' AND `date_field` <= DATE 'end' ``. It then passes all [four query gates](/docs/security-and-limits/#the-four-query-gates), the byte caps, the result cache and singleflight exactly as a `run_query` call would, including the authorized-view rule of the dry-run gate.
+
+The configuration fails to load unless every executable metric:
+
+- reads exactly one source table, declared with a column contract and inside `allowed_datasets` (a multi-table metric is never joined implicitly; back it with a curated view instead);
+- names a `date_field` that is a contracted `DATE` column (`TIMESTAMP` and `DATETIME` are not supported yet) and, when the table requires a partition filter, is its partition column;
+- is one aggregate expression built only from `SUM`, `COUNT` (`COUNT(*)` or `COUNT(DISTINCT column)`), `COUNTIF`, `MIN`, `MAX` and `AVG`, combined with `+ - * /`, unary minus, parentheses, `SAFE_DIVIDE`, `COALESCE`, `IFNULL`, `NULLIF`, `ROUND`, `ABS`, numeric literals and `CAST(... AS FLOAT64 | NUMERIC | INT64)`, with every column bare, contracted and inside an aggregate. Statement lists, semicolons, comments, queries, CTEs, subqueries, windows, string literals, comparisons, UDFs and every other function are refused;
+- has a `name` and `metric_id` that no other metric uses.
+
+At call time:
+
+- `metric_id` is a metric's exact `name` or `metric_id` (case aside). Synonyms and fuzzy matches are for `get_metric`.
+- `start_date` and `end_date` are `YYYY-MM-DD` calendar dates, both included, with `start_date <= end_date`, spanning at most `limits.max_partition_span_days` days when that is set (on every table, partition-filtered or not). Dates are checked before the metric is looked up.
+- A metric the caller may not run gets one answer, identical whether it does not exist, sits on a table the caller's groups may not query, reads a restricted column, bounds a restricted `date_field`, or reads a dataset outside the approved ones through a view (Layer 4); the answer does not repeat the name asked for, and telemetry keeps the real reason. A visible metric that is not executable gets a message saying it is discovery-only.
+- The result holds `metric_id`, `display_name`, `value` (`NUMERIC` and `BIGNUMERIC` as exact decimal strings; for a period with no rows the value is whatever the whole formula returns, for example `SUM(x)` returns null, `COUNT(*)` returns `0` and `COALESCE(SUM(x), 0)` returns `0`), `start_date`, `end_date`, `date_field`, `source_table`, `caveats`, and the same provenance as `run_query`: `job_id`, `bytes_scanned`, `bytes_billed`, `cache_hit`, `served_from`, `data_as_of_utc`, `freshness_sla`, `stale` and `cached_at_utc`.
+- When `run_metric` is visible on the connection, `list_metrics` and `get_metric` add `executable: true` and `date_field` to each metric it would run for the caller.
+- Telemetry events carry `tool: "run_metric"` and the metric in `metric_query` and `matched_metrics`.
+
+### Metrics-only servers
+
+Set `server.disable_run_query: true` to register no `run_query` at all. It is absent from `tools/list`, a direct `tools/call` gets `Unknown tool`, the `analyze_metric` prompt is not registered, and instructions, skills, resources and view notes never mention it. Agents answer from executable metrics and the catalog only:
+
+```yaml
+server:
+  name: "Acme governed metrics"
+  disable_run_query: true
+```
+
 ## Delivering context to clients
 
 Some clients, including `claude.ai` custom connectors, ignore `server.instructions`, so Refdesk delivers rules through five channels:
 
 1. **Tool results:** `list_tables` returns `estate_notes` (`server.instructions` or `instructions_file`) with the approved tables; `describe_table` returns contract columns and `uncontracted_column_count` when physical columns sit outside the contract.
-2. **Semantic tools:** `list_metrics` (names, synonyms and source tables only: it returns no SQL), `get_metric(query)` (the canonical SQL to use exactly) and `get_concept(query)`.
-3. **Resources and prompts:** `skill://<slug>/SKILL.md`, `guide://agent-skill`, `metric://{name}`, `concept://{name}` and the `analyze_metric` prompt.
+2. **Semantic tools:** `list_metrics` (names, synonyms and source tables only: it returns no SQL), `get_metric(query)` (the canonical SQL to use exactly), `get_concept(query)` and, for executable metrics, `run_metric`.
+3. **Resources and prompts:** `skill://<slug>/SKILL.md`, `guide://agent-skill`, `metric://{name}`, `concept://{name}` and the `analyze_metric` prompt (only where `run_query` is registered).
 4. **Skills over MCP (`io.modelcontextprotocol/skills`, SEP-2640):** served dynamically per connection from the caller's groups and tool selectors (see below).
 5. **Offline Claude skill export:** `export-skill` builds a group-scoped `SKILL.md` or `.zip` for environments where Skills over MCP is unavailable or disabled:
 
@@ -86,5 +129,5 @@ Refdesk declares `io.modelcontextprotocol/skills` (`directoryRead: true`) on `se
 - **Skill layout:** one warehouse skill at `skill://<slug>/SKILL.md` (where `<slug>` is the lowercase hyphenated `server.name`), plus progressive-disclosure files under `references/`:
   - `SKILL.md` holds the workflow and governance rules for the tools visible on that connection (for example omitting `report_feedback` under `?read_only=true`).
   - `references/metrics.md`, `references/tables.md` and `references/concepts.md` list visible entries by identifier and one-line description from configuration only (capped at 32 KiB per file, with a deterministic tail naming `list_metrics` or `list_tables` when entries are omitted). They omit canonical SQL, column lists, versions, timestamps and live BigQuery metadata, so agents still call `get_metric` and `describe_table` and SHA-256 digests stay identical across stateless Cloud Run replicas.
-- **Group and selector scoping:** each `references/*.md` file is included only when non-empty and a matching tool is visible (`get_metric` or `list_metrics` for `metrics.md`; `list_tables`, `describe_table` or `run_query` for `tables.md`; `get_concept` for `concepts.md`). A zero-grant caller (no workflow tool visible, or no permitted table and no visible metric) receives `skills: []` and `-32602` on `skills/get` or `resources/read`.
+- **Group and selector scoping:** each `references/*.md` file is included only when non-empty and a matching tool is visible (`get_metric` or `list_metrics` for `metrics.md`, or `run_metric` alone, which lists only the metrics it runs for the caller by exact name; `list_tables`, `describe_table` or `run_query` for `tables.md`; `get_concept` for `concepts.md`). A zero-grant caller (no workflow tool visible, or no permitted table and no visible metric) receives `skills: []` and `-32602` on `skills/get` or `resources/read`.
 - **Backward compatibility:** `guide://agent-skill` (served when no selector narrows the tool surface) and `refdesk export-skill` (`--out` and `--zip`) remain unchanged for clients and compliance setups that do not load MCP skills. See [Connect a Client](/docs/connect/).

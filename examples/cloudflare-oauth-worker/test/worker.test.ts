@@ -92,6 +92,58 @@ class MemoryKV {
   }
 }
 
+type KvOperation = "get" | "put" | "delete" | "list";
+
+/**
+ * A MemoryKV whose next operation of one kind on a key under `prefix` fails once, as a KV outage would, and that can
+ * hold one put until the test releases it, as a slow request from another Worker version would.
+ */
+class FailingKV extends MemoryKV {
+  failNext?: { operation: KvOperation; prefix: string };
+  private held?: { prefix: string; reached: () => void; released: Promise<void> };
+
+  /** Hold the next put of a key under `prefix`: `reached` settles once it waits, and `release` lets it finish. */
+  holdNextPut(prefix: string) {
+    let reached!: () => void;
+    let release!: () => void;
+    const waiting = new Promise<void>((resolve) => { reached = resolve; });
+    this.held = { prefix, reached, released: new Promise<void>((resolve) => { release = resolve; }) };
+    return { reached: waiting, release };
+  }
+
+  private failIfArmed(operation: KvOperation, key: string) {
+    if (this.failNext?.operation !== operation || !key.startsWith(this.failNext.prefix)) return;
+    this.failNext = undefined;
+    throw new Error("KV is unavailable");
+  }
+
+  override async get(key: string, options?: "text" | "json" | { type?: "text" | "json" }) {
+    this.failIfArmed("get", key);
+    return super.get(key, options);
+  }
+
+  override async put(key: string, value: string, options: { expirationTtl?: number; expiration?: number; metadata?: unknown } = {}) {
+    this.failIfArmed("put", key);
+    const held = this.held;
+    if (held && key.startsWith(held.prefix)) {
+      this.held = undefined;
+      held.reached();
+      await held.released;
+    }
+    return super.put(key, value, options);
+  }
+
+  override async delete(key: string) {
+    this.failIfArmed("delete", key);
+    return super.delete(key);
+  }
+
+  override async list(options: { prefix?: string; limit?: number; cursor?: string } = {}) {
+    this.failIfArmed("list", options.prefix ?? "");
+    return super.list(options);
+  }
+}
+
 async function s256(value: string) {
   return base64url.encode(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value))));
 }
@@ -315,12 +367,12 @@ async function accessToken(env: Env, flow: Parameters<typeof redeemCode>[1], han
   return (await response.json()) as { access_token: string; expires_in: number; refresh_token?: string; scope: string };
 }
 
-function refreshAccessToken(env: Env, clientId: string, refreshToken: string | undefined) {
+function refreshAccessToken(env: Env, clientId: string, refreshToken: string | undefined, handler = worker) {
   expect(refreshToken).toEqual(expect.any(String));
   return call(env, "/token", {
     method: "POST",
     body: new URLSearchParams({ grant_type: "refresh_token", client_id: clientId, refresh_token: refreshToken ?? "" }),
-  });
+  }, undefined, handler);
 }
 
 // Issue old or malformed grant props through the real provider, before it gained our token exchange checks.
@@ -682,45 +734,95 @@ describe("GET /oidc/callback", () => {
     expect(env.kv.keys("grant:google%3A109234567890:")).toHaveLength(1);
     expect(network.tokenRequests).toHaveLength(1);
     const token = await accessToken(env, flow);
-    expect(token).toMatchObject({ expires_in: 3600, scope: "mcp" });
+    expect(token).toMatchObject({ expires_in: 900, scope: "mcp" });
   });
 });
 
+// The pre-change Worker's token lifetimes (one-hour access, seven-day refresh), for grants issued before an upgrade.
+const previousReleaseProvider = new OAuthProvider<Env>({
+  apiRoute: "/mcp",
+  apiHandler: { fetch: () => new Response(null, { status: 404 }) },
+  defaultHandler: { fetch: () => new Response(null, { status: 404 }) },
+  authorizeEndpoint: "/authorize",
+  tokenEndpoint: "/token",
+  resourceMetadata: { resource: RESOURCE, authorization_servers: [ORIGIN] },
+  accessTokenTTL: 3600,
+  refreshTokenTTL: 604800,
+  clientIdMetadataDocumentEnabled: false,
+});
+
+const realNow = Date.now.bind(Date);
+let clockOffsetMs = 0;
+
+/** Move the clock forward, cumulatively within a test; KV entries and token expiry follow Date.now. */
+function advanceClock(seconds: number) {
+  clockOffsetMs += seconds * 1000;
+  vi.spyOn(Date, "now").mockImplementation(() => realNow() + clockOffsetMs);
+}
+
+/** The provider's own answer to an access token it no longer holds or that expired. */
+async function expectTokenRejected(response: Response) {
+  expect(response.status).toBe(401);
+  expect(response.headers.get("WWW-Authenticate")).toContain('error="invalid_token"');
+  expect(await response.json()).toMatchObject({ error: "invalid_token" });
+}
+
+function grantExpiresAt(env: Env & { kv: MemoryKV }) {
+  const [grantKey] = env.kv.keys("grant:");
+  return env.kv.entries.get(grantKey)?.expiresAt;
+}
+
 describe("POST /token", () => {
+  beforeEach(() => {
+    clockOffsetMs = 0;
+  });
+
   it.each([
-    ["unset", undefined, 604800],
-    ["empty", "", 604800],
-    ["minimum", "3660", 3660],
-    ["one day", "86400", 86400],
-    ["maximum", "2592000", 2592000],
-  ] as const)("issues a refresh token with the configured grant lifetime (%s)", async (_, setting, ttl) => {
+    ["unset", undefined],
+    ["empty", ""],
+    ["explicitly disabled", "0"],
+  ] as const)("issues a 15-minute access token and no refresh token (%s)", async (_, setting) => {
     const env = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: setting });
     const flow = await signIn(env);
     const before = Math.floor(Date.now() / 1000);
     const token = await accessToken(env, flow);
     const after = Math.floor(Date.now() / 1000);
-    expect(token.refresh_token).toEqual(expect.any(String));
-    const grantExpiresAt = env.kv.entries.get(env.kv.keys("grant:")[0])?.expiresAt;
-    expect(grantExpiresAt).toBeGreaterThanOrEqual((before + ttl) * 1000);
-    expect(grantExpiresAt).toBeLessThanOrEqual((after + ttl) * 1000);
-  });
-
-  it("issues only an access token when refresh is explicitly disabled", async () => {
-    const env = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "0" });
-    const token = await accessToken(env, await signIn(env));
-    expect(token.expires_in).toBe(3600);
+    expect(token).toMatchObject({ expires_in: 900, scope: "mcp" });
     expect(token.refresh_token).toBeUndefined();
+    // Without a refresh token the grant ends with its access token.
+    expect(grantExpiresAt(env)).toBeGreaterThanOrEqual((before + 900) * 1000);
+    expect(grantExpiresAt(env)).toBeLessThanOrEqual((after + 900) * 1000);
+    expect(env.kv.entries.get(env.kv.keys("token:")[0])?.ttl).toBe(900);
+
+    advanceClock(901);
+    await expectTokenRejected(await postMcp(env, token.access_token));
+    expect(await env.kv.get(env.kv.keys("grant:")[0])).toBeNull(); // KV expired the grant with its token
   });
 
-  it("refreshes with current groups and keeps the original grant expiry", async () => {
-    const env = makeEnv();
+  it.each([
+    ["minimum", "960", 960],
+    ["one day", "86400", 86400],
+    ["seven days", "604800", 604800],
+    ["maximum", "2592000", 2592000],
+  ] as const)("issues a refresh token with an explicitly configured grant lifetime (%s)", async (_, setting, ttl) => {
+    const env = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: setting });
+    const flow = await signIn(env);
+    const before = Math.floor(Date.now() / 1000);
+    const token = await accessToken(env, flow);
+    const after = Math.floor(Date.now() / 1000);
+    expect(token).toMatchObject({ expires_in: 900, refresh_token: expect.any(String) });
+    expect(grantExpiresAt(env)).toBeGreaterThanOrEqual((before + ttl) * 1000);
+    expect(grantExpiresAt(env)).toBeLessThanOrEqual((after + ttl) * 1000);
+  });
+
+  it("refreshes with current groups and keeps the original grant expiry when refresh is opted in", async () => {
+    const env = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "604800" });
     const flow = await signIn(env);
     const original = await accessToken(env, flow);
     const [grantKey] = env.kv.keys("grant:");
     const expiry = env.kv.entries.get(grantKey)?.expiresAt;
-    const now = Date.now.bind(Date);
-    vi.spyOn(Date, "now").mockImplementation(() => now() + 3601 * 1000);
-    const changed = makeEnv({ USER_GROUPS_JSON: JSON.stringify({ [ALICE]: EDITORIAL }) }, env.kv);
+    advanceClock(901);
+    const changed = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "604800", USER_GROUPS_JSON: JSON.stringify({ [ALICE]: EDITORIAL }) }, env.kv);
 
     expect((await postMcp(changed, original.access_token)).status).toBe(401);
     const wrongClient = await refreshAccessToken(changed, await registerClient(changed), original.refresh_token);
@@ -729,7 +831,7 @@ describe("POST /token", () => {
     const response = await refreshAccessToken(changed, flow.clientId, original.refresh_token);
     expect(response.status).toBe(200);
     const refreshed = await response.json() as typeof original;
-    expect(refreshed).toMatchObject({ expires_in: 3600, scope: "mcp", refresh_token: expect.any(String) });
+    expect(refreshed).toMatchObject({ expires_in: 900, scope: "mcp", refresh_token: expect.any(String) });
     expect(refreshed.access_token).not.toBe(original.access_token);
     expect(refreshed.refresh_token).not.toBe(original.refresh_token);
     expect(env.kv.entries.get(grantKey)?.expiresAt).toBe(expiry);
@@ -740,11 +842,36 @@ describe("POST /token", () => {
     expect(network.tokenRequests).toHaveLength(1);
   });
 
-  it("revokes the grant and its access token when groups are removed before refresh", async () => {
-    const env = makeEnv();
+  it("keeps an existing grant's original refresh window when a positive refresh lifetime is lowered (as documented)", async () => {
+    const env = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "604800" });
     const flow = await signIn(env);
     const original = await accessToken(env, flow);
-    const removed = makeEnv({ USER_GROUPS_JSON: undefined }, env.kv);
+    const expiry = grantExpiresAt(env);
+    const lowered = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "960" }, env.kv);
+
+    advanceClock(2000); // past the new 960-second window, well inside the original seven days
+    const response = await refreshAccessToken(lowered, flow.clientId, original.refresh_token);
+    expect(response.status).toBe(200);
+    expect(grantExpiresAt(env)).toBe(expiry);
+  });
+
+  it("caps a refreshed access token at the opted-in grant lifetime left", async () => {
+    const env = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "960" });
+    const flow = await signIn(env);
+    const original = await accessToken(env, flow);
+    advanceClock(300);
+    const response = await refreshAccessToken(env, flow.clientId, original.refresh_token);
+    expect(response.status).toBe(200);
+    const { expires_in } = await response.json() as typeof original;
+    expect(expires_in).toBeGreaterThanOrEqual(659);
+    expect(expires_in).toBeLessThanOrEqual(660);
+  });
+
+  it("revokes the grant and its access token when groups are removed before refresh", async () => {
+    const env = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "604800" });
+    const flow = await signIn(env);
+    const original = await accessToken(env, flow);
+    const removed = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "604800", USER_GROUPS_JSON: undefined }, env.kv);
 
     const response = await refreshAccessToken(removed, flow.clientId, original.refresh_token);
     expect(response.status).toBe(400);
@@ -760,15 +887,177 @@ describe("POST /token", () => {
     expect(network.refdesk).toHaveLength(0);
   });
 
-  it("blocks an existing refresh token once refresh is disabled", async () => {
-    const env = makeEnv();
+  it.each([
+    ["the new default", {}],
+    ["an explicit 0", { REFRESH_TOKEN_TTL_SECONDS: "0" }],
+  ] as const)("revokes a refresh token presented once refresh is off (%s), so turning it back on cannot revive it", async (_, disabledSettings) => {
+    const env = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "604800" });
     const flow = await signIn(env);
     const original = await accessToken(env, flow);
-    const disabled = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "0" }, env.kv);
+    const disabled = makeEnv(disabledSettings, env.kv);
+
     const response = await refreshAccessToken(disabled, flow.clientId, original.refresh_token);
     expect(response.status).toBe(400);
-    expect(await response.json()).toMatchObject({ error: "unsupported_grant_type" });
-    expect((await postMcp(disabled, original.access_token)).status).toBe(200);
+    expect(await response.json()).toMatchObject({ error: "invalid_grant" });
+    // The grant goes with its tokens, so its access token stops too.
+    expect(env.kv.keys("grant:")).toHaveLength(0);
+    expect(env.kv.keys("token:")).toHaveLength(0);
+    await expectTokenRejected(await postMcp(disabled, original.access_token));
+    // Its revocation marker outlives any grant: the 30-day maximum refresh window plus a day.
+    const [marker] = env.kv.keys("revoked_grant:");
+    expect(env.kv.entries.get(marker)?.ttl).toBe(2_678_400);
+
+    const reenabled = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "604800" }, env.kv);
+    const revived = await refreshAccessToken(reenabled, flow.clientId, original.refresh_token);
+    expect(revived.status).toBe(400);
+    expect(await revived.json()).toMatchObject({ error: "invalid_grant" });
+    await expectTokenRejected(await postMcp(reenabled, original.access_token));
+    expect(network.refdesk).toHaveLength(0);
+  });
+
+  it.each([
+    ["the previous release", previousReleaseProvider],
+    ["this release with refresh on", worker],
+  ] as const)("keeps a grant revoked after a refresh that %s had already accepted writes it back, even once refresh is back on", async (_, olderVersion) => {
+    const kv = new FailingKV();
+    const enabled = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "604800" }, kv);
+    const flow = await signIn(enabled);
+    const original = await accessToken(enabled, flow, olderVersion);
+    const disabled = makeEnv({}, kv);
+
+    // During the rollout, the older version has read the grant and is about to write it back when the new one revokes it.
+    const staleWrite = kv.holdNextPut("grant:");
+    const inFlight = refreshAccessToken(enabled, flow.clientId, original.refresh_token, olderVersion);
+    await staleWrite.reached;
+    const refused = await refreshAccessToken(disabled, flow.clientId, original.refresh_token);
+    expect(refused.status).toBe(400);
+    expect(await refused.json()).toMatchObject({ error: "invalid_grant" });
+    expect(kv.keys("grant:")).toHaveLength(0);
+
+    staleWrite.release();
+    const stale = await inFlight;
+    expect(stale.status).toBe(200);
+    const revived = await stale.json() as typeof original;
+    expect(kv.keys("grant:")).toHaveLength(1); // the revoked grant is back in KV, with a new access token
+
+    const reenabled = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "604800" }, kv);
+    for (const refreshToken of [revived.refresh_token, original.refresh_token]) {
+      const response = await refreshAccessToken(reenabled, flow.clientId, refreshToken);
+      expect(response.status).toBe(400);
+      expect(await response.json()).toMatchObject({ error: "invalid_grant" });
+    }
+    expect(kv.keys("grant:")).toHaveLength(0);
+    expect(kv.keys("token:")).toHaveLength(0);
+    await expectTokenRejected(await postMcp(reenabled, revived.access_token));
+    expect(network.refdesk).toHaveLength(0);
+  });
+
+  it.each([
+    ["writing the revocation marker", { operation: "put", prefix: "revoked_grant:" }, true],
+    ["listing the access tokens", { operation: "list", prefix: "token:" }, true],
+    ["deleting an access token", { operation: "delete", prefix: "token:" }, true],
+    ["deleting the grant", { operation: "delete", prefix: "grant:" }, false],
+  ] as const)("answers a retryable 503 when KV fails %s, and the retry finishes the revocation", async (_, failure, accessTokenSurvives) => {
+    const kv = new FailingKV();
+    const env = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "604800" }, kv);
+    const flow = await signIn(env);
+    const original = await accessToken(env, flow);
+    const disabled = makeEnv({}, kv);
+
+    kv.failNext = failure;
+    const failed = await refreshAccessToken(disabled, flow.clientId, original.refresh_token);
+    expect(failed.status).toBe(503);
+    expect(failed.headers.get("Retry-After")).toBe("5");
+    expect(await failed.json()).toMatchObject({ error: "temporarily_unavailable" });
+    // The grant goes last, so the provider still hands the retry to the Worker instead of answering invalid_grant itself.
+    expect(kv.keys("grant:")).toHaveLength(1);
+    const access = await postMcp(disabled, original.access_token);
+    if (accessTokenSurvives) expect(access.status).toBe(200);
+    else await expectTokenRejected(access);
+
+    const retried = await refreshAccessToken(disabled, flow.clientId, original.refresh_token);
+    expect(retried.status).toBe(400);
+    expect(await retried.json()).toMatchObject({ error: "invalid_grant" });
+    expect(kv.keys("revoked_grant:")).toHaveLength(1);
+    expect(kv.keys("grant:")).toHaveLength(0);
+    expect(kv.keys("token:")).toHaveLength(0);
+    await expectTokenRejected(await postMcp(disabled, original.access_token));
+
+    const reenabled = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "604800" }, kv);
+    const revived = await refreshAccessToken(reenabled, flow.clientId, original.refresh_token);
+    expect(revived.status).toBe(400);
+    expect(await revived.json()).toMatchObject({ error: "invalid_grant" });
+  });
+
+  it("answers a retryable 503, not a refresh, when KV cannot say whether a grant was revoked", async () => {
+    const kv = new FailingKV();
+    const env = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "604800" }, kv);
+    const flow = await signIn(env);
+    const original = await accessToken(env, flow);
+
+    kv.failNext = { operation: "get", prefix: "revoked_grant:" };
+    const failed = await refreshAccessToken(env, flow.clientId, original.refresh_token);
+    expect(failed.status).toBe(503);
+    expect(failed.headers.get("Retry-After")).toBe("5");
+    expect(await failed.json()).toMatchObject({ error: "temporarily_unavailable" });
+    // Nothing was revoked, so the retry refreshes.
+    expect(kv.keys("grant:")).toHaveLength(1);
+    expect((await refreshAccessToken(env, flow.clientId, original.refresh_token)).status).toBe(200);
+  });
+
+  it("leaves a previous release's access token valid only until its own one-hour expiry, and refuses its refresh token", async () => {
+    const env = makeEnv();
+    const flow = await signIn(env);
+    // Issued by the Worker before the upgrade: one-hour access token, seven-day refresh token.
+    const previous = await accessToken(env, flow, previousReleaseProvider);
+    expect(previous).toMatchObject({ expires_in: 3600, refresh_token: expect.any(String) });
+
+    advanceClock(1000); // past the new 900-second lifetime: the old token keeps its own
+    expect((await postMcp(env, previous.access_token)).status).toBe(200);
+    advanceClock(2601); // 3601 seconds after issue
+    await expectTokenRejected(await postMcp(env, previous.access_token));
+
+    const response = await refreshAccessToken(env, flow.clientId, previous.refresh_token);
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: "invalid_grant" });
+    expect(env.kv.keys("grant:")).toHaveLength(0);
+    const reenabled = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "604800" }, env.kv);
+    expect((await refreshAccessToken(reenabled, flow.clientId, previous.refresh_token)).status).toBe(400);
+    expect(network.refdesk).toHaveLength(1);
+  });
+
+  it("redeems an outstanding code from before the upgrade under the new lifetimes", async () => {
+    const env = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "604800" });
+    const flow = await signIn(env); // the code was issued while seven-day refresh was on
+    const upgraded = makeEnv({}, env.kv);
+    const before = Math.floor(Date.now() / 1000);
+    const token = await accessToken(upgraded, flow);
+    const after = Math.floor(Date.now() / 1000);
+    expect(token).toMatchObject({ expires_in: 900, scope: "mcp" });
+    expect(token.refresh_token).toBeUndefined();
+    expect(grantExpiresAt(env)).toBeGreaterThanOrEqual((before + 900) * 1000);
+    expect(grantExpiresAt(env)).toBeLessThanOrEqual((after + 900) * 1000);
+  });
+
+  it("keeps a grant never presented while refresh was off until its original expiry, unless the operator deletes its KV keys", async () => {
+    const env = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "604800" });
+    const flow = await signIn(env);
+    const original = await accessToken(env, flow);
+    // While refresh is off, the client uses its access token but never refreshes: nothing revokes the grant.
+    expect((await postMcp(makeEnv({}, env.kv), original.access_token)).status).toBe(200);
+    const reenabled = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "604800" }, env.kv);
+    const response = await refreshAccessToken(reenabled, flow.clientId, original.refresh_token);
+    expect(response.status).toBe(200);
+    const refreshed = await response.json() as typeof original;
+
+    // The documented revocation: delete the user's grant: and token: keys.
+    for (const key of [...env.kv.keys("grant:google%3A109234567890:"), ...env.kv.keys("token:google%3A109234567890:")]) {
+      await env.kv.delete(key);
+    }
+    await expectTokenRejected(await postMcp(reenabled, refreshed.access_token));
+    const afterRevocation = await refreshAccessToken(reenabled, flow.clientId, refreshed.refresh_token);
+    expect(afterRevocation.status).toBe(400);
+    expect(await afterRevocation.json()).toMatchObject({ error: "invalid_grant" });
   });
 
   it("uses the current groups when redeeming an outstanding authorization code", async () => {
@@ -1132,7 +1421,7 @@ describe("POST /mcp", () => {
 describe("POST /mcp tool selectors and 2026-07-28 routing", () => {
   const INVALID_SELECTOR = {
     error: "invalid_selector",
-    allowed: { read_only: ["true", "false"], toolsets: ["catalog", "metrics", "concepts", "query", "feedback"] },
+    allowed: { read_only: ["true", "false"], toolsets: ["catalog", "metrics", "concepts", "query", "metric_query", "feedback"] },
   };
 
   async function signedIn() {
@@ -1286,7 +1575,7 @@ describe("FORWARD_REQUESTER_EMAIL", () => {
 describe("configuration", () => {
   const otherKey = async () => exportJWK((await generateKeyPair("ES256", { extractable: true })).privateKey);
 
-  it.each(["-1", "abc", "2592001", "3.5", "1", "59", "60", "3659", " 86400", "86400 ", "86400\n", "86400s", "1e5", "true", true, false, 604800])(
+  it.each(["-1", "abc", "2592001", "3.5", "1", "59", "60", "900", "959", " 86400", "86400 ", "86400\n", "86400s", "1e5", "true", true, false, 604800])(
     "fails closed on invalid REFRESH_TOKEN_TTL_SECONDS %j", async (setting) => {
       const env = Object.assign(makeEnv(), { REFRESH_TOKEN_TTL_SECONDS: setting });
       const response = await call(env, "/.well-known/oauth-authorization-server");

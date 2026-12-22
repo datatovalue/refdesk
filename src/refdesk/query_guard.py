@@ -49,7 +49,7 @@ import functools
 import hashlib
 import re
 import zoneinfo
-from collections.abc import Container
+from collections.abc import Container, Iterator
 from dataclasses import dataclass, field
 
 import sqlglot
@@ -58,7 +58,7 @@ from sqlglot.errors import SqlglotError
 from sqlglot.optimizer.scope import Scope, traverse_scope, walk_in_scope
 from sqlglot.tokens import Token, TokenType
 
-from refdesk.config import GatewayConfig, TableSpec
+from refdesk.config import GatewayConfig, MetricSpec, TableSpec, dataset_key, is_flat_scalar_type, physical_key
 from refdesk.policy import PolicyEngine
 from refdesk.telemetry import tool_visible
 
@@ -199,6 +199,20 @@ class DryRunFacts:
     referenced_tables: list[tuple[str, str, str]]       # (project, dataset, table)
     referenced_routines: list[str]
     bytes_processed: int
+    # The result's columns as the dry run reports them, (name, type, mode); None when it reported no schema. Read only
+    # under `bigquery.strict_flat_schema`, which refuses a result it cannot confirm is flat.
+    output_fields: tuple[tuple[str, str, str], ...] | None = None
+
+
+def dry_run_output_fields(schema: object) -> tuple[tuple[str, str, str], ...] | None:
+    """A job's result schema (a dry run's `QueryJob.schema`, an executed job's `RowIterator.schema`) as
+    DryRunFacts.output_fields; None when it has none."""
+    if not schema:
+        return None
+    return tuple(
+        (str(getattr(f, "name", "")), str(getattr(f, "field_type", "") or ""), str(getattr(f, "mode", "") or "NULLABLE"))
+        for f in schema  # type: ignore[attr-defined]
+    )
 
 
 def _check_chars(segment: str, where: str) -> None:
@@ -1104,6 +1118,32 @@ def _permitted_columns(spec: TableSpec, restricted: Container[str]) -> str:
     return f"{more}; see describe_table" if tool_visible("describe_table") else more
 
 
+@dataclass(frozen=True)
+class PolicyFacts:
+    """What Layer 3 resolved. `specs`: each real table the query reads, by its AST key, as the declaration of that
+    physical table (`GatewayConfig.find_physical`); `reads`: the lowercased names it may read on each, the ones Layer 3
+    checks against the caller's restricted columns (direct and USING columns, and correlated names the nearest table
+    cannot have resolved), so a name an inner contracted table resolves is never charged to an outer one."""
+    specs: dict[TableKey, TableSpec]
+    reads: dict[TableKey, tuple[str, ...]]
+
+    @property
+    def tables(self) -> list[TableSpec]:
+        return list(self.specs.values())
+
+
+def _refusal_rule(rule_id: str, message: str, *, case_variant: bool) -> dict[str, str]:
+    """The telemetry of a layer 3 table refusal. A name that differs only in letter case from a declared table not
+    served to the caller gets the refusal any unknown table gets, so it never confirms the declaration; only the rule
+    and the logged reason say why."""
+    if not case_variant:
+        return {"policy_rule": rule_id}
+    return {
+        "policy_rule": "gateway.table_name_case",
+        "log_reason": f"{message} (differs only in letter case from a declared table not served to this caller)",
+    }
+
+
 def check_ast_and_policies(
     ast_facts: AstFacts,
     config: GatewayConfig,
@@ -1111,15 +1151,15 @@ def check_ast_and_policies(
     actor_groups: tuple[str, ...] | list[str],
     *,
     now_utc: datetime.datetime | None = None,
-) -> list[TableSpec]:
+) -> PolicyFacts:
     """Layer 3: dataset allowlist, table policies, column policies, contract allowlist and partition filters.
 
     `now_utc` (default: now) is the instant CURRENT_DATE/DATETIME/TIMESTAMP bounds are evaluated at; pass the one
     given to `pin_current_date` so both agree.
     """
-    allowed_ds = {(p.lower(), d.lower()) for p, d in config.allowed_datasets}
-    resolved_tables: list[TableSpec] = []
+    allowed_ds = {dataset_key(p, d) for p, d in config.allowed_datasets}
     specs: dict[TableKey, TableSpec] = {}
+    reads: dict[TableKey, tuple[str, ...]] = {}
 
     for key in ast_facts.direct_tables:
         proj, ds, tbl = key
@@ -1128,7 +1168,7 @@ def check_ast_and_policies(
                 f"Query named tables only; wildcard and metadata tables are not allowed: `{proj}.{ds}.{tbl}`.",
                 error_class="wildcard_or_metadata",
             )
-        if (proj.lower(), ds.lower()) not in allowed_ds:
+        if dataset_key(proj, ds) not in allowed_ds:  # BigQuery dataset names are case-sensitive
             raise QueryRejected(
                 # Never the allowlist itself: it names datasets this caller may hold no grant on.
                 f"Table `{proj}.{ds}.{tbl}` is outside the approved datasets for this gateway.",
@@ -1136,18 +1176,46 @@ def check_ast_and_policies(
                 denied_resource=f"{proj}.{ds}.{tbl}",
             )
 
-        spec = config.find_table(f"{proj}.{ds}.{tbl}") or TableSpec(
-            dataset_id=f"{ds}.{tbl}", project=proj, dataset=ds, table=tbl
-        )
+        # By warehouse identity: never a table whose `dataset_id` alias reads like this one's name.
+        spec = config.find_physical(proj, ds, tbl)
+        declared = config.find_case_variant(proj, ds, tbl) if spec is None else None
+        # A dataset with case-insensitive names reads a case variant as the declared table: never let it bypass that
+        # table's contract and rules as an undeclared one. A case-sensitive dataset holds two tables. Only a caller the
+        # declared table is served to (`list_tables` lists it, `describe_table` describes it) is told the spelling.
+        if declared is not None and policy_engine.can_access_table(actor_groups, declared).allowed and (
+            declared.columns or not config.strict_flat_schema
+        ):
+            raise QueryRejected(
+                f"Table `{ds}.{tbl}` differs only in letter case from a declared table. BigQuery dataset and table "
+                "names are case-sensitive: name the table exactly as it is declared.",
+                error_class="policy_denied",
+                policy_rule="gateway.table_name_case",
+                denied_resource=f"{ds}.{tbl}",
+            )
+        spec = spec or TableSpec(dataset_id=f"{ds}.{tbl}", project=proj, dataset=ds, table=tbl)
         decision = policy_engine.can_access_table(actor_groups, spec)
+        if declared is not None and decision.allowed and not config.strict_flat_schema:
+            # e.g. a grant on exactly this spelling: still never past the declared table
+            decision = policy_engine.default_denial(actor_groups, spec)
         if not decision.allowed:
             raise QueryRejected(
                 decision.reason,
                 error_class="policy_denied",
-                policy_rule=decision.rule_id,
                 denied_resource=spec.dataset_id,
+                **_refusal_rule(decision.rule_id, decision.reason, case_variant=declared is not None),
             )
-        resolved_tables.append(spec)
+        if config.strict_flat_schema and not spec.columns:
+            # The strict profile serves contracted columns only: a table without a column contract has none.
+            message = (
+                f"Table `{spec.short_name}` has no column contract; this server serves only the contracted flat columns "
+                "of declared tables."
+            )
+            raise QueryRejected(
+                message,
+                error_class="uncontracted_column",
+                denied_resource=spec.dataset_id,
+                **_refusal_rule("bigquery.strict_flat_schema", message, case_variant=declared is not None),
+            )
         specs[key] = spec
 
     # A USING key comes from exactly one table on each join side (BigQuery rejects a key that is ambiguous
@@ -1179,8 +1247,9 @@ def check_ast_and_policies(
                 continue
             possible.append(ref)
 
+        reads[key] = tuple(dict.fromkeys((*columns, *(r.name for r in possible if not r.whole_row))))
         # Rule A: restricted columns for the caller's groups
-        for col_name in (*columns, *(r.name for r in possible if not r.whole_row)):
+        for col_name in reads[key]:
             if col_name in restricted_map:
                 col_spec, col_dec = restricted_map[col_name]
                 raise QueryRejected(
@@ -1269,7 +1338,7 @@ def check_ast_and_policies(
             error_class="partition_span_exceeded",
         )
 
-    return resolved_tables
+    return PolicyFacts(specs=specs, reads=reads)
 
 
 # Shortest and longest length of one INTERVAL unit; calendar units take their extremes so a span is never underestimated,
@@ -1536,22 +1605,24 @@ def check_dry_run(
             error_class="outside_dataset",
         )
 
-    allowed_direct = {(p.lower(), d.lower()) for p, d in config.allowed_datasets}
-    allowed_with_views = allowed_direct | {(p.lower(), d.lower()) for p, d in config.authorized_view_upstream_datasets}
+    allowed_direct = {dataset_key(p, d) for p, d in config.allowed_datasets}
+    allowed_with_views = allowed_direct | {dataset_key(p, d) for p, d in config.authorized_view_upstream_datasets}
     direct_all_allowed = bool(
         ast_facts
         and ast_facts.direct_tables
-        and all((p.lower(), d.lower()) in allowed_direct for p, d, _ in ast_facts.direct_tables)
+        and all(dataset_key(p, d) in allowed_direct for p, d, _ in ast_facts.direct_tables)
     )
     permitted_set = allowed_with_views if direct_all_allowed else allowed_direct
     # The dry run also lists the base tables behind views, which the caller may not know exist. A refusal names
     # tables only when the query itself names every one of them; otherwise it names none.
-    typed = {(p.lower(), d.lower(), t.lower()) for p, d, t in (ast_facts.direct_tables if ast_facts else ())}
+    # By exact dataset and table spelling: a base table that differs from a named view only in letter case is another
+    # table, which the query never named.
+    typed = {physical_key(*key) for key in (ast_facts.direct_tables if ast_facts else ())}
 
     def all_typed(refs: list[tuple[str, str, str]]) -> bool:
-        return all((p.lower(), d.lower(), t.lower()) in typed for p, d, t in refs)
+        return all(physical_key(*ref) in typed for ref in refs)
 
-    outside = [(p, d, t) for p, d, t in facts.referenced_tables if (p.lower(), d.lower()) not in permitted_set]
+    outside = [(p, d, t) for p, d, t in facts.referenced_tables if dataset_key(p, d) not in permitted_set]
     if outside and all_typed(outside):
         names = ", ".join(sorted(f"{p}.{d}.{t}" for p, d, t in outside))
         raise QueryRejected(
@@ -1589,6 +1660,260 @@ def check_dry_run(
             "Add a tighter partition/date filter or select fewer columns.",
             error_class="bytes_cap",
         )
+
+    if config.strict_flat_schema:
+        # What leaves the warehouse, whatever the contract declares: a mistyped contract column, STRUCT(...),
+        # ARRAY_AGG(...) or a JSON function result is a container in the dry run's result schema.
+        check_flat_output(facts.output_fields, "dry run")
+
+
+def check_flat_output(fields: tuple[tuple[str, str, str], ...] | None, stage: str) -> None:
+    """`bigquery.strict_flat_schema`: refuse a result schema (`dry_run_output_fields`) that is missing or holds a
+    container column. Checked on the dry run and again on the executed job's own schema, which a view or table changed
+    in between can make differ."""
+    if not fields:
+        raise QueryRejected(
+            f"BigQuery's {stage} reported no result schema, so this server cannot confirm the result is flat.",
+            error_class="internal",
+            policy_rule="bigquery.strict_flat_schema",
+        )
+    nested = next((name for name, kind, mode in fields if not is_flat_scalar_type(kind, mode)), None)
+    if nested is not None:
+        raise QueryRejected(
+            f"Result column `{nested[:MAX_TABLE_REF_CHARS]}` is a STRUCT, ARRAY, JSON or other non-scalar value; this "
+            "server returns only flat scalar columns. Select flat columns, or aggregate to one scalar per column.",
+            error_class="unsupported_construct",
+            policy_rule="bigquery.strict_flat_schema",
+            log_reason="A result column is a STRUCT, ARRAY, JSON or other non-scalar value (strict_flat_schema).",
+        )
+
+
+# ---------------------------------------------------------------------------
+# Executable metrics (`run_metric`)
+# ---------------------------------------------------------------------------
+
+METRIC_VALUE_COLUMN = "metric_value"
+_METRIC_AGGREGATES = (exp.Sum, exp.Count, exp.CountIf, exp.Min, exp.Max, exp.Avg)
+# Every node type an executable metric expression may hold, with the arguments it may set (None, False and [] count
+# as unset, so `IGNORE NULLS`, `ORDER BY`, `OVER`, a string literal or a qualified column fails). Exact types only: a
+# subclass is not trusted by inheritance.
+_METRIC_BINARY = frozenset({"this", "expression"})
+_METRIC_NODE_ARGS: dict[type, frozenset[str]] = {
+    exp.Sum: frozenset({"this"}), exp.Count: frozenset({"this", "big_int"}), exp.CountIf: frozenset({"this"}),
+    exp.Min: frozenset({"this"}), exp.Max: frozenset({"this"}), exp.Avg: frozenset({"this"}),
+    exp.Distinct: frozenset({"expressions"}), exp.Star: frozenset(),
+    exp.SafeDivide: _METRIC_BINARY, exp.Nullif: _METRIC_BINARY, exp.Coalesce: frozenset({"this", "expressions"}),
+    exp.Round: frozenset({"this", "decimals"}), exp.Abs: frozenset({"this"}),
+    exp.Add: _METRIC_BINARY, exp.Sub: _METRIC_BINARY, exp.Mul: _METRIC_BINARY, exp.Div: _METRIC_BINARY,
+    exp.Neg: frozenset({"this"}), exp.Paren: frozenset({"this"}),
+    exp.Cast: frozenset({"this", "to"}), exp.DataType: frozenset({"this"}),
+    exp.Column: frozenset({"this"}), exp.Identifier: frozenset({"this", "quoted"}), exp.Literal: frozenset({"this"}),
+}
+_METRIC_CAST_TYPES = frozenset({exp.DataType.Type.DOUBLE, exp.DataType.Type.DECIMAL, exp.DataType.Type.BIGINT})
+_METRIC_COLUMN = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,299}")
+# No string literal or identifier of a valid metric can hold these, so each one is a comment or a statement list.
+_METRIC_FORBIDDEN_TEXT = ("--", "/*", "*/", "#", ";")
+
+
+def _metric_node_label(node: exp.Expr) -> str:
+    if isinstance(node, exp.Anonymous):
+        return f"{node.name.upper()}()"
+    if isinstance(node, exp.Func):
+        return f"{node.sql_name()}()"
+    return {exp.Select: "a query", exp.Subquery: "a subquery", exp.Window: "a window (OVER)"}.get(type(node), type(node).__name__)
+
+
+def parse_metric_aggregate(sql: str) -> tuple[exp.Expr, tuple[str, ...]]:
+    """One deterministic aggregate expression and the lowercased columns it reads; ValueError for anything else.
+
+    Accepted: SUM, COUNT (with `*` or one DISTINCT argument), COUNTIF, MIN, MAX and AVG, combined with `+ - * /`,
+    unary minus, parentheses, SAFE_DIVIDE, COALESCE, IFNULL, NULLIF, ROUND(x[, integer]), ABS, numeric literals and
+    CAST(... AS FLOAT64|NUMERIC|INT64). Every column is unqualified and inside exactly one aggregate, and there is at
+    least one aggregate. Refused: statement lists, comments, queries, subqueries, CTEs, windows, string literals,
+    nested aggregates, aggregate modifiers and every other function (UDFs, APPROX_*, RAND, ...).
+    """
+    text = sql if isinstance(sql, str) else ""
+    if not text.strip():
+        raise ValueError("the SQL expression is empty")
+    if _UNSAFE_CHAR.search(text):
+        raise ValueError("the SQL expression must be printable ASCII")
+    if any(token in text for token in _METRIC_FORBIDDEN_TEXT):
+        raise ValueError("comments and semicolons are not allowed")
+    try:
+        statements = [s for s in sqlglot.parse(text, read="bigquery") if s is not None]
+    except (SqlglotError, RecursionError) as exc:
+        raise ValueError(f"the SQL expression does not parse ({type(exc).__name__})") from None
+    if len(statements) != 1:
+        raise ValueError("the SQL must be exactly one expression")
+    tree = statements[0]
+    aggregates, columns = 0, []
+    for node in tree.walk():
+        kind, parent = type(node), node.parent
+        allowed = _METRIC_NODE_ARGS.get(kind)
+        if allowed is None:
+            raise ValueError(f"{_metric_node_label(node)} is not allowed")
+        if any(key not in allowed and value not in (None, False, []) for key, value in node.args.items()):
+            raise ValueError(
+                "string literals are not allowed" if kind is exp.Literal
+                else "qualified columns are not allowed: write the bare column name" if kind is exp.Column
+                else f"{_metric_node_label(node)} takes no modifiers or extra arguments here"
+            )
+        in_aggregate = any(isinstance(a, _METRIC_AGGREGATES) for a in _ancestors(node))
+        if kind in _METRIC_AGGREGATES:
+            aggregates += 1
+            if in_aggregate:
+                raise ValueError("nested aggregates are not allowed")
+        elif kind is exp.Distinct:
+            if not (type(parent) is exp.Count and node.arg_key == "this" and len(node.expressions) == 1):
+                raise ValueError("DISTINCT is allowed only as COUNT(DISTINCT column)")
+        elif kind is exp.Star:
+            if not (type(parent) is exp.Count and node.arg_key == "this"):
+                raise ValueError("`*` is allowed only as COUNT(*)")
+        elif kind is exp.DataType:
+            if not (type(parent) is exp.Cast and node.arg_key == "to" and node.this in _METRIC_CAST_TYPES):
+                raise ValueError("CAST is allowed only to FLOAT64, NUMERIC or INT64")
+        elif kind is exp.Identifier:
+            if not (type(parent) is exp.Column and node.arg_key == "this"):
+                raise ValueError(f"`{node.name}` is not a column reference")
+        elif kind is exp.Column:
+            if not in_aggregate:
+                raise ValueError(f"column `{node.name}` must sit inside an aggregate")
+            if not _METRIC_COLUMN.fullmatch(node.name):
+                raise ValueError("column names must be [A-Za-z_][A-Za-z0-9_]*")
+            columns.append(node.name.lower())
+        elif kind is exp.Round:
+            decimals = node.args.get("decimals")
+            if decimals is not None and _integer(decimals) is None:
+                raise ValueError("ROUND takes an integer literal number of decimals")
+    if not aggregates:
+        raise ValueError("the expression must aggregate (SUM, COUNT, COUNTIF, MIN, MAX or AVG)")
+    return tree, tuple(dict.fromkeys(columns))
+
+
+def _ancestors(node: exp.Expr) -> Iterator[exp.Expr]:
+    parent = node.parent
+    while parent is not None:
+        yield parent
+        parent = parent.parent
+
+
+@dataclass(frozen=True)
+class ExecutableMetric:
+    """A metric `run_metric` may run: its aggregate over its one contracted source table, bounded on `date_field`."""
+
+    metric: MetricSpec
+    table: TableSpec
+    date_field: str              # the contract's spelling
+    columns: tuple[str, ...]     # the contract spelling of every column the expression reads
+    expression_sql: str          # the expression with every column quoted in its contract spelling
+
+    @property
+    def table_key(self) -> TableKey:
+        return (self.table.project, self.table.dataset, self.table.table)
+
+    def sql(self, start: datetime.date, end: datetime.date) -> str:
+        """The one query `run_metric` runs for start..end, both days included. Dates are emitted as typed DATE literals
+        from date objects and every identifier is the operator's own, quoted; no caller text reaches the SQL."""
+        for day in (start, end):
+            if type(day) is not datetime.date:
+                raise TypeError(f"run_metric dates must be datetime.date (got {type(day).__name__})")
+        table = exp.Table(
+            this=exp.to_identifier(self.table.table, quoted=True),
+            db=exp.to_identifier(self.table.dataset, quoted=True),
+            catalog=exp.to_identifier(self.table.project, quoted=True),
+        ).sql(dialect="bigquery")
+        field = exp.column(self.date_field, quoted=True).sql(dialect="bigquery")
+        return (
+            f"SELECT {self.expression_sql} AS {METRIC_VALUE_COLUMN} FROM {table} "
+            f"WHERE {field} >= DATE '{start.isoformat()}' AND {field} <= DATE '{end.isoformat()}'"
+        )
+
+
+def executable_metric(metric: MetricSpec, config: GatewayConfig) -> ExecutableMetric:
+    """`metric` checked as an executable metric of `config`; ValueError naming what keeps it discovery-only."""
+
+    def fail(why: str) -> ValueError:
+        return ValueError(
+            f"Metric `{metric.name}` is marked executable, but {why} Set `executable: false` to keep it "
+            "discovery-only (get_metric), or back it with a curated view."
+        )
+
+    if len(metric.source_tables) != 1:
+        raise fail(
+            f"run_metric reads exactly one source table (it declares {len(metric.source_tables)}); a multi-table "
+            "metric is never joined implicitly."
+        )
+    table = config.find_table(metric.source_tables[0])
+    if table is None or not table.columns:
+        raise fail(f"its source table `{metric.source_tables[0]}` is not a declared table with a column contract.")
+    if dataset_key(table.project, table.dataset) not in {dataset_key(p, d) for p, d in config.allowed_datasets}:
+        raise fail(f"its source table `{table.fq_name}` is outside allowed_datasets.")
+    try:
+        check_table_name(table.fq_name)
+    except QueryRejected:
+        raise fail("its source table name is not a plain BigQuery table name.") from None
+    contract = table.column_map()
+    date_column = contract.get(metric.date_field.lower()) if metric.date_field else None
+    if date_column is None:
+        raise fail(f"its `date_field` ({metric.date_field or 'missing'}) is not a column of `{table.short_name}`'s contract.")
+    if date_column.data_type.strip().upper() != "DATE":
+        raise fail(
+            f"its `date_field` `{date_column.name}` is {date_column.data_type}, not DATE (TIMESTAMP and DATETIME are "
+            "not supported yet)."
+        )
+    if table.require_partition_filter and (
+        not table.partition_field or table.partition_field.lower() != date_column.name.lower()
+    ):
+        raise fail(
+            f"`{table.short_name}` requires a partition filter on `{table.partition_field or 'an undeclared column'}`, "
+            f"which is not its `date_field` `{date_column.name}`; run_metric never scans a table unpruned."
+        )
+    try:
+        tree, columns = parse_metric_aggregate(metric.sql_expression)
+    except ValueError as exc:
+        raise fail(f"its SQL is not a supported aggregate expression: {exc}.") from None
+    if unknown := [column for column in columns if column not in contract]:
+        raise fail(f"its SQL reads `{unknown[0]}`, which is not in `{table.short_name}`'s contract.")
+    engine = PolicyEngine(config)
+    for column in (date_column, *(contract[name] for name in columns)):
+        if (denied := engine.gateway_denial(table, column)) is not None:
+            raise fail(f"it reads `{column.name}`, which this gateway never serves ({denied.rule_id}).")
+    tree = tree.copy()
+    for column in tree.find_all(exp.Column):
+        column.set("this", exp.to_identifier(contract[column.name.lower()].name, quoted=True))
+    compiled = ExecutableMetric(
+        metric=metric, table=table, date_field=date_column.name,
+        columns=tuple(contract[column].name for column in columns), expression_sql=tree.sql(dialect="bigquery"),
+    )
+    # Layers 1-2 depend on neither the caller nor the dates (every date prints 10 characters), so they run here once:
+    # a metric they would refuse fails the load, not a request.
+    sample = compiled.sql(datetime.date(2000, 1, 1), datetime.date(2000, 1, 1))
+    try:
+        check_sql_text(sample, max_chars=config.limits.max_sql_chars)
+        facts = analyze_sql_ast(sample, config.data_project, config.default_dataset)
+    except QueryRejected as exc:
+        raise fail(f"its compiled query fails the SQL guard: {exc}") from None
+    if [physical_key(*key) for key in facts.direct_tables] != [physical_key(*compiled.table_key)]:
+        raise fail("its compiled query does not read exactly its source table.")
+    return compiled
+
+
+def check_executable_metrics(config: GatewayConfig) -> dict[str, ExecutableMetric]:
+    """Every executable metric of `config` by metric_id, checked (`executable_metric`); ValueError on the first that
+    fails, or whose name or metric_id also names another metric, so `run_metric`'s exact lookup is never ambiguous."""
+    metrics = config.metrics
+    out: dict[str, ExecutableMetric] = {}
+    for index, metric in enumerate(metrics):
+        if not metric.executable:
+            continue
+        own = {metric.name.lower(), metric.metric_id.lower()}
+        if any(i != index and {m.name.lower(), m.metric_id.lower()} & own for i, m in enumerate(metrics)):
+            raise ValueError(
+                f"Metric `{metric.name}` is marked executable, but its name or metric_id also names another metric; "
+                "run_metric needs a unique exact name."
+            )
+        out[metric.metric_id] = executable_metric(metric, config)
+    return out
 
 
 def check_table_name(name: str) -> str:

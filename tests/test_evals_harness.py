@@ -461,7 +461,9 @@ def _fixture(ident, world):
         return check, [{"spec_check": PII}], {"kind": "system"}
     if ident == "M12":
         key = cluster_key("column:curated_mart.web_sessions_daily.utm_campaign")
-        return _response("draft_cluster_spec", "spec.risk_tier", "tier_b_human"), [
+        # web_sessions_daily is a view, whose unknown policy tags also hold Tier B: the allowlist gate shows in the
+        # reasons, as E30's real killer checks.
+        return _response("draft_cluster_spec", "spec.tier_reasons", "column_not_allowlisted", op="contains"), [
             _call("draft_cluster_spec", cluster_key=key),
         ], {"servers": ["refdesk-triage"]}
     raise AssertionError(ident)

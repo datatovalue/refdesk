@@ -3,7 +3,9 @@ title: Connect a Client
 description: Connect Claude.ai, Claude Team and Enterprise, Claude Code, Codex, Cursor, and ChatGPT to Refdesk, verify with gateway_context, and check client support.
 ---
 
-Replace `https://mcp.acme.example/mcp` below with your Cloudflare Worker front-door URL (for per-user OAuth 2.1) or your Cloud Run endpoint (`https://<service>-<project-number>.<region>.run.app/mcp` with a static Bearer key from `REFDESK_KEYS`). See [Authentication](/docs/authentication/) for server setup.
+Replace `https://mcp.acme.example/mcp` below with your Cloudflare Worker front-door URL (for per-user OAuth 2.1), the gateway's own resource URL when it verifies Entra ID or Okta tokens directly, or your Cloud Run endpoint (`https://<service>-<project-number>.<region>.run.app/mcp` with a static Bearer key from `REFDESK_KEYS`). See [Authentication](/docs/authentication/) for server setup.
+
+> **Direct Entra ID or Okta (pilot).** The OAuth steps below describe the Worker. With a [direct identity provider](/docs/authentication/#direct-identity-providers-pilot-recipes), the client signs in at Entra or Okta itself and must be registered there (pre-registered, or a Client ID Metadata Document where the provider supports it); the Worker's Dynamic Client Registration (`/register`) does not exist. No client in the matrix below has been verified against either provider: run the [pilot acceptance steps](/docs/authentication/#pilot-acceptance) for each client first.
 
 ## Verify your connection in 5 seconds
 

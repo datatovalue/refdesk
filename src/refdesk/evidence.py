@@ -6,7 +6,8 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any
 
-from google.api_core.exceptions import Forbidden, NotFound
+from google.api_core.exceptions import Forbidden, GoogleAPIError, NotFound
+from google.auth.exceptions import GoogleAuthError
 from google.cloud import bigquery
 
 from refdesk import spec as spec_mod
@@ -677,14 +678,46 @@ def probe_target_column(
         ])
     except (Forbidden, NotFound):
         return spec_mod.ColumnProbe()
+    tags = physical_policy_tags(bq_client, table) if rows else {}
     columns = tuple(
         spec_mod.ProbedColumn(
             project=str(row["table_catalog"]), dataset=str(row["table_schema"]), table=str(row["table_name"]),
             column=str(row["column_name"]), data_type=str(row["data_type"]),
+            policy_tags=tags.get(str(row["column_name"]).lower()) if tags is not None else None,
         )
         for row in rows[:50]
     )
     return spec_mod.ColumnProbe(probed=True, truncated=len(rows) > 50, columns=columns)
+
+
+def physical_policy_tags(bq_client: bigquery.Client, table: TableSpec) -> dict[str, tuple[str, ...]] | None:
+    """The policy tags on each top-level column of `table`'s physical schema (`tables.get`), by lowercased name, a
+    RECORD's nested fields included: () for a column positively without one. None when that cannot be established:
+    the table is unreadable or is not a physical TABLE (a view's schema carries no tags). A tag anywhere in a column
+    is kept whatever its siblings carry, so the column stays protected; a column with no tag but a data policy
+    anywhere in it is left out of the map, so it is not positively untagged either."""
+    try:
+        live = bq_client.get_table(table.fq_name, timeout=30)
+    except (GoogleAPIError, GoogleAuthError, TimeoutError):
+        return None
+    if getattr(live, "table_type", None) != "TABLE":
+        return None
+
+    def tags(resource: dict[str, Any]) -> tuple[tuple[str, ...], bool]:
+        """(every policy tag in this field and its nested fields, whether any of them carries a data policy)."""
+        found = tuple(str(name) for name in (resource.get("policyTags") or {}).get("names") or ())
+        governed = bool(resource.get("dataPolicies"))  # masked or otherwise governed: no evidence the field is clear
+        for child in resource.get("fields") or ():
+            child_tags, child_governed = tags(child)
+            found, governed = found + child_tags, governed or child_governed
+        return found, governed
+
+    out: dict[str, tuple[str, ...]] = {}
+    for field in live.schema or ():
+        found, governed = tags(field.to_api_repr())
+        if found or not governed:
+            out[field.name.lower()] = found
+    return out
 
 
 @dataclass(frozen=True)

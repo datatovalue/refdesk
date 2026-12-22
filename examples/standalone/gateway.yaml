@@ -37,6 +37,9 @@ metrics:
     synonyms: ["cvr", "conversion rate", "order cvr"]
     source_tables: ["acme-dwh.curated.orders_daily"]
     caveats: "Always sum numerator and denominator before dividing; never average daily CVR."
+    # run_metric(metric_id, start_date, end_date) runs this exact SQL on orders_daily, bounded on order_date.
+    executable: true
+    date_field: "order_date"
 
 policies:
   - id: "yaml.allow_analytics"

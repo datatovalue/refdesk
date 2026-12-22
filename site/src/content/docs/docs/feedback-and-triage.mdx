@@ -11,7 +11,7 @@ Refdesk records two streams in the billing project: automatic query and lookup t
 
 ## `report_feedback`
 
-The seven query and catalog tools are `readOnlyHint=True`. `report_feedback` is `readOnlyHint=False, destructiveHint=False, openWorldHint=False`. Confirming it is the client's responsibility, subject to its permission settings: a client may show the user the payload to approve, and one where the tool is pre-approved can send it without asking. Refdesk does not enforce a confirmation server-side yet; it only rejects personal data, secrets and pasted tables (below) and rate-limits submissions.
+The query, metric and catalog tools (`run_metric` included) are `readOnlyHint=True`. `report_feedback` is `readOnlyHint=False, destructiveHint=False, openWorldHint=False`. Confirming it is the client's responsibility, subject to its permission settings: a client may show the user the payload to approve, and one where the tool is pre-approved can send it without asking. Refdesk does not enforce a confirmation server-side yet; it only rejects personal data, secrets and pasted tables (below) and rate-limits submissions.
 
 Fields (`dev.refdesk.feedback.v1`, see [Open Schemas](/docs/schemas/)):
 

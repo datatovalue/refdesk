@@ -2,7 +2,7 @@
 import "../styles/global.css";
 import ArchitectureLoopDiagram from "../components/diagrams/ArchitectureLoopDiagram.astro";
 
-const version = "0.2.1";
+const version = "0.3.0";
 const tag = `v${version}`;
 
 const gatewayYaml = `bigquery:
@@ -607,7 +607,7 @@ const features = [
 
           <aside class="scope-card" id="limits" aria-labelledby="limits-h">
             <p class="kicker">Scope</p>
-            <h2 id="limits-h">Scope &amp; limits in v0.2</h2>
+            <h2 id="limits-h">Scope &amp; limits in v0.3</h2>
             <ul class="scope-list">
               <li>
                 <strong>BigQuery + Cloud Run first.</strong> Runtime guard, log sinks, and Terraform target GCP BigQuery
@@ -624,7 +624,8 @@ const features = [
               </li>
               <li>
                 <strong>OAuth for per-user identity.</strong> Static Bearer keys authenticate shared connectors;
-                per-user hashed <code>actor_id</code> attribution requires OAuth 2.1 / OIDC JWTs.
+                per-user hashed <code>actor_id</code> attribution requires OAuth 2.1 / OIDC JWTs. Direct Entra ID and
+                Okta are pilot recipes, not yet verified end to end with any client.
               </li>
             </ul>
           </aside>

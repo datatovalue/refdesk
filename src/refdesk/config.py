@@ -27,6 +27,12 @@ if TYPE_CHECKING:
     from refdesk.shipped import ShippedEntry
 
 
+# The full Data Catalog resource name of one policy tag, as BigQuery reports it in a field's `policyTags.names`.
+POLICY_TAG_NAME = re.compile(
+    r"projects/[A-Za-z0-9_-]+/locations/[A-Za-z0-9_-]+/taxonomies/[0-9]+/policyTags/[0-9]+", re.ASCII
+)
+
+
 @dataclass(frozen=True)
 class ColumnSpec:
     name: str
@@ -34,6 +40,68 @@ class ColumnSpec:
     description: str = ""
     personal_data: str = "none"  # "none" | "indirect" | "direct" | ...
     classification: str = ""
+    # New fields go after the 0.2 ones, so a positional 0.2 constructor call keeps its meaning.
+    # 0.3: the policy tag the warehouse owner attached to this physical column; set, the gateway never serves the
+    # column to anyone and `refdesk verify-tags` checks the tag is there. Refdesk never creates or changes taxonomies.
+    expected_policy_tag: str = ""
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.expected_policy_tag, str) or (
+            self.expected_policy_tag and not POLICY_TAG_NAME.fullmatch(self.expected_policy_tag)
+        ):
+            raise ValueError(
+                f"Column `{self.name}`: `expected_policy_tag` must be empty or a full policy tag resource name "
+                "projects/<project>/locations/<location>/taxonomies/<id>/policyTags/<id> "
+                f"(got {self.expected_policy_tag!r})."
+            )
+
+
+_TYPE_ALIASES = {
+    "INTEGER": "INT64", "INT": "INT64", "SMALLINT": "INT64", "BIGINT": "INT64", "TINYINT": "INT64",
+    "BYTEINT": "INT64", "FLOAT": "FLOAT64", "BOOLEAN": "BOOL", "DECIMAL": "NUMERIC", "BIGDECIMAL": "BIGNUMERIC",
+}
+# A whole BigQuery scalar type with only its permitted parameters: `NUMERIC(p[, s])`, `STRING(n)`. Anything after
+# the type (`INT64 invalid`) or any other parameter does not match.
+_TYPE_SYNTAX = re.compile(
+    r"(BOOL|BOOLEAN|INT64|INT|INTEGER|SMALLINT|TINYINT|BYTEINT|BIGINT|FLOAT64|FLOAT|DATE|DATETIME|TIME|TIMESTAMP"
+    r"|JSON|GEOGRAPHY|INTERVAL)"
+    r"|(NUMERIC|DECIMAL|BIGNUMERIC|BIGDECIMAL)(?: *\( *([0-9]{1,2}) *(?:, *([0-9]{1,2}) *)?\))?"
+    r"|(STRING|BYTES)(?: *\( *([1-9][0-9]{0,18}) *\))?"
+)
+_MAX_INT64 = (1 << 63) - 1
+# What `bigquery.strict_flat_schema` serves: one value per cell. JSON, STRUCT/RECORD, ARRAY (a REPEATED field), RANGE
+# and any type not written in full are containers or unknown, so never served.
+FLAT_SCALAR_TYPES = frozenset({
+    "STRING", "BYTES", "INT64", "FLOAT64", "NUMERIC", "BIGNUMERIC", "BOOL", "DATE", "DATETIME", "TIME", "TIMESTAMP",
+    "GEOGRAPHY", "INTERVAL",
+})
+
+
+def canonical_type(data_type: Any) -> str | None:
+    """The canonical name of a BigQuery scalar type written in full (`NUMERIC(10, 2)` -> `NUMERIC`, `integer` ->
+    `INT64`); None for anything else, including trailing text (`INT64 invalid`) and malformed parameters."""
+    if not isinstance(data_type, str) or not data_type.isascii():
+        return None
+    match = _TYPE_SYNTAX.fullmatch(data_type.strip().upper())
+    if match is None:
+        return None
+    scalar, decimal, precision_text, scale_text, length_type, length_text = match.groups()
+    keyword = scalar or decimal or length_type
+    canonical = _TYPE_ALIASES.get(keyword, keyword)
+    if precision_text is not None:
+        precision, scale = int(precision_text), int(scale_text or "0")
+        max_scale, max_integer_digits = (9, 29) if canonical == "NUMERIC" else (38, 38)
+        if not (0 <= scale <= max_scale and max(1, scale) <= precision <= scale + max_integer_digits):
+            return None
+    if length_text is not None and not (1 <= int(length_text) <= _MAX_INT64):
+        return None
+    return canonical
+
+
+def is_flat_scalar_type(data_type: Any, mode: Any = "NULLABLE") -> bool:
+    """Whether a column of this type (and BigQuery field `mode`) holds one flat scalar per cell. A REPEATED field is an
+    ARRAY whatever its element type; a missing, unknown or container type is not flat (fail closed)."""
+    return canonical_type(data_type) in FLAT_SCALAR_TYPES and str(mode or "NULLABLE").upper() != "REPEATED"
 
 
 # Leading duration of a freshness SLA such as `24h on order_date`; at most 9 digits keeps the seconds bounded.
@@ -53,6 +121,18 @@ def parse_freshness_sla_seconds(raw: str) -> int | None:
     if match is None:
         return None
     return int(match.group(1)) * _FRESHNESS_UNIT_SECONDS[match.group(2)[0].lower()] or None
+
+
+def dataset_key(project: str, dataset: str) -> tuple[str, str]:
+    """A BigQuery dataset's identity: the project ID lowercased (GCP project IDs are lowercase) and the dataset spelled
+    exactly. BigQuery dataset and table names are case-sensitive, so `curated` and `Curated` can be two datasets."""
+    return project.lower(), dataset
+
+
+def physical_key(project: str, dataset: str, table: str) -> str:
+    """A BigQuery table's identity, `project.dataset.table` with only the project lowercased (see `dataset_key`):
+    `curated.Orders` and `curated.orders` can be two tables, so they are never one key."""
+    return f"{project.lower()}.{dataset}.{table}"
 
 
 @dataclass(frozen=True)
@@ -82,6 +162,10 @@ class TableSpec:
         return f"{self.dataset}.{self.table}"
 
     @property
+    def physical_key(self) -> str:
+        return physical_key(self.project, self.dataset, self.table)
+
+    @property
     def freshness_sla_seconds(self) -> int | None:
         """`freshness` as seconds (see `parse_freshness_sla_seconds`); None when it has no usable duration."""
         return parse_freshness_sla_seconds(self.freshness)
@@ -106,6 +190,17 @@ class MetricSpec:
     owner: str = ""
     caveats: str = ""
     semantic_file: str = ""
+    # New fields go after the 0.2 ones, so a positional 0.2 constructor call keeps its meaning.
+    # Opt-in to `run_metric`: off by default, so a metric stays discovery-only (`get_metric`). GatewayConfig checks an
+    # executable metric against its one source table's contract when it is built (`query_guard.check_executable_metrics`).
+    executable: bool = False
+    date_field: str = ""            # the contracted DATE column `run_metric` bounds with start_date..end_date
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.executable, bool):
+            raise ValueError(f"Metric `{self.name}`: `executable` must be true or false (got {self.executable!r}).")
+        if not isinstance(self.date_field, str):
+            raise ValueError(f"Metric `{self.name}`: `date_field` must be a column name (got {self.date_field!r}).")
 
 
 @dataclass(frozen=True)
@@ -137,6 +232,7 @@ class PolicyRule:
 
 
 BQ_MIN_BYTES_BILLED = 10 * 2**20  # BigQuery bills at least 10 MiB per query; a lower job cap fails every job
+MAX_ACTOR_REQUESTS_PER_MINUTE = 10_000
 
 
 def _is_int(value: Any) -> bool:
@@ -157,6 +253,10 @@ class QueryLimits:
     # BigQuery IAM revocations can take up to this long to show there. Volatile queries (CURRENT_TIMESTAMP, RAND,
     # GENERATE_UUID, an unpinned CURRENT_DATE) are never cached.
     result_cache_s: int = 300
+    # Off (None) by default. A process-local, per-instance request throttle: at most this many `run_query` and
+    # `run_metric` calls per caller in any 60 s, counted on this instance only, before any BigQuery work. Not a
+    # distributed or byte budget: N instances admit up to N times as many requests.
+    actor_requests_per_minute: int | None = None
 
     def __post_init__(self) -> None:
         if not _is_int(self.max_bytes_billed) or self.max_bytes_billed < BQ_MIN_BYTES_BILLED:
@@ -190,6 +290,14 @@ class QueryLimits:
             raise ValueError(
                 "`bigquery.limits.result_cache_s` must be a whole number of seconds in [0, 3600]; 0 disables the "
                 f"result cache (got {self.result_cache_s!r})."
+            )
+        if self.actor_requests_per_minute is not None and (
+            not _is_int(self.actor_requests_per_minute)
+            or not 1 <= self.actor_requests_per_minute <= MAX_ACTOR_REQUESTS_PER_MINUTE
+        ):
+            raise ValueError(
+                "`bigquery.limits.actor_requests_per_minute` must be omitted (off) or a whole number in "
+                f"[1, {MAX_ACTOR_REQUESTS_PER_MINUTE}] (got {self.actor_requests_per_minute!r})."
             )
 
     @property
@@ -242,7 +350,8 @@ class TelemetryConfig:
     actor_id_mode: str = "hashed"            # only "hashed" loads from gateway.yaml; OAuth always hashes
     actor_hash_salt: str = ""
     # Off by default: a refused query often holds the literal (an email) that refused it. On, failure events carry
-    # the SQL (at most 4,000 characters) and the parser or BigQuery message that quotes it.
+    # the SQL (at most 4,000 characters) and the parser message that quotes it; a BigQuery message never (it can quote
+    # column names, policy tags or schemas), only its type and reason code.
     log_refused_sql: bool = False
     log_sql_fingerprint: bool = True
 
@@ -340,6 +449,37 @@ class GatewayConfig:
     # New fields go after the 0.2.0 ones, so a positional 0.2.0 constructor call keeps its meaning.
     # With OAuth configured, also accept the REFDESK_KEYS static keys (off: OAuth tokens only).
     allow_static_keys_with_oauth: bool = False
+    # 0.3: a metrics-only deployment registers no `run_query` tool at all, whatever a caller's selectors say.
+    disable_run_query: bool = False
+    # 0.3: the opt-in deny-only profile for a flat, published warehouse interface. Only contracted tables are served,
+    # and of those only columns whose declared type is a flat scalar; nothing is reused between queries (no result
+    # cache, no shared in-flight result, no BigQuery query cache), so a policy tag attached a moment ago applies at once.
+    strict_flat_schema: bool = False
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.disable_run_query, bool):
+            raise ValueError(f"`server.disable_run_query` must be true or false (got {self.disable_run_query!r}).")
+        if not isinstance(self.strict_flat_schema, bool):
+            raise ValueError(f"`bigquery.strict_flat_schema` must be true or false (got {self.strict_flat_schema!r}).")
+        if self.strict_flat_schema and self.limits.result_cache_s != 0:
+            raise ValueError(
+                "`bigquery.strict_flat_schema: true` requires `bigquery.limits.result_cache_s: 0` (got "
+                f"{self.limits.result_cache_s!r}): a cached result could outlive a policy tag attached after it was "
+                "cached."
+            )
+        spellings: dict[str, str] = {}
+        for key in self.physical_tables():  # one entry per exact spelling: an overlay of the same spelling is fine
+            if (other := spellings.setdefault(key.lower(), key)) != key:
+                # Fail closed: nothing here can tell a case-sensitive dataset (two tables) from one created with
+                # `is_case_insensitive` (one table, which two contracts and two sets of rules would then govern).
+                raise ValueError(
+                    f"Tables `{other}` and `{key}` differ only in letter case. A dataset with case-insensitive names "
+                    "reads both as one table under two declarations: declare one spelling."
+                )
+        if any(metric.executable for metric in self.metrics):
+            from refdesk.query_guard import check_executable_metrics  # query_guard imports this module
+
+            check_executable_metrics(self)  # fail closed: no config holds an executable metric run_metric cannot run
 
     @cached_property
     def config_digest(self) -> str:
@@ -353,30 +493,64 @@ class GatewayConfig:
         return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
     def table_lookup(self) -> dict[str, TableSpec]:
-        """Map multiple convenient identifiers -> TableSpec."""
+        """Map multiple convenient identifiers, lowercased, -> TableSpec, for display lookups (`find_table`). A declared
+        table's physical `project.dataset.table` always names that table: no other table's display alias (a
+        `dataset_id` that reads the same) can take it over."""
         out: dict[str, TableSpec] = {}
         for t in self.tables:
-            out[t.fq_name.lower()] = t
             out[t.short_name.lower()] = t
             out[t.dataset_id.lower()] = t
             if t.dataset == self.default_dataset and t.project == self.data_project:
                 out[t.table.lower()] = t
+        out.update((t.fq_name.lower(), t) for t in self.physical_tables().values())
         return out
 
+    def physical_tables(self) -> dict[str, TableSpec]:
+        """Each declared physical table by its `physical_key` (dataset and table spelled exactly), in first-declaration
+        order, holding its last declaration: a `gateway.yaml` overlay of the same table overrides its Stringline
+        contract. Keyed by warehouse identity only, never by a display alias such as `dataset_id`, which may read like
+        another table."""
+        out: dict[str, TableSpec] = {}
+        for t in self.tables:
+            out[t.physical_key] = t
+        return out
+
+    def find_physical(self, project: str, dataset: str, table: str) -> TableSpec | None:
+        """The effective declaration of the physical table `project.dataset.table` (see `physical_tables`)."""
+        key = physical_key(project, dataset, table)
+        return next((t for t in reversed(self.tables) if t.physical_key == key), None)
+
+    def find_case_variant(self, project: str, dataset: str, table: str) -> TableSpec | None:
+        """A declared table whose name differs from `project.dataset.table` in letter case only. In a dataset with
+        case-insensitive names both spellings read that table, so a caller who names the undeclared spelling must
+        never bypass the declared table's contract and rules."""
+        key = physical_key(project, dataset, table).lower()
+        return next((t for t in reversed(self.tables) if t.physical_key.lower() == key), None)
+
     def find_table(self, name: str, *, allow_unique_name: bool = False) -> TableSpec | None:
-        key = (name or "").strip().strip("`").lower()
+        """The declared table `name` names, for display lookups: its physical name spelled exactly first (1- and 2-part
+        names resolved as SQL resolves them), since `curated.Orders` and `curated.orders` can be two tables; then any
+        alias in `table_lookup`, case aside."""
+        cleaned = (name or "").strip().strip("`")
+        parts = cleaned.split(".")
+        qualified = {1: (self.data_project, self.default_dataset), 2: (self.data_project,), 3: ()}.get(len(parts))
+        if qualified is not None and all(parts) and (exact := self.find_physical(*qualified, *parts)) is not None:
+            return exact
+        key = cleaned.lower()
         found = self.table_lookup().get(key)
         if found is not None or not allow_unique_name or "." in key or not key:
             return found
         # For metadata inspection (`describe_table`), resolve an unambiguous 1-part table name
         # declared outside `default_dataset` rather than fabricating a nonexistent table in it.
-        matches = [t for t in self.tables if t.table.lower() == key]
+        tables = list(self.physical_tables().values())
+        matches = [t for t in tables if t.table == cleaned] or [t for t in tables if t.table.lower() == key]
         return matches[0] if len(matches) == 1 else None
 
 
 _DIGEST_FIELDS = (
     "org", "billing_project", "data_project", "default_dataset", "location", "allowed_datasets",
     "authorized_view_upstream_datasets", "limits", "tables", "policies", "stringline_root", "default_allow_dataset",
+    "strict_flat_schema",
 )
 
 
@@ -430,10 +604,13 @@ def _load_standalone_tables(raw_tables: list[dict[str, Any]], default_project: s
         cols = tuple(
             ColumnSpec(
                 name=c["name"],
-                data_type=c.get("type", "STRING"),
+                # A missing type stays empty: unknown, so the strict flat profile never serves the column.
+                data_type=c.get("type") or "",
                 description=yaml_text(c.get("description")),
                 personal_data=str(c.get("personal_data", "none")),
                 classification=c.get("classification", ""),
+                # Uncoerced, so ColumnSpec rejects a number or a list; an empty YAML value means "none".
+                expected_policy_tag="" if c.get("expected_policy_tag") is None else c["expected_policy_tag"],
             )
             for c in item.get("columns", [])
         )
@@ -459,7 +636,10 @@ def _load_standalone_tables(raw_tables: list[dict[str, Any]], default_project: s
 
 def _load_standalone_metrics(raw_metrics: list[dict[str, Any]]) -> list[MetricSpec]:
     out: list[MetricSpec] = []
-    for m in raw_metrics or []:
+    for idx, m in enumerate(raw_metrics or [], start=1):
+        date_field = m.get("date_field", "")
+        if not isinstance(date_field, str):
+            raise ValueError(f"`metrics[{idx}].date_field` must be a column name (got {date_field!r}).")
         out.append(
             MetricSpec(
                 metric_id=m.get("id", f"metric:{m['name']}"),
@@ -473,6 +653,8 @@ def _load_standalone_metrics(raw_metrics: list[dict[str, Any]]) -> list[MetricSp
                 concept_id=m.get("concept", ""),
                 owner=yaml_text(m.get("owner")),
                 caveats=yaml_text(m.get("caveats")),
+                executable=_require_bool(m, "executable", False, f"metrics[{idx}].executable"),
+                date_field=date_field,
             )
         )
     return out
@@ -678,6 +860,7 @@ def load_gateway_config(config_path: str | Path) -> GatewayConfig:
         max_partition_span_days=lim_raw.get("max_partition_span_days"),
         # Uncoerced, so QueryLimits rejects `true`, 2.5 or "300" from YAML too.
         result_cache_s=lim_raw.get("result_cache_s", QueryLimits.result_cache_s),
+        actor_requests_per_minute=lim_raw.get("actor_requests_per_minute"),
     )
 
     fb_raw = _mapping(raw, "feedback")
@@ -785,6 +968,8 @@ def load_gateway_config(config_path: str | Path) -> GatewayConfig:
         default_groups=default_groups,
         allowed_hosts=allowed_hosts,
         allow_static_keys_with_oauth=allow_static_keys_with_oauth,
+        disable_run_query=_require_bool(srv_cfg, "disable_run_query", False, "server.disable_run_query"),
+        strict_flat_schema=_require_bool(bq_cfg, "strict_flat_schema", False, "bigquery.strict_flat_schema"),
         default_allow_dataset=default_allow_dataset,
         triage=triage,
         demand=demand,

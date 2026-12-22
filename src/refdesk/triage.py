@@ -260,7 +260,7 @@ def probe_bigquery_columns_live(
         tbl = str(row["table_name"])
         col = str(row["column_name"])
         dtype = str(row["data_type"])
-        spec = config.find_table(f"{proj}.{ds}.{tbl}")
+        spec = config.find_physical(proj, ds, tbl)  # a warehouse row: never another table's dataset_id alias
         column = spec.column_map().get(col.lower()) if spec else None
         matches.append(
             ColumnLocation(
