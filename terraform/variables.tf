@@ -114,6 +114,8 @@ variable "oauth_resource" {
   # The gateway's own URL rule (auth.py _require_https_url): a DNS name or bracketed IPv6 authority, a port from 1 to
   # 65535, printable ASCII without backslashes, and no fragment beyond an empty trailing "#". The CIDR parser checks
   # that a bracketed literal is a real IPv6 address, so https://[:::]/mcp fails here instead of at gateway startup.
+  # It accepts a leading zero in an embedded IPv4 octet (::ffff:01.2.3.4), which the gateway rejects, so the last
+  # regex refuses a multi-digit octet starting with 0 in a dotted tail.
   validation {
     condition = var.oauth_resource == "" || (
       can(regex("^https://(?:[A-Za-z0-9.-]+|\\[[0-9A-Fa-f.]*:[0-9A-Fa-f:.]*\\])(?::[0-9]+)?(?:[/?][!-\"$-\\[\\]-~]*)?#?$", var.oauth_resource)) &&
@@ -122,7 +124,10 @@ variable "oauth_resource" {
         tonumber(regex("^https://(?:[A-Za-z0-9.-]+|\\[[^\\]]*\\]):([0-9]+)", var.oauth_resource)[0]) <= 65535,
         true # no explicit port
       ) &&
-      (!startswith(var.oauth_resource, "https://[") || can(cidrhost(format("%s/128", regex("^https://\\[([^\\]]*)\\]", var.oauth_resource)[0]), 0)))
+      (!startswith(var.oauth_resource, "https://[") || (
+        can(cidrhost(format("%s/128", regex("^https://\\[([^\\]]*)\\]", var.oauth_resource)[0]), 0)) &&
+        !can(regex("(?:^|[:.])0[0-9]+\\.|\\.0[0-9]+$", regex("^https://\\[([^\\]]*)\\]", var.oauth_resource)[0]))
+      ))
     )
     error_message = "oauth_resource must be an https:// URL with a host name or bracketed IPv6 address, a port from 1 to 65535 and no #fragment, such as https://mcp.acme.example/mcp."
   }
@@ -173,7 +178,10 @@ variable "oauth_authorization_servers" {
           tonumber(regex("^https://(?:[A-Za-z0-9.-]+|\\[[^\\]]*\\]):([0-9]+)", server)[0]) <= 65535,
           true # no explicit port
         ) &&
-        (!startswith(server, "https://[") || can(cidrhost(format("%s/128", regex("^https://\\[([^\\]]*)\\]", server)[0]), 0))) &&
+        (!startswith(server, "https://[") || (
+          can(cidrhost(format("%s/128", regex("^https://\\[([^\\]]*)\\]", server)[0]), 0)) &&
+          !can(regex("(?:^|[:.])0[0-9]+\\.|\\.0[0-9]+$", regex("^https://\\[([^\\]]*)\\]", server)[0]))
+        )) &&
         !strcontains(server, ",")
       )
     ])

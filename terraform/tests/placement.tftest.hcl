@@ -501,6 +501,46 @@ run "reject_malformed_bracketed_ipv6_urls" {
   expect_failures = [var.oauth_resource, var.oauth_authorization_servers]
 }
 
+# Terraform's CIDR parser accepts a leading zero in an embedded IPv4 octet; the gateway does not.
+run "reject_leading_zero_ipv4_octets_in_bracketed_ipv6_urls" {
+  command = plan
+
+  variables {
+    oauth_resource              = "https://[::ffff:01.2.3.4]/mcp"
+    oauth_authorization_servers = ["https://[::ffff:192.0.2.1]/tenant", "https://[64:ff9b::192.0.2.010]/tenant"]
+  }
+
+  expect_failures = [var.oauth_resource, var.oauth_authorization_servers]
+}
+
+run "accept_embedded_ipv4_in_bracketed_ipv6_urls" {
+  command = plan
+
+  variables {
+    oauth_issuer                = "https://acme.okta.com/oauth2/aus1a2b3c4d5e6f7g8h9"
+    oauth_jwks_uri              = "https://acme.okta.com/oauth2/aus1a2b3c4d5e6f7g8h9/v1/keys"
+    oauth_audience              = "https://[::ffff:192.0.2.1]/mcp"
+    oauth_resource              = "https://[::ffff:192.0.2.1]/mcp"
+    oauth_authorization_servers = ["https://[::ffff:192.0.2.10]/tenant", "https://[64:ff9b::198.51.100.0]:8443/tenant"]
+  }
+
+  assert {
+    condition = one([
+      for env in one(one(google_cloud_run_v2_service.gateway[0].template).containers).env : env.value
+      if env.name == "REFDESK_OAUTH_RESOURCE"
+    ]) == "https://[::ffff:192.0.2.1]/mcp"
+    error_message = "A resource with an embedded IPv4 address the gateway accepts must reach it unchanged."
+  }
+
+  assert {
+    condition = one([
+      for env in one(one(google_cloud_run_v2_service.gateway[0].template).containers).env : env.value
+      if env.name == "REFDESK_OAUTH_AUTH_SERVERS"
+    ]) == "https://[::ffff:192.0.2.10]/tenant,https://[64:ff9b::198.51.100.0]:8443/tenant"
+    error_message = "Authorization servers with embedded IPv4 addresses the gateway accepts must reach it unchanged."
+  }
+}
+
 run "accept_bracketed_ipv6_and_boundary_port_urls" {
   command = plan
 

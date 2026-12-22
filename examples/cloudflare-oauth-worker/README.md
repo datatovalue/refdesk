@@ -200,11 +200,24 @@ tokens. Once the new Worker is live:
   time a client presents one. Before answering, the Worker marks the grant revoked in KV
   (a `revoked_grant:` key that outlives any grant), deletes its access tokens and then
   deletes the grant. If KV fails at any step, the client gets a retryable
-  `503 temporarily_unavailable` instead, and its retry finishes the job. Turning refresh
-  back on later cannot revive the grant: refresh checks the marker first, even when a
-  refresh that the previous version had already accepted writes the grant back during
-  the rollout. An access token issued by such an overlapping refresh works until its own
-  expiry, up to an hour, or until its client next refreshes.
+  `503 temporarily_unavailable` instead, and a retry while refresh is still off finishes
+  the job. Once the marker has propagated, turning refresh back on cannot revive the
+  grant: refresh checks the marker first, even when a refresh that the previous version
+  had already accepted writes the grant back during the rollout. An access token issued
+  by such an overlapping refresh works until its own expiry, up to an hour, or until its
+  client next refreshes.
+
+  The marker only protects where KV can already see it. KV changes usually reach every
+  Cloudflare location within 60 seconds. Until then, a location that has not seen the
+  marker can refresh a grant that the rollout wrote back, and issue a new access token
+  from it. If the first step fails (the marker write), the `503` means no marker exists
+  yet: the grant stays usable, and turning refresh back on before a successful retry lets
+  it refresh again. If revocation must hold without a gap, keep `REFRESH_TOKEN_TTL_SECONDS`
+  at `"0"` until every client refused with a `503` has retried successfully and at least
+  a minute has passed since the last refusal. The Worker logs
+  `Could not revoke a refused Refdesk OAuth grant` for each `503`. If you cannot confirm
+  the retries, [revoke the grants in KV](#revoke-grants-in-kv), with `/token` blocked,
+  before turning refresh back on.
 - **A grant whose client never refreshes while refresh is off** stays in `OAUTH_KV` until
   its original expiry, up to seven days after its code exchange. If you turn refresh back
   on before then, that client can refresh again. To end such sessions, revoke them in KV.
