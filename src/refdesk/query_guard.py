@@ -71,7 +71,8 @@ PROJECT_ID = re.compile(r"^[a-z][a-z0-9-]{4,28}[a-z0-9]$")
 _METADATA_PREFIXES = ("INFORMATION_SCHEMA", "__TABLES")
 
 _NAMESPACED_FUNCTION_FAMILIES = frozenset({"ML", "AI", "KEYS", "AEAD", "OBJ"})
-# Functions that return who runs the query (the gateway's one service account) instead of warehouse data.
+# Functions that return who runs the query (the gateway's one service account) instead of warehouse data. Only
+# calls count: a bare `current_user` is a column (see `_bare_current_user_as_column`).
 _IDENTITY_FUNCTIONS = frozenset({"SESSION_USER", "SECURE_CONTEXT", "CURRENT_USER"})
 _STANDALONE_BLOCKED_FUNCTIONS = frozenset({"VECTOR_SEARCH", "EXTERNAL_QUERY", "EXTERNAL_OBJECT_TRANSFORM"}) | _IDENTITY_FUNCTIONS
 _BLOCKED_FUNCTIONS = re.compile(
@@ -375,6 +376,16 @@ def _dotted_names(node: exp.Expr) -> list[str]:
     if isinstance(node, (exp.Column, exp.Table)):
         return [p.name for p in node.parts]
     return [node.name] if isinstance(node, (exp.Identifier, exp.Var)) else []
+
+
+def _bare_current_user_as_column(tree: exp.Expr) -> None:
+    """GoogleSQL has no niladic CURRENT_USER, so a bare `current_user` is a column, but sqlglot parses it as the
+    function. A call written with parentheses carries its source position and a bare name does not (as with
+    CURRENT_DATE in `pin_current_date`), so only the bare ones become columns again: the contract, policy and
+    partition checks then see them, and SQL regenerated from the tree keeps a column there."""
+    for node in list(tree.find_all(exp.CurrentUser)):
+        if "start" not in node.meta:
+            node.replace(exp.column(exp.to_identifier("current_user", quoted=True)))
 
 
 def _reject_blocked_calls(tree: exp.Expr) -> None:
@@ -944,6 +955,7 @@ def analyze_sql_ast(sql: str, default_project: str, default_dataset: str) -> Ast
             error_class="non_select",
         )
 
+    _bare_current_user_as_column(tree)
     _reject_blocked_calls(tree)
     try:
         scopes = traverse_scope(tree)

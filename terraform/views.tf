@@ -9,6 +9,7 @@ locals {
         JSON_VALUE(j, '$.event') AS event,
         JSON_VALUE(j, '$.client') AS client,
         JSON_VALUE(j, '$.actor_id') AS actor_id,
+        JSON_VALUE(j, '$.tool') AS tool,
         JSON_VALUE(j, '$.rid') AS rid,
         JSON_VALUE(j, '$.trace_id') AS trace_id,
         JSON_VALUE(j, '$.sql_fingerprint') AS sql_fingerprint,

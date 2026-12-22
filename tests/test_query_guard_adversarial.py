@@ -1023,6 +1023,16 @@ IDENTITY_PROBES = [
     "SELECT path FROM request_activity_daily WHERE observation_date >= DATE(SESSION_USER())",  # as a partition bound
     f"SELECT SECURE_CONTEXT() AS ctx FROM request_activity_daily WHERE {RECENT}",
     f"SELECT CURRENT_USER() AS who FROM request_activity_daily WHERE {RECENT}",
+    f"SELECT current_user ( ) AS who FROM request_activity_daily WHERE {RECENT}",
+    f"SELECT CURRENT_USER/* c */() AS who FROM request_activity_daily WHERE {RECENT}",
+    f"SELECT `CURRENT_USER`() AS who FROM request_activity_daily WHERE {RECENT}",
+    f"SELECT SAFE.CURRENT_USER() AS who FROM request_activity_daily WHERE {RECENT}",
+    # A bare column of the same name beside the call must not hide the call.
+    f"SELECT current_user, CURRENT_USER() AS who FROM request_activity_daily WHERE {RECENT}",
+    "SELECT CURRENT_USER()",
+    "SELECT SESSION_USER()",
+    "SELECT `SESSION_USER`()",
+    "SELECT SAFE.SESSION_USER()",
 ]
 SYSTEM_VARIABLE_PROBES = [
     f"SELECT @@project_id AS p FROM request_activity_daily WHERE {RECENT}",
@@ -1055,6 +1065,31 @@ def test_identity_functions_and_system_variables_never_reach_bigquery(cfg, sql):
 )
 def test_identity_checks_ignore_literals_comments_and_aliases(cfg, sql):
     guard(cfg, sql)
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT current_user FROM t",
+    "SELECT COUNT(DISTINCT current_user) FROM t",
+    "SELECT Current_User, COUNT(*) AS n FROM t WHERE current_user != '' GROUP BY current_user",
+])
+def test_a_bare_current_user_is_a_column_not_the_identity_function(cfg, sql):
+    # GoogleSQL has no niladic CURRENT_USER: without parentheses it names a column (sqlglot reads it as the call).
+    check_sql_text(sql)
+    facts = analyze_sql_ast(sql, cfg.data_project, cfg.default_dataset)
+    assert facts.referenced_columns == ("current_user",)
+
+
+def test_a_bare_current_user_column_meets_the_data_contract_like_any_other(cfg):
+    sql = f"SELECT current_user, COUNT(*) AS n FROM request_activity_daily WHERE {RECENT} GROUP BY current_user"
+    # request_activity_daily's contract has no such column, so Layer 3 refuses it as a column...
+    assert rejected(cfg, sql).error_class == "uncontracted_column"
+    # ...and once the contract lists it, the query passes Layers 1-3, as a column of that table.
+    tables = tuple(
+        dataclasses.replace(t, columns=(*t.columns, ColumnSpec("current_user"))) if t.table == "request_activity_daily" else t
+        for t in cfg.tables
+    )
+    facts = guard(dataclasses.replace(cfg, tables=tables), sql)
+    assert facts.table_columns[("acme-observatory", "obs_curated", "request_activity_daily")] == ("current_user", "observation_date")
 
 
 def test_table_outside_from_clause_fails_closed(cfg):

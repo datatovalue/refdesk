@@ -259,7 +259,19 @@ def _denied_resource_matches(
 
 
 _FAILED_QUERY_EVENTS = ("query_rejected", "query_error", "policy_denied")
+_QUERY_TOOLS = ("run_query", "run_metric")
 _LOOKUP_EVENTS = ("metric_lookup", "concept_lookup", "table_inspect")
+
+
+def _is_failed_query(row: dict[str, Any]) -> bool:
+    """A refused or failed query. A policy denial is one only when a query tool logged it: a denied describe_table,
+    get_metric or get_concept is friction, not a failed query. run_query denials name their tool from 0.3.1 on; an
+    older one without a tool counts when it carries a SQL fingerprint, which only query tools log."""
+    event = row.get("event")
+    if event != "policy_denied":
+        return event in _FAILED_QUERY_EVENTS
+    tool = row.get("tool")
+    return tool in _QUERY_TOOLS if tool else bool(row.get("sql_fingerprint"))
 
 
 def _is_friction(row: dict[str, Any], related_job_id: str) -> bool:
@@ -362,7 +374,7 @@ def fetch_telemetry_evidence(
     where_match = "\n            OR ".join(predicates)
     sql = f"""
         SELECT event, client, actor_id, job_id, error_class, sql_fingerprint, policy_rule, denied_resource, refused_sql,
-          found
+          found, tool
         FROM `{config.billing_project}.mcp_telemetry.v_events`
         WHERE timestamp >= TIMESTAMP_SUB(@fb_time, INTERVAL @window_days DAY)
           AND timestamp <= TIMESTAMP_ADD(@fb_time, INTERVAL 2 HOUR)
@@ -402,7 +414,7 @@ def fetch_telemetry_evidence(
     return TelemetryEvidence(
         unique_actors=len(actors) + len(shared_clients),
         related_events_30d=len(rows),
-        failed_query_count=sum(row["event"] in _FAILED_QUERY_EVENTS for row in rows),
+        failed_query_count=sum(_is_failed_query(row) for row in rows),
         error_classes=values("error_class"),
         sql_fingerprints=values("sql_fingerprint"),
         related_job_ids=values("job_id"),

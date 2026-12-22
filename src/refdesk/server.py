@@ -1352,7 +1352,8 @@ class GatewayRuntime:
         groups = self._groups()
         actor_id = current_actor_id.get()
         tool = "run_query" if metric is None else "run_metric"
-        # run_query events stay exactly as they were; run_metric events name the tool and the metric.
+        # run_metric events name the tool and the metric; run_query events name no tool, except a policy denial, which
+        # names it so demand evidence can tell a denied query from a denied metadata lookup.
         extras: dict[str, Any] = (
             {} if metric is None
             else {"tool": tool, "metric_query": metric.metric.metric_id[:160], "matched_metrics": [metric.metric.metric_id[:160]]}
@@ -1625,6 +1626,7 @@ class GatewayRuntime:
                     "actor_id": actor_id,
                     "actor_groups": list(groups),
                     **extras,
+                    **({"tool": tool} if denied else {}),
                     "sql_fingerprint": fp,
                     "question_category": question_category,
                     "error_class": exc.error_class,

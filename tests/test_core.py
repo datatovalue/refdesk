@@ -641,6 +641,8 @@ def test_dockerfile_pins_its_base_and_runs_as_a_dedicated_user():
     assert lines.index("USER refdesk") > max(i for i, line in enumerate(lines) if line.startswith(("RUN ", "COPY ")))
     ignored = set((ROOT / ".dockerignore").read_text(encoding="utf-8").split())
     assert {".git", ".github/", "tests/", "evals/", ".eval-runs/", "scripts/", "**/*.tfvars", "**/.env"} <= ignored
+    # A local `docker build` copies the estate into the image: keep keys and .env files out, as Cloud Build does.
+    assert {"**/keys.json", "**/*.key.json", "**/.env.*"} <= ignored
 
 
 @pytest.mark.parametrize("bad_max_rows", ["true", "2.9", "0", "'500'"])
@@ -660,6 +662,48 @@ def test_a_mistyped_cost_cap_fails_the_load_instead_of_keeping_the_10_gib_defaul
     with pytest.raises(ValueError, match=r"Unknown `bigquery\.limits` keys: \['max_bytes_billed_gb'\]") as exc:
         load_gateway_config(path)
     assert "`max_bytes_billed_gb` -> `max_bytes_billed_gib`" in str(exc.value)
+
+
+def _blank(path: tuple[str, ...]):
+    def edit(doc):
+        node = doc
+        for part in path[:-1]:
+            node = node[part]
+        node[path[-1]] = None
+    return edit
+
+
+def _drop(path: tuple[str, ...]):
+    def edit(doc):
+        node = doc
+        for part in path[:-1]:
+            node = node[part]
+        node.pop(path[-1], None)
+    return edit
+
+
+@pytest.mark.parametrize(("path", "where"), [
+    (("bigquery",), "bigquery"),
+    (("bigquery", "limits"), "bigquery.limits"),
+    (("server",), "server"),
+    (("feedback",), "feedback"),
+    (("telemetry",), "telemetry"),
+    (("auth",), "auth"),
+])
+def test_a_blanked_section_fails_the_load_instead_of_switching_its_defaults_back_on(tmp_path, path, where):
+    """`limits:` with nothing under it would otherwise mean a 10 GiB cap and no span or request limit, and a
+    blank `server:` would re-enable `run_query`; only leaving the section out means "use the defaults"."""
+    with pytest.raises(ValueError, match=rf"^`{re.escape(where)}` must be a mapping \(got None\)"):
+        load_gateway_config(_standalone_edited(tmp_path, _blank(path)))
+
+
+@pytest.mark.parametrize("path", [("bigquery", "limits"), ("server",), ("feedback",), ("telemetry",), ("auth",)])
+def test_an_omitted_optional_section_still_loads_with_its_defaults(tmp_path, path):
+    cfg = load_gateway_config(_standalone_edited(tmp_path, _drop(path)))
+    if path == ("bigquery", "limits"):
+        assert (cfg.limits.max_bytes_billed, cfg.limits.max_rows) == (10 * 2**30, 1000)
+    if path == ("server",):
+        assert cfg.disable_run_query is False
 
 
 def _put(path: tuple, key: str):
@@ -720,7 +764,9 @@ def test_stringline_section_rejects_unknown_keys(tmp_path):
 
 
 def test_every_shipped_gateway_yaml_uses_only_known_keys(tmp_path):
-    configs = sorted(p for p in ROOT.rglob("gateway*.yaml") if not {"node_modules", ".venv", "dist"} & set(p.parts))
+    # Only the directories the repo ships: an operator's own `estate/gateway.yaml` (deploy guide) is not ours to load.
+    configs = sorted(p for top in ("examples", "tests/fixtures", "evals") for p in (ROOT / top).rglob("gateway*.yaml")
+                     if not {"node_modules", ".venv", "dist"} & set(p.parts))
     assert {p.relative_to(ROOT).as_posix() for p in configs} >= {
         "examples/standalone/gateway.yaml", "examples/acme-commerce/gateway.yaml", "evals/estate/gateway.yaml",
         "tests/fixtures/acme-observatory/gateway.yaml",
@@ -776,6 +822,14 @@ def test_gcloudignore_keeps_connector_keys_out_of_the_cloud_build_upload(tmp_pat
                             input="\n".join(candidates), capture_output=True, text=True, check=False)
     assert set(result.stdout.split()) == set(candidates[:8])
     assert {"keys.json", "*.key.json"} <= set((ROOT / ".gitignore").read_text(encoding="utf-8").split())
+
+
+def test_deploy_guide_stages_connector_keys_in_a_private_unique_temp_file():
+    # A fixed /tmp name can be pre-created or shared by two rollouts; mktemp makes a new 0600 file each time.
+    guide = (ROOT / "site" / "src" / "content" / "docs" / "docs" / "deploy-gcp.mdx").read_text(encoding="utf-8")
+    for line in ('KEYS_FILE="$(mktemp)"', '"$EDITOR" "$KEYS_FILE"', '--data-file="$KEYS_FILE"', 'rm -f "$KEYS_FILE"'):
+        assert line in guide
+    assert "/tmp/refdesk-keys.json" not in guide and "umask" not in guide
 
 
 def _standalone_with(tmp_path: Path, **sections) -> Path:

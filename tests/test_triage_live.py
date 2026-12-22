@@ -509,6 +509,36 @@ def test_policy_denied_refusals_count_as_failed_queries(acme):
     assert evidence.error_classes == ("uncontracted_column",)
 
 
+def _denials(tool: str | None, *, fingerprint: bool) -> list[dict]:
+    return [{
+        "event": "policy_denied", "actor_id": f"analyst_{i}", "client": "claude_ai",
+        "policy_rule": "global.personal_data_restricted", "denied_resource": "curated_mart.orders_daily.discount_code",
+        **({"tool": tool} if tool else {}), **({"sql_fingerprint": f"fp{i}"} if fingerprint else {}),
+    } for i in range(3)]
+
+
+@pytest.mark.parametrize("tool", ["describe_table", "get_metric", "get_concept"])
+def test_a_denied_metadata_lookup_is_friction_but_not_a_failed_query(acme, tool):
+    from refdesk.evidence import fetch_telemetry_evidence
+
+    bq = FakeBigQuery(_denials(tool, fingerprint=False))
+    evidence = fetch_telemetry_evidence(bq, acme, DISCOUNT_FEEDBACK, NOW)
+    assert "tool" in sqlglot.parse_one(bq.calls[0][0], read="bigquery").named_selects  # v_events.tool
+    assert (evidence.unique_actors, evidence.related_events_30d, evidence.failed_query_count) == (3, 3, 0)
+    assert evidence.policy_rules_hit == ("global.personal_data_restricted",)
+
+
+@pytest.mark.parametrize(("tool", "fingerprint"), [
+    ("run_query", True), ("run_query", False), ("run_metric", False),
+    (None, True),  # a run_query denial logged before 0.3.1 names no tool; only query tools log a fingerprint
+])
+def test_a_denied_query_is_friction_and_a_failed_query(acme, tool, fingerprint):
+    from refdesk.evidence import fetch_telemetry_evidence
+
+    evidence = fetch_telemetry_evidence(FakeBigQuery(_denials(tool, fingerprint=fingerprint)), acme, DISCOUNT_FEEDBACK, NOW)
+    assert (evidence.unique_actors, evidence.related_events_30d, evidence.failed_query_count) == (3, 3, 3)
+
+
 def test_healthy_traffic_on_the_related_table_is_not_demand(acme):
     from refdesk.evidence import fetch_telemetry_evidence
 
@@ -726,12 +756,14 @@ def test_uncontracted_column_rejection_flows_to_an_expose_column_ticket(caplog):
     with caplog.at_level(logging.INFO, logger="refdesk"), pytest.raises(ToolError, match="report_feedback"):
         GatewayRuntime(CONFIG, bq_client=object()).run_query(f"SELECT cache_hit_count FROM {TARGET.short_name}")
     (event,) = [json.loads(r.getMessage()) for r in caplog.records if r.name == "refdesk"]
-    assert (event["event"], event["policy_rule"]) == ("policy_denied", "contract.uncontracted_column")
+    assert (event["event"], event["policy_rule"], event["tool"]) == ("policy_denied", "contract.uncontracted_column", "run_query")
 
-    # 2. The sink row comes back as live telemetry evidence (v_events columns).
-    row = {k: event.get(k) for k in ("event", "client", "actor_id", "job_id", "error_class", "sql_fingerprint", "policy_rule")}
+    # 2. The sink row comes back as live telemetry evidence (v_events columns), a failed query by its tool.
+    row = {k: event.get(k) for k in (
+        "event", "client", "actor_id", "job_id", "error_class", "sql_fingerprint", "policy_rule", "tool")}
     evidence = fetch_telemetry_evidence(FakeBigQuery([dict(row, refused_sql=event.get("sql"))]), CONFIG, FEEDBACK, NOW)
     assert evidence.policy_rules_hit == ("contract.uncontracted_column",)
+    assert evidence.failed_query_count == 1
 
     # 3. With the column present on the target table, the ticket exposes it in the contract.
     target_column = ColumnLocation(TARGET.project, TARGET.dataset, TARGET.table, "cache_hit_count", "INT64", "curated")
@@ -1038,7 +1070,7 @@ def test_github_issue_cli_never_publishes_failed_sql_sample(monkeypatch, capsys,
     _run(*args, "--create-github-issue", "--dry-run", "--out", str(out))
     published = capsys.readouterr().out
     assert "# [P2] Clarify schema / agent instructions on `curated.activity` for `request_count`" in published
-    assert f"SELECT request_count\nFROM `{TARGET.fq_name}`\nLIMIT 10" in published  # never SELECT * on a contract
+    assert f"SELECT `request_count`\nFROM `{TARGET.fq_name}`\nLIMIT 10" in published  # never SELECT * on a contract
     assert sentinel not in published and sentinel not in out.read_text()
 
 

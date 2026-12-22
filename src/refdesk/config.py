@@ -820,12 +820,12 @@ def _known_keys(value: Any, allowed: Iterable[str], path: str) -> dict[str, Any]
     return value
 
 
-def _mapping(raw: dict[str, Any], name: str, allowed: Iterable[str]) -> dict[str, Any]:
-    """An optional top-level mapping of `allowed` keys: omitted is `{}`; a present null or any other non-mapping
-    fails the load."""
+def _mapping(raw: dict[str, Any], name: str, allowed: Iterable[str], path: str = "") -> dict[str, Any]:
+    """An optional mapping of `allowed` keys: omitted is `{}`; a present null (`limits:` with nothing under it)
+    or any other non-mapping fails the load, so a blanked section never switches its defaults back on."""
     if name not in raw:
         return {}
-    return _known_keys(raw[name], allowed, name)
+    return _known_keys(raw[name], allowed, path or name)
 
 
 def _require_bool(section: dict[str, Any], key: str, default: bool, path: str) -> bool:
@@ -840,7 +840,8 @@ def _require_bool(section: dict[str, Any], key: str, default: bool, path: str) -
 
 
 def _section(raw: dict[str, Any], name: str, allowed: Iterable[str], path: str = "") -> dict[str, Any]:
-    """An optional mapping whose unknown keys fail the load; absent or empty is `{}`."""
+    """An optional mapping whose unknown keys fail the load; absent or empty is `{}`. Only for sections whose
+    defaults grant nothing (`demand`, `whats_new`); limits and access settings use `_mapping`."""
     value = raw.get(name)
     return {} if value is None else _known_keys(value, allowed, path or name)
 
@@ -876,7 +877,7 @@ def load_gateway_config(config_path: str | Path) -> GatewayConfig:
     raw = _known_keys({} if raw is None else raw, _TOP_LEVEL_KEYS, "gateway.yaml")
     base_dir = path.parent
 
-    bq_cfg = _section(raw, "bigquery", _BIGQUERY_KEYS)
+    bq_cfg = _mapping(raw, "bigquery", _BIGQUERY_KEYS)
     billing_project = os.environ.get("REFDESK_BILLING_PROJECT") or bq_cfg["billing_project"]
     data_project = os.environ.get("REFDESK_DATA_PROJECT") or bq_cfg.get("data_project", billing_project)
     location = os.environ.get("REFDESK_LOCATION") or bq_cfg.get("location", "US")
@@ -894,7 +895,7 @@ def load_gateway_config(config_path: str | Path) -> GatewayConfig:
         setting="bigquery.authorized_view_upstream_datasets",
     )
 
-    lim_raw = _section(bq_cfg, "limits", _LIMITS_KEYS, "bigquery.limits")
+    lim_raw = _mapping(bq_cfg, "limits", _LIMITS_KEYS, "bigquery.limits")
     cap_gib = lim_raw.get("max_bytes_billed_gib", 10)
     if isinstance(cap_gib, bool) or not isinstance(cap_gib, (int, float)) or not math.isfinite(cap_gib):
         raise ValueError(f"`bigquery.limits.max_bytes_billed_gib` must be a number (got {cap_gib!r}).")
@@ -980,7 +981,7 @@ def load_gateway_config(config_path: str | Path) -> GatewayConfig:
             "refusing to load a policy set that grants no access."
         )
 
-    srv_cfg = _section(raw, "server", _SERVER_KEYS)
+    srv_cfg = _mapping(raw, "server", _SERVER_KEYS)
     instructions_extra = yaml_text(srv_cfg.get("instructions"))
     if srv_cfg.get("instructions_file"):
         instructions_extra = (base_dir / srv_cfg["instructions_file"]).read_text(encoding="utf-8")

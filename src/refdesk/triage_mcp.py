@@ -70,7 +70,7 @@ def _clean_ticket(ticket: dict[str, Any]) -> dict[str, Any]:
     return {
         **_clean_text_fields(ticket, ("title", "acceptance_sql")),
         "demand_evidence": {
-            **_clean_text_fields(demand, ("impact", "goal")),
+            **_clean_text_fields(demand, ("impact", "goal", "suggested_grain")),
             "summary_quotes": [sanitize_control_and_bidi(quote) for quote in demand.get("summary_quotes", [])],
         },
         "proposed_changes": [_clean_text_fields(change, ("action", "snippet")) for change in ticket["proposed_changes"]],

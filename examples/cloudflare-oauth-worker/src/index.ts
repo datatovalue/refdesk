@@ -46,6 +46,8 @@ const EMAIL = /^[^\s@]+@[^\s@]+$/;
 const HOSTNAME = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
 // The loopback hosts ALLOWED_REDIRECT_HOSTS accepts besides public hostnames, for MCP clients that run locally.
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1"]);
+// Longest redirect URI DCR registers and the consent page prints in full.
+const MAX_REDIRECT_URI_CHARS = 2048;
 // Personal Microsoft accounts sign in through this tenant. Allowing it would admit any consumer account.
 const MICROSOFT_CONSUMER_TENANT = "9188040d-6c67-4c5b-b112-36a304b66dad";
 const NO_STORE = { "Cache-Control": "no-store" };
@@ -223,16 +225,46 @@ function parseAllowedRedirectHosts(raw: string | undefined): Set<string> | null 
   return new Set(hosts);
 }
 
-/** Whether ALLOWED_REDIRECT_HOSTS lets `redirectUri` receive access: any URI when unset, else an exact hostname match. */
+/**
+ * Whether ALLOWED_REDIRECT_HOSTS lets `redirectUri` receive access: any URI when unset, else an https URI (or http on
+ * localhost or 127.0.0.1) whose hostname is listed exactly. A custom scheme never matches, even on a listed host
+ * (`myapp://client.example/cb` has hostname `client.example`).
+ */
 function redirectAllowed(config: Config, redirectUri: unknown): boolean {
   if (config.allowedRedirectHosts === null) return true;
   if (typeof redirectUri !== "string") return false;
   try {
-    // A private-use URI (com.example.app:/callback) has no hostname, so it never matches.
-    return config.allowedRedirectHosts.has(new URL(redirectUri).hostname);
+    const url = new URL(redirectUri);
+    const web = url.protocol === "https:" || (url.protocol === "http:" && LOOPBACK_HOSTS.has(url.hostname));
+    return web && config.allowedRedirectHosts.has(url.hostname);
   } catch {
     return false;
   }
+}
+
+/** Whether `redirectUri` is an http(s) URI, the only kind the provider sends a code to (private-use URIs are off). */
+function isWebRedirect(redirectUri: string): boolean {
+  try {
+    return ["https:", "http:"].includes(new URL(redirectUri).protocol);
+  } catch {
+    return true; // unparseable: judged, and refused, as if it could receive a code
+  }
+}
+
+/**
+ * The redirect URI as the consent page prints it: the parsed URL, which is ASCII (punycode host, percent-encoded path
+ * and query), so a bidi override or a look-alike letter in the path cannot disguise it; cut at
+ * MAX_REDIRECT_URI_CHARS for a client registered before DCR enforced that length or listed by a CIMD document. The
+ * provider has already parsed this URI, so the raw fallback is never reached in practice.
+ */
+function displayedRedirect(redirectUri: string): string {
+  let href = redirectUri;
+  try {
+    href = new URL(redirectUri).href;
+  } catch {
+    // keep the raw string
+  }
+  return truncate(href, MAX_REDIRECT_URI_CHARS);
 }
 
 function parseHttpsUrl(value: string | undefined, setting: string): URL {
@@ -394,7 +426,7 @@ function consentPage(details: ConsentDescription, handle: string, config: Config
 <h1>Allow ${name} to use Refdesk as you?</h1>
 ${unverified}<p>Its name is not verified.${source} Access will be sent to <strong>${host}</strong>.</p>
 <dl>
-<dt>Full address that receives access</dt><dd><code>${escapeHtml(details.redirectUri)}</code></dd>
+<dt>Full address that receives access</dt><dd><code>${escapeHtml(displayedRedirect(details.redirectUri))}</code></dd>
 <dt>App ID</dt><dd><code>${escapeHtml(details.clientId)}</code></dd>
 </dl>
 ${loopback}<p>You will sign in with ${signIn}. ${receives}</p>
@@ -759,11 +791,25 @@ function fetchesStrictlyPublic(): boolean {
   return typeof Cloudflare !== "undefined" && Cloudflare.compatibilityFlags?.global_fetch_strictly_public === true;
 }
 
-/** DCR refuses a client listing any redirect URI outside ALLOWED_REDIRECT_HOSTS (RFC 7591 `invalid_redirect_uri`). */
+/**
+ * DCR refuses (RFC 7591 `invalid_redirect_uri`) a redirect URI longer than MAX_REDIRECT_URI_CHARS and, with
+ * ALLOWED_REDIRECT_HOSTS, a client whose http(s) redirect URIs are not all allowed or that lists no allowed one. A
+ * private-use URI beside them (Cursor lists `cursor://anysphere.cursor-mcp/oauth/callback`) is ignored: the provider
+ * never sends it a code, and /authorize, consent and the callback refuse it on their own.
+ */
 function refuseDisallowedRedirects(config: Config) {
   return ({ clientMetadata }: { clientMetadata: Record<string, unknown> }) => {
-    const uris = clientMetadata.redirect_uris;
-    if (Array.isArray(uris) && uris.length > 0 && uris.every((uri) => redirectAllowed(config, uri))) return undefined;
+    const uris: unknown[] = Array.isArray(clientMetadata.redirect_uris) ? clientMetadata.redirect_uris : [];
+    if (uris.some((uri) => typeof uri === "string" && uri.length > MAX_REDIRECT_URI_CHARS)) {
+      return {
+        code: "invalid_redirect_uri",
+        description: `A redirect URI is longer than ${MAX_REDIRECT_URI_CHARS} characters.`,
+        status: 400,
+      };
+    }
+    if (config.allowedRedirectHosts === null) return undefined;
+    const web = uris.filter((uri) => typeof uri !== "string" || isWebRedirect(uri));
+    if (web.length > 0 && web.every((uri) => redirectAllowed(config, uri))) return undefined;
     return { code: "invalid_redirect_uri", description: "A redirect URI's host is not allowed on this server.", status: 400 };
   };
 }
@@ -778,7 +824,7 @@ function createProvider(config: Config): OAuthProvider<Env> {
     // Dynamic Client Registration, for clients without CIMD, unless DISABLE_DCR: then /register is not advertised and
     // answers 404, while CIMD clients and clients already registered keep signing in.
     ...(config.dcrEnabled ? { clientRegistrationEndpoint: "/register" } : {}),
-    ...(config.allowedRedirectHosts ? { clientRegistrationCallback: refuseDisallowedRedirects(config) } : {}),
+    clientRegistrationCallback: refuseDisallowedRedirects(config),
     clientIdMetadataDocumentEnabled: fetchesStrictlyPublic(),
     // No last-good copy in OAUTH_KV: once the provider's per-location cache of a document lapses, an outage at its
     // host blocks that client's sign-ins and refreshes until the host is back.

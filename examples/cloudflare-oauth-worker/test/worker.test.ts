@@ -1835,6 +1835,54 @@ describe("consent page details", () => {
     expect(html).not.toContain("This app is not verified.");
   });
 
+  /** The consent page for a client registered with `redirect` alone, signing in with it. */
+  async function consentFor(env: Env, redirect: string, clientId?: string) {
+    if (clientId === undefined) {
+      const registered = await register(env, [redirect]);
+      expect(registered.status).toBe(201);
+      clientId = ((await registered.json()) as { client_id: string }).client_id;
+    }
+    const query = await authorizeQuery(clientId, "verifier");
+    query.set("redirect_uri", redirect);
+    const response = await call(env, `/authorize?${query}`, {}, new Browser());
+    expect(response.status).toBe(200);
+    return response.text();
+  }
+
+  it.each([
+    ["a bidi override in the path and query", "https://client.example/‮moc.elgoog.stnuocca//:sptth?next=‮evil",
+      "https://client.example/%E2%80%AEmoc.elgoog.stnuocca//:sptth?next=%E2%80%AEevil"],
+    ["a Cyrillic look-alike letter in the path", "https://client.example/аcme-bucket/cb",
+      "https://client.example/%D0%B0cme-bucket/cb"],
+  ])("prints the redirect URI as percent-encoded ASCII with %s", async (_, redirect, printed) => {
+    const html = await consentFor(makeEnv(), redirect);
+    expect(html).toContain(`<dt>Full address that receives access</dt><dd><code>${printed}</code></dd>`);
+    expect(html).not.toMatch(/[\u0080-￿]/u);
+  });
+
+  it("registers a redirect URI of 2,048 characters and refuses a longer one", async () => {
+    const env = makeEnv();
+    const exactly = `${CLIENT_REDIRECT}?pad=${"a".repeat(2048 - CLIENT_REDIRECT.length - 5)}`;
+    expect(exactly).toHaveLength(2048);
+    expect((await register(env, [exactly])).status).toBe(201);
+    const response = await register(env, [CLIENT_REDIRECT, `${exactly}a`]);
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: "invalid_redirect_uri" });
+    expect(env.kv.keys("client:")).toHaveLength(1);
+  });
+
+  it("cuts a longer redirect URI that a client registered another way at 2,048 characters", async () => {
+    const env = makeEnv();
+    await call(env, "/.well-known/jwks.json"); // a Worker route: the provider attaches OAUTH_PROVIDER to the env
+    const long = `${CLIENT_REDIRECT}?pad=${"a".repeat(20_000)}`;
+    const { clientId } = await env.OAUTH_PROVIDER.createClient({
+      redirectUris: [long], clientName: "Administrator-registered app", tokenEndpointAuthMethod: "none",
+    });
+    const html = await consentFor(env, long, clientId);
+    const printed = /<dt>Full address that receives access<\/dt><dd><code>([^<]*)<\/code><\/dd>/.exec(html)?.[1] ?? "";
+    expect(printed).toBe(`${long.slice(0, 2048)}…`);
+  });
+
   it("says a registered client's name was never checked once DCR is off", async () => {
     const env = makeEnv();
     const clientId = await registerClient(env);
@@ -1891,12 +1939,47 @@ describe("ALLOWED_REDIRECT_HOSTS", () => {
     ["a host that only starts with an allowed one", ["https://client.example.evil.example/callback"]],
     ["one disallowed URI beside an allowed one", [CLIENT_REDIRECT, "https://evil.example/callback"]],
     ["a loopback host it does not list", ["http://127.0.0.1:33418/callback"]],
+    ["plain http to an allowed host beside https", [CLIENT_REDIRECT, "http://client.example/callback"]],
   ])("refuses to register %s", async (_, uris) => {
     const env = makeEnv({ ALLOWED_REDIRECT_HOSTS: "client.example, localhost" });
     const response = await register(env, uris);
     expect(response.status).toBe(400);
     expect(await response.json()).toMatchObject({ error: "invalid_redirect_uri" });
     expect(env.kv.keys("client:")).toEqual([]);
+  });
+
+  it.each([
+    ["a custom scheme on an allowed host alone", ["myapp://client.example/cb"]],
+    ["only a private-use redirect URI", ["cursor://anysphere.cursor-mcp/oauth/callback"]],
+  ])("refuses to register %s, which could never receive a code", async (_, uris) => {
+    // The provider refuses a client without an https or loopback http redirect URI before the allowlist is asked.
+    const env = makeEnv({ ALLOWED_REDIRECT_HOSTS: "client.example, localhost" });
+    const response = await register(env, uris);
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: "invalid_client_metadata" });
+    expect(env.kv.keys("client:")).toEqual([]);
+  });
+
+  it("registers a Cursor-style client whose private-use callback sits beside an allowed https one", async () => {
+    const env = makeEnv({ ALLOWED_REDIRECT_HOSTS: "client.example, localhost" });
+    const response = await register(env, [CLIENT_REDIRECT, "cursor://anysphere.cursor-mcp/oauth/callback"]);
+    expect(response.status).toBe(201);
+    const { client_id: clientId } = (await response.json()) as { client_id: string };
+    const { access_token } = await accessToken(env, await signInAs(env, clientId));
+    expect((await postMcp(env, access_token)).status).toBe(200);
+  });
+
+  it("never shows consent for a custom-scheme redirect on an allowed host", async () => {
+    const env = makeEnv({ ALLOWED_REDIRECT_HOSTS: "client.example" });
+    const registered = await register(env, [CLIENT_REDIRECT, "myapp://client.example/cb"]);
+    expect(registered.status).toBe(201);
+    const { client_id: clientId } = (await registered.json()) as { client_id: string };
+    const query = await authorizeQuery(clientId, "verifier");
+    query.set("redirect_uri", "myapp://client.example/cb");
+    const response = await call(env, `/authorize?${query}`, {}, new Browser());
+    expect(response.status).toBe(400);
+    expect(response.headers.get("Location")).toBeNull();
+    expect(await response.text()).not.toContain('name="handle"');
   });
 
   it("registers listed hosts, matched without case, and signs in a client on one", async () => {

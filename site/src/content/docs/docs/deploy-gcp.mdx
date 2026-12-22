@@ -62,15 +62,15 @@ terraform init
 terraform apply -var-file=terraform.tfvars
 ```
 
-Add the connector keys to Secret Manager from a file, never on the command line. Write the file outside the repository, because Stage 2 uploads the repository root to Cloud Build, and delete it once the secret version exists:
+Add the connector keys to Secret Manager from a file, never on the command line. Write the file outside the repository, because Stage 2 uploads the repository root to Cloud Build, and delete it once the secret version exists. `mktemp` creates a new file with a unique name that only you can read, so two rollouts on one machine never share it:
 
 ```bash
-umask 077
-$EDITOR /tmp/refdesk-keys.json   # {"<client>": {"key": "...", "groups": ["group:default/marketing"]}}
+KEYS_FILE="$(mktemp)"
+"$EDITOR" "$KEYS_FILE"   # {"<client>": {"key": "...", "groups": ["group:default/marketing"]}}
 gcloud secrets versions add refdesk-keys \
   --project=acme-analytics-mcp \
-  --data-file=/tmp/refdesk-keys.json
-rm /tmp/refdesk-keys.json
+  --data-file="$KEYS_FILE"
+rm -f "$KEYS_FILE"
 ```
 
 `.gcloudignore` also excludes `keys.json`, `*.key.json` and `.env` files at any depth, so a copy left in the tree by mistake stays out of the build source archive. A file under any other name would be uploaded.

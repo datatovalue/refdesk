@@ -6,7 +6,7 @@ import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from refdesk.config import ColumnSpec, GatewayConfig, TableSpec
+from refdesk.config import ColumnSpec, GatewayConfig, TableSpec, canonical_type
 from refdesk.mcp_common import sanitize_control_and_bidi
 
 if TYPE_CHECKING:
@@ -304,22 +304,50 @@ _ACCEPTANCE_DAYS = 7
 _MAX_ACCEPTANCE_COLUMNS = 10
 
 
+# Ingestion-time partitioning's pseudo-columns are never in a contract; their types are fixed.
+_PSEUDO_PARTITION_TYPES = {"_PARTITIONTIME": "TIMESTAMP", "_PARTITIONDATE": "DATE"}
+
+
+def _ident(name: str) -> str:
+    """`name` as a quoted BigQuery identifier, so reserved words (`group`), names starting with a digit and
+    other names that are not plain identifiers still parse."""
+    return "`" + name.replace("\\", "\\\\").replace("`", "\\`") + "`"
+
+
+def _partition_type(spec: TableSpec) -> str:
+    """The canonical type of `spec`'s partition column; DATE when the contract does not type it."""
+    field_name = spec.partition_field or ""
+    if field_name.upper() in _PSEUDO_PARTITION_TYPES:
+        return _PSEUDO_PARTITION_TYPES[field_name.upper()]
+    column = spec.column_map().get(field_name.lower())
+    return (canonical_type(column.data_type) if column else None) or "DATE"
+
+
 def _partition_filter(spec: TableSpec | None, config: GatewayConfig) -> str:
-    """A WHERE condition on `spec`'s partition column that the gateway's partition guard accepts: the last 7
-    partition dates (fewer under a smaller `max_partition_span_days`), bounded on both sides as the guard's own
-    example is. Empty when the table needs no partition filter."""
+    """A WHERE condition on `spec`'s partition column that BigQuery type-checks and the gateway's partition guard
+    accepts: the last 7 partition dates (fewer under a smaller `max_partition_span_days`), bounded on both sides
+    as the guard's own example is, with bounds of the column's contracted type. An integer-range partition gets
+    placeholders the engineer replaces, since no range follows from the contract. Empty when the table needs no
+    partition filter."""
     if spec is None or not (spec.require_partition_filter and spec.partition_field):
         return ""
     days = min(_ACCEPTANCE_DAYS, config.limits.max_partition_span_days or _ACCEPTANCE_DAYS)
-    return f"{spec.partition_field} BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL {days - 1} DAY) AND CURRENT_DATE()"
+    column, kind = _ident(spec.partition_field), _partition_type(spec)
+    if kind == "INT64":
+        return f"{column} BETWEEN <min_partition_int> AND <max_partition_int> /* replace with a valid INT64 partition range */"
+    if kind == "TIMESTAMP":  # BigQuery does not coerce DATE to TIMESTAMP
+        return f"{column} BETWEEN TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL {days - 1} DAY) AND CURRENT_TIMESTAMP()"
+    if kind == "DATETIME":  # `-` INTERVAL, which the partition guard evaluates (DATETIME_SUB it does not)
+        return f"{column} BETWEEN CURRENT_DATETIME() - INTERVAL {days - 1} DAY AND CURRENT_DATETIME()"
+    return f"{column} BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL {days - 1} DAY) AND CURRENT_DATE()"
 
 
 def _readable_columns(spec: TableSpec | None, engine: PolicyEngine, groups: tuple[str, ...]) -> str:
-    """The first contracted columns `groups` may read on `spec`, since the gateway refuses `SELECT *` on a
+    """The first contracted columns `groups` may read on `spec`, quoted, since the gateway refuses `SELECT *` on a
     contracted table; `*` on a table without a contract."""
     if spec is None or not spec.columns:
         return "*"
-    names = [c.name for c in spec.columns if engine.can_access_column(groups, spec, c).allowed]
+    names = [_ident(c.name) for c in spec.columns if engine.can_access_column(groups, spec, c).allowed]
     return ", ".join(names[:_MAX_ACCEPTANCE_COLUMNS]) or "*"
 
 
@@ -451,11 +479,12 @@ def synthesize_ticket(
                 f"        # {privacy_note}"
             ),
         })
+        # A plain projection: BigQuery cannot GROUP BY a GEOGRAPHY or JSON column, both valid contract types.
         acceptance_sql = (
-            f"SELECT `{src.column}`, COUNT(*) AS row_count\n"
+            f"SELECT {_ident(src.column)}\n"
             f"FROM `{target.fq_name}`\n"
             f"{_where(_partition_filter(target, config))}"
-            f"GROUP BY 1 ORDER BY 2 DESC LIMIT 20"
+            f"LIMIT 20"
         )
 
     elif root_cause == "unexposed_existing_column":
@@ -490,14 +519,14 @@ def synthesize_ticket(
             }
         )
         acceptance_sql = (
-            f"SELECT {src.column}, COUNT(*) AS row_count\n"
+            f"SELECT {_ident(src.column)}, COUNT(*) AS row_count\n"
             f"FROM `{target_table_fq}`\n"
             f"{_where(_partition_filter(target_spec, config))}"
             f"GROUP BY 1 ORDER BY 2 DESC LIMIT 20"
         )
 
     elif root_cause == "missing_metric_definition":
-        metric_slug = re.sub(r"[^a-z0-9_]+", "_", (feedback.stuck_metric or entity_label).lower()).strip("_")
+        metric_slug = re.sub(r"[^a-z0-9_]+", "_", (feedback.stuck_metric or entity_label).lower()).strip("_") or "metric_value"
         title = f"Add canonical metric {_code(metric_slug)} to semantic layer"
         proposed.append(
             {
@@ -530,7 +559,7 @@ def synthesize_ticket(
         acceptance_sql = (
             f"-- 1. get_metric(\"{metric_slug}\") returns the canonical definition (not found until it is declared).\n"
             f"-- 2. Replace the expression with its canonical_sql and compare the result with the expected value.\n"
-            f"SELECT SAFE_DIVIDE(SUM(<numerator>), SUM(<denominator>)) AS {metric_slug}\n"
+            f"SELECT SAFE_DIVIDE(SUM(<numerator>), SUM(<denominator>)) AS {_ident(metric_slug)}\n"
             f"FROM `{target_table_fq}`\n"
             f"{_where(_partition_filter(target_spec, config))}"
         ).rstrip()

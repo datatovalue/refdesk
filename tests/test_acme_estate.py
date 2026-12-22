@@ -1,3 +1,4 @@
+import dataclasses
 import json
 from pathlib import Path
 from zipfile import ZipFile
@@ -113,14 +114,14 @@ MARKETING = ("group:default/marketing",)
 DISCOUNT_CODE = '      - {name: discount_code, logicalType: string, physicalType: STRING, description: "Discount code."}\n'
 
 
-def _estate_with_discount_code(tmp_path):
-    """A copy of the Acme estate whose orders_daily contract exposes discount_code: the ticket, delivered."""
+def _estate_with_discount_code(tmp_path, column=DISCOUNT_CODE):
+    """A copy of the Acme estate whose orders_daily contract exposes `column` (discount_code): the ticket, delivered."""
     import shutil
 
     root = tmp_path / "acme"
     shutil.copytree(ESTATE, root)
     contract = root / "contracts" / "commerce" / "orders_daily.odcs.yaml"
-    contract.write_text(contract.read_text(encoding="utf-8") + DISCOUNT_CODE, encoding="utf-8")
+    contract.write_text(contract.read_text(encoding="utf-8") + column, encoding="utf-8")
     return load_gateway_config(root / "gateway.yaml")
 
 
@@ -146,7 +147,7 @@ def test_the_discount_code_ticket_acceptance_sql_passes_once_its_change_ships(tm
         config=load_gateway_config(GATEWAY), feedback=feedback, telemetry=telemetry, warehouse_matches=[match],
     )
     assert ticket.root_cause == "unexposed_existing_column"
-    assert "order_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 6 DAY) AND CURRENT_DATE()" in ticket.acceptance_sql
+    assert "WHERE `order_date` BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 6 DAY) AND CURRENT_DATE()\n" in ticket.acceptance_sql
     # Before the change ships the column is refused as uncontracted, not for a missing partition filter...
     with pytest.raises(QueryRejected) as before:
         _gateway_accepts(load_gateway_config(GATEWAY), ticket.acceptance_sql)
@@ -194,6 +195,144 @@ def test_schema_ambiguity_acceptance_sql_reads_only_permitted_columns_within_the
     assert ticket.root_cause == "schema_or_skill_ambiguity"
     assert "SELECT *" not in ticket.acceptance_sql
     _gateway_accepts(config, ticket.acceptance_sql)
+
+
+@pytest.mark.parametrize("kind", ["GEOGRAPHY", "JSON"])
+def test_contract_only_acceptance_sql_is_a_plain_projection_every_column_type_allows(tmp_path, kind):
+    """BigQuery can select a GEOGRAPHY or JSON column but not GROUP BY it, so the check never groups."""
+    from refdesk.triage import FeedbackInput, TelemetryEvidence
+
+    feedback = FeedbackInput(
+        feedback_id="fb_0123456789abcdef", kind="data_gap", urgency="normal", summary="We need the delivery area.",
+        missing_entity="delivery_area", related_tables=("curated_mart.orders_daily",),
+    )
+    match = ColumnLocation("acme-analytics", "curated_mart", "orders_daily", "delivery_area", kind, "curated")
+    ticket = synthesize_ticket(
+        config=load_gateway_config(GATEWAY), feedback=feedback, telemetry=TelemetryEvidence(), warehouse_matches=[match],
+    )
+    assert ticket.root_cause == "unexposed_existing_column"
+    assert ticket.acceptance_sql == (
+        "SELECT `delivery_area`\n"
+        "FROM `acme-analytics.curated_mart.orders_daily`\n"
+        "WHERE `order_date` BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 6 DAY) AND CURRENT_DATE()\n"
+        "LIMIT 20"
+    )
+    delivered = _estate_with_discount_code(
+        tmp_path, f'      - {{name: delivery_area, logicalType: object, physicalType: {kind}, description: "Area."}}\n')
+    _gateway_accepts(delivered, ticket.acceptance_sql)
+
+
+STANDALONE = ROOT / "examples" / "standalone" / "gateway.yaml"
+ANALYTICS = ("group:default/analytics",)
+
+
+def _orders_daily(tmp_path, partition, kind, extra=(), span=None):
+    """examples/standalone with orders_daily partitioned on column `partition` of contract type `kind` (None: untyped),
+    `extra` (name, type) columns and an optional `max_partition_span_days`. Its executable metric is dropped, since
+    it is bounded on order_date."""
+    doc = yaml.safe_load(STANDALONE.read_text(encoding="utf-8"))
+    doc.pop("metrics")
+    table = doc["tables"][0]
+    table["partition_field"] = partition
+    table["columns"] = [
+        *(c for c in table["columns"] if c["name"] != "order_date"),
+        {"name": partition, **({"type": kind} if kind else {})},
+        *({"name": name, "type": type_} for name, type_ in extra),
+    ]
+    if span:
+        doc["bigquery"]["limits"]["max_partition_span_days"] = span
+    path = tmp_path / "gateway.yaml"
+    path.write_text(yaml.safe_dump(doc), encoding="utf-8")
+    return load_gateway_config(path)
+
+
+def _ambiguity_ticket(config, column="net_revenue_eur"):
+    from refdesk.triage import FeedbackInput, TelemetryEvidence
+
+    feedback = FeedbackInput(
+        feedback_id="fb_0123456789abcdef", kind="wrong_number", urgency="normal", summary="The numbers look off.",
+        missing_entity=column, related_tables=("curated.orders_daily",),
+    )
+    match = ColumnLocation("acme-dwh", "curated", "orders_daily", column, "NUMERIC", "curated")
+    ticket = synthesize_ticket(config=config, feedback=feedback, telemetry=TelemetryEvidence(), warehouse_matches=[match])
+    assert ticket.root_cause == "schema_or_skill_ambiguity"
+    return ticket
+
+
+@pytest.mark.parametrize(("kind", "bound"), [
+    (None, "BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL {n} DAY) AND CURRENT_DATE()"),
+    ("DATE", "BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL {n} DAY) AND CURRENT_DATE()"),
+    # BigQuery does not coerce DATE to TIMESTAMP, so a DATE bound on a TIMESTAMP column fails the dry run.
+    ("TIMESTAMP", "BETWEEN TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL {n} DAY) AND CURRENT_TIMESTAMP()"),
+    ("timestamp", "BETWEEN TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL {n} DAY) AND CURRENT_TIMESTAMP()"),
+    ("DATETIME", "BETWEEN CURRENT_DATETIME() - INTERVAL {n} DAY AND CURRENT_DATETIME()"),
+])
+@pytest.mark.parametrize("span", [None, 7, 3, 1])
+def test_acceptance_sql_bounds_the_partition_with_values_of_its_contracted_type(tmp_path, kind, bound, span):
+    config = _orders_daily(tmp_path, "order_date", kind, span=span)
+    sql = _ambiguity_ticket(config).acceptance_sql
+    assert f"WHERE `order_date` {bound.format(n=min(7, span or 7) - 1)}\n" in sql
+    # The gateway's own partition guard (Layers 1-3, with any span cap) accepts it.
+    assert _gateway_accepts(config, sql, ANALYTICS).has_date_filter
+
+
+@pytest.mark.parametrize(("partition", "bound"), [
+    ("_PARTITIONTIME", "TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 6 DAY) AND CURRENT_TIMESTAMP()"),
+    ("_PARTITIONDATE", "DATE_SUB(CURRENT_DATE(), INTERVAL 6 DAY) AND CURRENT_DATE()"),
+])
+def test_ingestion_time_pseudo_columns_get_bounds_of_their_fixed_type(partition, bound):
+    from refdesk.config import QueryLimits, TableSpec
+    from refdesk.triage import _partition_filter
+
+    spec = TableSpec(dataset_id="curated.events", project="acme-dwh", dataset="curated", table="events",
+                     partition_field=partition, require_partition_filter=True)
+    config = dataclasses.replace(load_gateway_config(STANDALONE), limits=QueryLimits())
+    assert _partition_filter(spec, config) == f"`{partition}` BETWEEN {bound}"
+
+
+@pytest.mark.parametrize("kind", ["INT64", "integer"])
+def test_an_integer_range_partition_gets_placeholders_instead_of_date_bounds(tmp_path, kind):
+    from refdesk.query_guard import QueryRejected
+
+    config = _orders_daily(tmp_path, "customer_bucket", kind)
+    sql = _ambiguity_ticket(config).acceptance_sql
+    assert ("WHERE `customer_bucket` BETWEEN <min_partition_int> AND <max_partition_int> "
+            "/* replace with a valid INT64 partition range */\n") in sql
+    assert "CURRENT_DATE" not in sql
+    with pytest.raises(QueryRejected):  # nothing passes until the engineer supplies the range
+        _gateway_accepts(config, sql, ANALYTICS)
+    _gateway_accepts(config, sql.replace("<min_partition_int>", "0").replace("<max_partition_int>", "99"), ANALYTICS)
+
+
+def test_acceptance_sql_quotes_reserved_word_columns_and_partition(tmp_path):
+    config = _orders_daily(tmp_path, "select", "DATE", extra=(("group", "STRING"), ("order", "INT64")), span=7)
+    sql = _ambiguity_ticket(config, column="group").acceptance_sql
+    assert sql.startswith("SELECT `orders`, `sessions`, `net_revenue_eur`, `select`, `group`, `order`\n")
+    assert "WHERE `select` BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 6 DAY) AND CURRENT_DATE()\n" in sql
+    facts = _gateway_accepts(config, sql, ANALYTICS)
+    assert {"select", "group", "order"} <= set(facts.referenced_columns)
+
+
+@pytest.mark.parametrize(("name", "alias"), [
+    ("7 day retention", "7_day_retention"),
+    ("order", "order"),
+    ("???", "metric_value"),
+])
+def test_metric_acceptance_sql_alias_parses_for_any_metric_name(name, alias):
+    from refdesk.triage import FeedbackInput, TelemetryEvidence
+
+    config = load_gateway_config(GATEWAY)
+    feedback = FeedbackInput(
+        feedback_id="fb_0123456789abcdef", kind="missing_metric", urgency="normal",
+        summary="We need this metric.", stuck_metric=name, related_tables=("curated_mart.orders_daily",),
+    )
+    ticket = synthesize_ticket(config=config, feedback=feedback, telemetry=TelemetryEvidence(), warehouse_matches=[])
+    assert ticket.root_cause == "missing_metric_definition"
+    assert f'get_metric("{alias}")' in ticket.acceptance_sql
+    assert f"AS `{alias}`\n" in ticket.acceptance_sql
+    filled = ticket.acceptance_sql.replace(
+        "SAFE_DIVIDE(SUM(<numerator>), SUM(<denominator>))", "SAFE_DIVIDE(SUM(net_revenue_eur), SUM(orders))")
+    _gateway_accepts(config, filled)
 
 
 def test_acme_synth_ticket_runs_offline(capsys):
