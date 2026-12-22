@@ -62,14 +62,15 @@ terraform init
 terraform apply -var-file=terraform.tfvars
 ```
 
-Add the connector keys to Secret Manager from a file, never on the command line. Write the file outside the repository, because Stage 2 uploads the repository root to Cloud Build, and delete it once the secret version exists. `mktemp` creates a new file with a unique name that only you can read, so two rollouts on one machine never share it:
+Add the connector keys to Secret Manager from a file, never on the command line. Write the file outside the repository, because Stage 2 uploads the repository root to Cloud Build, and delete it afterwards. `mktemp` creates a new file with a unique name that only you can read, so two rollouts on one machine never share it. The upload runs only if the editor exits cleanly and the file is not empty, and the file is deleted either way:
 
 ```bash
 KEYS_FILE="$(mktemp)"
-"$EDITOR" "$KEYS_FILE"   # {"<client>": {"key": "...", "groups": ["group:default/marketing"]}}
-gcloud secrets versions add refdesk-keys \
-  --project=acme-analytics-mcp \
-  --data-file="$KEYS_FILE"
+# Write {"<client>": {"key": "...", "groups": ["group:default/marketing"]}} to the file, then save and quit.
+${EDITOR:-vi} "$KEYS_FILE" && test -s "$KEYS_FILE" &&
+  gcloud secrets versions add refdesk-keys \
+    --project=acme-analytics-mcp \
+    --data-file="$KEYS_FILE"
 rm -f "$KEYS_FILE"
 ```
 

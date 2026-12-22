@@ -1,5 +1,6 @@
 import dataclasses
 import json
+import re
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -226,17 +227,17 @@ STANDALONE = ROOT / "examples" / "standalone" / "gateway.yaml"
 ANALYTICS = ("group:default/analytics",)
 
 
-def _orders_daily(tmp_path, partition, kind, extra=(), span=None):
+def _orders_daily(tmp_path, partition, kind, extra=(), span=None, listed=True):
     """examples/standalone with orders_daily partitioned on column `partition` of contract type `kind` (None: untyped),
-    `extra` (name, type) columns and an optional `max_partition_span_days`. Its executable metric is dropped, since
-    it is bounded on order_date."""
+    left out of the column contract unless `listed`, `extra` (name, type) columns and an optional
+    `max_partition_span_days`. Its executable metric is dropped, since it is bounded on order_date."""
     doc = yaml.safe_load(STANDALONE.read_text(encoding="utf-8"))
     doc.pop("metrics")
     table = doc["tables"][0]
     table["partition_field"] = partition
     table["columns"] = [
         *(c for c in table["columns"] if c["name"] != "order_date"),
-        {"name": partition, **({"type": kind} if kind else {})},
+        *([{"name": partition, **({"type": kind} if kind else {})}] if listed else []),
         *({"name": name, "type": type_} for name, type_ in extra),
     ]
     if span:
@@ -263,9 +264,9 @@ def _ambiguity_ticket(config, column="net_revenue_eur"):
     (None, "BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL {n} DAY) AND CURRENT_DATE()"),
     ("DATE", "BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL {n} DAY) AND CURRENT_DATE()"),
     # BigQuery does not coerce DATE to TIMESTAMP, so a DATE bound on a TIMESTAMP column fails the dry run.
-    ("TIMESTAMP", "BETWEEN TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL {n} DAY) AND CURRENT_TIMESTAMP()"),
-    ("timestamp", "BETWEEN TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL {n} DAY) AND CURRENT_TIMESTAMP()"),
-    ("DATETIME", "BETWEEN CURRENT_DATETIME() - INTERVAL {n} DAY AND CURRENT_DATETIME()"),
+    ("TIMESTAMP", "BETWEEN CAST(DATE_SUB(CURRENT_DATE(), INTERVAL {n} DAY) AS TIMESTAMP) AND CURRENT_TIMESTAMP()"),
+    ("timestamp", "BETWEEN CAST(DATE_SUB(CURRENT_DATE(), INTERVAL {n} DAY) AS TIMESTAMP) AND CURRENT_TIMESTAMP()"),
+    ("DATETIME", "BETWEEN CAST(DATE_SUB(CURRENT_DATE(), INTERVAL {n} DAY) AS DATETIME) AND CURRENT_DATETIME()"),
 ])
 @pytest.mark.parametrize("span", [None, 7, 3, 1])
 def test_acceptance_sql_bounds_the_partition_with_values_of_its_contracted_type(tmp_path, kind, bound, span):
@@ -276,8 +277,37 @@ def test_acceptance_sql_bounds_the_partition_with_values_of_its_contracted_type(
     assert _gateway_accepts(config, sql, ANALYTICS).has_date_filter
 
 
+# A fixed clock at midday UTC, for evaluating a generated bound outside BigQuery.
+_MIDDAY = {"CURRENT_DATE()": "DATE '2026-12-22'", "CURRENT_TIMESTAMP()": "TIMESTAMP '2026-12-22 12:00:00+00'",
+           "CURRENT_DATETIME()": "DATETIME '2026-12-22 12:00:00'"}
+
+
+@pytest.mark.parametrize(("kind", "duckdb_type"), [("TIMESTAMP", "TIMESTAMPTZ"), ("DATETIME", "TIMESTAMP")])
+def test_a_one_day_span_reads_all_of_today_from_midnight_utc(tmp_path, kind, duckdb_type):
+    """With max_partition_span_days: 1 the range starts at midnight UTC, not at the current instant: at midday it still
+    matches the UTC-midnight ingestion partition and rows from earlier today. DuckDB evaluates the bound."""
+    import duckdb
+    import sqlglot
+
+    config = _orders_daily(tmp_path, "order_date", kind, span=1)
+    sql = _ambiguity_ticket(config).acceptance_sql
+    condition = re.search(r"\nWHERE (.+)\n", sql).group(1)
+    for call, value in _MIDDAY.items():
+        condition = condition.replace(call, value)
+    db = duckdb.connect()
+    db.execute("SET TimeZone = 'UTC'")
+    db.execute(f"CREATE TABLE orders_daily (order_date {duckdb_type})")
+    db.execute("INSERT INTO orders_daily VALUES ('2026-12-21 23:59:59'), ('2026-12-22 00:00:00'), "
+               "('2026-12-22 09:30:00'), ('2026-12-22 12:00:00')")
+    query = sqlglot.transpile(f"SELECT order_date FROM orders_daily WHERE {condition} ORDER BY 1",
+                              read="bigquery", write="duckdb")[0]
+    matched = [str(value)[:19] for value, in db.execute(query).fetchall()]
+    assert matched == ["2026-12-22 00:00:00", "2026-12-22 09:30:00", "2026-12-22 12:00:00"]
+    assert _gateway_accepts(config, sql, ANALYTICS).has_date_filter
+
+
 @pytest.mark.parametrize(("partition", "bound"), [
-    ("_PARTITIONTIME", "TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 6 DAY) AND CURRENT_TIMESTAMP()"),
+    ("_PARTITIONTIME", "CAST(DATE_SUB(CURRENT_DATE(), INTERVAL 6 DAY) AS TIMESTAMP) AND CURRENT_TIMESTAMP()"),
     ("_PARTITIONDATE", "DATE_SUB(CURRENT_DATE(), INTERVAL 6 DAY) AND CURRENT_DATE()"),
 ])
 def test_ingestion_time_pseudo_columns_get_bounds_of_their_fixed_type(partition, bound):
@@ -298,10 +328,77 @@ def test_an_integer_range_partition_gets_placeholders_instead_of_date_bounds(tmp
     sql = _ambiguity_ticket(config).acceptance_sql
     assert ("WHERE `customer_bucket` BETWEEN <min_partition_int> AND <max_partition_int> "
             "/* replace with a valid INT64 partition range */\n") in sql
-    assert "CURRENT_DATE" not in sql
+    assert "CURRENT_DATE" not in sql and not sql.startswith("--")
     with pytest.raises(QueryRejected):  # nothing passes until the engineer supplies the range
         _gateway_accepts(config, sql, ANALYTICS)
     _gateway_accepts(config, sql.replace("<min_partition_int>", "0").replace("<max_partition_int>", "99"), ANALYTICS)
+
+
+def test_an_integer_range_partition_under_a_day_span_cap_says_why_the_gateway_refuses_it(tmp_path):
+    from refdesk.query_guard import QueryRejected
+
+    config = _orders_daily(tmp_path, "customer_bucket", "INT64", span=7)
+    sql = _ambiguity_ticket(config).acceptance_sql
+    assert sql.startswith(
+        "-- bigquery.limits.max_partition_span_days evaluates only date and time partition bounds, so Refdesk\n"
+        "-- refuses this integer-range filter whatever range it covers: run this check directly in BigQuery, or\n"
+        "-- through a Refdesk gateway without a day-span cap.\n"
+        "SELECT ")
+    with pytest.raises(QueryRejected) as refused:  # even with a valid range filled in
+        _gateway_accepts(config, sql.replace("<min_partition_int>", "0").replace("<max_partition_int>", "99"), ANALYTICS)
+    assert refused.value.error_class == "partition_span_exceeded"
+
+
+def test_an_ingestion_time_partition_the_contract_does_not_list_is_named_as_a_prerequisite(tmp_path):
+    from refdesk.query_guard import QueryRejected
+
+    config = _orders_daily(tmp_path, "_PARTITIONTIME", None, listed=False)
+    sql = _ambiguity_ticket(config).acceptance_sql
+    assert sql.startswith(
+        "-- Prerequisite: add _PARTITIONTIME to the column contract of curated.orders_daily. Refdesk refuses a column\n"
+        "-- the contract does not list, ingestion-time pseudo-columns included, so this check fails through Refdesk\n"
+        "-- until then.\n"
+        "SELECT ")
+    with pytest.raises(QueryRejected) as refused:  # the reason the ticket gives
+        _gateway_accepts(config, sql, ANALYTICS)
+    assert refused.value.error_class == "uncontracted_column"
+    assert refused.value.denied_resource.lower() == "curated.orders_daily._partitiontime"
+
+
+@pytest.mark.parametrize("span", [None, 1])
+@pytest.mark.parametrize("partition", ["_PARTITIONTIME", "_PARTITIONDATE"])
+def test_an_ingestion_time_partition_the_contract_lists_passes_the_gateway(tmp_path, partition, span):
+    config = _orders_daily(tmp_path, partition, None, span=span)
+    sql = _ambiguity_ticket(config).acceptance_sql
+    # No prerequisite, and the pseudo-column is not projected: BigQuery selects one only under an alias.
+    assert sql.startswith("SELECT `orders`, `sessions`, `net_revenue_eur`\n")
+    assert f"WHERE `{partition}` BETWEEN " in sql
+    assert _gateway_accepts(config, sql, ANALYTICS).has_date_filter
+
+
+@pytest.mark.parametrize(("entity", "column"), [
+    ("group", "`group`"),
+    ("orders_daily.customer_group", "orders_daily.customer_group"),  # a dotted or free-text label is left as written
+])
+def test_missing_source_data_acceptance_sql_quotes_a_single_column_name(tmp_path, entity, column):
+    from refdesk.triage import FeedbackInput, TelemetryEvidence
+
+    feedback = FeedbackInput(
+        feedback_id="fb_0123456789abcdef", kind="data_gap", urgency="normal", summary="We need the customer group.",
+        missing_entity=entity, related_tables=("curated.orders_daily",),
+    )
+    config = _orders_daily(tmp_path, "order_date", "DATE", span=7)
+    ticket = synthesize_ticket(config=config, feedback=feedback, telemetry=TelemetryEvidence(), warehouse_matches=[])
+    assert ticket.root_cause == "missing_source_data"
+    assert ticket.acceptance_sql == (
+        f"SELECT {column}\n"
+        "FROM `acme-dwh.curated.orders_daily`\n"
+        f"WHERE `order_date` BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 6 DAY) AND CURRENT_DATE() AND {column} IS NOT NULL\n"
+        "LIMIT 10"
+    )
+    if entity == "group":  # once ingestion lands the column and the contract lists it, the check passes the gateway
+        delivered = _orders_daily(tmp_path, "order_date", "DATE", extra=(("group", "STRING"),), span=7)
+        assert "group" in _gateway_accepts(delivered, ticket.acceptance_sql, ANALYTICS).referenced_columns
 
 
 def test_acceptance_sql_quotes_reserved_word_columns_and_partition(tmp_path):

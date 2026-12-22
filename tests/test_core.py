@@ -824,12 +824,60 @@ def test_gcloudignore_keeps_connector_keys_out_of_the_cloud_build_upload(tmp_pat
     assert {"keys.json", "*.key.json"} <= set((ROOT / ".gitignore").read_text(encoding="utf-8").split())
 
 
+DEPLOY_GUIDE = ROOT / "site" / "src" / "content" / "docs" / "docs" / "deploy-gcp.mdx"
+
+
 def test_deploy_guide_stages_connector_keys_in_a_private_unique_temp_file():
     # A fixed /tmp name can be pre-created or shared by two rollouts; mktemp makes a new 0600 file each time.
-    guide = (ROOT / "site" / "src" / "content" / "docs" / "docs" / "deploy-gcp.mdx").read_text(encoding="utf-8")
-    for line in ('KEYS_FILE="$(mktemp)"', '"$EDITOR" "$KEYS_FILE"', '--data-file="$KEYS_FILE"', 'rm -f "$KEYS_FILE"'):
+    guide = DEPLOY_GUIDE.read_text(encoding="utf-8")
+    for line in ('KEYS_FILE="$(mktemp)"', '${EDITOR:-vi} "$KEYS_FILE" && test -s "$KEYS_FILE" &&',
+                 '--data-file="$KEYS_FILE"', 'rm -f "$KEYS_FILE"'):
         assert line in guide
     assert "/tmp/refdesk-keys.json" not in guide and "umask" not in guide
+
+
+_FAKE_EDITORS = {
+    "vi": 'printf \'{"acme": {"key": "k"}}\' > "$1"',  # EDITOR unset
+    "code": '[ "$1" = --wait ] && shift; printf \'{"acme": {"key": "k"}}\' > "$1"',  # EDITOR='code --wait'
+    "quit-unsaved": "exit 0",
+    "crash": 'printf \'{"acme": \' > "$1"; exit 1',
+}
+
+
+@pytest.mark.parametrize(("editor", "uploaded"), [
+    (None, True), ("code --wait", True), ("quit-unsaved", False), ("crash", False),
+])
+def test_deploy_guide_uploads_connector_keys_only_after_a_clean_edit_and_always_deletes_them(tmp_path, editor, uploaded):
+    """The guide's own snippet, run by bash with stand-in editors and gcloud: an unset EDITOR falls back to vi, an
+    EDITOR with arguments works, an empty or failed edit uploads nothing, and the keys file never outlives it."""
+    import os
+    import subprocess
+
+    guide = DEPLOY_GUIDE.read_text(encoding="utf-8")
+    snippet = re.search(r'```bash\n(KEYS_FILE="\$\(mktemp\)".*?)```', guide, re.S).group(1)
+    bin_dir, temp_dir, log = tmp_path / "bin", tmp_path / "tmp", tmp_path / "gcloud.log"
+    bin_dir.mkdir()
+    temp_dir.mkdir()
+    stand_ins = {
+        **_FAKE_EDITORS,
+        # Logs its arguments, then the file its last one (--data-file) names.
+        "gcloud": f'printf "%s\\n" "$@" > {shlex.quote(str(log))}; for a; do :; done; cat "${{a#--data-file=}}" >> {shlex.quote(str(log))}',
+        # The real mktemp, in a directory this test can inspect (macOS's ignores TMPDIR).
+        "mktemp": f'exec /usr/bin/mktemp {shlex.quote(str(temp_dir))}/tmp.XXXXXXXX',
+    }
+    for name, body in stand_ins.items():
+        (bin_dir / name).write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+        (bin_dir / name).chmod(0o755)
+    env = {"PATH": f"{bin_dir}{os.pathsep}/usr/bin{os.pathsep}/bin"}
+    if editor:
+        env["EDITOR"] = editor
+    subprocess.run(["bash", "-c", snippet], env=env, check=False, capture_output=True, timeout=30)
+    assert log.exists() is uploaded
+    if uploaded:
+        assert re.fullmatch(rf'secrets\nversions\nadd\nrefdesk-keys\n--project=acme-analytics-mcp\n'
+                            rf'--data-file={re.escape(str(temp_dir))}/tmp\.\w+\n{{"acme": {{"key": "k"}}}}',
+                            log.read_text(encoding="utf-8"))
+    assert list(temp_dir.iterdir()) == []
 
 
 def _standalone_with(tmp_path: Path, **sections) -> Path:

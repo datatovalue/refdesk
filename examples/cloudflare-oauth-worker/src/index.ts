@@ -253,18 +253,23 @@ function isWebRedirect(redirectUri: string): boolean {
 
 /**
  * The redirect URI as the consent page prints it: the parsed URL, which is ASCII (punycode host, percent-encoded path
- * and query), so a bidi override or a look-alike letter in the path cannot disguise it; cut at
- * MAX_REDIRECT_URI_CHARS for a client registered before DCR enforced that length or listed by a CIMD document. The
- * provider has already parsed this URI, so the raw fallback is never reached in practice.
+ * and query), so a bidi override or a look-alike letter in the path cannot disguise it; the raw string if it does not
+ * parse. The provider has already parsed a URI it signs in with, so that fallback is never printed in practice.
+ */
+function serializedRedirect(redirectUri: string): string {
+  try {
+    return new URL(redirectUri).href;
+  } catch {
+    return redirectUri;
+  }
+}
+
+/**
+ * `serializedRedirect`, cut at MAX_REDIRECT_URI_CHARS for a client registered before DCR enforced that length or
+ * listed by a CIMD document.
  */
 function displayedRedirect(redirectUri: string): string {
-  let href = redirectUri;
-  try {
-    href = new URL(redirectUri).href;
-  } catch {
-    // keep the raw string
-  }
-  return truncate(href, MAX_REDIRECT_URI_CHARS);
+  return truncate(serializedRedirect(redirectUri), MAX_REDIRECT_URI_CHARS);
 }
 
 function parseHttpsUrl(value: string | undefined, setting: string): URL {
@@ -792,18 +797,21 @@ function fetchesStrictlyPublic(): boolean {
 }
 
 /**
- * DCR refuses (RFC 7591 `invalid_redirect_uri`) a redirect URI longer than MAX_REDIRECT_URI_CHARS and, with
- * ALLOWED_REDIRECT_HOSTS, a client whose http(s) redirect URIs are not all allowed or that lists no allowed one. A
- * private-use URI beside them (Cursor lists `cursor://anysphere.cursor-mcp/oauth/callback`) is ignored: the provider
- * never sends it a code, and /authorize, consent and the callback refuse it on their own.
+ * DCR refuses (RFC 7591 `invalid_redirect_uri`) a redirect URI longer than MAX_REDIRECT_URI_CHARS as written or as
+ * the consent page prints it (percent-encoding can triple a Unicode path), so the page never cuts a registered one;
+ * and, with ALLOWED_REDIRECT_HOSTS, a client whose http(s) redirect URIs are not all allowed or that lists no allowed
+ * one. A private-use URI beside them (Cursor lists `cursor://anysphere.cursor-mcp/oauth/callback`) is ignored: the
+ * provider never sends it a code, and /authorize, consent and the callback refuse it on their own.
  */
 function refuseDisallowedRedirects(config: Config) {
   return ({ clientMetadata }: { clientMetadata: Record<string, unknown> }) => {
     const uris: unknown[] = Array.isArray(clientMetadata.redirect_uris) ? clientMetadata.redirect_uris : [];
-    if (uris.some((uri) => typeof uri === "string" && uri.length > MAX_REDIRECT_URI_CHARS)) {
+    const tooLong = (uri: string) =>
+      uri.length > MAX_REDIRECT_URI_CHARS || serializedRedirect(uri).length > MAX_REDIRECT_URI_CHARS;
+    if (uris.some((uri) => typeof uri === "string" && tooLong(uri))) {
       return {
         code: "invalid_redirect_uri",
-        description: `A redirect URI is longer than ${MAX_REDIRECT_URI_CHARS} characters.`,
+        description: `A redirect URI is longer than ${MAX_REDIRECT_URI_CHARS} characters as written or percent-encoded.`,
         status: 400,
       };
     }

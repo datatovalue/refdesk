@@ -1871,6 +1871,34 @@ describe("consent page details", () => {
     expect(env.kv.keys("client:")).toHaveLength(1);
   });
 
+  /** A redirect URI with a Cyrillic path whose percent-encoded form (`а` is `%D0%B0`) is exactly 2,048 characters. */
+  function unicodeRedirectOf2048() {
+    const base = `${CLIENT_REDIRECT}/`;
+    const letters = Math.floor((2048 - base.length) / 6);
+    const redirect = `${base}${"x".repeat(2048 - base.length - 6 * letters)}${"а".repeat(letters)}`;
+    expect(new URL(redirect).href).toHaveLength(2048);
+    return redirect;
+  }
+
+  it("registers a Unicode redirect URI of 2,048 percent-encoded characters and prints it whole", async () => {
+    const redirect = unicodeRedirectOf2048();
+    const html = await consentFor(makeEnv(), redirect);
+    const printed = /<dt>Full address that receives access<\/dt><dd><code>([^<]*)<\/code><\/dd>/.exec(html)?.[1] ?? "";
+    expect(printed).toBe(new URL(redirect).href);
+    expect(printed).not.toContain("…");
+  });
+
+  it("refuses a Unicode redirect URI under 2,048 characters as written but longer percent-encoded", async () => {
+    const env = makeEnv();
+    const redirect = `${unicodeRedirectOf2048()}а`;
+    expect(redirect.length).toBeLessThan(2048);
+    expect(new URL(redirect).href).toHaveLength(2054);
+    const response = await register(env, [redirect]);
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: "invalid_redirect_uri" });
+    expect(env.kv.keys("client:")).toHaveLength(0);
+  });
+
   it("cuts a longer redirect URI that a client registered another way at 2,048 characters", async () => {
     const env = makeEnv();
     await call(env, "/.well-known/jwks.json"); // a Worker route: the provider attaches OAUTH_PROVIDER to the env
