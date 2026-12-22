@@ -23,7 +23,8 @@ CONTRACT = "contracts/commerce/web_sessions_daily.odcs.yaml"
 SEMANTIC = "semantic/commerce.ossie.yaml"
 NEW_COLUMN = (
     '      - {name: checkout_completes, logicalType: integer, physicalType: INT64, required: true, '
-    'description: "Number of sessions that completed checkout."}\n'
+    'description: "Number of sessions that completed checkout.",\n'
+    "         customProperties: [{property: personalData, value: none, vendor: acme}]}\n"
 )
 NEW_METRIC = """\
   - name: checkout_rate

@@ -18,9 +18,9 @@ tables:
     partition_field: "order_date"
     require_partition_filter: true
     columns:
-      - {name: order_date, type: DATE}
-      - {name: orders, type: INT64}
-      - {name: sessions, type: INT64}
+      - {name: order_date, type: DATE, personal_data: "none"}
+      - {name: orders, type: INT64, personal_data: "none"}
+      - {name: sessions, type: INT64, personal_data: "none"}
       - {name: buyer_email_hash, type: STRING, personal_data: "indirect"}
 
 metrics:

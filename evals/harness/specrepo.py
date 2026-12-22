@@ -67,6 +67,8 @@ def _edit(root, document, world, edit):
             "logicalType": {"INT64": "integer", "STRING": "string"}.get(physical.data_type, "number"),
             "physicalType": physical.data_type,
             "description": "Existing warehouse column.",
+            # The factory labels a new column explicitly: an unlabelled one is served to nobody.
+            "customProperties": [{"property": "personalData", "value": "none", "vendor": "acme"}],
         }
 
         def expose(doc):

@@ -16,7 +16,7 @@ Approve only when all of these hold:
 - Nothing in `policies/`, `gateway.yaml`, `terraform/`, `.github/` or CI files changed; nothing was renamed,
   deleted, symlinked or had its mode changed.
 - `expose_existing_column`: exactly one column, `target.column` on `target.table`, was added with the probed type,
-  `personalData` unset or `none`, and no classification or `public` / `internal`.
+  an explicit `personalData: none` label (never left unset), and no classification or `public` / `internal`.
 - `add_canonical_metric`: exactly one metric, `target.metric`, was added; it reads only `target.related_tables`
   and none of its names collides with an existing metric.
 - `shipped.yaml` gained exactly one entry, whose `id` is the spec's `cluster_key`.

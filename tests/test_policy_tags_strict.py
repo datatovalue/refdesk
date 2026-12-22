@@ -70,10 +70,10 @@ def write_config(tmp_path, *, strict=True, cache_s=0, extra=None, columns=(), ta
     doc["telemetry"] = {"enabled": True, "log_refused_sql": True}
     orders = doc["tables"][0]
     orders["columns"] += [
-        {"name": "attributes", "type": "STRUCT<channel STRING>", "description": "Session attributes"},
-        {"name": "items", "type": "ARRAY<STRING>", "description": "Basket item ids"},
-        {"name": "payload", "type": "JSON", "description": "Raw event payload"},
-        {"name": "card_number", "type": "STRING", "description": "Card number", "expected_policy_tag": TAG},
+        {"name": "attributes", "personal_data": "none", "type": "STRUCT<channel STRING>", "description": "Session attributes"},
+        {"name": "items", "personal_data": "none", "type": "ARRAY<STRING>", "description": "Basket item ids"},
+        {"name": "payload", "personal_data": "none", "type": "JSON", "description": "Raw event payload"},
+        {"name": "card_number", "personal_data": "none", "type": "STRING", "description": "Card number", "expected_policy_tag": TAG},
         *columns,
     ]
     for key, value in (table_keys or {}).items():
@@ -706,7 +706,7 @@ def acme_estate(tmp_path, *, strict: bool, tables=None) -> Path:
 
 
 def test_an_omitted_column_type_is_unknown_never_string_in_both_loaders(tmp_path):
-    untyped = {"name": "untyped_note", "description": "A column whose contract gives no type"}
+    untyped = {"name": "untyped_note", "personal_data": "none", "description": "A column whose contract gives no type"}
     standalone = strict_config(tmp_path, columns=[untyped])
     orders = standalone.find_table(ORDERS)
     column = orders.column_map()["untyped_note"]
@@ -736,7 +736,7 @@ def test_an_omitted_column_type_is_unknown_never_string_in_both_loaders(tmp_path
 
 
 def test_strict_profile_refuses_a_contracted_scalar_the_warehouse_holds_as_a_container(tmp_path, caplog):
-    label = {"name": "channel_label", "type": "STRING", "description": "Channel label"}
+    label = {"name": "channel_label", "personal_data": "none", "type": "STRING", "description": "Channel label"}
     config = strict_config(tmp_path, columns=[label])
     sql = f"SELECT TO_JSON_STRING(channel_label) AS label FROM orders_daily WHERE {WINDOW}"
     scalar_out = (("label", "STRING", "NULLABLE"),)  # TO_JSON_STRING(...) is a STRING whatever it reads
@@ -781,7 +781,7 @@ def test_strict_profile_refuses_an_ingestion_time_partition_and_the_ticket_says_
         missing_entity="orders", related_tables=("curated.orders_daily",),
     )
     match = [ColumnLocation("acme-dwh", "curated", "orders_daily", "orders", "INT64", "curated")]
-    pseudo = {"name": "_PARTITIONTIME", "type": "TIMESTAMP", "description": "Ingestion time"}
+    pseudo = {"name": "_PARTITIONTIME", "personal_data": "none", "type": "TIMESTAMP", "description": "Ingestion time"}
 
     def partitioned_on_ingestion_time(*, listed, strict=True):
         """orders_daily partitioned on `_PARTITIONTIME`, without the executable metric bounded on order_date."""
@@ -874,8 +874,8 @@ def test_verify_tags_checks_a_gateway_yaml_overlay_over_a_stringline_table(tmp_p
     overlay = [{
         "project": "acme-analytics", "dataset": "curated_mart", "table": "orders_daily", "id": "commerce/orders_daily",
         "columns": [
-            {"name": "order_date", "type": "DATE", "description": "UTC order date"},
-            {"name": "orders", "type": "INT64", "description": "Orders", "expected_policy_tag": TAG},
+            {"name": "order_date", "personal_data": "none", "type": "DATE", "description": "UTC order date"},
+            {"name": "orders", "personal_data": "none", "type": "INT64", "description": "Orders", "expected_policy_tag": TAG},
         ],
     }]
     # Under the strict profile the Stringline declaration qualifies on its own, so it must not shadow the overlay.
@@ -1007,8 +1007,8 @@ SHADOW = "acme-dwh.curated.orders_shadow"
 # A second physical table whose display ID reads exactly like orders_daily's fully qualified name.
 SHADOW_TABLE = {
     "id": ORDERS, "project": "acme-dwh", "dataset": "curated", "table": "orders_shadow", "description": "Shadow copy.",
-    "columns": [{"name": "order_date", "type": "DATE", "description": "Date"},
-                {"name": "orders", "type": "INT64", "description": "Orders"}],
+    "columns": [{"name": "order_date", "personal_data": "none", "type": "DATE", "description": "Date"},
+                {"name": "orders", "personal_data": "none", "type": "INT64", "description": "Orders"}],
 }
 
 
@@ -1068,10 +1068,10 @@ def test_strict_live_check_charges_a_correlated_name_to_the_table_layer_3_resolv
     channels = {
         "id": "curated.channels_daily", "project": "acme-dwh", "dataset": "curated", "table": "channels_daily",
         "description": "Channel labels.",
-        "columns": [{"name": "order_date", "type": "DATE", "description": "Date"},
-                    {"name": "channel_label", "type": "STRING", "description": "Label"}],
+        "columns": [{"name": "order_date", "personal_data": "none", "type": "DATE", "description": "Date"},
+                    {"name": "channel_label", "personal_data": "none", "type": "STRING", "description": "Label"}],
     }
-    label = {"name": "channel_label", "type": "STRING", "description": "Channel label"}
+    label = {"name": "channel_label", "personal_data": "none", "type": "STRING", "description": "Channel label"}
     config = strict_config(tmp_path, columns=[label], tables=[channels])
     live = {ORDERS: dict(LIVE, channel_label="RECORD"),  # drifted on the outer table only
             "acme-dwh.curated.channels_daily": {"order_date": "DATE", "channel_label": "STRING"}}
@@ -1150,8 +1150,8 @@ REFUNDS = "acme-dwh.curated.Refunds_Daily"
 REFUNDS_TABLE = {
     "id": "curated.Refunds_Daily", "project": "acme-dwh", "dataset": "curated", "table": "Refunds_Daily",
     "description": "Daily refunds.",
-    "columns": [{"name": "order_date", "type": "DATE", "description": "Date"},
-                {"name": "refund_eur", "type": "NUMERIC", "description": "Refunds"}],
+    "columns": [{"name": "order_date", "personal_data": "none", "type": "DATE", "description": "Date"},
+                {"name": "refund_eur", "personal_data": "none", "type": "NUMERIC", "description": "Refunds"}],
 }
 
 
@@ -1202,8 +1202,8 @@ def test_a_tagged_overlay_supersedes_its_contract_in_every_export(tmp_path):
         "project": "acme-analytics", "dataset": "curated_mart", "table": "orders_daily", "id": "dataset:commerce/orders_daily",
         "description": "Daily orders.", "partition_field": "order_date", "require_partition_filter": False,
         "columns": [
-            {"name": "order_date", "type": "DATE", "description": "UTC order date", "expected_policy_tag": TAG},
-            {"name": "orders", "type": "INT64", "description": "Orders"},
+            {"name": "order_date", "personal_data": "none", "type": "DATE", "description": "UTC order date", "expected_policy_tag": TAG},
+            {"name": "orders", "personal_data": "none", "type": "INT64", "description": "Orders"},
         ],
     }]
     config = load_gateway_config(acme_estate(tmp_path, strict=True, tables=overlay))
@@ -1264,8 +1264,8 @@ def test_declarations_whose_names_differ_only_in_letter_case_fail_the_load(tmp_p
 SECRET_TABLE = {
     "id": "curated.secret_daily", "project": "acme-dwh", "dataset": "curated", "table": "secret_daily",
     "description": "Finance only.",
-    "columns": [{"name": "order_date", "type": "DATE", "description": "Date"},
-                {"name": "margin_eur", "type": "NUMERIC", "description": "Margin"}],
+    "columns": [{"name": "order_date", "personal_data": "none", "type": "DATE", "description": "Date"},
+                {"name": "margin_eur", "personal_data": "none", "type": "NUMERIC", "description": "Margin"}],
 }
 
 

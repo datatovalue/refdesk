@@ -12,8 +12,9 @@ exactly those reasons.
 - Edit or create only the files listed in the spec's `target.files`, with the given `action`
   (`edit` = the file exists, `create` = a new file).
 - `expose_existing_column`: add the column `target.column` to the contract of `target.table`. Use the probed type
-  from `schema_facts.columns[0].data_type`. Leave `personalData` unset or `none`; set no classification, or
-  `public` or `internal`. Change nothing else in the file.
+  from `schema_facts.columns[0].data_type`. Label it `personalData: none` explicitly (Refdesk refuses an
+  unlabelled column to every caller); set no classification, or `public` or `internal`. Change nothing else in the
+  file.
 - `add_canonical_metric`: add the metric `target.metric`, reading only from `target.related_tables`. Its name,
   display name and synonyms must not match any existing metric.
 - Then record the change in `shipped.yaml` next to the gateway config:

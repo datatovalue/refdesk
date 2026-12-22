@@ -23,10 +23,17 @@ schema:
     physicalName: orders_daily
     physicalType: table
     properties:
-      - {name: order_date, logicalType: date, physicalType: DATE, required: true, description: "UTC date the order was placed."}
-      - {name: channel, logicalType: string, physicalType: STRING, required: true, description: "Channel of the web session that placed the order."}
-      - {name: country, logicalType: string, physicalType: STRING, required: true, description: "Two-letter country code assigned to the order's web session. Unknown is ZZ."}
-      - {name: orders, logicalType: integer, physicalType: INT64, required: true, description: "Number of non-cancelled web orders."}
-      - {name: gross_revenue_eur, logicalType: number, physicalType: NUMERIC, required: true, description: "Merchandise revenue in euros after discounts and before refunds."}
-      - {name: net_revenue_eur, logicalType: number, physicalType: NUMERIC, required: true, description: "Gross revenue less refunds, in euros."}
-      - {name: refunds_eur, logicalType: number, physicalType: NUMERIC, required: true, description: "Refunded merchandise amounts in euros, recorded as positive amounts."}
+      - {name: order_date, logicalType: date, physicalType: DATE, required: true, description: "UTC date the order was placed.",
+         customProperties: [{property: personalData, value: none, vendor: acme}]}
+      - {name: channel, logicalType: string, physicalType: STRING, required: true, description: "Channel of the web session that placed the order.",
+         customProperties: [{property: personalData, value: none, vendor: acme}]}
+      - {name: country, logicalType: string, physicalType: STRING, required: true, description: "Two-letter country code assigned to the order's web session. Unknown is ZZ.",
+         customProperties: [{property: personalData, value: none, vendor: acme}]}
+      - {name: orders, logicalType: integer, physicalType: INT64, required: true, description: "Number of non-cancelled web orders.",
+         customProperties: [{property: personalData, value: none, vendor: acme}]}
+      - {name: gross_revenue_eur, logicalType: number, physicalType: NUMERIC, required: true, description: "Merchandise revenue in euros after discounts and before refunds.",
+         customProperties: [{property: personalData, value: none, vendor: acme}]}
+      - {name: net_revenue_eur, logicalType: number, physicalType: NUMERIC, required: true, description: "Gross revenue less refunds, in euros.",
+         customProperties: [{property: personalData, value: none, vendor: acme}]}
+      - {name: refunds_eur, logicalType: number, physicalType: NUMERIC, required: true, description: "Refunded merchandise amounts in euros, recorded as positive amounts.",
+         customProperties: [{property: personalData, value: none, vendor: acme}]}

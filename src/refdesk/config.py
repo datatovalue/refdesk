@@ -40,7 +40,9 @@ class ColumnSpec:
     name: str
     data_type: str = "STRING"
     description: str = ""
-    personal_data: str = "none"  # "none" | "indirect" | "direct" | ...
+    # "none" | "indirect" | "direct" | ...; empty means unlabelled, which the gateway never serves to anyone
+    # (`PolicyEngine.gateway_denial`): a non-personal column says `none` explicitly.
+    personal_data: str = ""
     classification: str = ""
     # New fields go after the 0.2 ones, so a positional 0.2 constructor call keeps its meaning.
     # 0.3: the policy tag the warehouse owner attached to this physical column; set, the gateway never serves the
@@ -48,6 +50,11 @@ class ColumnSpec:
     expected_policy_tag: str = ""
 
     def __post_init__(self) -> None:
+        if not isinstance(self.personal_data, str):
+            raise ValueError(
+                f"Column `{self.name}`: `personal_data` must be a label such as none, indirect or direct "
+                f"(got {self.personal_data!r})."
+            )
         if not isinstance(self.expected_policy_tag, str) or (
             self.expected_policy_tag and not POLICY_TAG_NAME.fullmatch(self.expected_policy_tag)
         ):
@@ -561,6 +568,16 @@ def yaml_text(value: Any) -> str:
     return "" if value is None else str(value)
 
 
+def personal_data_label(value: Any, where: str) -> str:
+    """A column's `personalData` label, stripped. Omitted, null or blank is "" (unlabelled: never served, never
+    `none`); a YAML Boolean, number or list fails the load rather than becoming the text `True` or `0`."""
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError(f"{where} must be a label such as none, indirect or direct (got {value!r}).")
+    return value.strip()
+
+
 _SCHEMA_NAME = re.compile(r"[a-z][a-z0-9_]{0,31}\.v[1-9][0-9]{0,2}")
 
 
@@ -651,12 +668,13 @@ def _load_standalone_tables(raw_tables: list[dict[str, Any]], default_project: s
                 # A missing type stays empty: unknown, so the strict flat profile never serves the column.
                 data_type=c.get("type") or "",
                 description=yaml_text(c.get("description")),
-                personal_data=str(c.get("personal_data", "none")),
+                # Never defaulted: omitted, null or blank stays "" (unlabelled), which no caller is ever served.
+                personal_data=personal_data_label(c.get("personal_data"), f"`tables[{idx}].columns[{cidx}].personal_data`"),
                 classification=c.get("classification", ""),
                 # Uncoerced, so ColumnSpec rejects a number or a list; an empty YAML value means "none".
                 expected_policy_tag="" if c.get("expected_policy_tag") is None else c["expected_policy_tag"],
             )
-            for c in raw_columns
+            for cidx, c in enumerate(raw_columns, start=1)
         )
         out.append(
             TableSpec(

@@ -1511,8 +1511,8 @@ def test_unquoted_yaml_dates_in_free_text_fields_load_as_text(tmp_path):
             owner: 2026
             freshness: 2026-12-17
             columns:
-              - {name: order_date, type: DATE, description: 2026-12-17}
-              - {name: orders, type: INT64}
+              - {name: order_date, type: DATE, description: 2026-12-17, personal_data: none}
+              - {name: orders, type: INT64, personal_data: none}
         metrics:
           - name: orders
             sql: SUM(orders)

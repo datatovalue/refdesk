@@ -23,12 +23,19 @@ schema:
     physicalName: request_activity_daily
     physicalType: table
     properties:
-      - {name: observation_date, logicalType: date, physicalType: DATE, required: true, description: "UTC DATE of EdgeStartTimestamp. Partition key."}
-      - {name: path, logicalType: string, physicalType: STRING, description: "Curated path (query stripped)."}
-      - {name: claimed_crawler_family, logicalType: string, physicalType: STRING, description: "Spoofable UA token family."}
-      - {name: provider_category, logicalType: string, physicalType: STRING, description: "search_crawler, training_crawler, assistant_fetch, inspection_tool, preview_fetch, archive_crawler, ads_crawler, seo_crawler, training_or_index_crawler, unknown."}
-      - {name: status, logicalType: integer, physicalType: INT64, description: "Edge HTTP status (-1 if NULL)."}
-      - {name: request_count, logicalType: integer, physicalType: INT64, required: true, description: "COUNT of deduped eyeball RayIDs in this grain. Not humans."}
-      - {name: cache_hit_count, logicalType: integer, physicalType: INT64, description: "COUNT of requests with cache_status hit or stream_hit."}
+      - {name: observation_date, logicalType: date, physicalType: DATE, required: true, description: "UTC DATE of EdgeStartTimestamp. Partition key.",
+         customProperties: [{property: personalData, value: none, vendor: acme}]}
+      - {name: path, logicalType: string, physicalType: STRING, description: "Curated path (query stripped).",
+         customProperties: [{property: personalData, value: none, vendor: acme}]}
+      - {name: claimed_crawler_family, logicalType: string, physicalType: STRING, description: "Spoofable UA token family.",
+         customProperties: [{property: personalData, value: none, vendor: acme}]}
+      - {name: provider_category, logicalType: string, physicalType: STRING, description: "search_crawler, training_crawler, assistant_fetch, inspection_tool, preview_fetch, archive_crawler, ads_crawler, seo_crawler, training_or_index_crawler, unknown.",
+         customProperties: [{property: personalData, value: none, vendor: acme}]}
+      - {name: status, logicalType: integer, physicalType: INT64, description: "Edge HTTP status (-1 if NULL).",
+         customProperties: [{property: personalData, value: none, vendor: acme}]}
+      - {name: request_count, logicalType: integer, physicalType: INT64, required: true, description: "COUNT of deduped eyeball RayIDs in this grain. Not humans.",
+         customProperties: [{property: personalData, value: none, vendor: acme}]}
+      - {name: cache_hit_count, logicalType: integer, physicalType: INT64, description: "COUNT of requests with cache_status hit or stream_hit.",
+         customProperties: [{property: personalData, value: none, vendor: acme}]}
 slaProperties:
   - {property: freshness, value: 24, unit: h, element: request_activity_daily.observation_date}

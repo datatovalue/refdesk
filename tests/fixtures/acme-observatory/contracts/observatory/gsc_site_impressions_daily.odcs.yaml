@@ -24,15 +24,25 @@ schema:
     physicalName: gsc_site_impressions_daily
     physicalType: view
     properties:
-      - {name: data_date, logicalType: date, physicalType: DATE, required: true, description: "Pacific Time date from Search Console bulk export."}
-      - {name: site_url, logicalType: string, physicalType: STRING, description: "GSC property URL."}
-      - {name: query, logicalType: string, physicalType: STRING, description: "Query string; empty when anonymized."}
-      - {name: is_anonymized_query, logicalType: boolean, physicalType: BOOL, description: "Privacy filter flag."}
-      - {name: gsc_query_country, logicalType: string, physicalType: STRING, description: "ISO-3166-1-Alpha-3 search query country."}
-      - {name: search_type, logicalType: string, physicalType: STRING, description: "GSC search_type. web mixes classic and AI features."}
-      - {name: device, logicalType: string, physicalType: STRING, description: "GSC device dimension."}
-      - {name: impressions, logicalType: integer, physicalType: INT64, required: true, description: "SUM(impressions) at site grain."}
-      - {name: clicks, logicalType: integer, physicalType: INT64, required: true, description: "SUM(clicks) at site grain."}
-      - {name: sum_top_position, logicalType: integer, physicalType: INT64, description: "SUM(sum_top_position) zero-based; average position = SAFE_DIVIDE(SUM(sum_top_position), SUM(impressions)) + 1."}
+      - {name: data_date, logicalType: date, physicalType: DATE, required: true, description: "Pacific Time date from Search Console bulk export.",
+         customProperties: [{property: personalData, value: none, vendor: acme}]}
+      - {name: site_url, logicalType: string, physicalType: STRING, description: "GSC property URL.",
+         customProperties: [{property: personalData, value: none, vendor: acme}]}
+      - {name: query, logicalType: string, physicalType: STRING, description: "Query string; empty when anonymized.",
+         customProperties: [{property: personalData, value: none, vendor: acme}]}
+      - {name: is_anonymized_query, logicalType: boolean, physicalType: BOOL, description: "Privacy filter flag.",
+         customProperties: [{property: personalData, value: none, vendor: acme}]}
+      - {name: gsc_query_country, logicalType: string, physicalType: STRING, description: "ISO-3166-1-Alpha-3 search query country.",
+         customProperties: [{property: personalData, value: none, vendor: acme}]}
+      - {name: search_type, logicalType: string, physicalType: STRING, description: "GSC search_type. web mixes classic and AI features.",
+         customProperties: [{property: personalData, value: none, vendor: acme}]}
+      - {name: device, logicalType: string, physicalType: STRING, description: "GSC device dimension.",
+         customProperties: [{property: personalData, value: none, vendor: acme}]}
+      - {name: impressions, logicalType: integer, physicalType: INT64, required: true, description: "SUM(impressions) at site grain.",
+         customProperties: [{property: personalData, value: none, vendor: acme}]}
+      - {name: clicks, logicalType: integer, physicalType: INT64, required: true, description: "SUM(clicks) at site grain.",
+         customProperties: [{property: personalData, value: none, vendor: acme}]}
+      - {name: sum_top_position, logicalType: integer, physicalType: INT64, description: "SUM(sum_top_position) zero-based; average position = SAFE_DIVIDE(SUM(sum_top_position), SUM(impressions)) + 1.",
+         customProperties: [{property: personalData, value: none, vendor: acme}]}
 slaProperties:
   - {property: freshness, value: 48, unit: h, element: gsc_site_impressions_daily.data_date}

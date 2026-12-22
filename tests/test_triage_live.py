@@ -33,7 +33,7 @@ ACME_CONFIG = ROOT / "examples/acme-commerce/gateway.yaml"
 NOW = datetime(2026, 12, 16, 12, tzinfo=timezone.utc)
 TARGET = TableSpec(
     "curated.activity", "data-project", "curated", "activity",
-    contract_file="contracts/activity.odcs.yaml", columns=(ColumnSpec("request_count"),),
+    contract_file="contracts/activity.odcs.yaml", columns=(ColumnSpec("request_count", personal_data="none"),),
 )
 CONFIG = GatewayConfig(
     "Test Refdesk", "billing-project", TARGET.project, "EU", TARGET.dataset,

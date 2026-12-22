@@ -591,13 +591,15 @@ def _classify_column(cluster: ClusterEvidence, config: GatewayConfig, probe: Col
     for table in config.tables:
         other = table.column_map().get(column.lower())
         if other is not None and (
-            other.personal_data.lower() not in ("", "none") or other.classification.lower() not in _SAFE_CLASSIFICATIONS
+            other.personal_data.strip().lower() != "none" or other.classification.lower() not in _SAFE_CLASSIFICATIONS
         ):
             reasons.append(R_CLASSIFIED)
             break
 
     if contracted is not None:
-        root_cause = "policy_restricted" if contracted.personal_data.lower() not in ("", "none") else "schema_or_skill_ambiguity"
+        root_cause = (
+            "policy_restricted" if contracted.personal_data.strip().lower() != "none" else "schema_or_skill_ambiguity"
+        )
     elif physical is not None:
         root_cause = "unexposed_existing_column"  # uncontracted_on_target: a contract-only edit
     else:
@@ -764,7 +766,8 @@ def _schema_facts(
         if found.column.lower() != classification.column.lower() or not COLUMN_IDENTIFIER.fullmatch(found.column):
             continue
         contracted = table.column_map().get(found.column.lower())
-        personal = contracted.personal_data if contracted is not None else _UNCLASSIFIED
+        # An unlabelled contracted column is unclassified, exactly like an uncontracted one.
+        personal = (contracted.personal_data.strip() if contracted is not None else "") or _UNCLASSIFIED
         facts["columns"].append({
             "project": table.project if re.fullmatch(r"[A-Za-z0-9.:-]{1,128}", table.project) else "",
             "dataset": table.dataset,
@@ -861,9 +864,9 @@ def _proposed_change(spec: dict[str, Any]) -> list[str]:
     files = ", ".join(f"`{f['path']}`" for f in target["files"]) or "no file"
     if spec["change_type"] == "expose_existing_column" and target["table"] and target["column"]:
         lines = [
-            f"Add column `{target['column']}` to the data contract {files} for `{target['table']}`. Leave its "
-            "`personalData` unset or `none`, keep its classification empty, `public` or `internal`, and declare the "
-            "probed physical type.",
+            f"Add column `{target['column']}` to the data contract {files} for `{target['table']}`. Label it "
+            "`personalData: none` explicitly (unlabelled columns are refused unconditionally), keep its classification "
+            "empty, `public` or `internal`, and declare the probed physical type.",
         ]
         for fact in spec["schema_facts"]["columns"]:
             lines.append(f"Probed type: `{fact['data_type']}`.")
@@ -1401,7 +1404,7 @@ def _semantic_diff(
         if new_column is None:
             reasons.append("not_exactly_one_new_column")
         else:
-            if new_column.personal_data.lower() != "none":
+            if new_column.personal_data.strip().lower() != "none":
                 reasons.append("new_column_personal")
             if new_column.classification.lower() not in _SAFE_CLASSIFICATIONS:
                 reasons.append("new_column_classified")

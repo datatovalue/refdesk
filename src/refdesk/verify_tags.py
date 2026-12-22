@@ -295,7 +295,7 @@ def _sibling(table: TableSpec, live: Any | None) -> ColumnSpec | None:
         )
 
     candidates = [c for c in table.columns if readable(c)]
-    return next((c for c in candidates if c.personal_data.lower() in ("", "none")), None) or next(iter(candidates), None)
+    return next((c for c in candidates if c.personal_data.strip().lower() == "none"), None) or next(iter(candidates), None)
 
 
 def canary_verdict(sibling: Phases | None, tagged: Phases) -> tuple[str, str]:

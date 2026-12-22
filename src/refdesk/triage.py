@@ -273,7 +273,8 @@ def probe_bigquery_columns_live(
                 column=col,
                 data_type=dtype,
                 layer=classify_dataset_layer(ds, config),
-                personal_data=column.personal_data if column else _UNKNOWN_PRIVACY,
+                # An unlabelled contracted column is as unclassified as an uncontracted one.
+                personal_data=(column.personal_data.strip() if column else "") or _UNKNOWN_PRIVACY,
             )
         )
     return matches, len(rows) > 50
@@ -447,8 +448,10 @@ def synthesize_ticket(
             continue
         column = spec.column_map().get(m.column.lower())
         if column is None:
-            # Evaluate named and table policies without treating missing metadata as a classification.
-            classification = "" if m.personal_data.lower() == _UNKNOWN_PRIVACY else m.personal_data
+            # Evaluate named and table policies without treating missing metadata as a classification. An
+            # uncontracted column has no label to review yet (the contract allowlist refuses it on its own), so it is
+            # read as `none` here rather than tripping the unlabelled-column refusal meant for contracted columns.
+            classification = "none" if m.personal_data.strip().lower() in _UNCONFIRMED_PRIVACY else m.personal_data
             policy_column = ColumnSpec(m.column, m.data_type, personal_data=classification)
         else:
             policy_column = column

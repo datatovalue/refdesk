@@ -100,7 +100,7 @@ def apply_mutation(world: World, mutation_id: str) -> Iterator[None]:
         elif mutation_id == "M07":
             stack.enter_context(patch.object(server.GatewayRuntime, "_cache_get", _always(None)))
         elif mutation_id == "M08":
-            world.config = _orders_table(config, lambda t: replace(t, columns=(*t.columns, ColumnSpec("discount_code"))))
+            world.config = _orders_table(config, lambda t: replace(t, columns=(*t.columns, ColumnSpec("discount_code", personal_data="none"))))
         elif mutation_id == "M09":
             world.config = _orders_table(config, lambda t: replace(t, require_partition_filter=False))
         elif mutation_id == "M10":

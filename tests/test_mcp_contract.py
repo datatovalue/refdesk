@@ -920,7 +920,7 @@ WORST_CASE_DESCRIPTION = "中\"\\\n😀 \x00e" * 20
 def _wide_orders(columns: int = 400) -> GatewayConfig:
     orders = next(table for table in ACME.tables if table.table == "orders_daily")
     wide = replace(orders, columns=orders.columns + tuple(
-        ColumnSpec(f"c{i:04d}", description=WORST_CASE_DESCRIPTION) for i in range(columns)
+        ColumnSpec(f"c{i:04d}", description=WORST_CASE_DESCRIPTION, personal_data="none") for i in range(columns)
     ))
     return replace(ACME, shipped=(), tables=tuple(wide if table is orders else table for table in ACME.tables))
 
@@ -1121,7 +1121,7 @@ def test_the_restricted_note_on_a_paged_table_with_uncontracted_columns_classifi
     an access request."""
     events = next(table for table in ACME.tables if table.table == "customer_events")
     wide = replace(events, columns=events.columns + tuple(
-        ColumnSpec(f"c{i:04d}", description=WORST_CASE_DESCRIPTION) for i in range(400)
+        ColumnSpec(f"c{i:04d}", description=WORST_CASE_DESCRIPTION, personal_data="none") for i in range(400)
     ))
     config = replace(ACME, shipped=(), tables=tuple(wide if table is events else table for table in ACME.tables))
     bq = FakeBQClient(referenced_tables=[ORDERS_REF], live_columns=("event_date", "legacy_session_ref"))

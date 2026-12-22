@@ -18,7 +18,7 @@ from typing import Any
 
 import yaml
 
-from refdesk.config import ColumnSpec, ConceptSpec, MetricSpec, PolicyRule, TableSpec, yaml_text
+from refdesk.config import ColumnSpec, ConceptSpec, MetricSpec, PolicyRule, TableSpec, personal_data_label, yaml_text
 
 
 @dataclass(frozen=True)
@@ -32,9 +32,19 @@ class StringlineEstate:
 
 
 def _extract_custom_prop(props: list[dict[str, Any]] | None, key: str) -> str:
+    """The text of custom property `key`; "" when it is missing or null (never the text `None`)."""
     for item in props or []:
         if isinstance(item, dict) and item.get("property") == key:
-            return str(item.get("value", ""))
+            return yaml_text(item.get("value"))
+    return ""
+
+
+def _personal_data(props: list[dict[str, Any]] | None, where: str) -> str:
+    """The column's `personalData` custom property (`config.personal_data_label`): missing, null or blank is ""
+    (unlabelled, never served), never a defaulted `none`."""
+    for item in props or []:
+        if isinstance(item, dict) and item.get("property") == "personalData":
+            return personal_data_label(item.get("value"), where)
     return ""
 
 
@@ -146,7 +156,9 @@ def _parse_odcs_contract(
 
         cols: list[ColumnSpec] = []
         for prop in schema_obj.get("properties") or []:
-            pdata = _extract_custom_prop(prop.get("customProperties"), "personalData") or "none"
+            pdata = _personal_data(
+                prop.get("customProperties"), f"{rel_path}: column `{prop['name']}` customProperties `personalData`"
+            )
             cols.append(
                 ColumnSpec(
                     name=str(prop["name"]),
