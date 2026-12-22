@@ -33,6 +33,9 @@ if TYPE_CHECKING:
 POLICY_TAG_NAME = re.compile(
     r"projects/[A-Za-z0-9_-]+/locations/[A-Za-z0-9_-]+/taxonomies/[0-9]+/policyTags/[0-9]+", re.ASCII
 )
+# A column's personal-data label (`none`, `indirect`, `direct`, ...): ASCII letters, digits, `_` and `-`, so a
+# zero-width or look-alike character never makes `none` read as some other label.
+PERSONAL_DATA_LABEL = re.compile(r"[A-Za-z0-9_-]{1,32}", re.ASCII)
 
 
 @dataclass(frozen=True)
@@ -50,7 +53,9 @@ class ColumnSpec:
     expected_policy_tag: str = ""
 
     def __post_init__(self) -> None:
-        if not isinstance(self.personal_data, str):
+        if not isinstance(self.personal_data, str) or (
+            self.personal_data.strip() and not PERSONAL_DATA_LABEL.fullmatch(self.personal_data.strip())
+        ):
             raise ValueError(
                 f"Column `{self.name}`: `personal_data` must be a label such as none, indirect or direct "
                 f"(got {self.personal_data!r})."
@@ -570,10 +575,11 @@ def yaml_text(value: Any) -> str:
 
 def personal_data_label(value: Any, where: str) -> str:
     """A column's `personalData` label, stripped. Omitted, null or blank is "" (unlabelled: never served, never
-    `none`); a YAML Boolean, number or list fails the load rather than becoming the text `True` or `0`."""
+    `none`); a YAML Boolean, number or list, or text that is not a label (`PERSONAL_DATA_LABEL`), fails the load
+    rather than becoming the text `True` or a `none` with a zero-width space in it."""
     if value is None:
         return ""
-    if not isinstance(value, str):
+    if not isinstance(value, str) or (value.strip() and not PERSONAL_DATA_LABEL.fullmatch(value.strip())):
         raise ValueError(f"{where} must be a label such as none, indirect or direct (got {value!r}).")
     return value.strip()
 
@@ -652,6 +658,16 @@ def _as_dataset_pairs(items: list[Any], default_project: str, setting: str) -> t
     return tuple(dict.fromkeys(pairs))
 
 
+def _physical_type(value: Any, where: str) -> str:
+    """`table` (also when omitted or null) or `view`, in any case, as the Stringline loader reads `physicalType`;
+    anything else fails the load, so a view is never silently treated as some other kind of table."""
+    if value is None:
+        return "table"
+    if not isinstance(value, str) or value.strip().lower() not in ("table", "view"):
+        raise ValueError(f"`{where}` must be table or view (got {value!r}).")
+    return value.strip().lower()
+
+
 def _load_standalone_tables(raw_tables: list[dict[str, Any]], default_project: str, default_dataset: str) -> list[TableSpec]:
     out: list[TableSpec] = []
     for idx, item in enumerate(raw_tables or [], start=1):
@@ -682,7 +698,7 @@ def _load_standalone_tables(raw_tables: list[dict[str, Any]], default_project: s
                 project=proj,
                 dataset=ds,
                 table=tbl,
-                physical_type=item.get("physical_type", "table"),
+                physical_type=_physical_type(item.get("physical_type"), f"tables[{idx}].physical_type"),
                 description=yaml_text(item.get("description")),
                 instructions=yaml_text(item.get("instructions")),
                 owner=yaml_text(item.get("owner")),

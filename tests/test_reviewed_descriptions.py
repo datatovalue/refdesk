@@ -166,6 +166,23 @@ def test_a_discovered_undeclared_table_still_shows_its_sanitized_live_descriptio
     assert [c["description"] for c in described["columns"]] == [HOSTILE]
 
 
+def test_an_undeclared_table_beside_declared_ones_serves_no_live_description(tmp_path):
+    """v0.3.2 R1 review: only pure discovery (nothing declared) shows live descriptions. With any declared table, an
+    undeclared one a dataset-wide permit lets the caller describe is no discovered table: it serves none either."""
+    path = _standalone(tmp_path, strict=False)
+    doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+    doc["policies"].append({"id": "yaml.curated_wide", "effect": "permit", "resource_kind": "dataset",
+                            "groups": list(ANALYTICS)})  # no resource_id: every table in the allowed datasets
+    path.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+    config = load_gateway_config(path)
+    assert config.tables and config.find_table("curated.landing_events") is None
+    bq = HostileBQ(live={"event_id": "STRING"}, referenced_tables=[ORDERS_REF])
+    described = _as(GatewayRuntime(config, bq_client=bq).describe_table, "curated.landing_events")
+    assert described["description"] == ""
+    assert [(c["name"], c["description"]) for c in described["columns"]] == [("event_id", "")]
+    assert bq.get_table_calls and HOSTILE not in json.dumps(described)
+
+
 def test_the_strict_profile_never_reads_or_serves_an_undeclared_table_description(tmp_path):
     bq = HostileBQ(live={"event_id": "STRING"}, referenced_tables=[ORDERS_REF])
     rt = GatewayRuntime(load_gateway_config(_standalone(tmp_path, strict=True)), bq_client=bq)

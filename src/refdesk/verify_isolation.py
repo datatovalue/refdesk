@@ -2,22 +2,26 @@
 stay refused, both by BigQuery IAM and by the gateway's own guard.
 
 Run it as the gateway's service account. For each view (every declared `physical_type: view`, or each `--view`), with
-BigQuery's cache off and every job capped at `bigquery.limits.max_bytes_billed_gib`:
+BigQuery's cache off and every real job capped at `bigquery.limits.max_bytes_billed_gib`:
 
 1. view: `SELECT 1 FROM <view> [WHERE <bounded partition filter>] LIMIT 1` runs as a dry run and as a real job; both
-   must run (both denied is FAIL `view_unreadable`). The dry run's `referenced_tables` lists the base tables behind the
+   must run (both denied is FAIL `view_unreadable`). Each one's `referenced_tables` lists the base tables behind the
    view, the tables checked next. They are found afresh on every run, so a run right after a snapshot swap (SQLMesh
-   publishing `v_orders__<new hash>`) checks the newly published table; no snapshot name is ever configured.
+   publishing `v_orders__<new hash>`) checks the newly published table; no snapshot name is ever configured. A list of
+   50 or more (BigQuery cuts it short past 50) is INDETERMINATE `referenced_tables_truncated`; a job that lists none, or
+   other base tables than the dry run resolved, is INDETERMINATE `snapshot_changed_mid_probe`.
 2. direct: each base table, and each `--forbid-table`, gets `SELECT 1 FROM <table> LIMIT 1` as a dry run and a job.
    Both must be denied access. Either one running is FAIL `direct_table_readable`; any other error is INDETERMINATE.
-3. gateway: the same SQL through the gateway's guard (Layers 1-4, as the configured `default_groups` or `--groups`)
-   must be refused as `outside_dataset` or `policy_denied`. Allowed is FAIL `gateway_allowed_underlying`.
+3. gateway: the same SQL through the gateway's guard (Layers 1-4) must be refused as `outside_dataset`, which holds
+   for every caller, or else as `policy_denied` for every combination of the groups the estate names (default groups,
+   every policy principal and `unless` group) and any `--groups`. Allowed for any is FAIL `gateway_allowed_underlying`.
 
 No row value and no provider message is ever reported. Refdesk never changes a view, a table or an IAM binding.
 """
 from __future__ import annotations
 
 import dataclasses
+import itertools
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -35,6 +39,7 @@ from refdesk.query_guard import (
     check_sql_text,
     check_table_name,
 )
+from refdesk.spec import estate_groups
 from refdesk.triage import _partition_filter, _partition_type
 from refdesk.verify_tags import DENIED, OK, Phases, _error_detail, phase_text, probe
 
@@ -44,6 +49,9 @@ STATUSES = (PASS, INDETERMINATE, FAIL)
 # uncontracted column) would let a differently written query through.
 _ISOLATING_REFUSALS = ("outside_dataset", "policy_denied")
 TableKey = tuple[str, str, str]
+# BigQuery's job statistics list at most this many referenced tables; a query reading more gets an incomplete list.
+REFERENCED_TABLES_LIMIT = 50
+_ALL_COMBINATIONS_UP_TO = 12  # Phase 3 asks about every combination of up to 12 groups: 4,096 group sets
 
 
 @dataclass(frozen=True)
@@ -82,21 +90,32 @@ def probe_sql(key: TableKey, where: str = "") -> str:
     return f"SELECT 1 FROM {name}" + (f" WHERE {where}" if where else "") + " LIMIT 1"
 
 
-def views_to_verify(config: GatewayConfig, names: Sequence[str]) -> tuple[list[TableSpec], list[str]]:
-    """(declared tables to verify, names that match no declared table). With no `names`, every declared view; else
-    each declared table whose `project.dataset.table`, `dataset.table` or `dataset_id` is one of `names`."""
+def views_to_verify(config: GatewayConfig, names: Sequence[str]) -> tuple[list[TableSpec], list[Check]]:
+    """(declared tables to verify, a finding for each name that resolves to no single one). With no `names`, every
+    declared view. A name resolves by warehouse identity first, `project.dataset.table` or `dataset.table`, as the
+    guard resolves a query's tables; by `dataset_id` alias only when no physical table has that name, so one table's
+    alias never shadows another table's name. Each is the effective declaration (`GatewayConfig.physical_tables`,
+    overlays applied); a name that matches tables in more than one project is ambiguous, never the first one found."""
     declared = list(config.physical_tables().values())
     if not names:
         return [t for t in declared if t.physical_type == "view"], []
     found: list[TableSpec] = []
-    unknown: list[str] = []
+    problems: list[Check] = []
     for name in names:
-        match = next((t for t in declared if name.strip("`") in (t.fq_name, t.short_name, t.dataset_id)), None)
-        if match is None:
-            unknown.append(name)
-        elif match not in found:
-            found.append(match)
-    return found, unknown
+        wanted = name.strip("`")
+        matches = [t for t in declared if wanted in (t.fq_name, t.short_name)] or [
+            t for t in declared if t.dataset_id == wanted
+        ]
+        if not matches:
+            problems.append(Check("view", "", name, INDETERMINATE, "view_not_declared"))
+        elif len(matches) > 1:
+            problems.append(Check(
+                "view", "", name, INDETERMINATE, "view_ambiguous",
+                detail=f"matches {', '.join(t.fq_name for t in matches)}; name one as project.dataset.table",
+            ))
+        elif matches[0] not in found:
+            found.append(matches[0])
+    return found, problems
 
 
 def _table_key(name: str) -> TableKey | None:
@@ -108,6 +127,24 @@ def _table_key(name: str) -> TableKey | None:
     return parts if len(parts) == 3 else None  # type: ignore[return-value]
 
 
+def _referenced(job: Any | None) -> list[TableKey] | None:
+    """The tables a finished job's statistics reference, as BigQuery lists them (the view itself and repeats
+    included); None when there is no job or it lists none."""
+    refs = getattr(job, "referenced_tables", None) if job is not None else None
+    return [(str(r.project), str(r.dataset_id), str(r.table_id)) for r in refs] if refs else None
+
+
+def _underlying(refs: list[TableKey] | None, own: TableKey) -> dict[TableKey, TableKey]:
+    """{normalized key: key as listed} of each referenced table other than the view itself. A project ID is
+    case-insensitive in BigQuery, a dataset or table name is not (`config.physical_key`)."""
+    found: dict[TableKey, TableKey] = {}
+    for key in refs or ():
+        normal = (key[0].lower(), key[1], key[2])
+        if normal != (own[0].lower(), own[1], own[2]):
+            found.setdefault(normal, key)
+    return found
+
+
 def direct_verdict(phases: Phases) -> tuple[str, str]:
     """(status, reason) of a direct read of a base table: only denied in both the dry run and the job passes."""
     if OK in phases:
@@ -117,29 +154,79 @@ def direct_verdict(phases: Phases) -> tuple[str, str]:
     return INDETERMINATE, "probe_error"
 
 
-def gateway_verdict(config: GatewayConfig, engine: PolicyEngine, groups: tuple[str, ...], key: TableKey) -> tuple[str, str, str]:
-    """(status, reason, refusal class) of the guard's answer to `SELECT 1 FROM <key> LIMIT 1`, run through the same
-    layers as the gateway's `run_query`; Layer 4 gets the dry-run facts such a query would report."""
+def phase3_groups(config: GatewayConfig, groups: Sequence[str] = ()) -> tuple[str, ...]:
+    """Every group Phase 3 runs the guard as: each group the estate names (`spec.estate_groups`: the default groups,
+    every policy principal and every `unless` group) and each of `groups`."""
+    return tuple(sorted(set(estate_groups(config)) | set(groups)))
+
+
+def group_sets(groups: Sequence[str]) -> list[tuple[str, ...]]:
+    """The group sets Phase 3 asks the guard about: every combination of `groups`, from none (a caller in no named
+    group) to all of them. Past `_ALL_COMBINATIONS_UP_TO` groups: none, each alone and all of them together."""
+    groups = tuple(groups)
+    if len(groups) <= _ALL_COMBINATIONS_UP_TO:
+        return [combo for size in range(len(groups) + 1) for combo in itertools.combinations(groups, size)]
+    return [(), *((g,) for g in groups), groups]
+
+
+def gateway_verdict(
+    config: GatewayConfig, engine: PolicyEngine, sets: Sequence[tuple[str, ...]], key: TableKey,
+) -> tuple[str, str, str, str]:
+    """(status, reason, refusal class, detail) of the guard's answer to `SELECT 1 FROM <key> LIMIT 1` for each group
+    set in `sets`, run through the same layers as the gateway's `run_query`; Layer 4 gets the dry-run facts such a
+    query would report. `outside_dataset` holds for every caller, so it passes at once. Any other answer is per group
+    set: one set allowed is FAIL, one refused for a reason that is not isolation is INDETERMINATE, and only every set
+    refused as `policy_denied` passes."""
     sql = probe_sql(key)
     try:
         check_sql_text(sql, max_chars=config.limits.max_sql_chars)
         ast = analyze_sql_ast(sql, config.data_project, config.default_dataset)
-        check_ast_and_policies(ast, config, engine, groups)
-        check_dry_run(DryRunFacts("SELECT", [key], [], 0, (("f0_", "INT64", "NULLABLE"),)), config, ast_facts=ast)
     except QueryRejected as exc:
-        if exc.error_class in _ISOLATING_REFUSALS:
-            return PASS, "gateway_refused", exc.error_class
-        return INDETERMINATE, "gateway_refused_other", exc.error_class
-    return FAIL, "gateway_allowed_underlying", ""
+        return INDETERMINATE, "gateway_refused_other", exc.error_class, ""
+
+    def refusal(groups: tuple[str, ...]) -> str:
+        """The guard's refusal class for these groups; "" when it allows the query."""
+        try:
+            check_ast_and_policies(ast, config, engine, groups)
+            check_dry_run(DryRunFacts("SELECT", [key], [], 0, (("f0_", "INT64", "NULLABLE"),)), config, ast_facts=ast)
+        except QueryRejected as exc:
+            return exc.error_class
+        return ""
+
+    other: tuple[str, tuple[str, ...]] | None = None
+    for groups in sets:
+        error_class = refusal(groups)
+        if error_class == "outside_dataset":
+            return PASS, "gateway_refused", error_class, ""
+        if not error_class:
+            return FAIL, "gateway_allowed_underlying", "", f"allowed for groups {', '.join(groups) or '(none)'}"
+        if error_class not in _ISOLATING_REFUSALS and other is None:
+            other = (error_class, groups)
+    if other is not None:
+        return INDETERMINATE, "gateway_refused_other", other[0], f"for groups {', '.join(other[1]) or '(none)'}"
+    return PASS, "gateway_refused", "policy_denied", ""
 
 
-def _view_check(view: TableSpec, phases: Phases, detail: str, underlying: list[TableKey]) -> Check:
-    if phases == (OK, OK):
-        status, reason = (PASS, "view_readable") if underlying else (INDETERMINATE, "no_underlying_tables")
-    elif phases == (DENIED, DENIED):
+def _view_check(view: TableSpec, phases: Phases, detail: str, dry_refs: list[TableKey] | None,
+                job_refs: list[TableKey] | None) -> Check:
+    """The view's own check. BigQuery lists at most `REFERENCED_TABLES_LIMIT` referenced tables, and the dry run and
+    the job each resolve the view afresh: a list that may be cut short, or a job that read other base tables than the
+    dry run resolved (a snapshot published between the two), never passes."""
+    own: TableKey = (view.project, view.dataset, view.table)
+    dry_under, job_under = _underlying(dry_refs, own), _underlying(job_refs, own)
+    counts = f"referenced tables: dry run {len(dry_refs or ())}, job {len(job_refs or ())}"
+    if phases == (DENIED, DENIED):
         status, reason = FAIL, "view_unreadable"   # the gateway's own identity cannot read a view it serves
-    else:
+    elif max(len(dry_refs or ()), len(job_refs or ())) >= REFERENCED_TABLES_LIMIT:
+        status, reason, detail = INDETERMINATE, "referenced_tables_truncated", "; ".join(filter(None, [detail, counts]))
+    elif phases != (OK, OK):
         status, reason = INDETERMINATE, "probe_error"
+    elif not job_refs or job_under.keys() != dry_under.keys():
+        status, reason, detail = INDETERMINATE, "snapshot_changed_mid_probe", counts
+    elif not dry_under:
+        status, reason = INDETERMINATE, "no_underlying_tables"
+    else:
+        status, reason = PASS, "view_readable"
     return Check("view", view.fq_name, view.fq_name, status, reason, outcome=phase_text(phases), detail=detail)
 
 
@@ -149,29 +236,28 @@ def verify_isolation(
     *,
     views: Sequence[str] = (),
     forbid_tables: Sequence[str] = (),
-    groups: Sequence[str] | None = None,
+    groups: Sequence[str] = (),
 ) -> list[Check]:
-    """Every check of every view and `--forbid-table`, the guard's as `groups` (default: `auth.default_groups`)."""
-    groups = tuple(groups) if groups is not None else config.default_groups
+    """Every check of every view and `--forbid-table`; the guard's for every group set of `phase3_groups(config,
+    groups)`."""
+    sets = group_sets(phase3_groups(config, groups))
     engine = PolicyEngine(config)
     cap = config.limits.max_bytes_billed
-    targets, unknown = views_to_verify(config, views)
-    checks = [Check("view", "", name, INDETERMINATE, "view_not_declared") for name in unknown]
-    if not targets and not unknown:
+    targets, checks = views_to_verify(config, views)
+    if not targets and not checks:
         checks.append(Check("view", "", "", INDETERMINATE, "no_views",
                             detail="no declared table has `physical_type: view`; name one with --view"))
-    probed: dict[TableKey, tuple[Phases, str]] = {}  # each table is read once, however many views it backs
+    probed: dict[TableKey, tuple[Phases, str, tuple[str, str, str, str]]] = {}  # each table once, however many views
 
     def isolation(view: str, key: TableKey) -> list[Check]:
         if key not in probed:
-            phases, detail, _dry = probe(bq, probe_sql(key), cap=cap, purpose="verify_isolation")
-            probed[key] = (phases, detail)
-        phases, detail = probed[key]
+            result = probe(bq, probe_sql(key), cap=cap, purpose="verify_isolation")
+            probed[key] = (result.phases, result.detail, gateway_verdict(config, engine, sets, key))
+        phases, detail, (g_status, g_reason, g_class, g_detail) = probed[key]
         status, reason = direct_verdict(phases)
-        g_status, g_reason, g_class = gateway_verdict(config, engine, groups, key)
         return [
             Check("direct", view, _fq(key), status, reason, outcome=phase_text(phases), detail=detail),
-            Check("gateway", view, _fq(key), g_status, g_reason, error_class=g_class),
+            Check("gateway", view, _fq(key), g_status, g_reason, error_class=g_class, detail=g_detail),
         ]
 
     for view in targets:
@@ -183,15 +269,13 @@ def verify_isolation(
             # No integer range follows from the contract; a guessed one could read nothing or too much.
             checks.append(Check("view", view.fq_name, view.fq_name, INDETERMINATE, "partition_filter_unknown"))
             continue
-        phases, detail, dry = probe(bq, probe_sql(own, _partition_filter(view, config)), cap=cap,
-                                    purpose="verify_isolation")
-        underlying: list[TableKey] = []
-        for ref in getattr(dry, "referenced_tables", None) or ():
-            key = (str(ref.project), str(ref.dataset_id), str(ref.table_id))
-            if key != own and key not in underlying:
-                underlying.append(key)
-        checks.append(_view_check(view, phases, detail, underlying))
-        for key in underlying:
+        result = probe(bq, probe_sql(own, _partition_filter(view, config)), cap=cap, purpose="verify_isolation")
+        dry_refs, job_refs = _referenced(result.dry), _referenced(result.job)
+        checks.append(_view_check(view, result.phases, result.detail, dry_refs, job_refs))
+        # Each base table either resolution named: one only the job read is checked too, which can only add a FAIL.
+        dry_under = _underlying(dry_refs, own)
+        job_only = [key for normal, key in _underlying(job_refs, own).items() if normal not in dry_under]
+        for key in [*dry_under.values(), *job_only]:
             checks.extend(isolation(view.fq_name, key))
     for name in forbid_tables:
         key = _table_key(name)

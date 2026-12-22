@@ -41,11 +41,16 @@ def _extract_custom_prop(props: list[dict[str, Any]] | None, key: str) -> str:
 
 def _personal_data(props: list[dict[str, Any]] | None, where: str) -> str:
     """The column's `personalData` custom property (`config.personal_data_label`): missing, null or blank is ""
-    (unlabelled, never served), never a defaulted `none`."""
-    for item in props or []:
-        if isinstance(item, dict) and item.get("property") == "personalData":
-            return personal_data_label(item.get("value"), where)
-    return ""
+    (unlabelled, never served), never a defaulted `none`. The property given twice with different labels fails the
+    load: neither the first nor the last is taken as the reviewed one."""
+    labels = {
+        personal_data_label(item.get("value"), where)
+        for item in props or []
+        if isinstance(item, dict) and item.get("property") == "personalData"
+    }
+    if len(labels) > 1:
+        raise ValueError(f"{where} is given more than once with different labels: {sorted(labels)}.")
+    return labels.pop() if labels else ""
 
 
 def _partition_filter_required(props: list[dict[str, Any]] | None, rel_path: str) -> bool:

@@ -28,6 +28,7 @@ import yaml
 
 from refdesk.config import (
     COLUMN_IDENTIFIER,
+    PERSONAL_DATA_LABEL,
     ColumnSpec,
     GatewayConfig,
     MetricSpec,
@@ -113,7 +114,6 @@ _VERIFICATION = {
 
 _SAFE_CLASSIFICATIONS = ("", "public", "internal")
 _UNCLASSIFIED = "unclassified"
-_PERSONAL_DATA = re.compile(r"[A-Za-z0-9_-]{1,32}")
 _FILE_PATH = re.compile(r"(?:[A-Za-z0-9_][A-Za-z0-9_.-]*/){0,8}[A-Za-z0-9_][A-Za-z0-9_.-]*\.(?:odcs|ossie)\.yaml")
 _FORBIDDEN_DIRS = frozenset({"policies", "terraform", ".github", ".git"})
 
@@ -774,7 +774,7 @@ def _schema_facts(
             "table": table.table,
             "column": found.column,
             "data_type": base_type(found.data_type),
-            "personal_data": personal if _PERSONAL_DATA.fullmatch(personal) else "invalid",
+            "personal_data": personal if PERSONAL_DATA_LABEL.fullmatch(personal) else "invalid",
             # Only a positive "no tag" is recorded: a tagged column never reaches here (`_publishable`) and an
             # unknown one stays unknown, so a later offline rederivation sees exactly what the live probe saw.
             **({"policy_tags": []} if found.policy_tags == () else {}),

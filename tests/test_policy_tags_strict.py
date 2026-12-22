@@ -581,6 +581,8 @@ def test_verify_tags_canary_matrix(tmp_path, denied, job, doc_row, status, reaso
         assert "`acme-dwh`.`curated`.`orders_daily`" in sql and "`order_date` >= DATE_SUB(CURRENT_DATE()" in sql
         if not job_config.dry_run:
             assert job_config.maximum_bytes_billed == int(config.triage.max_bytes_billed_gib * 2**30)
+        else:  # a dry run bills nothing: only the real job carries the cap
+            assert job_config.maximum_bytes_billed is None
     # A job the dry run's byte estimate rules out is never sent.
     assert by_column == {"order_date": [True, False], "card_number": [True] if job == "over_cap" else [True, False]}
     assert MARKER not in json.dumps(report)  # no cell value and no provider message is ever reported
@@ -860,12 +862,13 @@ def test_strict_discovery_never_names_a_hidden_partition_or_clustering_field(tmp
     text = json.dumps(listed) + json.dumps(described)
     for hidden in ("card_number", "payload", "shard_key", "buyer_email_hash"):
         assert hidden not in text
-    # A served partition field is still named; the profile off shows the live layout as before.
+    # A served partition field is still named; the profile off shows the live layout as before, except a contract
+    # column no caller may read (v0.3.2: the policy-tagged card_number).
     served = GatewayRuntime(strict_config(tmp_path, table_keys={"partition_field": "order_date"}), bq_client=LayoutFake())
     assert served.describe_table("orders_daily")["partitioned_by"] == "order_date"
     relaxed = GatewayRuntime(strict_config(tmp_path, strict=False, table_keys=dict(keys, partition_field=None)),
                              bq_client=LayoutFake())
-    assert relaxed.describe_table("orders_daily")["partitioned_by"] == "card_number"
+    assert relaxed.describe_table("orders_daily")["partitioned_by"] is None
     assert relaxed.describe_table("orders_daily")["clustered_by"] == [
         "payload", "shard_key", "buyer_email_hash", "order_date"]
 
@@ -1108,7 +1111,9 @@ def test_exported_skills_name_a_partition_field_only_when_it_is_served(tmp_path,
     assert partition_cell(served_engine.export_claude_skill(actor_groups=ANALYTICS)) == "`order_date`"
     relaxed = strict_config(tmp_path, strict=False, table_keys=keys)
     relaxed_engine = semantic.SemanticEngine(relaxed, PolicyEngine(relaxed))
-    assert partition_cell(relaxed_engine.export_claude_skill(actor_groups=ANALYTICS)) == f"`{partition}`"  # off
+    # Off: named unless no caller may read it (v0.3.2: the policy-tagged card_number is hidden in both profiles).
+    shown = f"`{partition}`" if unscoped_shows else "—"
+    assert partition_cell(relaxed_engine.export_claude_skill(actor_groups=ANALYTICS)) == shown
 
 
 @pytest.mark.parametrize("error", [

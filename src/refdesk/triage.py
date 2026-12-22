@@ -15,6 +15,14 @@ if TYPE_CHECKING:
 _UNKNOWN_PRIVACY = "unclassified"
 _PRIVACY_REVIEW = "WARNING: unclassified upstream column — verify PII/privacy status and aggregation grain before exposing"
 _UNCONFIRMED_PRIVACY = ("", "none", _UNKNOWN_PRIVACY)
+_UNLABELLED_RULE = "policy.unlabelled_personal_data"
+
+
+def _odcs_label(personal_data: str) -> str:
+    """The ODCS `customProperties` lines that label a column in a contract snippet: its known personal-data label,
+    else `none`. Without a label the column is refused to every caller (`policy.unlabelled_personal_data`)."""
+    label = "none" if personal_data.strip().lower() in _UNCONFIRMED_PRIVACY else personal_data.strip()
+    return f"        customProperties:\n          - property: personalData\n            value: {label}"
 
 
 def _neutralize_untrusted_text(text: str) -> str:
@@ -437,6 +445,7 @@ def synthesize_ticket(
     exposed_to_caller: list[ColumnLocation] = []
     unexposed_elsewhere: list[ColumnLocation] = []
     uncontracted_on_target: list[tuple[ColumnLocation, TableSpec]] = []
+    unlabelled_on_target: list[tuple[ColumnLocation, TableSpec]] = []
     denied_rules: list[str] = []
     for m in warehouse_matches:
         fq = f"{m.project}.{m.dataset}.{m.table}".lower()
@@ -459,6 +468,8 @@ def synthesize_ticket(
         if not decision.allowed:
             if on_target:
                 denied_rules.append(decision.rule_id)
+                if decision.rule_id == _UNLABELLED_RULE:
+                    unlabelled_on_target.append((m, spec))
         elif spec.columns and column is None:
             if on_target:
                 uncontracted_on_target.append((m, spec))
@@ -517,7 +528,8 @@ def synthesize_ticket(
             "snippet": (
                 f"      - name: {src.column}\n"
                 f"        physicalType: {src.data_type}\n"
-                f"        # {privacy_note}"
+                f"        # {privacy_note}\n"
+                f"{_odcs_label(src.personal_data)}"
             ),
         })
         # A plain projection: BigQuery cannot GROUP BY a GEOGRAPHY or JSON column, both valid contract types.
@@ -556,7 +568,8 @@ def synthesize_ticket(
                     f"      - name: {src.column}\n"
                     f"        logicalType: string\n"
                     f"        physicalType: {src.data_type}\n"
-                    f"        description: \"Exposed from {src.dataset}.{src.table} to answer user demand ({feedback.feedback_id}).\""
+                    f"        description: \"Exposed from {src.dataset}.{src.table} to answer user demand ({feedback.feedback_id}).\"\n"
+                    f"{_odcs_label(src.personal_data)}"
                 ),
             }
         )
@@ -607,6 +620,36 @@ def synthesize_ticket(
             f"FROM `{target_table_fq}`\n"
             f"{_where(_partition_filter(target_spec, config))}"
         ).rstrip()
+
+    elif root_cause == "policy_restricted" and set(policy_rules) == {_UNLABELLED_RULE}:
+        # No group grant serves an unlabelled column: the fix is a reviewed label in its contract, never a permit.
+        src, spec = unlabelled_on_target[0] if unlabelled_on_target else (None, target_spec)
+        column = src.column if src else "<column>"
+        table_short = spec.short_name if spec else target_table_short
+        title = f"Label column {_code(src.column if src else entity_label)} in {_code(table_short)} with its personalData classification"
+        review = "        # `none` only after a privacy review; label personal data `indirect` or `direct` instead"
+        if spec is not None and spec.contract_file:
+            label_file, label = spec.contract_file, _odcs_label("")
+        else:  # declared in gateway.yaml (standalone, or an overlay of a Stringline estate)
+            label_file, label = "gateway.yaml", "        personal_data: none"
+        proposed.append(
+            {
+                "file": label_file,
+                "action": (
+                    f"Label the contracted column {_code(column)} with its personalData classification: a column without a "
+                    f"label is refused to every caller ({_code(_UNLABELLED_RULE)}), so no group permit in policies/*.cedar "
+                    "can serve it"
+                ),
+                "snippet": f"      - name: {column}\n{label}\n{review}",
+            }
+        )
+        acceptance_sql = (
+            f"{_partition_note(spec, config)}"
+            f"SELECT {_ident(src.column)}\n"
+            f"FROM `{spec.fq_name}`\n"
+            f"{_where(_partition_filter(spec, config))}"
+            f"LIMIT 20"
+        ) if src and spec else ""
 
     elif root_cause == "policy_restricted":
         rule_ref = policy_rules[0] if policy_rules else "policies/*.cedar"

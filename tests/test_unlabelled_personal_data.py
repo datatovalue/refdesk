@@ -331,3 +331,160 @@ def test_triage_still_reads_an_uncontracted_column_as_demand_never_as_an_unlabel
     found = ColumnLocation("acme-dwh", "curated", "orders_daily", "coupon", "STRING", "curated", "unclassified")
     ticket = synthesize_ticket(config=config, feedback=feedback, telemetry=TelemetryEvidence(), warehouse_matches=[found])
     assert ticket.root_cause == "unexposed_existing_column"
+
+
+# --- v0.3.2 R1 review: diagnostics, triage advice, layout hints, label syntax -----------------------------------
+
+@pytest.mark.parametrize("loader", LOADERS)
+def test_inspect_names_every_unlabelled_column(tmp_path, capsys, loader):
+    """The documented upgrade check: `refdesk inspect` names each column every caller is refused for want of a label."""
+    build, orders_fq = LOADERS[loader]
+    for label, expected in (("omitted", ["promo_code"]), ("none", [])):
+        with pytest.raises(SystemExit) as exit_info:
+            cli.main(["inspect", "--config", str(build(tmp_path / label, label, strict=False))])
+        assert exit_info.value.code == 0
+        out = json.loads(capsys.readouterr().out)
+        (orders,) = [t for t in out["tables"] if t["fq_name"] == orders_fq]
+        assert orders["unlabelled_columns"] == expected
+        assert out["unlabelled_column_count"] == len(expected)
+
+
+def _ticket(config, orders, *, telemetry=None, matches=None):
+    from refdesk.triage import ColumnLocation, FeedbackInput, TelemetryEvidence, synthesize_ticket
+
+    feedback = FeedbackInput(
+        feedback_id="fb_0123456789abcdef", kind="data_gap", urgency="normal", summary="We need promo codes.",
+        missing_entity="promo_code", related_tables=(orders.short_name,), actor_groups=PRIVACY,
+    )
+    found = ColumnLocation(orders.project, orders.dataset, orders.table, "promo_code", "STRING", "curated",
+                           "unclassified")
+    return synthesize_ticket(config=config, feedback=feedback, telemetry=telemetry or TelemetryEvidence(),
+                             warehouse_matches=[found] if matches is None else matches)
+
+
+@pytest.mark.parametrize("loader", LOADERS)
+def test_triage_proposes_labelling_an_unlabelled_column_never_a_group_permit(tmp_path, loader):
+    """No group grant can serve an unlabelled column: the ticket asks for a reviewed label in its contract."""
+    from refdesk.triage import TelemetryEvidence
+
+    config, orders = _config(tmp_path, loader, "omitted", strict=False)
+    ticket = _ticket(config, orders)
+    assert ticket.root_cause == "policy_restricted"
+    assert ticket.title.startswith("Label column `promo_code`")
+    (change,) = ticket.proposed_changes
+    if loader == "standalone":
+        assert change["file"] == "gateway.yaml" and "        personal_data: none\n" in change["snippet"]
+    else:
+        assert change["file"] == orders.contract_file
+        assert "          - property: personalData\n            value: none\n" in change["snippet"]
+    assert "policies/*.cedar" != change["file"] and "permit specific group" not in change["snippet"]
+    assert "SELECT `promo_code`" in ticket.acceptance_sql
+    # Refused for that reason in telemetry alone, with no warehouse match: still a label, never a permit.
+    (change,) = _ticket(config, orders, telemetry=TelemetryEvidence(policy_rules_hit=(RULE,)), matches=[]).proposed_changes
+    assert change["file"] != "policies/*.cedar" and change["snippet"].startswith("      - name: <column>\n")
+
+
+def test_triage_expose_snippets_label_the_new_column_so_it_is_served(tmp_path):
+    from refdesk.triage import ColumnLocation, FeedbackInput, TelemetryEvidence, synthesize_ticket
+
+    config, _ = _config(tmp_path, "standalone", "none", strict=False)
+    label = "        customProperties:\n          - property: personalData\n            value: none"
+    on_target = FeedbackInput(
+        feedback_id="fb_0123456789abcdef", kind="data_gap", urgency="normal", summary="We need the coupon.",
+        missing_entity="coupon", related_tables=("curated.orders_daily",),
+    )
+    found = ColumnLocation("acme-dwh", "curated", "orders_daily", "coupon", "STRING", "curated", "unclassified")
+    ticket = synthesize_ticket(config=config, feedback=on_target, telemetry=TelemetryEvidence(), warehouse_matches=[found])
+    assert ticket.root_cause == "unexposed_existing_column"
+    (contract,) = ticket.proposed_changes
+    assert contract["snippet"].endswith(label)
+    # Found upstream, outside every declared table: the contract snippet labels the column too.
+    anywhere = dataclasses.replace(on_target, related_tables=())
+    upstream = ColumnLocation("acme-dwh", "staging", "orders_raw", "coupon", "STRING", "staging", "unclassified")
+    ticket = synthesize_ticket(config=config, feedback=anywhere, telemetry=TelemetryEvidence(), warehouse_matches=[upstream])
+    assert ticket.root_cause == "unexposed_existing_column"
+    _model, contract = ticket.proposed_changes
+    assert contract["snippet"].endswith(label)
+
+
+class _LayoutBQ(SchemaFake):
+    """orders_daily partitioned and clustered on promo_code, as BigQuery reports its live layout."""
+
+    def get_table(self, fq_name, retry=None, timeout=None):
+        table = super().get_table(fq_name, retry=retry, timeout=timeout)
+        table.time_partitioning = SimpleNamespace(field="promo_code")
+        table.clustering_fields = ["promo_code", "order_date"]
+        return table
+
+
+LIVE_ORDERS = {"order_date": "DATE", "orders": "INT64", "sessions": "INT64", "net_revenue_eur": "NUMERIC",
+               "buyer_email_hash": "STRING", "promo_code": "STRING", "buyer_phone": "STRING"}
+
+
+def _partitioned_on_promo(tmp_path, label, strict):
+    """`_standalone`, its orders_daily declared as partitioned on promo_code (not required) and described without it."""
+    path = _standalone(tmp_path, label, strict=strict)
+    doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+    doc["tables"][0].update(description="Daily orders.", partition_field="promo_code", require_partition_filter=False)
+    path.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+    return load_gateway_config(path)
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_no_catalog_or_skill_names_an_unlabelled_partition_or_clustering_column(tmp_path, strict):
+    config = _partitioned_on_promo(tmp_path, "omitted", strict)
+    rt = GatewayRuntime(config, bq_client=_LayoutBQ(live=LIVE_ORDERS))
+    listed = _as(PRIVACY, rt.list_tables)
+    described = _as(PRIVACY, rt.describe_table, "orders_daily")
+    (entry,) = [t for t in listed["tables"] if t["fq_name"] == STANDALONE_ORDERS]
+    assert entry["partition_field"] is None and described["partitioned_by"] is None
+    assert described["clustered_by"] == ["order_date"]
+    engine = SemanticEngine(config, PolicyEngine(config))
+    keys = json.dumps({"exempt": {"key": "test-key-unlabelled-layout-0123", "groups": list(PRIVACY)}})
+    app, _ = build_asgi_app(config, bq_client=_LayoutBQ(live=LIVE_ORDERS), keys_json=keys)
+    with TestClient(app) as client:
+        files = _files(Wire(client, LEGACY, headers={"Authorization": "Bearer test-key-unlabelled-layout-0123"}))
+    assert files
+    text = "\n".join([json.dumps(listed), json.dumps(described), engine.export_claude_skill(),
+                      engine.export_claude_skill(actor_groups=PRIVACY), *files.values()])
+    assert "promo_code" not in text
+    # The control: labelled `none`, the same column is named as the partition and clustering field.
+    labelled = _partitioned_on_promo(tmp_path / "labelled", "none", strict)
+    described = _as(PRIVACY, GatewayRuntime(labelled, bq_client=_LayoutBQ(live=LIVE_ORDERS)).describe_table, "orders_daily")
+    assert described["partitioned_by"] == "promo_code" and described["clustered_by"] == ["promo_code", "order_date"]
+    assert "| `promo_code` |" in SemanticEngine(labelled, PolicyEngine(labelled)).export_claude_skill(actor_groups=PRIVACY)
+
+
+def _acme_promo(tmp_path: Path, custom_properties: str) -> Path:
+    """The acme-commerce estate with a `promo_code` column on orders_daily whose customProperties are given verbatim."""
+    root = tmp_path / "acme"
+    shutil.copytree(ACME_DIR, root, ignore=shutil.ignore_patterns("shipped.yaml"))
+    contract = root / "contracts" / "commerce" / "orders_daily.odcs.yaml"
+    column = ('      - {name: promo_code, logicalType: string, physicalType: STRING, description: "Promotion code.",\n'
+              f"         customProperties: [{custom_properties}]}}\n")
+    contract.write_text(contract.read_text(encoding="utf-8") + column, encoding="utf-8")
+    return root / "gateway.yaml"
+
+
+def test_a_personal_data_label_given_twice_with_different_values_fails_the_load(tmp_path):
+    """Neither the first nor the last of two contradicting labels is the reviewed one."""
+    twice = "{property: personalData, value: none}, {property: personalData, value: direct}"
+    with pytest.raises(ValueError, match="more than once with different labels"):
+        load_gateway_config(_acme_promo(tmp_path / "twice", twice))
+    same = "{property: personalData, value: none}, {property: personalData, value: ' none '}"
+    config = load_gateway_config(_acme_promo(tmp_path / "same", same))
+    assert config.find_table(ACME_ORDERS).column_map()["promo_code"].personal_data == "none"
+
+
+def test_a_label_with_a_zero_width_character_fails_the_load_in_both_loaders(tmp_path):
+    """`none` plus U+200B prints like `none` but is no label any rule compares equal: it fails closed at load."""
+    zero_width = "none\u200b"
+    with pytest.raises(ValueError, match="personal_data"):
+        load_gateway_config(_standalone(tmp_path / "standalone", zero_width, strict=False))
+    with pytest.raises(ValueError, match="personalData"):
+        load_gateway_config(_acme_promo(tmp_path / "odcs", '{property: personalData, value: "none\\u200b"}'))
+    with pytest.raises(ValueError, match="personal_data"):
+        ColumnSpec("promo_code", personal_data=zero_width)
+    with pytest.raises(ValueError, match="personal_data"):
+        ColumnSpec("promo_code", personal_data="x" * 33)
+    assert ColumnSpec("promo_code", personal_data="indirect").personal_data == "indirect"  # the control

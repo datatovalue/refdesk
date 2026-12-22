@@ -23,6 +23,17 @@ PERSONAL_DATA_RULE = "global.personal_data_restricted"
 FORBID_TABLE = re.compile(r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9_]+){2}")
 # The prefix of the gateway's own refusal (Layers 1-4), as opposed to a BigQuery or transport error.
 GUARD_REFUSAL = "Query rejected:"
+# The guard's refusals of a table as such: outside the approved datasets (Layers 3 and 4) or denied by policy (a
+# `forbid`, or no `permit` for the caller's groups). Any other refusal, a missing partition filter above all, means a
+# differently written query would be served.
+TABLE_ACCESS_REFUSALS = (
+    "is outside the approved datasets",
+    "is outside the gateway's allowed_datasets boundary",
+    "Only approved datasets can be queried",
+    "reads a table outside the approved datasets",
+    "is forbidden by policy",
+    "are not permitted to query",
+)
 # --with-data defaults target the synthetic examples/acme-commerce estate; a key in group:default/analytics can read
 # both tables, and global.personal_data_restricted still denies it customer_email. Override them for your own estate.
 DATA_DEFAULTS = {
@@ -134,20 +145,27 @@ class Gateway:
         return result
 
     def refuses_table(self, table):
-        """run_query refuses `SELECT 1 FROM <table> LIMIT 1` with the gateway's own guard and returns no row. A
-        timeout or BigQuery error is not a refusal: it says nothing about whether the table is served."""
+        """run_query refuses `SELECT 1 FROM <table> LIMIT 1` with the gateway's own refusal of the table itself and
+        returns no row. A timeout or BigQuery error is not a refusal: it says nothing about whether the table is served;
+        nor is a refusal for another reason, such as a missing partition filter, which a bounded query would pass."""
         result = self.rpc("tools/call", {"name": "run_query", "arguments": {"sql": f"SELECT 1 FROM `{table}` LIMIT 1"}})
         body = result.get("structuredContent")
         require(not (isinstance(body, dict) and body.get("rows")), "run_query returned rows")
         require(result.get("isError") is True, "run_query answered; expected a refusal")
         content = result.get("content")
+        refusals = [
+            item["text"] for item in (content if isinstance(content, list) else ())
+            if isinstance(item, dict) and item.get("type") == "text"
+            and isinstance(item.get("text"), str) and GUARD_REFUSAL in item["text"]
+        ]
+        require(refusals, "run_query failed, but not with the gateway's query refusal")
         require(
-            isinstance(content, list) and any(
-                isinstance(item, dict) and item.get("type") == "text"
-                and isinstance(item.get("text"), str) and GUARD_REFUSAL in item["text"]
-                for item in content
-            ),
-            "run_query failed, but not with the gateway's query refusal",
+            not any("partition column" in text for text in refusals),  # never in a table name: it has a space
+            "run_query refused it only for its partition filter: a bounded query reads the table",
+        )
+        require(
+            any(phrase in text for text in refusals for phrase in TABLE_ACCESS_REFUSALS),
+            "run_query refused the query, but not as a table outside the approved datasets or denied by policy",
         )
 
 

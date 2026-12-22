@@ -117,7 +117,7 @@ refdesk verify-isolation --config ../estate/gateway.yaml   # exit 0 only when ev
 REFDESK_KEY="<smoke-test-key>" ../scripts/smoke_test.py --forbid-table acme-analytics.staging.customer_events
 ```
 
-Re-run both after every publication that swaps the physical table behind a view, such as a SQLMesh snapshot: `verify-isolation` reads the current base tables from each view's dry run, so it needs no snapshot name.
+Re-run both after every publication that swaps the physical table behind a view, such as a SQLMesh snapshot: `verify-isolation` reads the current base tables from each view's dry run and job, so it needs no snapshot name. The smoke test cannot tell a table that does not exist in an inaccessible dataset from a real one, so the base tables `verify-isolation` discovers behind each view are the primary proof.
 
 ### Stage 3 — BigQuery views
 
@@ -189,9 +189,10 @@ oauth_require_group_map = true
 
 ## Upgrading to 0.3.2
 
-1. **Label every column.** A contracted column without an explicit personal-data label is now refused to every caller, whatever its groups. Before deploying, give every column `personalData: none` (ODCS `customProperties`) or `personal_data: "none"` (`gateway.yaml`) unless it carries personal data, and run `refdesk inspect` to check the catalog still lists them.
+1. **Label every column.** A contracted column without an explicit personal-data label is now refused to every caller, whatever its groups. Before deploying, give every column `personalData: none` (ODCS `customProperties`) or `personal_data: "none"` (`gateway.yaml`) unless it carries personal data, then run `refdesk inspect`: each table's `unlabelled_columns`, and their total `unlabelled_column_count`, name every column still without a label.
 2. **Reviewed descriptions.** `list_tables` and `describe_table` describe declared tables only with their contract's descriptions. A table or column whose contract has none now reads an empty description; write the reviewed text into the contract.
 3. **Isolation.** Run [`refdesk verify-isolation`](/docs/security-and-limits/#refdesk-verify-isolation) as the reader service account (Stage 2 above) to prove each view's base tables stay refused.
+4. **Standalone `physical_type`.** A `gateway.yaml` table's `physical_type` must be `table` or `view` (any letter case); another value now fails the load.
 
 ## Upgrading from 0.2.0
 

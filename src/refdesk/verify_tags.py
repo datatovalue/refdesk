@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import dataclasses
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, NamedTuple
 
 from google.api_core import exceptions as gexc
 from google.auth import exceptions as gauth_exc
@@ -38,7 +38,10 @@ CANARY_TIMEOUT_S = 30
 # else failed (ERROR). A probe keeps both: (dry run, job).
 OK, DENIED, ERROR = "ok", "denied", "error"
 Phases = tuple[str, str]
-_API_ERRORS = (gexc.GoogleAPIError, gauth_exc.GoogleAuthError, TimeoutError)
+# Everything a BigQuery call may raise that is not a bug here: an API or auth error, or a transport failure (a dropped
+# connection, DNS, TLS). `OSError` covers the last: `requests.RequestException`, the client's transport error, and
+# `TimeoutError` are both OSErrors. Each is a finding, never a traceback carrying the provider's message.
+_API_ERRORS = (gexc.GoogleAPIError, gauth_exc.GoogleAuthError, OSError)
 
 
 @dataclass(frozen=True)
@@ -231,23 +234,30 @@ def _denied(exc: BaseException) -> bool:
 
 def run_probe(bq: Any, config: GatewayConfig, sql: str) -> tuple[Phases, str]:
     """((dry run outcome, job outcome), detail) of one canary query, capped at `triage.max_bytes_billed_gib`."""
-    phases, detail, _dry = probe(bq, sql, cap=int(config.triage.max_bytes_billed_gib * 2**30), purpose="verify_tags")
-    return phases, detail
+    result = probe(bq, sql, cap=int(config.triage.max_bytes_billed_gib * 2**30), purpose="verify_tags")
+    return result.phases, result.detail
 
 
-def probe(bq: Any, sql: str, *, cap: int, purpose: str) -> tuple[Phases, str, Any | None]:
-    """((dry run outcome, job outcome), detail, the dry run's job or None) of one read-only probe query: a dry run,
-    then a real job, both capped at `cap` bytes with BigQuery's cache off. The job's single row is read and discarded;
-    a job skipped because the dry run reports more bytes than the cap is an ERROR."""
+class Probe(NamedTuple):
+    phases: Phases         # (dry run outcome, job outcome)
+    detail: str            # each failed phase's error class and reason; never a provider message
+    dry: Any | None        # the dry run's job; None when it failed
+    job: Any | None        # the completed real job; None when it failed or was skipped
+
+
+def probe(bq: Any, sql: str, *, cap: int, purpose: str) -> Probe:
+    """One read-only probe query: a dry run, then a real job capped at `cap` bytes, both with BigQuery's cache off
+    (a dry run bills nothing, so it carries no cap). The job's single row is read and discarded; a job skipped because
+    the dry run reports more bytes than the cap is an ERROR."""
     labels = {"source": "refdesk", "purpose": purpose}
     steps: list[str] = []
     details: list[str] = []
-    dry, dry_bytes = None, 0
+    dry, done, dry_bytes = None, None, 0
     try:
         dry = bq.query(
             sql,
             job_config=bigquery.QueryJobConfig(
-                dry_run=True, use_query_cache=False, use_legacy_sql=False, maximum_bytes_billed=cap,
+                dry_run=True, use_query_cache=False, use_legacy_sql=False,
             ),
             timeout=CANARY_TIMEOUT_S,
         )
@@ -272,10 +282,11 @@ def probe(bq: Any, sql: str, *, cap: int, purpose: str) -> tuple[Phases, str, An
             for _row in job.result(timeout=CANARY_TIMEOUT_S, max_results=1):
                 break  # readable is all a canary needs to know; the value is never kept or printed
             steps.append(OK)
+            done = job
         except _API_ERRORS as exc:
             steps.append(DENIED if _denied(exc) else ERROR)
             details.append(f"job: {_error_detail(exc)}")
-    return (steps[0], steps[1]), "; ".join(details), dry
+    return Probe((steps[0], steps[1]), "; ".join(details), dry, done)
 
 
 def phase_text(phases: Phases) -> str:

@@ -958,11 +958,16 @@ class SemanticEngine:
         return allowed and bool(self._served([spec]))
 
     def _visible_partition(self, groups: tuple[str, ...] | None, spec: TableSpec) -> str | None:
-        """The partition field a skill names for `spec`: under `bigquery.strict_flat_schema` only a contract column these
-        groups are served (with no groups, one some caller may read), as list_tables and describe_table decide."""
+        """The partition field a skill names for `spec`, as list_tables and describe_table decide: in either profile never
+        a contract column no caller may read (unlabelled, policy-tagged or forbidden to everyone); under
+        `bigquery.strict_flat_schema` only a contract column these groups are served (with no groups, one some caller
+        may read)."""
         field = spec.partition_field
-        if not field or not self.config.strict_flat_schema:
-            return field
+        if not field:
+            return None
+        if not self.config.strict_flat_schema:
+            denied = self._restricted_names(None, spec)
+            return None if field.lower() in denied else field
         served = {c.name.lower() for c in spec.columns} - self._restricted_names(groups, spec)
         return field if field.lower() in served else None
 
