@@ -884,3 +884,180 @@ run "grant_triage_metadata_access" {
     error_message = "Opted-in triage viewers must gain metadata access in the data project."
   }
 }
+
+run "automatic_secret_replication_by_default" {
+  command = plan
+
+  variables {
+    oauth_issuer   = "https://mcp.acme.example"
+    oauth_jwks_uri = "https://mcp.acme.example/.well-known/jwks.json"
+    oauth_audience = "https://mcp.acme.example/mcp"
+  }
+
+  assert {
+    condition = alltrue([
+      for secret in [google_secret_manager_secret.gateway_keys, google_secret_manager_secret.actor_hash_salt[0]] : (
+        length(one(secret.replication).auto) == 1 && length(one(secret.replication).user_managed) == 0
+      )
+    ])
+    error_message = "With secret_replica_locations empty, both secrets must keep automatic replication."
+  }
+}
+
+run "user_managed_secret_replication" {
+  command = plan
+
+  variables {
+    oauth_issuer             = "https://mcp.acme.example"
+    oauth_jwks_uri           = "https://mcp.acme.example/.well-known/jwks.json"
+    oauth_audience           = "https://mcp.acme.example/mcp"
+    secret_replica_locations = ["europe-west4", "europe-west1"]
+  }
+
+  assert {
+    condition = alltrue([
+      for secret in [google_secret_manager_secret.gateway_keys, google_secret_manager_secret.actor_hash_salt[0]] : (
+        length(one(secret.replication).auto) == 0 &&
+        [for replica in one(one(secret.replication).user_managed).replicas : replica.location] == ["europe-west4", "europe-west1"]
+      )
+    ])
+    error_message = "Both secrets must use user-managed replication with exactly the configured replica locations."
+  }
+}
+
+run "reject_duplicate_secret_replica_locations" {
+  command = plan
+
+  variables {
+    secret_replica_locations = ["europe-west4", "europe-west4"]
+  }
+
+  expect_failures = [var.secret_replica_locations]
+}
+
+run "reject_empty_secret_replica_location" {
+  command = plan
+
+  variables {
+    secret_replica_locations = [""]
+  }
+
+  expect_failures = [var.secret_replica_locations]
+}
+
+run "reject_multi_region_secret_replica_location" {
+  command = plan
+
+  variables {
+    secret_replica_locations = ["EU"]
+  }
+
+  expect_failures = [var.secret_replica_locations]
+}
+
+run "reject_spaced_secret_replica_location" {
+  command = plan
+
+  variables {
+    secret_replica_locations = ["europe west4"]
+  }
+
+  expect_failures = [var.secret_replica_locations]
+}
+
+run "pass_project_map_to_gateway" {
+  command = plan
+
+  variables {
+    project_map = { "acme-prod" = "acme-dev", "acme-shared" = "acme-shared" }
+  }
+
+  assert {
+    condition = one([
+      for env in one(one(google_cloud_run_v2_service.gateway[0].template).containers).env : env.value
+      if env.name == "REFDESK_PROJECT_MAP"
+    ]) == "{\"acme-prod\":\"acme-dev\",\"acme-shared\":\"acme-shared\"}"
+    error_message = "A non-empty project_map must reach the gateway as REFDESK_PROJECT_MAP JSON."
+  }
+}
+
+run "omit_empty_project_map" {
+  command = plan
+
+  assert {
+    condition = !contains([
+      for env in one(one(google_cloud_run_v2_service.gateway[0].template).containers).env : env.name
+    ], "REFDESK_PROJECT_MAP")
+    error_message = "An empty project_map must not set REFDESK_PROJECT_MAP, so gateway.yaml's bigquery.project_map applies."
+  }
+}
+
+run "reject_project_map_duplicate_targets" {
+  command = plan
+
+  variables {
+    project_map = { "acme-prod" = "acme-dev", "acme-other" = "acme-dev" }
+  }
+
+  expect_failures = [var.project_map]
+}
+
+run "reject_project_map_case_only_duplicate_targets" {
+  command = plan
+
+  variables {
+    project_map = { "acme-prod" = "acme-dev", "acme-other" = "ACME-DEV" }
+  }
+
+  expect_failures = [var.project_map]
+}
+
+run "reject_project_map_case_only_duplicate_sources" {
+  command = plan
+
+  variables {
+    project_map = { "acme-prod" = "acme-dev", "ACME-PROD" = "acme-test" }
+  }
+
+  expect_failures = [var.project_map]
+}
+
+run "reject_chained_project_map" {
+  command = plan
+
+  variables {
+    project_map = { "acme-prod" = "acme-dev", "acme-dev" = "acme-test" }
+  }
+
+  expect_failures = [var.project_map]
+}
+
+run "reject_swapped_project_map" {
+  command = plan
+
+  variables {
+    project_map = { "acme-prod" = "acme-dev", "acme-dev" = "acme-prod" }
+  }
+
+  expect_failures = [var.project_map]
+}
+
+run "reject_identity_and_mapped_project_map" {
+  command = plan
+
+  variables {
+    project_map = { "acme-prod" = "acme-prod", "acme-other" = "acme-prod" }
+  }
+
+  expect_failures = [var.project_map]
+}
+
+run "reject_invalid_project_map_ids" {
+  command = plan
+
+  variables {
+    project_map = { "acme.prod" = "acme-dev", "acme-test" = "acme dev" }
+  }
+
+  expect_failures = [var.project_map]
+}

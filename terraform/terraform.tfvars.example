@@ -36,3 +36,12 @@ grant_triage_metadata_viewer = true
 # oauth_issuer   = "https://mcp.acme.example"
 # oauth_jwks_uri = "https://mcp.acme.example/.well-known/jwks.json"
 # oauth_audience = "https://mcp.acme.example/mcp"
+
+# Optional: pin Secret Manager replicas when an org policy (constraints/gcp.resourceLocations) rejects automatic
+# replication. Changing this on an existing secret replaces it: add its secret versions again afterwards.
+# secret_replica_locations = ["europe-west4"]
+
+# Optional: serve an estate whose contracts name another environment's project (sets REFDESK_PROJECT_MAP).
+# project_map = {
+#   "acme-prod" = "acme-dev"
+# }

@@ -69,7 +69,21 @@ resource "google_secret_manager_secret" "gateway_keys" {
   project   = var.billing_project_id
   secret_id = "${var.service_name}-keys"
   replication {
-    auto {}
+    dynamic "auto" {
+      for_each = length(var.secret_replica_locations) == 0 ? [1] : []
+      content {}
+    }
+    dynamic "user_managed" {
+      for_each = length(var.secret_replica_locations) > 0 ? [1] : []
+      content {
+        dynamic "replicas" {
+          for_each = var.secret_replica_locations
+          content {
+            location = replicas.value
+          }
+        }
+      }
+    }
   }
   depends_on = [google_project_service.billing_apis]
 }
@@ -86,7 +100,21 @@ resource "google_secret_manager_secret" "actor_hash_salt" {
   project   = var.billing_project_id
   secret_id = var.actor_hash_salt_secret_id
   replication {
-    auto {}
+    dynamic "auto" {
+      for_each = length(var.secret_replica_locations) == 0 ? [1] : []
+      content {}
+    }
+    dynamic "user_managed" {
+      for_each = length(var.secret_replica_locations) > 0 ? [1] : []
+      content {
+        dynamic "replicas" {
+          for_each = var.secret_replica_locations
+          content {
+            location = replicas.value
+          }
+        }
+      }
+    }
   }
   depends_on = [google_project_service.billing_apis]
 }
@@ -192,6 +220,15 @@ resource "google_cloud_run_v2_service" "gateway" {
           var.oauth_tenant_id != "" ? { REFDESK_OAUTH_TENANT_ID = var.oauth_tenant_id } : {},
           var.oauth_require_group_map ? { REFDESK_OAUTH_REQUIRE_GROUP_MAP = "true" } : {},
         ) : {}
+        content {
+          name  = env.key
+          value = env.value
+        }
+      }
+
+      # A shared estate's project IDs rewritten for this environment (bigquery.project_map); unset keeps gateway.yaml's.
+      dynamic "env" {
+        for_each = length(var.project_map) > 0 ? { REFDESK_PROJECT_MAP = jsonencode(var.project_map) } : {}
         content {
           name  = env.key
           value = env.value

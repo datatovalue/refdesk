@@ -55,6 +55,35 @@ revision after each rotation, or pin a numeric version in the two `secret_key_re
 `version = "3"`) and bump it in the same change that adds the version, so every instance of a revision reads the
 same keys.
 
+## Secret replication (`secret_replica_locations`)
+
+Both Secret Manager secrets (`REFDESK_KEYS` and, in OAuth mode, the actor hash salt) use automatic replication by
+default. When an organization policy on `constraints/gcp.resourceLocations` rejects that, list the allowed locations:
+
+```hcl
+secret_replica_locations = ["europe-west4"]
+```
+
+Each location gets one user-managed replica. Changing replication on an existing secret replaces the secret
+(`ForceNew`), which drops its versions: add the keys (and the salt) again with `gcloud secrets versions add`, then
+deploy a new revision.
+
+## One estate, several environments (`project_map`)
+
+A Stringline estate usually names the production project in its contracts and Ossie sources. To serve the same
+estate from another environment, map each declared project to the one this deployment reads:
+
+```hcl
+data_project_id = "acme-dev"
+project_map     = { "acme-prod" = "acme-dev" }
+```
+
+The map reaches Cloud Run as `REFDESK_PROJECT_MAP` (JSON) only when non-empty, and then overrides
+`bigquery.project_map` in `gateway.yaml`. Like the gateway, the plan refuses invalid project IDs, two sources that
+map to one target, and chained or swapped entries. `refdesk inspect` warns about every served table that stays
+outside the data project. See
+[One estate in several environments](https://refdesk.dev/docs/semantic-layer/#one-estate-in-several-environments).
+
 ## Tests
 
 ```bash
