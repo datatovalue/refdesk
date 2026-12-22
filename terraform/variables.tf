@@ -248,7 +248,7 @@ variable "actor_hash_salt_secret_id" {
 }
 
 variable "secret_replica_locations" {
-  description = "Secret Manager replica locations for the gateway keys secret and, with oauth_issuer set, the actor hash salt secret. Empty (the default) uses automatic replication. Non-empty uses user-managed replication with one replica per GCP location (for example [\"europe-west4\"]), for organizations whose constraints/gcp.resourceLocations policy rejects automatic replication. Changing replication on an existing secret replaces the secret (ForceNew) and destroys its versions: export them before applying, then add them again, the actor hash salt with the same value (a new salt changes every pseudonymous actor_id). New Cloud Run instances cannot start until both are back, since they read version latest."
+  description = "Secret Manager replica locations for the gateway keys secret and, with oauth_issuer set, the actor hash salt secret. Empty (the default) uses automatic replication. Non-empty uses user-managed replication with one replica per GCP location (for example [\"europe-west4\"]), for organizations whose constraints/gcp.resourceLocations policy rejects automatic replication. Changing replication on an existing secret replaces the secret (ForceNew) and destroys all its versions: export each version the service reads (latest, or a pinned number) before applying, then add the same bytes again, the actor hash salt identical (a new salt changes every pseudonymous actor_id), and repoint any pinned version. New Cloud Run instances cannot start until those versions are back."
   type        = list(string)
   default     = []
   nullable    = false

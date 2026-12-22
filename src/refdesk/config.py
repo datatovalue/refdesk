@@ -702,8 +702,9 @@ class _ProjectMapper:
         out: list[TableSpec] = []
         for t in tables:
             self._refuse_target(t.project, f"Table `{t.fq_name}` (declared, or inherited from `data_project`)")
-            # An alias naming a target could, once its rules are rewritten, be matched by a mapped table's `permit`.
-            dataset_id = self.table_ref(t.dataset_id, f"Table `{t.fq_name}` id")
+            # Parsed exactly like the rules (`policy_name`), so an alias and a rule spelled alike stay alike. An alias
+            # naming a target could, once its rules are rewritten, be matched by a mapped table's `permit`.
+            dataset_id = self.policy_name(t.dataset_id, f"Table `{t.fq_name}` id")
             project = self.project(t.project)
             mapped = t if (project, dataset_id) == (t.project, t.dataset_id) else dataclasses.replace(
                 t, project=project, dataset_id=dataset_id)
@@ -726,17 +727,25 @@ class _ProjectMapper:
         mapped = self.project(parts[0])
         return ref if mapped == parts[0] else ".".join((mapped, parts[1], parts[2]))
 
+    def policy_name(self, name: str, where: str) -> str:
+        """A name a policy matches a table by (a rule's `resource_id`, a table's `id` alias) in its mapped project.
+        It is read as `PolicyEngine._table_matches` reads it: as written (no stripping of backticks or whitespace), no
+        `:`, exactly three dot-separated parts, even empty ones. A rule and an alias spelled alike therefore stay alike,
+        and keep the decision they had before mapping. Any other name is returned unchanged."""
+        parts = name.split(".") if ":" not in name else []
+        if len(parts) != 3:
+            return name
+        self._refuse_target(parts[0], f"{where} `{name}`")
+        mapped = self.project(parts[0])
+        return name if mapped == parts[0] else ".".join((mapped, parts[1], parts[2]))
+
     def policy(self, rule: PolicyRule) -> PolicyRule:
         """A rule naming a table as `project.dataset.table` follows that table to its mapped project, so a `forbid` or
         `permit` stays bound to it."""
-        target = rule.resource_id
-        parts = target.split(".") if target is not None and ":" not in target else []
-        if len(parts) != 3:
+        if rule.resource_id is None:
             return rule
-        project, dataset, table = parts
-        self._refuse_target(project, f"Policy `{rule.rule_id}` resource `{target}`")
-        mapped = self.project(project)
-        return rule if mapped == project else dataclasses.replace(rule, resource_id=f"{mapped}.{dataset}.{table}")
+        resource_id = self.policy_name(rule.resource_id, f"Policy `{rule.rule_id}` resource")
+        return rule if resource_id == rule.resource_id else dataclasses.replace(rule, resource_id=resource_id)
 
 
 def map_shipped_entries(entries: Iterable[ShippedEntry], project_map: dict[str, str]) -> tuple[ShippedEntry, ...]:

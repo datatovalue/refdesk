@@ -555,10 +555,11 @@ ALIAS_PERMIT = {"id": "yaml.orders_read", "effect": "permit", "resource_id": "ac
                 "groups": [*ANALYTICS, *MARKETING]}
 
 
-def _aliased(tmp_path: Path, project_map, policies) -> tuple[TableSpec, PolicyEngine, str]:
-    """The aliased table, its policy engine, and the project it should land in."""
+def _aliased(tmp_path: Path, project_map, policies, alias: str = ALIASED_ORDERS["id"]) -> tuple[TableSpec, PolicyEngine, str]:
+    """The table aliased `alias`, its policy engine, and the project it should land in."""
     bigquery = {"project_map": project_map} if project_map else {}
-    cfg = load_gateway_config(standalone(tmp_path, bigquery=bigquery, tables=[ALIASED_ORDERS], policies=policies))
+    table = {**ALIASED_ORDERS, "id": alias}
+    cfg = load_gateway_config(standalone(tmp_path, bigquery=bigquery, tables=[table], policies=policies))
     (orders,) = cfg.tables
     return orders, PolicyEngine(cfg), project_map["acme-prod"] if project_map else "acme-prod"
 
@@ -582,6 +583,50 @@ def test_a_column_forbid_on_a_three_part_id_alias_stays_enforced(tmp_path, proje
     assert [(c.name, d.rule_id) for c, d in engine.restricted_columns(ANALYTICS, orders)] == [
         ("email", "yaml.no_email_v1")]
     assert (orders.fq_name, orders.dataset_id) == (f"{project}.curated.orders", f"{project}.curated.orders_v1")
+
+
+@pytest.mark.parametrize("project_map", [None, MAP])
+@pytest.mark.parametrize("alias", ["`acme-prod.curated.orders_v1`", "acme-prod..orders_v1", "acme-prod.curated."])
+def test_a_forbid_spelled_like_an_odd_alias_keeps_its_decision_under_the_map(tmp_path, project_map, alias):
+    """The policy engine compares an alias and a rule as written, so the map must read both alike: wrapped in
+    backticks, or with an empty part, they matched before mapping and must match after it."""
+    forbids = [
+        {"id": "yaml.marketing_never", "effect": "forbid", "resource_id": alias, "groups": list(MARKETING)},
+        {"id": "yaml.no_email", "effect": "forbid", "resource_kind": "column", "resource_id": alias,
+         "columns": ["email"]},
+    ]
+    orders, engine, _ = _aliased(tmp_path, project_map, [ALIAS_PERMIT, *forbids], alias=alias)
+    denied = engine.can_access_table(MARKETING, orders)
+    assert (denied.allowed, denied.rule_id) == (False, "yaml.marketing_never")
+    assert engine.can_access_table(ANALYTICS, orders).rule_id == "yaml.orders_read"
+    assert [(c.name, d.rule_id) for c, d in engine.restricted_columns(ANALYTICS, orders)] == [
+        ("email", "yaml.no_email")]
+
+
+def _alias_permit_decision(tmp_path: Path, project_map, alias: str, resource_id: str):
+    permit = {"id": "yaml.alias_read", "effect": "permit", "resource_id": resource_id, "groups": list(ANALYTICS)}
+    orders, engine, _ = _aliased(tmp_path, project_map, [permit], alias=alias)
+    decision = engine.can_access_table(ANALYTICS, orders)
+    return decision.allowed, decision.rule_id
+
+
+@pytest.mark.parametrize("project_map, alias", [
+    # A source project spelled in capitals in the alias: GCP project IDs are lowercase, so the permit names it.
+    (None, "ACME-PROD.curated.orders_v1"),
+    (MAP, "ACME-PROD.curated.orders_v1"),
+    # A target project spelled in capitals: the alias and the rule both move to it and still match.
+    (None, "acme-prod.curated.orders_v1"),
+    ({"acme-prod": "ACME-DEV"}, "acme-prod.curated.orders_v1"),
+])
+def test_an_alias_permit_matches_the_project_in_any_letter_case_mapped_or_not(tmp_path, project_map, alias):
+    assert _alias_permit_decision(tmp_path, project_map, alias, "acme-prod.curated.orders_v1") == (
+        True, "yaml.alias_read")
+
+
+@pytest.mark.parametrize("project_map", [None, MAP, {"acme-prod": "ACME-DEV"}])
+def test_an_alias_permit_still_needs_the_exact_dataset_and_table_spelling(tmp_path, project_map):
+    assert _alias_permit_decision(tmp_path, project_map, "acme-prod.curated.orders_v1", "acme-prod.curated.Orders_V1") == (
+        False, "policy.default_deny")
 
 
 def test_a_three_part_id_alias_naming_the_target_project_fails_the_load(tmp_path):

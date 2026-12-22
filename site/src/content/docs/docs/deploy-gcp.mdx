@@ -193,17 +193,21 @@ oauth_require_group_map = true
 
 No configuration change is required. `refdesk inspect` adds `project_map` and `warnings` to its JSON and prints each warning on stderr.
 
-Setting or changing `secret_replica_locations` on an existing deployment replaces both secrets, and `terraform apply` destroys their versions, the only copies. Until both are back, new Cloud Run instances cannot start, because they read version `latest`. Before applying, export each current version to a file only you can read, outside the repository:
+Setting or changing `secret_replica_locations` on an existing deployment replaces both secrets, and `terraform apply` destroys all their versions, the only copies. Until the versions the service reads are back, new Cloud Run instances cannot start. Before applying:
 
-```bash
-KEYS_FILE="$(mktemp)" SALT_FILE="$(mktemp)"
-gcloud secrets versions access latest --secret=refdesk-keys \
-  --project=acme-analytics-mcp --out-file="$KEYS_FILE"
-gcloud secrets versions access latest --secret=refdesk-actor-hash-salt \
-  --project=acme-analytics-mcp --out-file="$SALT_FILE"   # OAuth mode only
-```
+1. **Find the versions in use.** The service reads the `version` in the two `secret_key_ref` blocks in `terraform/main.tf`: `latest` by default, or the number you [pinned](https://github.com/datatovalue/refdesk/blob/main/terraform/README.md#secret-versions). `gcloud run services describe refdesk --project=acme-analytics-mcp --region=europe-west4 --format=export` shows what each serving revision reads. With `latest`, instances started before your last `gcloud secrets versions add` may still hold the version before it.
+2. **Export each version in use** to a file only you can read, outside the repository. Replace `latest` with the pinned number where you pinned one:
 
-Then run `terraform apply`, add both versions back with `gcloud secrets versions add <secret> --project=acme-analytics-mcp --data-file=<file>`, deploy a new revision, and `rm -f "$KEYS_FILE" "$SALT_FILE"`. Re-add the salt with the same value: a new one, as `openssl rand` would make, changes every pseudonymous `actor_id` in telemetry and feedback.
+   ```bash
+   KEYS_FILE="$(mktemp)" SALT_FILE="$(mktemp)"
+   gcloud secrets versions access latest --secret=refdesk-keys \
+     --project=acme-analytics-mcp --out-file="$KEYS_FILE"
+   gcloud secrets versions access latest --secret=refdesk-actor-hash-salt \
+     --project=acme-analytics-mcp --out-file="$SALT_FILE"   # OAuth mode only
+   ```
+
+3. **Apply, then restore the same bytes.** Run `terraform apply`, then `gcloud secrets versions add <secret> --project=acme-analytics-mcp --data-file=<file>` for each export, the one `latest` should resolve to last. The salt must come back unchanged: a new one, as `openssl rand` would make, changes every pseudonymous `actor_id` in telemetry and feedback.
+4. **Repoint any pin.** A recreated secret numbers its versions from `1` again. Set each pinned `version` to the number `versions add` printed for the restored bytes and apply again. Then deploy a new revision and `rm -f "$KEYS_FILE" "$SALT_FILE"`.
 
 ## Upgrading to 0.3.2
 
