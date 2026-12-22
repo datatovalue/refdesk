@@ -1605,6 +1605,13 @@ describe("configuration", () => {
     ["DEFAULT_DOMAIN_GROUPS with an empty entry", async () => ({ DEFAULT_DOMAIN_GROUPS: "group:default/a,,group:default/b" })],
     ["FORWARD_REQUESTER_EMAIL in another case", async () => ({ FORWARD_REQUESTER_EMAIL: "TRUE" })],
     ["FORWARD_REQUESTER_EMAIL set to yes", async () => ({ FORWARD_REQUESTER_EMAIL: "yes" })],
+    ["DISABLE_DCR in another case", async () => ({ DISABLE_DCR: "TRUE" })],
+    ["DISABLE_DCR set to 1", async () => ({ DISABLE_DCR: "1" })],
+    ["ALLOWED_REDIRECT_HOSTS with a scheme", async () => ({ ALLOWED_REDIRECT_HOSTS: "https://client.example" })],
+    ["ALLOWED_REDIRECT_HOSTS with a port", async () => ({ ALLOWED_REDIRECT_HOSTS: "client.example:443" })],
+    ["ALLOWED_REDIRECT_HOSTS with a path", async () => ({ ALLOWED_REDIRECT_HOSTS: "client.example/callback" })],
+    ["ALLOWED_REDIRECT_HOSTS with a wildcard", async () => ({ ALLOWED_REDIRECT_HOSTS: "*.client.example" })],
+    ["ALLOWED_REDIRECT_HOSTS with an empty entry", async () => ({ ALLOWED_REDIRECT_HOSTS: "client.example,,app.example" })],
     ["a public signing JWK", async () => ({ REFDESK_SIGNING_PRIVATE_JWK: JSON.stringify({ ...workerPrivateJwk, d: undefined }) })],
     ["a signing JWK without kid", async () => ({ REFDESK_SIGNING_PRIVATE_JWK: JSON.stringify({ ...workerPrivateJwk, kid: undefined }) })],
     ["a signing JWK whose public half does not match", async () => ({ REFDESK_SIGNING_PRIVATE_JWK: JSON.stringify({ ...(await otherKey()), x: workerPrivateJwk.x, y: workerPrivateJwk.y, kid: "k" }) })],
@@ -1765,5 +1772,175 @@ describe("Client ID Metadata Documents", () => {
     const { access_token } = await accessToken(env, await signIn(env));
     expect((await postMcp(env, access_token)).status).toBe(200);
     expect(network.cimdRequests).toBe(0);
+  });
+});
+
+const REDIRECT_REFUSED = "This app's redirect address is not allowed on this Refdesk server. Ask your administrator.\n";
+const cimdOn = () => vi.stubGlobal("Cloudflare", { compatibilityFlags: { global_fetch_strictly_public: true } });
+
+function register(env: Env, redirectUris: string[]) {
+  return call(env, "/register", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ redirect_uris: redirectUris, client_name: "Example MCP client", token_endpoint_auth_method: "none" }),
+  });
+}
+
+/** Sign in as an existing client: consent, approve and finish at the callback. */
+async function signInAs(env: Env, clientId: string) {
+  const browser = new Browser();
+  const verifier = base64url.encode(crypto.getRandomValues(new Uint8Array(32)));
+  const consent = await call(env, `/authorize?${await authorizeQuery(clientId, verifier)}`, {}, browser);
+  expect(consent.status).toBe(200);
+  const handle = /name="handle" value="([^"]+)"/.exec(await consent.text())?.[1] ?? "";
+  const approved = await submit(env, browser, handle);
+  expect(approved.status).toBe(303);
+  const upstream = new URL(approved.headers.get("Location") ?? "");
+  const response = await callback(env, browser, { code: network.issueCode(upstream), state: upstream.searchParams.get("state") ?? "" });
+  return { response, clientId, verifier };
+}
+
+async function expectRedirectRefused(response: Response) {
+  expect(response.status).toBe(400);
+  expect(response.headers.get("Location")).toBeNull();
+  expect(response.headers.get("Cache-Control")).toBe("no-store");
+  expect(await response.text()).toBe(REDIRECT_REFUSED);
+}
+
+describe("consent page details", () => {
+  it("shows a registered client's full escaped redirect URI and ID, with an unverified-app warning", async () => {
+    const env = makeEnv();
+    const redirect = `${CLIENT_REDIRECT}?tenant=acme&step=1`;
+    const registered = await register(env, [redirect]);
+    expect(registered.status).toBe(201);
+    const { client_id: clientId } = (await registered.json()) as { client_id: string };
+    const query = await authorizeQuery(clientId, "verifier");
+    query.set("redirect_uri", redirect);
+    const html = await (await call(env, `/authorize?${query}`, {}, new Browser())).text();
+    expect(html).toContain(
+      `<dt>Full address that receives access</dt><dd><code>${CLIENT_REDIRECT}?tenant=acme&#38;step=1</code></dd>`,
+    );
+    expect(html).toContain(`<dt>App ID</dt><dd><code>${clientId}</code></dd>`);
+    expect(html).toContain(
+      "<p><strong>This app is not verified.</strong> Any app can register itself here under any name. Continue only if you just started connecting from it and recognize the address below.</p>",
+    );
+    expect(html).toContain("Access will be sent to <strong>client.example</strong>.");
+  });
+
+  it("shows a CIMD client's URL as its ID, without the unverified-app warning", async () => {
+    cimdOn();
+    const html = await (await call(makeEnv(), `/authorize?${await authorizeQuery(CIMD_CLIENT, "verifier")}`, {}, new Browser())).text();
+    expect(html).toContain(`<dt>App ID</dt><dd><code>${CIMD_CLIENT}</code></dd>`);
+    expect(html).toContain(`<dd><code>${CLIENT_REDIRECT}</code></dd>`);
+    expect(html).not.toContain("This app is not verified.");
+  });
+
+  it("says a registered client's name was never checked once DCR is off", async () => {
+    const env = makeEnv();
+    const clientId = await registerClient(env);
+    const off = makeEnv({ DISABLE_DCR: "true" }, env.kv);
+    const html = await (await call(off, `/authorize?${await authorizeQuery(clientId, "verifier")}`, {}, new Browser())).text();
+    expect(html).toContain(
+      "<p><strong>This app is not verified.</strong> Its name was chosen when it was registered and was never checked.",
+    );
+    expect(html).not.toContain("Any app can register itself");
+  });
+});
+
+describe("DISABLE_DCR", () => {
+  it.each([undefined, "", "false"])("keeps Dynamic Client Registration when set to %j", async (value) => {
+    const env = makeEnv({ DISABLE_DCR: value });
+    const metadata = await (await call(env, "/.well-known/oauth-authorization-server")).json();
+    expect(metadata).toMatchObject({ registration_endpoint: `${ORIGIN}/register` });
+    await registerClient(env);
+  });
+
+  it('"true" stops advertising and serving /register', async () => {
+    const env = makeEnv({ DISABLE_DCR: "true" });
+    const metadata = (await (await call(env, "/.well-known/oauth-authorization-server")).json()) as Record<string, unknown>;
+    expect(metadata).not.toHaveProperty("registration_endpoint");
+    expect((await register(env, [CLIENT_REDIRECT])).status).toBe(404);
+    expect((await call(env, "/register")).status).toBe(404);
+    expect(env.kv.keys("client:")).toEqual([]);
+  });
+
+  it("keeps clients registered before it, pre-registered clients and CIMD clients signing in", async () => {
+    cimdOn();
+    const env = makeEnv();
+    const earlier = await registerClient(env);
+    const off = makeEnv({ DISABLE_DCR: "true" }, env.kv);
+    await call(off, "/.well-known/jwks.json"); // a Worker route: the provider attaches OAUTH_PROVIDER to the env
+    const preRegistered = await off.OAUTH_PROVIDER.createClient({
+      redirectUris: [CLIENT_REDIRECT], clientName: "Administrator-registered app", tokenEndpointAuthMethod: "none",
+    });
+    for (const clientId of [earlier, preRegistered.clientId, CIMD_CLIENT]) {
+      const { access_token } = await accessToken(off, await signInAs(off, clientId));
+      expect((await postMcp(off, access_token)).status).toBe(200);
+    }
+  });
+});
+
+describe("ALLOWED_REDIRECT_HOSTS", () => {
+  it.each([undefined, "", " "])("allows any redirect host when set to %j", async (value) => {
+    expect((await register(makeEnv({ ALLOWED_REDIRECT_HOSTS: value }), ["https://anywhere.example/callback"])).status).toBe(201);
+  });
+
+  it.each([
+    ["another host", ["https://evil.example/callback"]],
+    ["a subdomain of an allowed host", ["https://sub.client.example/callback"]],
+    ["a host that only starts with an allowed one", ["https://client.example.evil.example/callback"]],
+    ["one disallowed URI beside an allowed one", [CLIENT_REDIRECT, "https://evil.example/callback"]],
+    ["a loopback host it does not list", ["http://127.0.0.1:33418/callback"]],
+  ])("refuses to register %s", async (_, uris) => {
+    const env = makeEnv({ ALLOWED_REDIRECT_HOSTS: "client.example, localhost" });
+    const response = await register(env, uris);
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: "invalid_redirect_uri" });
+    expect(env.kv.keys("client:")).toEqual([]);
+  });
+
+  it("registers listed hosts, matched without case, and signs in a client on one", async () => {
+    const env = makeEnv({ ALLOWED_REDIRECT_HOSTS: "Client.Example,localhost,127.0.0.1" });
+    expect((await register(env, ["http://localhost:33418/callback", "http://127.0.0.1:33418/callback"])).status).toBe(201);
+    const { access_token } = await accessToken(env, await signIn(env));
+    expect((await postMcp(env, access_token)).status).toBe(200);
+  });
+
+  it("refuses at /authorize a client registered before the restriction, and never redirects to it", async () => {
+    const env = makeEnv();
+    const clientId = await registerClient(env);
+    const restricted = makeEnv({ ALLOWED_REDIRECT_HOSTS: "other.example" }, env.kv);
+    const response = await call(restricted, `/authorize?${await authorizeQuery(clientId, "verifier")}`, {}, new Browser());
+    expect(response.headers.getSetCookie()).toEqual([]);
+    await expectRedirectRefused(response);
+    // An invalid request from it, which an allowed client gets back at its redirect URI, is answered here instead.
+    const invalid = await authorizeQuery(clientId, "verifier");
+    invalid.delete("code_challenge");
+    invalid.delete("code_challenge_method");
+    await expectRedirectRefused(await call(restricted, `/authorize?${invalid}`));
+  });
+
+  it("refuses a CIMD client whose document lists a redirect on another host", async () => {
+    cimdOn();
+    const env = makeEnv({ ALLOWED_REDIRECT_HOSTS: "other.example" });
+    await expectRedirectRefused(await call(env, `/authorize?${await authorizeQuery(CIMD_CLIENT, "verifier")}`));
+  });
+
+  it.each(["approve", "deny"])("refuses a consent %s once the host is no longer allowed", async (decision) => {
+    const env = makeEnv();
+    const browser = new Browser();
+    const { handle } = await openConsent(env, browser);
+    const restricted = makeEnv({ ALLOWED_REDIRECT_HOSTS: "other.example" }, env.kv);
+    await expectRedirectRefused(await submit(restricted, browser, handle, decision));
+  });
+
+  it("refuses the callback, before any code exchange or grant, once the host is no longer allowed", async () => {
+    const env = makeEnv();
+    const { browser, upstream } = await startSignIn(env);
+    const restricted = makeEnv({ ALLOWED_REDIRECT_HOSTS: "other.example" }, env.kv);
+    const response = await callback(restricted, browser, { code: network.issueCode(upstream), state: upstream.searchParams.get("state") ?? "" });
+    await expectRedirectRefused(response);
+    expect(network.tokenRequests).toHaveLength(0);
+    expect(env.kv.keys("grant:")).toEqual([]);
   });
 });

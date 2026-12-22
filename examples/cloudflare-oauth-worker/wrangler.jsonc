@@ -30,6 +30,10 @@
     // user signs in again. A whole number of seconds from "960" to "2592000" opts in to refresh for that long: refresh
     // re-checks Worker group settings and Entra groups captured at sign-in, never Google or Entra itself. See README.
     "REFRESH_TOKEN_TTL_SECONDS": "0",
+    // "true" turns off Dynamic Client Registration (/register answers 404); CIMD and existing clients keep working.
+    "DISABLE_DCR": "false",
+    // Comma-separated exact hostnames client redirect URIs may use (localhost and 127.0.0.1 allowed); "" allows any.
+    "ALLOWED_REDIRECT_HOSTS": "",
     "REFDESK_ORIGIN": "https://acme-refdesk.example",
     "REFDESK_AUDIENCE": "https://mcp.acme.example/mcp"
   }
