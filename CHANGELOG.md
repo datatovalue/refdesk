@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
+
+Executable metrics, operator-owned BigQuery policy tags with a strict flat-schema profile and `verify-tags`, a fail-closed Tier A tag probe, direct Entra ID and Okta pilots, and an OAuth Worker without refresh tokens by default.
 
 - **`run_metric`.** A metric marked `executable: true` with a `date_field` (a contracted `DATE` column of its one source table) runs through the new `run_metric(metric_id, start_date, end_date)` tool in the new `metric_query` toolset: Refdesk compiles the metric's own aggregate for the date range, with no SQL from the agent, and runs it through all four gates, the byte caps, the result cache and singleflight. Executable metrics are checked when the configuration loads (one contracted source table inside `allowed_datasets`, a `DATE` `date_field` that is the partition column where a partition filter is required, a strict aggregate-only grammar, a unique name) and fail the load otherwise. Lookups are exact; a metric the caller may not run, including one whose view Layer 4 refuses, gets the same answer as one that does not exist. A value too large to return is an error, never a null. Metrics stay discovery-only unless marked.
 - **Metrics-only servers.** `server.disable_run_query: true` registers no `run_query`: it leaves tool lists, `tools/call`, instructions, skills, prompts and resources. `scripts/smoke_test.py --metrics-only` checks such a server: `run_metric` offered, `run_query` absent, `report_feedback` optional.
@@ -24,6 +26,14 @@
 1. **Worker sessions.** After deploying the new Worker, users sign in again when their access token expires. Refresh tokens issued before are revoked on first use; to keep seven-day refresh, set `REFRESH_TOKEN_TTL_SECONDS: "604800"`. Changing one positive refresh window to another affects new sign-ins only: existing grants keep their original expiry until revoked. To sign everyone out at once, block `/token` with a WAF custom rule (Worker settings cannot stop code exchanges and refreshes together), let in-flight requests finish, delete the `grant:` and `token:` keys in `OAUTH_KV`, list both prefixes again after propagation, then remove the rule (the Worker README has the steps).
 2. **Terraform.** Remove `offline_access` from `oauth_scopes`, which is space-separated and no longer accepts commas. A deployment whose `oauth_audience` is not an `https://` URL and that sets no `oauth_resource` no longer receives `REFDESK_OAUTH_RESOURCE`; set `oauth_resource` to the canonical MCP URL. Setting `oauth_resource` also admits its host in `REFDESK_ALLOWED_HOSTS`, which rolls a new revision. `oauth_resource` and `oauth_authorization_servers` follow the gateway's URL rules at plan time: a port from 1 to 65535, no `#fragment`, and bracketed IPv6 hosts allowed. `oauth_require_group_map` needs `oauth_group_map` to be a non-empty JSON object.
 3. **Telemetry.** Switching the issuer (Worker to direct provider) or `REFDESK_OAUTH_SUBJECT_CLAIM` gives every user a new `actor_id`.
+
+Install it from PyPI:
+
+```sh
+uv tool install refdesk==0.3.0
+# or
+pip install refdesk==0.3.0
+```
 
 ## 0.2.1
 

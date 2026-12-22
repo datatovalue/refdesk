@@ -1,7 +1,7 @@
 {
   "name": "refdesk-site",
   "type": "module",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "private": true,
   "scripts": {
     "predev": "mkdir -p public/schemas && cp ../schemas/*.json public/schemas/",

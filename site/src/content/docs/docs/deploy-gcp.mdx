@@ -78,7 +78,7 @@ From the Refdesk repository root, place your estate directory inside the build c
 gcloud builds submit \
   --project=acme-analytics-mcp \
   --config=cloudbuild.yaml \
-  --substitutions=_REGION=europe-west4,_REPO=refdesk,_IMAGE=gateway,_TAG=v0.2.1,_ESTATE_DIR=./estate
+  --substitutions=_REGION=europe-west4,_REPO=refdesk,_IMAGE=gateway,_TAG=v0.3.0,_ESTATE_DIR=./estate
 ```
 
 Deploy Cloud Run with that image, run the smoke test, then send one permitted `run_query` and one `report_feedback` so Cloud Logging creates both sink tables:
@@ -86,7 +86,7 @@ Deploy Cloud Run with that image, run the smoke test, then send one permitted `r
 ```bash
 cd terraform
 terraform apply -var-file=terraform.tfvars \
-  -var="gateway_image_uri=europe-west4-docker.pkg.dev/acme-analytics-mcp/refdesk/gateway:v0.2.1"
+  -var="gateway_image_uri=europe-west4-docker.pkg.dev/acme-analytics-mcp/refdesk/gateway:v0.3.0"
 
 export REFDESK_URL="$(terraform output -raw mcp_endpoint_url)"
 REFDESK_KEY="<smoke-test-key>" ../scripts/smoke_test.py   # static-key smoke test
@@ -107,7 +107,7 @@ After 1–2 minutes, Cloud Logging has created `mcp_telemetry.run_googleapis_com
 
 ```bash
 terraform apply -var-file=terraform.tfvars \
-  -var="gateway_image_uri=europe-west4-docker.pkg.dev/acme-analytics-mcp/refdesk/gateway:v0.2.1" \
+  -var="gateway_image_uri=europe-west4-docker.pkg.dev/acme-analytics-mcp/refdesk/gateway:v0.3.0" \
   -var="create_ri_views=true"
 ```
 
