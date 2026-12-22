@@ -369,7 +369,7 @@ class SemanticEngine:
         specs: list[TableSpec] = []
         for name in metric.source_tables:
             spec = self._resolve_table(name)
-            if spec is None or not self.policy_engine.can_access_table(groups, spec).allowed:
+            if spec is None or not self._servable(groups, spec):
                 return False
             specs.append(spec)
 
@@ -415,7 +415,7 @@ class SemanticEngine:
                 if isinstance(src, exp.Table):
                     accounted_tables.add(id(src))
                     tspec = self._resolve_exp_table(src)
-                    if tspec is None or not self.policy_engine.can_access_table(groups, tspec).allowed:
+                    if tspec is None or not self._servable(groups, tspec):
                         return False
                     names = frozenset({alias.lower(), src.name.lower(), tspec.table.lower()})
                     reals_here.append((names, tspec))
@@ -790,12 +790,12 @@ class SemanticEngine:
         if groups is None:
             allowed = {(p.lower(), d.lower()) for p, d in self.config.allowed_datasets}
             metrics = list(self.config.metrics)
-            tables = [t for t in self.config.tables if (t.project.lower(), t.dataset.lower()) in allowed]
+            tables = self._served([t for t in self.config.tables if (t.project.lower(), t.dataset.lower()) in allowed])
             concepts = list(self.config.concepts)
             datasets = [d for _, d in self.config.allowed_datasets]
         else:
             metrics = self._candidates(groups)
-            tables = self.policy_engine.visible_tables(groups)
+            tables = self._served(self.policy_engine.visible_tables(groups))
             concepts = self._concepts_for(metrics)
             datasets = list(dict.fromkeys(t.dataset for t in tables))
         unlisted = self._unlisted_names(groups, None, metrics, tables, concepts)
@@ -940,6 +940,14 @@ class SemanticEngine:
             for spec in candidates if self.policy_engine.can_access_table(groups, spec).allowed
         }
 
+    def _served(self, tables: list[TableSpec]) -> list[TableSpec]:
+        """`tables` without those the strict flat-schema profile never serves: a table without a column contract."""
+        return [t for t in tables if t.columns] if self.config.strict_flat_schema else list(tables)
+
+    def _servable(self, groups: tuple[str, ...], spec: TableSpec) -> bool:
+        """Whether run_query would read `spec` for `groups` at all (its policy, and the strict profile's contract)."""
+        return self.policy_engine.can_access_table(groups, spec).allowed and bool(self._served([spec]))
+
     def _unlisted_names(
         self, groups: tuple[str, ...] | None, visible_tools: frozenset[str] | None,
         metrics: list[MetricSpec], tables: list[TableSpec], concepts: list[ConceptSpec],
@@ -959,6 +967,8 @@ class SemanticEngine:
                 listed.update(names)
                 if groups is not None:
                     mandatory_hidden.update(column.name for column, _ in self.policy_engine.restricted_columns(groups, t))
+                else:  # no groups: still never a column the gateway serves to no one (policy tag, strict profile)
+                    mandatory_hidden.update(c.name for c in t.columns if self.policy_engine.gateway_denial(t, c))
             else:
                 hidden_objects.update(names)
         granted = (
@@ -1068,11 +1078,11 @@ class SemanticEngine:
         if groups is None:
             allowed = {(p.lower(), d.lower()) for p, d in self.config.allowed_datasets}
             metrics = list(self.config.metrics)
-            tables = [t for t in self.config.tables if (t.project.lower(), t.dataset.lower()) in allowed]
+            tables = self._served([t for t in self.config.tables if (t.project.lower(), t.dataset.lower()) in allowed])
             concepts = list(self.config.concepts)
         else:
             metrics = self._candidates(groups)
-            tables = self.policy_engine.visible_tables(groups)
+            tables = self._served(self.policy_engine.visible_tables(groups))
             if not (metrics or (tables if self.config.tables else self._discovery_datasets(groups))):
                 return None
             concepts = self._concepts_for(metrics)

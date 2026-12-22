@@ -32,6 +32,7 @@ from refdesk.config import (
     GatewayConfig,
     MetricSpec,
     TableSpec,
+    canonical_type,
     load_gateway_config,
     load_schema,
 )
@@ -86,6 +87,8 @@ R_RELATED_NOT_CONTRACTED = "related_table_not_contracted"
 R_NOT_VISIBLE = "table_not_visible_to_default_groups"
 R_NO_SEMANTIC = "no_semantic_target"
 R_AMBIGUOUS_SEMANTIC = "ambiguous_semantic_target"
+R_TAGS_UNKNOWN = "policy_tags_unknown"
+R_TAGGED = "policy_tagged"
 
 # Checks the guard runs itself; the spec only names them, so it carries no command line.
 VERIFICATION_TEXT = {
@@ -388,6 +391,10 @@ class ProbedColumn:
     table: str
     column: str
     data_type: str
+    # 0.3, after the 0.2 fields so a positional 0.2 call keeps its meaning: the BigQuery policy tags on the physical
+    # column, read by a live `tables.get`. None: unknown (not probed live, a view, an unreadable table); (): positively
+    # none; a non-empty tuple: protected. Only () lets a column reach Tier A.
+    policy_tags: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -441,44 +448,10 @@ def is_pii_column_name(name: str) -> bool:
     return bool(candidates & _PII_TOKENS) or any(part in compact for part in _PII_SUBSTRINGS)
 
 
-_TYPE_ALIASES = {
-    "INTEGER": "INT64", "INT": "INT64", "SMALLINT": "INT64", "BIGINT": "INT64", "TINYINT": "INT64",
-    "BYTEINT": "INT64", "FLOAT": "FLOAT64", "BOOLEAN": "BOOL", "DECIMAL": "NUMERIC", "BIGDECIMAL": "BIGNUMERIC",
-}
-# A whole BigQuery scalar type with only its permitted parameters: `NUMERIC(p[, s])`, `STRING(n)`. Anything after
-# the type (`INT64 invalid`) or any other parameter does not match.
-_TYPE_SYNTAX = re.compile(
-    r"(BOOL|BOOLEAN|INT64|INT|INTEGER|SMALLINT|TINYINT|BYTEINT|BIGINT|FLOAT64|FLOAT|DATE|DATETIME|TIME|TIMESTAMP"
-    r"|JSON|GEOGRAPHY)"
-    r"|(NUMERIC|DECIMAL|BIGNUMERIC|BIGDECIMAL)(?: *\( *([0-9]{1,2}) *(?:, *([0-9]{1,2}) *)?\))?"
-    r"|(STRING|BYTES)(?: *\( *([1-9][0-9]{0,18}) *\))?"
-)
-_MAX_INT64 = (1 << 63) - 1
 # Types a Tier A change may expose. JSON nests arbitrary fields and GEOGRAPHY holds locations, so both stay human.
 _SCALAR_TYPES = frozenset({
     "STRING", "BYTES", "INT64", "FLOAT64", "NUMERIC", "BIGNUMERIC", "BOOL", "DATE", "DATETIME", "TIME", "TIMESTAMP",
 })
-
-
-def canonical_type(data_type: Any) -> str | None:
-    """The canonical name of a BigQuery scalar type written in full (`NUMERIC(10, 2)` -> `NUMERIC`, `integer` ->
-    `INT64`); None for anything else, including trailing text (`INT64 invalid`) and malformed parameters."""
-    if not isinstance(data_type, str) or not data_type.isascii():
-        return None
-    match = _TYPE_SYNTAX.fullmatch(data_type.strip().upper())
-    if match is None:
-        return None
-    scalar, decimal, precision_text, scale_text, length_type, length_text = match.groups()
-    keyword = scalar or decimal or length_type
-    canonical = _TYPE_ALIASES.get(keyword, keyword)
-    if precision_text is not None:
-        precision, scale = int(precision_text), int(scale_text or "0")
-        max_scale, max_integer_digits = (9, 29) if canonical == "NUMERIC" else (38, 38)
-        if not (0 <= scale <= max_scale and max(1, scale) <= precision <= scale + max_integer_digits):
-            return None
-    if length_text is not None and not (1 <= int(length_text) <= _MAX_INT64):
-        return None
-    return canonical
 
 
 def base_type(data_type: str) -> str:
@@ -556,6 +529,7 @@ class Classification:
     owner: str = ""
     sql_fingerprint: str = ""
     column_confirmed: bool = False   # the column is in the target's contract or on the live-probed table
+    column_protected: bool = False   # the column carries a policy tag: its name never leaves this machine
 
 
 def _classify_column(cluster: ClusterEvidence, config: GatewayConfig, probe: ColumnProbe | None) -> Classification:
@@ -604,6 +578,10 @@ def _classify_column(cluster: ClusterEvidence, config: GatewayConfig, probe: Col
             reasons.append(R_NOT_ON_TARGET)
         elif not is_scalar_type(physical.data_type):
             reasons.append(R_NESTED)
+        if physical is not None and physical.policy_tags is None:
+            reasons.append(R_TAGS_UNKNOWN)  # offline, stale or a view: no positive evidence of no policy tag
+        elif physical is not None and physical.policy_tags:
+            reasons.append(R_TAGGED)
     if is_pii_column_name(column):
         reasons.append(R_PII_NAME)
     if column.lower() not in {name.lower() for name in config.demand.allow_expose_columns}:
@@ -625,6 +603,8 @@ def _classify_column(cluster: ClusterEvidence, config: GatewayConfig, probe: Col
     else:
         root_cause = "unknown"
     candidate = target is not None and contracted is None and column_ok
+    protected = bool(physical is not None and physical.policy_tags) or bool(
+        contracted is not None and contracted.expected_policy_tag)
     return Classification(
         change_type="expose_existing_column" if candidate else "none",
         risk_tier="",
@@ -634,6 +614,7 @@ def _classify_column(cluster: ClusterEvidence, config: GatewayConfig, probe: Col
         column=(physical.column if physical is not None and COLUMN_IDENTIFIER.fullmatch(physical.column) else column)
         if column_ok else "",
         column_confirmed=contracted is not None or physical is not None,
+        column_protected=protected,
         files=files,
         owner=_owner(target.owner) if target is not None else "",
     )
@@ -739,15 +720,16 @@ def classify_tier(
 
 def _publishable(result: Classification) -> Classification:
     """What a spec, and so a GitHub Issue, may carry. Feedback text becomes an identifier only once it is approved:
-    a Tier B metric slug, or a column that neither the contract nor the live probe confirms, stays local. The spec
-    then proposes no named change and its issue names the cluster key only."""
+    a Tier B metric slug, or a column that neither the contract nor the live probe confirms, stays local. A column a
+    policy tag protects stays local too, with its probed type: only the `policy_tagged` reason says one was found. The
+    spec then proposes no named change and its issue names the cluster key only."""
     if result.risk_tier == TIER_A:
         return result
     if result.metric:
         result = dataclasses.replace(
             result, metric="", change_type="none" if result.change_type == "add_canonical_metric" else result.change_type,
         )
-    if result.column and not result.column_confirmed:
+    if result.column and (result.column_protected or not result.column_confirmed):
         result = dataclasses.replace(
             result, column="",
             change_type="none" if result.change_type == "expose_existing_column" else result.change_type,
@@ -790,6 +772,9 @@ def _schema_facts(
             "column": found.column,
             "data_type": base_type(found.data_type),
             "personal_data": personal if _PERSONAL_DATA.fullmatch(personal) else "invalid",
+            # Only a positive "no tag" is recorded: a tagged column never reaches here (`_publishable`) and an
+            # unknown one stays unknown, so a later offline rederivation sees exactly what the live probe saw.
+            **({"policy_tags": []} if found.policy_tags == () else {}),
         })
         if len(facts["columns"]) >= 50:
             break
@@ -993,7 +978,11 @@ def probe_from_spec(spec: dict[str, Any]) -> ColumnProbe:
         probed=facts["probed"],
         truncated=facts["truncated"],
         columns=tuple(
-            ProbedColumn(c["project"], c["dataset"], c["table"], c["column"], c["data_type"]) for c in facts["columns"]
+            ProbedColumn(
+                c["project"], c["dataset"], c["table"], c["column"], c["data_type"],
+                () if c.get("policy_tags") == [] else None,
+            )
+            for c in facts["columns"]
         ),
     )
 
@@ -1319,7 +1308,7 @@ _CONFIG_FIELDS = (
     "server_name", "org", "billing_project", "data_project", "location", "default_dataset", "allowed_datasets",
     "authorized_view_upstream_datasets", "instructions_extra", "codeowners", "limits", "feedback", "telemetry",
     "default_groups", "allowed_hosts", "allow_static_keys_with_oauth", "default_allow_dataset", "triage", "demand", "whats_new", "concepts",
-    "policies", "disable_run_query",
+    "policies", "disable_run_query", "strict_flat_schema",
 )
 
 

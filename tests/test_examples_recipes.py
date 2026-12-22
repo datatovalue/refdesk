@@ -84,7 +84,7 @@ def _tier_a_spec() -> dict:
     cluster = S.ClusterEvidence(cluster_key=S.cluster_key(f"column:{target}"), demand_type="column", target=target,
                                 feedback_ids=("fb_cac4e9037251d8b6",), distinct_actors_28d=4)
     probe = S.ColumnProbe(probed=True, columns=(
-        S.ProbedColumn("acme-analytics", "curated_mart", "orders_daily", "discount_code", "STRING"),))
+        S.ProbedColumn("acme-analytics", "curated_mart", "orders_daily", "discount_code", "STRING", ()),))
     spec = S.build_spec(cluster, config, probe=probe)
     assert spec["risk_tier"] == S.TIER_A, spec["tier_reasons"]
     return spec

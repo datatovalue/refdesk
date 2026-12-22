@@ -150,7 +150,7 @@ def test_acme_discount_code_on_orders_daily_is_tier_a_with_a_probe():
         feedback_ids=("fb_cac4e9037251d8b6",), distinct_actors_28d=4,
     )
     probe = spec_mod.ColumnProbe(probed=True, columns=(
-        spec_mod.ProbedColumn("acme-analytics", "curated_mart", "orders_daily", "discount_code", "STRING"),
+        spec_mod.ProbedColumn("acme-analytics", "curated_mart", "orders_daily", "discount_code", "STRING", ()),
     ))
     spec = spec_mod.build_spec(cluster, config, probe=probe)
     assert spec["cluster_key"] == "dc_434e31678e645ee0"

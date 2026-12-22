@@ -27,6 +27,12 @@ if TYPE_CHECKING:
     from refdesk.shipped import ShippedEntry
 
 
+# The full Data Catalog resource name of one policy tag, as BigQuery reports it in a field's `policyTags.names`.
+POLICY_TAG_NAME = re.compile(
+    r"projects/[A-Za-z0-9_-]+/locations/[A-Za-z0-9_-]+/taxonomies/[0-9]+/policyTags/[0-9]+", re.ASCII
+)
+
+
 @dataclass(frozen=True)
 class ColumnSpec:
     name: str
@@ -34,6 +40,68 @@ class ColumnSpec:
     description: str = ""
     personal_data: str = "none"  # "none" | "indirect" | "direct" | ...
     classification: str = ""
+    # New fields go after the 0.2 ones, so a positional 0.2 constructor call keeps its meaning.
+    # 0.3: the policy tag the warehouse owner attached to this physical column; set, the gateway never serves the
+    # column to anyone and `refdesk verify-tags` checks the tag is there. Refdesk never creates or changes taxonomies.
+    expected_policy_tag: str = ""
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.expected_policy_tag, str) or (
+            self.expected_policy_tag and not POLICY_TAG_NAME.fullmatch(self.expected_policy_tag)
+        ):
+            raise ValueError(
+                f"Column `{self.name}`: `expected_policy_tag` must be empty or a full policy tag resource name "
+                "projects/<project>/locations/<location>/taxonomies/<id>/policyTags/<id> "
+                f"(got {self.expected_policy_tag!r})."
+            )
+
+
+_TYPE_ALIASES = {
+    "INTEGER": "INT64", "INT": "INT64", "SMALLINT": "INT64", "BIGINT": "INT64", "TINYINT": "INT64",
+    "BYTEINT": "INT64", "FLOAT": "FLOAT64", "BOOLEAN": "BOOL", "DECIMAL": "NUMERIC", "BIGDECIMAL": "BIGNUMERIC",
+}
+# A whole BigQuery scalar type with only its permitted parameters: `NUMERIC(p[, s])`, `STRING(n)`. Anything after
+# the type (`INT64 invalid`) or any other parameter does not match.
+_TYPE_SYNTAX = re.compile(
+    r"(BOOL|BOOLEAN|INT64|INT|INTEGER|SMALLINT|TINYINT|BYTEINT|BIGINT|FLOAT64|FLOAT|DATE|DATETIME|TIME|TIMESTAMP"
+    r"|JSON|GEOGRAPHY|INTERVAL)"
+    r"|(NUMERIC|DECIMAL|BIGNUMERIC|BIGDECIMAL)(?: *\( *([0-9]{1,2}) *(?:, *([0-9]{1,2}) *)?\))?"
+    r"|(STRING|BYTES)(?: *\( *([1-9][0-9]{0,18}) *\))?"
+)
+_MAX_INT64 = (1 << 63) - 1
+# What `bigquery.strict_flat_schema` serves: one value per cell. JSON, STRUCT/RECORD, ARRAY (a REPEATED field), RANGE
+# and any type not written in full are containers or unknown, so never served.
+FLAT_SCALAR_TYPES = frozenset({
+    "STRING", "BYTES", "INT64", "FLOAT64", "NUMERIC", "BIGNUMERIC", "BOOL", "DATE", "DATETIME", "TIME", "TIMESTAMP",
+    "GEOGRAPHY", "INTERVAL",
+})
+
+
+def canonical_type(data_type: Any) -> str | None:
+    """The canonical name of a BigQuery scalar type written in full (`NUMERIC(10, 2)` -> `NUMERIC`, `integer` ->
+    `INT64`); None for anything else, including trailing text (`INT64 invalid`) and malformed parameters."""
+    if not isinstance(data_type, str) or not data_type.isascii():
+        return None
+    match = _TYPE_SYNTAX.fullmatch(data_type.strip().upper())
+    if match is None:
+        return None
+    scalar, decimal, precision_text, scale_text, length_type, length_text = match.groups()
+    keyword = scalar or decimal or length_type
+    canonical = _TYPE_ALIASES.get(keyword, keyword)
+    if precision_text is not None:
+        precision, scale = int(precision_text), int(scale_text or "0")
+        max_scale, max_integer_digits = (9, 29) if canonical == "NUMERIC" else (38, 38)
+        if not (0 <= scale <= max_scale and max(1, scale) <= precision <= scale + max_integer_digits):
+            return None
+    if length_text is not None and not (1 <= int(length_text) <= _MAX_INT64):
+        return None
+    return canonical
+
+
+def is_flat_scalar_type(data_type: Any, mode: Any = "NULLABLE") -> bool:
+    """Whether a column of this type (and BigQuery field `mode`) holds one flat scalar per cell. A REPEATED field is an
+    ARRAY whatever its element type; a missing, unknown or container type is not flat (fail closed)."""
+    return canonical_type(data_type) in FLAT_SCALAR_TYPES and str(mode or "NULLABLE").upper() != "REPEATED"
 
 
 # Leading duration of a freshness SLA such as `24h on order_date`; at most 9 digits keeps the seconds bounded.
@@ -266,7 +334,8 @@ class TelemetryConfig:
     actor_id_mode: str = "hashed"            # only "hashed" loads from gateway.yaml; OAuth always hashes
     actor_hash_salt: str = ""
     # Off by default: a refused query often holds the literal (an email) that refused it. On, failure events carry
-    # the SQL (at most 4,000 characters) and the parser or BigQuery message that quotes it.
+    # the SQL (at most 4,000 characters) and the parser message that quotes it; a BigQuery message never (it can quote
+    # column names, policy tags or schemas), only its type and reason code.
     log_refused_sql: bool = False
     log_sql_fingerprint: bool = True
 
@@ -366,10 +435,22 @@ class GatewayConfig:
     allow_static_keys_with_oauth: bool = False
     # 0.3: a metrics-only deployment registers no `run_query` tool at all, whatever a caller's selectors say.
     disable_run_query: bool = False
+    # 0.3: the opt-in deny-only profile for a flat, published warehouse interface. Only contracted tables are served,
+    # and of those only columns whose declared type is a flat scalar; nothing is reused between queries (no result
+    # cache, no shared in-flight result, no BigQuery query cache), so a policy tag attached a moment ago applies at once.
+    strict_flat_schema: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.disable_run_query, bool):
             raise ValueError(f"`server.disable_run_query` must be true or false (got {self.disable_run_query!r}).")
+        if not isinstance(self.strict_flat_schema, bool):
+            raise ValueError(f"`bigquery.strict_flat_schema` must be true or false (got {self.strict_flat_schema!r}).")
+        if self.strict_flat_schema and self.limits.result_cache_s != 0:
+            raise ValueError(
+                "`bigquery.strict_flat_schema: true` requires `bigquery.limits.result_cache_s: 0` (got "
+                f"{self.limits.result_cache_s!r}): a cached result could outlive a policy tag attached after it was "
+                "cached."
+            )
         if any(metric.executable for metric in self.metrics):
             from refdesk.query_guard import check_executable_metrics  # query_guard imports this module
 
@@ -411,6 +492,7 @@ class GatewayConfig:
 _DIGEST_FIELDS = (
     "org", "billing_project", "data_project", "default_dataset", "location", "allowed_datasets",
     "authorized_view_upstream_datasets", "limits", "tables", "policies", "stringline_root", "default_allow_dataset",
+    "strict_flat_schema",
 )
 
 
@@ -468,6 +550,8 @@ def _load_standalone_tables(raw_tables: list[dict[str, Any]], default_project: s
                 description=yaml_text(c.get("description")),
                 personal_data=str(c.get("personal_data", "none")),
                 classification=c.get("classification", ""),
+                # Uncoerced, so ColumnSpec rejects a number or a list; an empty YAML value means "none".
+                expected_policy_tag="" if c.get("expected_policy_tag") is None else c["expected_policy_tag"],
             )
             for c in item.get("columns", [])
         )
@@ -826,6 +910,7 @@ def load_gateway_config(config_path: str | Path) -> GatewayConfig:
         allowed_hosts=allowed_hosts,
         allow_static_keys_with_oauth=allow_static_keys_with_oauth,
         disable_run_query=_require_bool(srv_cfg, "disable_run_query", False, "server.disable_run_query"),
+        strict_flat_schema=_require_bool(bq_cfg, "strict_flat_schema", False, "bigquery.strict_flat_schema"),
         default_allow_dataset=default_allow_dataset,
         triage=triage,
         demand=demand,

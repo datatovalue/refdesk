@@ -35,7 +35,7 @@
           "unsafe_identifier", "nested_type", "pii_name_pattern", "column_not_allowlisted", "classified_personal",
           "policy_named_column", "metric_exists", "no_related_tables", "related_table_unresolved",
           "related_table_not_contracted", "table_not_visible_to_default_groups", "no_semantic_target",
-          "ambiguous_semantic_target"
+          "ambiguous_semantic_target", "policy_tags_unknown", "policy_tagged"
         ]
       }
     },
@@ -129,7 +129,12 @@
               "table": { "type": "string", "pattern": "^[A-Za-z0-9_]{1,1024}$" },
               "column": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,299}$" },
               "data_type": { "type": "string", "pattern": "^[A-Z][A-Z0-9_<>]{0,63}$" },
-              "personal_data": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,32}$" }
+              "personal_data": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,32}$" },
+              "policy_tags": {
+                "description": "Present, and empty, only when the live probe read the column's table metadata and found no BigQuery policy tag. Absent means unknown, which keeps the spec in Tier B.",
+                "type": "array",
+                "maxItems": 0
+              }
             }
           }
         }

@@ -58,7 +58,7 @@ from sqlglot.errors import SqlglotError
 from sqlglot.optimizer.scope import Scope, traverse_scope, walk_in_scope
 from sqlglot.tokens import Token, TokenType
 
-from refdesk.config import GatewayConfig, MetricSpec, TableSpec
+from refdesk.config import GatewayConfig, MetricSpec, TableSpec, is_flat_scalar_type
 from refdesk.policy import PolicyEngine
 from refdesk.telemetry import tool_visible
 
@@ -199,6 +199,19 @@ class DryRunFacts:
     referenced_tables: list[tuple[str, str, str]]       # (project, dataset, table)
     referenced_routines: list[str]
     bytes_processed: int
+    # The result's columns as the dry run reports them, (name, type, mode); None when it reported no schema. Read only
+    # under `bigquery.strict_flat_schema`, which refuses a result it cannot confirm is flat.
+    output_fields: tuple[tuple[str, str, str], ...] | None = None
+
+
+def dry_run_output_fields(schema: object) -> tuple[tuple[str, str, str], ...] | None:
+    """A dry-run job's result schema (`QueryJob.schema`) as DryRunFacts.output_fields; None when it has none."""
+    if not schema:
+        return None
+    return tuple(
+        (str(getattr(f, "name", "")), str(getattr(f, "field_type", "") or ""), str(getattr(f, "mode", "") or "NULLABLE"))
+        for f in schema  # type: ignore[attr-defined]
+    )
 
 
 def _check_chars(segment: str, where: str) -> None:
@@ -1147,6 +1160,15 @@ def check_ast_and_policies(
                 policy_rule=decision.rule_id,
                 denied_resource=spec.dataset_id,
             )
+        if config.strict_flat_schema and not spec.columns:
+            # The strict profile serves contracted columns only: a table without a column contract has none.
+            raise QueryRejected(
+                f"Table `{spec.short_name}` has no column contract; this server serves only the contracted flat columns "
+                "of declared tables.",
+                error_class="uncontracted_column",
+                policy_rule="bigquery.strict_flat_schema",
+                denied_resource=spec.dataset_id,
+            )
         resolved_tables.append(spec)
         specs[key] = spec
 
@@ -1590,6 +1612,25 @@ def check_dry_run(
             error_class="bytes_cap",
         )
 
+    if config.strict_flat_schema:
+        # What leaves the warehouse, whatever the contract declares: a mistyped contract column, STRUCT(...),
+        # ARRAY_AGG(...) or a JSON function result is a container in the dry run's result schema.
+        if not facts.output_fields:
+            raise QueryRejected(
+                "BigQuery's dry run reported no result schema, so this server cannot confirm the result is flat.",
+                error_class="internal",
+                policy_rule="bigquery.strict_flat_schema",
+            )
+        nested = next((name for name, kind, mode in facts.output_fields if not is_flat_scalar_type(kind, mode)), None)
+        if nested is not None:
+            raise QueryRejected(
+                f"Result column `{nested[:MAX_TABLE_REF_CHARS]}` is a STRUCT, ARRAY, JSON or other non-scalar value; this "
+                "server returns only flat scalar columns. Select flat columns, or aggregate to one scalar per column.",
+                error_class="unsupported_construct",
+                policy_rule="bigquery.strict_flat_schema",
+                log_reason="A result column is a STRUCT, ARRAY, JSON or other non-scalar value (strict_flat_schema).",
+            )
+
 
 # ---------------------------------------------------------------------------
 # Executable metrics (`run_metric`)
@@ -1777,6 +1818,10 @@ def executable_metric(metric: MetricSpec, config: GatewayConfig) -> ExecutableMe
         raise fail(f"its SQL is not a supported aggregate expression: {exc}.") from None
     if unknown := [column for column in columns if column not in contract]:
         raise fail(f"its SQL reads `{unknown[0]}`, which is not in `{table.short_name}`'s contract.")
+    engine = PolicyEngine(config)
+    for column in (date_column, *(contract[name] for name in columns)):
+        if (denied := engine.gateway_denial(table, column)) is not None:
+            raise fail(f"it reads `{column.name}`, which this gateway never serves ({denied.rule_id}).")
     tree = tree.copy()
     for column in tree.find_all(exp.Column):
         column.set("this", exp.to_identifier(contract[column.name.lower()].name, quoted=True))

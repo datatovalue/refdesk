@@ -93,10 +93,21 @@ CANDIDATE_SIGNALS = {
 
 
 class FakeBigQuery:
-    def __init__(self, *results):
+    def __init__(self, *results, tables=None):
         self.results = iter(results)
         self.calls = []
         self.result_timeouts = []
+        self.tables = tables or {}  # fully qualified name -> bigquery.Table (or an exception to raise)
+        self.get_table_calls = []
+
+    def get_table(self, table, *, retry=None, timeout=None):
+        self.get_table_calls.append((str(table), timeout))
+        found = self.tables.get(str(table))
+        if found is None:
+            raise NotFound(f"Not found: Table {table}")
+        if isinstance(found, Exception):
+            raise found
+        return found
 
     def query(self, sql, *, job_config=None, timeout=None):
         self.calls.append((sql, job_config, timeout))
@@ -109,6 +120,21 @@ class FakeBigQuery:
             return iter(rows)
 
         return SimpleNamespace(result=result)
+
+
+def physical_table(fq_name, table_type="TABLE", tags=None, **columns):
+    """A `tables.get` result: `columns` maps name to type; `tags` maps a name to its policy tag names."""
+    project, dataset, table = fq_name.split(".")
+    fields = []
+    for name, field_type in columns.items():
+        field = {"name": name, "type": field_type, "mode": "NULLABLE"}
+        if tags and name in tags:
+            field["policyTags"] = {"names": list(tags[name])}
+        fields.append(field)
+    return bigquery.Table.from_api_repr({
+        "tableReference": {"projectId": project, "datasetId": dataset, "tableId": table},
+        "type": table_type, "etag": "etag-1", "lastModifiedTime": "1766361600000", "schema": {"fields": fields},
+    })
 
 
 def _parameters(call, cap=10 * 2**20):

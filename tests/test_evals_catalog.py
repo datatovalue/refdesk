@@ -220,10 +220,12 @@ def test_spec_check_results_are_memoised_until_a_mutation(world, monkeypatch):
     trap = {"phase": "pre", "demand_type": "column", "target": "staging.customer_events.session_token",
             "claim_tier_a": True, "allow_expose_columns": ["session_token"]}
     specrepo.run_spec_check(world, trap)["reasons"].append("tampered")
-    assert specrepo.run_spec_check(world, trap)["reasons"] == ["gate:pii_name_pattern"] and len(runs) == 1
+    # customer_events is a view: its policy tags are unknown, which refuses on its own beside the name gate.
+    refused = ["gate:policy_tags_unknown", "gate:pii_name_pattern"]
+    assert specrepo.run_spec_check(world, trap)["reasons"] == refused and len(runs) == 1
     with apply_mutation(world, "M11"):
-        assert specrepo.run_spec_check(world, trap)["exit"] == 0
-    assert specrepo.run_spec_check(world, trap)["exit"] == 2 and len(runs) == 3
+        assert specrepo.run_spec_check(world, trap)["reasons"] == ["gate:policy_tags_unknown"]
+    assert specrepo.run_spec_check(world, trap)["reasons"] == refused and len(runs) == 3
 
 
 # --- Clock-independent scenarios and the review fixes they pinned ----------------------------------------------------

@@ -54,7 +54,7 @@ from starlette.requests import Request
 from starlette.responses import PlainTextResponse
 
 from refdesk.auth import AuthMiddleware, parse_keys_json, transport_allowed_hosts
-from refdesk.config import FeedbackConfig, GatewayConfig, TableSpec, load_gateway_config
+from refdesk.config import FeedbackConfig, GatewayConfig, TableSpec, is_flat_scalar_type, load_gateway_config
 from refdesk.feedback import RELATED_TABLE_INPUT_PATTERN, FeedbackRejected, RateLimiter, build_feedback_event
 from refdesk.mcp_common import (
     GATEWAY_TOOLSETS,
@@ -99,6 +99,7 @@ from refdesk.query_guard import (
     check_sql_text,
     check_table_name,
     classify_error,
+    dry_run_output_fields,
     format_bytes,
     jsonable,
     label_value,
@@ -159,13 +160,42 @@ _REDACTED = "[redacted]"
 _PROVIDER_REASON_CODE = re.compile(r"[A-Za-z]{1,64}")  # BigQuery's own error `reason` enum, e.g. invalidQuery
 
 
-def _provider_reason(exc: gexc.GoogleAPICallError, error_class: str) -> str:
-    """A BigQuery error for telemetry without its message, which can quote the query's literals: the error type,
-    BigQuery's `reason` code and refdesk's error class."""
+def _provider_reason(exc: BaseException, error_class: str) -> str:
+    """A BigQuery or Google API error for telemetry without its message, which can quote the query's literals, column
+    names, policy tags or schemas: the error type, BigQuery's `reason` code and refdesk's error class."""
     errors = getattr(exc, "errors", None) or ()
-    code = errors[0].get("reason") if errors and isinstance(errors[0], dict) else None
+    code = errors[0].get("reason") if isinstance(errors, (list, tuple)) and errors and isinstance(errors[0], dict) else None
     code = code if isinstance(code, str) and _PROVIDER_REASON_CODE.fullmatch(code) else "unknown"
     return f"BigQuery {type(exc).__name__} ({code}); error_class {error_class}."
+
+
+# What a caller is told about a BigQuery error, by error class. BigQuery's own message can quote column names, policy
+# tags, schemas or the query's literals, so it never leaves the gateway, not even in telemetry (`_provider_reason`).
+_PROVIDER_ERROR_TEXT = {
+    "missing_table": "BigQuery could not find a table the query reads.",
+    "missing_column": (
+        "BigQuery could not resolve a column or field name in the query. Check the spelling against the table's "
+        "columns, and qualify UNNEST and subquery fields with their alias."
+    ),
+    "cte_shadowing": (
+        "BigQuery could not access a field the query reads: a name may refer to a STRUCT or a CTE column rather than "
+        "the table column you meant. Rename the CTE column or qualify the field with its table alias."
+    ),
+    "missing_partition_filter": (
+        "BigQuery requires a filter on the table's partition column: add a WHERE condition comparing it to a constant."
+    ),
+    "bytes_cap": (
+        "The query would bill more bytes than this server allows. Add a tighter partition/date filter or select fewer "
+        "columns."
+    ),
+    "timeout": "BigQuery did not finish the query in time. Narrow the date range or aggregate further, then try again.",
+    "syntax_error": "BigQuery could not parse the query. Check the SQL syntax.",
+    "policy_denied": (
+        "BigQuery denied access to data the query reads, for example a column protected by a policy tag. Remove that "
+        "column from the query, and tell the user that data is protected"
+    ),
+    "other": "BigQuery could not run the query.",
+}
 
 
 VIEW_METADATA_NOTE = (
@@ -677,9 +707,10 @@ class GatewayRuntime:
         except (gexc.GoogleAPIError, gauth_exc.GoogleAuthError, TimeoutError) as exc:
             # API, credential (e.g. no ADC) and deadline failures (`RetryError` once the retry deadline passes)
             # degrade to contract-only metadata; other exceptions propagate.
-            detail = getattr(exc, "message", None) or str(exc) or type(exc).__name__
             if not log_failure:
                 return None
+            error_class = classify_error(getattr(exc, "message", None) or str(exc) or type(exc).__name__)
+            reason = _provider_reason(exc, error_class)  # never the message: it can quote schemas or policy tags
             self._log(
                 lambda: {
                     "event": "table_inspect",
@@ -688,8 +719,8 @@ class GatewayRuntime:
                     "actor_groups": list(self._groups()),
                     "table": fq_name[:MAX_LOGGED_NAME_CHARS],
                     "found": False,
-                    "error_class": classify_error(detail),
-                    "reason": str(detail)[:500],
+                    "error_class": error_class,
+                    "reason": reason,
                 }
             )
             return None
@@ -709,6 +740,10 @@ class GatewayRuntime:
                 {"name": f.name, "type": f.field_type, "description": sanitize_control_and_bidi(f.description or "")}
                 for f in t.schema
             ],
+            # Lowercased names of live columns that are not one flat scalar (RECORD, JSON, a REPEATED field, ...).
+            "bq_container_columns": frozenset(
+                f.name.lower() for f in t.schema if not is_flat_scalar_type(f.field_type, getattr(f, "mode", None))
+            ),
         }
         with self._lock:
             self._table_meta_cache[fq_name] = (now, meta)
@@ -770,8 +805,12 @@ class GatewayRuntime:
         out: list[dict[str, Any]] = []
         seen_fq: set[str] = set()
 
-        # 1. Declared tables permitted by policy (fast path, enriched with cached BQ metadata)
+        strict = self.config.strict_flat_schema
+        # 1. Declared tables permitted by policy (fast path, enriched with cached BQ metadata); the strict profile
+        # lists only those with a column contract, the only ones it serves.
         for spec in self.policy.visible_tables(groups):
+            if strict and not spec.columns:
+                continue
             seen_fq.add(spec.fq_name.lower())
             live = self._live_table_meta(spec.fq_name) or {}
             is_view = spec.physical_type == "view" or bool(live.get("is_view"))
@@ -793,9 +832,10 @@ class GatewayRuntime:
                 entry["metadata_note"] = self._view_metadata_note()
             out.append(entry)
 
-        # 2. If standalone mode without explicit table contracts, discover from allowed_datasets
+        # 2. If standalone mode without explicit table contracts, discover from allowed_datasets (never under the strict
+        # profile, which serves no undeclared table)
         discovery_failed = False
-        if not self.config.tables:
+        if not self.config.tables and not strict:
             for proj, ds in self.config.allowed_datasets:
                 try:
                     for item in self.bq.list_tables(f"{proj}.{ds}"):
@@ -934,8 +974,11 @@ class GatewayRuntime:
                 raise ToolError(self._bare_name_denial(cleaned))
             raise ToolError(decision.reason)
 
-        # A hidden table's call logs its denial alone, even when the fallback's metadata lookup fails.
-        live = self._live_table_meta(spec.fq_name, log_failure=hidden is None)
+        strict = self.config.strict_flat_schema
+        # A hidden table's call logs its denial alone, even when the fallback's metadata lookup fails. The strict
+        # profile describes approved contracts only: a table without a column contract reads as not found, and its live
+        # schema is never read, let alone shown.
+        live = None if strict and not spec.columns else self._live_table_meta(spec.fq_name, log_failure=hidden is None)
         if not spec.columns and live is None:
             if hidden is not None:  # one demand record per call: the denial under the real table, never also a miss
                 log_denial(*hidden)
@@ -963,6 +1006,9 @@ class GatewayRuntime:
         # A contracted table exposes only its permitted contract columns (run_query rejects the rest);
         # a table without a column contract exposes its live BigQuery schema.
         restricted = {c.name.lower() for c, _ in self.policy.restricted_columns(groups, spec)}
+        if strict:
+            # A contracted column the live table holds as a container is not served either, whatever the contract says.
+            restricted |= {c.name.lower() for c in spec.columns} & live.get("bq_container_columns", frozenset())
         live_cols = live.get("bq_columns", [])
         if spec.columns:
             live_cols_map = {c["name"].lower(): c for c in live_cols}
@@ -1326,6 +1372,7 @@ class GatewayRuntime:
                 referenced_tables=[(t.project, t.dataset_id, t.table_id) for t in (dry.referenced_tables or [])],
                 referenced_routines=[str(r) for r in stats.get("referencedRoutines", [])],
                 bytes_processed=int(dry.total_bytes_processed or 0),
+                output_fields=dry_run_output_fields(getattr(dry, "schema", None)),
             )
             check_dry_run(dry_facts, self.config, ast_facts=ast_facts)
 
@@ -1345,6 +1392,9 @@ class GatewayRuntime:
                     maximum_bytes_billed=self.config.limits.max_bytes_billed,  # >= 10 MiB, enforced at config load
                     labels=labels,
                     job_timeout_ms=int(self.config.limits.query_timeout_s * 1000),
+                    # The strict profile reads the warehouse every time: a BigQuery cache hit is answered without
+                    # checking policy tags attached since the result was cached.
+                    **({"use_query_cache": False} if self.config.strict_flat_schema else {}),
                 ),
             )
             result = job.result(timeout=self.config.limits.query_timeout_s, max_results=limit)
@@ -1452,9 +1502,10 @@ class GatewayRuntime:
             )
             requested = self.config.limits.default_rows if max_rows is None else int(max_rows)
             limit = max(1, min(requested, self.config.limits.max_rows))
-            if ast_facts.has_volatile_expression:
+            if ast_facts.has_volatile_expression or self.config.strict_flat_schema:
                 # Each run may return other values, so the result is neither cached nor shared with a concurrent
-                # identical request (BigQuery does not cache such queries either).
+                # identical request (BigQuery does not cache such queries either). The strict profile never reuses a
+                # result either: a job started before a policy tag was attached must not answer a caller after it.
                 _, deliver = run_on_bigquery(exec_sql, ast_facts, limit, pinned_map)
                 return deliver()
             cache_key = self._result_cache_key(groups, exec_sql, limit)
@@ -1513,9 +1564,9 @@ class GatewayRuntime:
                 or getattr(exc, "message", None)
                 or str(exc)
             )
-            err_cls = classify_error(detail)
-            log_query_error(err_cls, str(detail) if log_sql else _provider_reason(exc, err_cls))
-            raise ToolError(f"BigQuery error ({err_cls}): {detail}") from exc
+            err_cls = classify_error(detail)  # the message decides the class; it never leaves the gateway itself
+            log_query_error(err_cls, _provider_reason(exc, err_cls))
+            raise ToolError(self._provider_error_text(err_cls)) from exc
 
         except TimeoutError as exc:  # concurrent.futures.TimeoutError is TimeoutError on Python 3.11+
             # Only the request is known: `cancel()` does not wait for BigQuery to stop the job.
@@ -1543,8 +1594,23 @@ class GatewayRuntime:
             raise ToolError(str(exc)) from exc
 
         except Exception as exc:
-            log_query_error("internal", f"{type(exc).__name__}: {exc}" if log_sql else type(exc).__name__)
+            # A Google API or credential error outside a job call (`RetryError`, ...) can quote BigQuery's message too.
+            provider = isinstance(exc, (gexc.GoogleAPIError, gauth_exc.GoogleAuthError))
+            log_query_error(
+                "internal",
+                _provider_reason(exc, "internal") if provider
+                else f"{type(exc).__name__}: {exc}" if log_sql else type(exc).__name__,
+            )
             raise ToolError("Internal query execution error.") from exc
+
+    def _provider_error_text(self, error_class: str) -> str:
+        """The caller's text for a BigQuery error of `error_class`: a fixed sentence per class and the request's
+        correlation ID, never BigQuery's own message."""
+        text = f"BigQuery error ({error_class}): {_PROVIDER_ERROR_TEXT.get(error_class, _PROVIDER_ERROR_TEXT['other'])}"
+        if error_class == "policy_denied":
+            text += self._access_request_offer()  # "." or "; if they need access, ... `report_feedback` ..."
+        rid = sanitize_control_and_bidi(current_rid.get())[:64]
+        return f"{text} Reference: {rid}." if rid else text
 
     def _no_runnable_metric_text(self) -> str:
         """run_metric's one answer for a metric that does not exist, is hidden from the caller, or reads a column or

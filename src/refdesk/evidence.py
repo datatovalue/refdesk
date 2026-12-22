@@ -6,7 +6,8 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any
 
-from google.api_core.exceptions import Forbidden, NotFound
+from google.api_core.exceptions import Forbidden, GoogleAPIError, NotFound
+from google.auth.exceptions import GoogleAuthError
 from google.cloud import bigquery
 
 from refdesk import spec as spec_mod
@@ -677,14 +678,43 @@ def probe_target_column(
         ])
     except (Forbidden, NotFound):
         return spec_mod.ColumnProbe()
+    tags = physical_policy_tags(bq_client, table) if rows else {}
     columns = tuple(
         spec_mod.ProbedColumn(
             project=str(row["table_catalog"]), dataset=str(row["table_schema"]), table=str(row["table_name"]),
             column=str(row["column_name"]), data_type=str(row["data_type"]),
+            policy_tags=tags.get(str(row["column_name"]).lower()) if tags is not None else None,
         )
         for row in rows[:50]
     )
     return spec_mod.ColumnProbe(probed=True, truncated=len(rows) > 50, columns=columns)
+
+
+def physical_policy_tags(bq_client: bigquery.Client, table: TableSpec) -> dict[str, tuple[str, ...]] | None:
+    """The policy tags on each top-level column of `table`'s physical schema (`tables.get`), by lowercased name, a
+    RECORD's nested fields included: () for a column positively without one. None when that cannot be established:
+    the table is unreadable or is not a physical TABLE (a view's schema carries no tags). A column with a data policy
+    anywhere in it is left out of the map, so it is not positively untagged either."""
+    try:
+        live = bq_client.get_table(table.fq_name, timeout=30)
+    except (GoogleAPIError, GoogleAuthError, TimeoutError):
+        return None
+    if getattr(live, "table_type", None) != "TABLE":
+        return None
+
+    def tags(resource: dict[str, Any]) -> tuple[str, ...] | None:
+        if resource.get("dataPolicies"):
+            return None  # masked or otherwise governed: no positive evidence the column is clear
+        own = tuple(str(name) for name in (resource.get("policyTags") or {}).get("names") or ())
+        nested = [tags(child) for child in resource.get("fields") or ()]
+        return None if None in nested else own + tuple(name for found in nested for name in found or ())
+
+    out: dict[str, tuple[str, ...]] = {}
+    for field in live.schema or ():
+        found = tags(field.to_api_repr())
+        if found is not None:
+            out[field.name.lower()] = found
+    return out
 
 
 @dataclass(frozen=True)

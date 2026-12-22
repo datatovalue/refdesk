@@ -348,7 +348,8 @@ def test_live_table_meta_logs_api_errors_and_never_swallows_other_exceptions(cap
     assert len(failures) == len(tables)
     for event in failures:
         jsonschema.validate(dict(event, logger="refdesk", severity="INFO"), tel_schema)
-        assert event["error_class"] == "other" and "permission" in event["reason"]
+        assert event["error_class"] == "other"
+        assert event["reason"] == "BigQuery Forbidden (unknown); error_class other."  # never the provider's message
 
     caplog.clear()
     monkeypatch.setattr(bq, "get_table", raising(gexc.NotFound("Not found: Table x")))
@@ -385,7 +386,7 @@ def test_missing_gcp_credentials_degrade_catalog_tools_to_contract_metadata(capl
     assert len(failures) == len(tables) + 1
     for event in failures:
         jsonschema.validate(dict(event, logger="refdesk", severity="INFO"), tel_schema)
-        assert "default credentials were not found" in event["reason"]
+        assert event["reason"] == "BigQuery DefaultCredentialsError (unknown); error_class other."
 
     with pytest.raises(ToolError, match="Internal query execution error"):  # run_query still fails loudly
         rt.run_query(REQUEST_SQL)

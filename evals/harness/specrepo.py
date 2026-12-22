@@ -11,7 +11,7 @@ from pathlib import Path
 import yaml
 
 from evals.harness.world import World
-from refdesk import spec
+from refdesk import evidence, spec
 from refdesk.config import load_gateway_config
 
 
@@ -111,8 +111,10 @@ def _document(world, config, definition):
         table = config.find_table(table_name, allow_unique_name=True)
         target = f"{table.short_name}.{column}"
         physical = next(c for c in world.bq.get_table(table.fq_name).schema if c.name == column)
+        tags = evidence.physical_policy_tags(world.bq, table)  # as the live probe reads them
         probe = spec.ColumnProbe(True, False, (
-            spec.ProbedColumn(table.project, table.dataset, table.table, column, physical.field_type),
+            spec.ProbedColumn(table.project, table.dataset, table.table, column, physical.field_type,
+                              None if tags is None else tags.get(column.lower())),
         ))
     cluster = spec.ClusterEvidence(
         cluster_key=spec.cluster_key(f"{kind}:{target}"), demand_type=kind, target=target,

@@ -10,13 +10,15 @@ Security invariant:
     at least one `permit` rule MUST match (default-deny).
     Only in standalone mode with zero dataset rules is a table inside `allowed_datasets` permitted
     without a permit, and then only if it is declared in `tables` or `default_allow_dataset` is set.
-  - For columns: permitted if the parent dataset is permitted AND no column `forbid` rule matches.
+  - For columns: permitted if the parent dataset is permitted AND no column `forbid` rule matches AND the gateway
+    serves the column at all (`gateway_denial`: no `expected_policy_tag`, and under `bigquery.strict_flat_schema`
+    a flat scalar declared type), whatever the caller's groups.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
 
-from refdesk.config import ColumnSpec, GatewayConfig, PolicyRule, TableSpec
+from refdesk.config import ColumnSpec, GatewayConfig, PolicyRule, TableSpec, is_flat_scalar_type
 from refdesk.telemetry import tool_visible
 
 
@@ -95,6 +97,8 @@ class PolicyEngine:
         ds_decision = self.can_access_table(actor_groups, table)
         if not ds_decision.allowed:
             return ds_decision
+        if (denied := self.gateway_denial(table, column)) is not None:
+            return denied
 
         groups = set(actor_groups)
         for rule in self.column_rules:
@@ -117,6 +121,29 @@ class PolicyEngine:
                 )
 
         return PolicyDecision(allowed=True, rule_id=ds_decision.rule_id, reason="Column permitted.")
+
+    def gateway_denial(self, table: TableSpec, column: ColumnSpec) -> PolicyDecision | None:
+        """The denial of a column no caller may read through this gateway, whatever its groups; None otherwise.
+
+        - A column with `expected_policy_tag`: the warehouse denies it to the deployment reader, so it is never offered.
+        - With `bigquery.strict_flat_schema`, a column whose declared type is not a flat scalar (STRUCT/RECORD, ARRAY,
+          JSON, RANGE, or a missing or unrecognised type): nested payloads stay behind curated flat views.
+        """
+        if column.expected_policy_tag:
+            return PolicyDecision(
+                allowed=False,
+                rule_id="bigquery.policy_tag",
+                reason=f"Column `{table.table}.{column.name}` is protected by a BigQuery policy tag and is not served by "
+                       "this gateway.",
+            )
+        if self.config.strict_flat_schema and not is_flat_scalar_type(column.data_type):
+            return PolicyDecision(
+                allowed=False,
+                rule_id="bigquery.strict_flat_schema",
+                reason=f"Column `{table.table}.{column.name}` is not a flat scalar column; this server serves only flat "
+                       "scalar columns. Use the curated flat columns of the table instead.",
+            )
+        return None
 
     def restricted_columns(
         self,
