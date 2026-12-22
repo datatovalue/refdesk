@@ -838,7 +838,7 @@ def _no_cache(cfg: GatewayConfig) -> GatewayConfig:
     return replace(cfg, limits=replace(cfg.limits, result_cache_s=0))
 
 
-def test_package_declares_runtime_dependencies_and_reports_version_0_2_0():
+def test_package_declares_runtime_dependencies_and_reports_version_0_2_1():
     import tomllib
 
     import refdesk
@@ -850,7 +850,7 @@ def test_package_declares_runtime_dependencies_and_reports_version_0_2_0():
     assert "jsonschema>=4.20" in project["dependencies"]
     targets = pyproject["tool"]["hatch"]["build"]["targets"]
     assert targets["wheel"]["force-include"] == {"schemas": "refdesk/_schemas"}
-    assert project["dynamic"] == ["version"] and refdesk.__version__ == "0.2.0"
+    assert project["dynamic"] == ["version"] and refdesk.__version__ == "0.2.1"
     # PEP 639 license metadata (hatchling 1.27 writes License-Expression) and an sdist without tests, evals or examples.
     assert pyproject["build-system"]["requires"] == ["hatchling>=1.27,<2"]
     assert (project["license"], project["license-files"]) == ("MIT", ["LICENSE"])
