@@ -77,10 +77,11 @@ Clients register in one of two ways:
   `registration_endpoint` and `/register` answers `404`. CIMD clients, and clients
   registered before you turned DCR off, keep signing in. Because a DCR client picks its
   own name, ID and redirect URI, the consent page marks every client without a CIMD
-  domain as unverified and shows its full redirect URI and client ID. DCR refuses a
-  redirect URI longer than 2,048 characters as written or percent-encoded
-  (`invalid_redirect_uri`), so the consent page prints every one it registers in full;
-  it cuts a longer one registered another way at that length.
+  domain as unverified and shows its full redirect URI and client ID. A redirect URI
+  longer than 2,048 characters as written or percent-encoded is refused: by DCR
+  (`invalid_redirect_uri`), and by `/authorize`, consent and the callback (`400`, no
+  redirect) for a client listed by CIMD or registered another way, or a loopback client
+  whose port pushes it past the limit. The consent page always prints the address whole.
 
 `ALLOWED_REDIRECT_HOSTS` limits where access can be sent: a comma-separated list of
 exact hostnames, such as `claude.ai,localhost`. `localhost` and `127.0.0.1` are the only

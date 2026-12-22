@@ -46,7 +46,7 @@ const EMAIL = /^[^\s@]+@[^\s@]+$/;
 const HOSTNAME = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
 // The loopback hosts ALLOWED_REDIRECT_HOSTS accepts besides public hostnames, for MCP clients that run locally.
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1"]);
-// Longest redirect URI DCR registers and the consent page prints in full.
+// Longest redirect URI, as written or percent-encoded, that DCR registers and an authorization request may use.
 const MAX_REDIRECT_URI_CHARS = 2048;
 // Personal Microsoft accounts sign in through this tenant. Allowing it would admit any consumer account.
 const MICROSOFT_CONSUMER_TENANT = "9188040d-6c67-4c5b-b112-36a304b66dad";
@@ -264,12 +264,19 @@ function serializedRedirect(redirectUri: string): string {
   }
 }
 
+/** Whether `redirectUri` is longer than MAX_REDIRECT_URI_CHARS as written or as the consent page prints it. */
+function redirectTooLong(redirectUri: string): boolean {
+  return redirectUri.length > MAX_REDIRECT_URI_CHARS || serializedRedirect(redirectUri).length > MAX_REDIRECT_URI_CHARS;
+}
+
 /**
- * `serializedRedirect`, cut at MAX_REDIRECT_URI_CHARS for a client registered before DCR enforced that length or
- * listed by a CIMD document.
+ * Whether an authorization request's redirect URI may receive access: allowed by ALLOWED_REDIRECT_HOSTS and no longer
+ * than MAX_REDIRECT_URI_CHARS, so the consent page always prints it whole. DCR registers nothing longer, but a client
+ * listed by a CIMD document or registered another way can hold a longer one, and a loopback client may add any port at
+ * /authorize (RFC 8252), which can push a URI registered at the limit past it.
  */
-function displayedRedirect(redirectUri: string): string {
-  return truncate(serializedRedirect(redirectUri), MAX_REDIRECT_URI_CHARS);
+function authorizationRedirectAllowed(config: Config, redirectUri: string): boolean {
+  return !redirectTooLong(redirectUri) && redirectAllowed(config, redirectUri);
 }
 
 function parseHttpsUrl(value: string | undefined, setting: string): URL {
@@ -380,7 +387,10 @@ function clientMetadataError(headers?: Headers): Response {
   return errorPage(400, "This app's client metadata could not be loaded. Start again from your app.", headers);
 }
 
-/** A redirect URI outside ALLOWED_REDIRECT_HOSTS: refused here, never redirected to (the provider's cookies kept). */
+/**
+ * A redirect URI outside ALLOWED_REDIRECT_HOSTS or longer than MAX_REDIRECT_URI_CHARS: refused here, never redirected
+ * to (the provider's cookies kept).
+ */
 function redirectNotAllowed(headers?: Headers): Response {
   headers?.delete("Location");
   return errorPage(400,"This app's redirect address is not allowed on this Refdesk server. Ask your administrator.", headers);
@@ -431,7 +441,7 @@ function consentPage(details: ConsentDescription, handle: string, config: Config
 <h1>Allow ${name} to use Refdesk as you?</h1>
 ${unverified}<p>Its name is not verified.${source} Access will be sent to <strong>${host}</strong>.</p>
 <dl>
-<dt>Full address that receives access</dt><dd><code>${escapeHtml(displayedRedirect(details.redirectUri))}</code></dd>
+<dt>Full address that receives access</dt><dd><code>${escapeHtml(serializedRedirect(details.redirectUri))}</code></dd>
 <dt>App ID</dt><dd><code>${escapeHtml(details.clientId)}</code></dd>
 </dl>
 ${loopback}<p>You will sign in with ${signIn}. ${receives}</p>
@@ -456,7 +466,7 @@ async function showConsent(request: Request, oauth: OAuthHelpers, config: Config
     if (error instanceof AuthorizationError) return errorPage(400, "This authorization request is invalid.");
     throw error;
   }
-  if (!redirectAllowed(config, authRequest.redirectUri)) return redirectNotAllowed();
+  if (!authorizationRedirectAllowed(config, authRequest.redirectUri)) return redirectNotAllowed();
   let details: ConsentDescription;
   try {
     // Without the Cache API (or on a miss) the provider fetches the document again here.
@@ -486,11 +496,11 @@ async function submitConsent(request: Request, oauth: OAuthHelpers, config: Conf
     // Checked again in case ALLOWED_REDIRECT_HOSTS changed while the consent page was open.
     if (form.get("decision") !== "approve") {
       const denied = await oauth.denyConsent(request, handle);
-      if (!redirectAllowed(config, denied.request.redirectUri)) return redirectNotAllowed(denied.headers);
+      if (!authorizationRedirectAllowed(config, denied.request.redirectUri)) return redirectNotAllowed(denied.headers);
       return new Response(null, { status: 302, headers: denied.headers });
     }
     const approved = await oauth.approveConsent(request, handle, { scope: [MCP_SCOPE] });
-    if (!redirectAllowed(config, approved.request.redirectUri)) return redirectNotAllowed(approved.headers);
+    if (!authorizationRedirectAllowed(config, approved.request.redirectUri)) return redirectNotAllowed(approved.headers);
     const data: UpstreamData = { nonce: randomToken(), codeVerifier: randomToken() };
     const { state, headers } = await oauth.beginUpstream(approved.request, { data, headers: approved.headers });
     const authorize = new URL(config.idp.authorizeUrl);
@@ -608,7 +618,7 @@ async function finishSignIn(request: Request, oauth: OAuthHelpers, config: Confi
     throw error;
   }
   const { request: authRequest, data, headers } = resumed;
-  if (!redirectAllowed(config, authRequest.redirectUri)) return redirectNotAllowed(headers);
+  if (!authorizationRedirectAllowed(config, authRequest.redirectUri)) return redirectNotAllowed(headers);
   const params = new URL(request.url).searchParams;
   if (params.has("error")) {
     headers.set("Location", authorizationErrorRedirect(authRequest, "access_denied"));
@@ -806,9 +816,7 @@ function fetchesStrictlyPublic(): boolean {
 function refuseDisallowedRedirects(config: Config) {
   return ({ clientMetadata }: { clientMetadata: Record<string, unknown> }) => {
     const uris: unknown[] = Array.isArray(clientMetadata.redirect_uris) ? clientMetadata.redirect_uris : [];
-    const tooLong = (uri: string) =>
-      uri.length > MAX_REDIRECT_URI_CHARS || serializedRedirect(uri).length > MAX_REDIRECT_URI_CHARS;
-    if (uris.some((uri) => typeof uri === "string" && tooLong(uri))) {
+    if (uris.some((uri) => typeof uri === "string" && redirectTooLong(uri))) {
       return {
         code: "invalid_redirect_uri",
         description: `A redirect URI is longer than ${MAX_REDIRECT_URI_CHARS} characters as written or percent-encoded.`,

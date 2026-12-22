@@ -1899,16 +1899,40 @@ describe("consent page details", () => {
     expect(env.kv.keys("client:")).toHaveLength(0);
   });
 
-  it("cuts a longer redirect URI that a client registered another way at 2,048 characters", async () => {
+  it("refuses a loopback redirect URI that a port at /authorize pushes past 2,048 characters", async () => {
+    const env = makeEnv();
+    const base = "http://127.0.0.1/callback?pad=";
+    const registered = `${base}${"a".repeat(2048 - base.length)}`;
+    expect(registered).toHaveLength(2048);
+    const response = await register(env, [registered]);
+    expect(response.status).toBe(201);
+    const { client_id: clientId } = (await response.json()) as { client_id: string };
+    // As registered, the consent page prints it whole.
+    const html = await consentFor(env, registered, clientId);
+    expect(html).toContain(`<dd><code>${registered}</code></dd>`);
+    // RFC 8252 lets a loopback client pick any port, which the provider accepts: 2,054 characters is refused.
+    const withPort = registered.replace("http://127.0.0.1/", "http://127.0.0.1:54321/");
+    const query = await authorizeQuery(clientId, "verifier");
+    query.set("redirect_uri", withPort);
+    const refused = await call(env, `/authorize?${query}`, {}, new Browser());
+    await expectRedirectRefused(refused);
+    // A port that keeps it within 2,048 characters still signs in.
+    const shorter = `${base}${"a".repeat(2048 - base.length - 6)}`;
+    const { client_id: shortId } = (await (await register(env, [shorter])).json()) as { client_id: string };
+    const shortHtml = await consentFor(env, shorter.replace("http://127.0.0.1/", "http://127.0.0.1:54321/"), shortId);
+    expect(shortHtml).toContain(`<dd><code>${shorter.replace("http://127.0.0.1/", "http://127.0.0.1:54321/")}</code></dd>`);
+  });
+
+  it("refuses a longer redirect URI that a client registered another way, never printing it cut", async () => {
     const env = makeEnv();
     await call(env, "/.well-known/jwks.json"); // a Worker route: the provider attaches OAUTH_PROVIDER to the env
     const long = `${CLIENT_REDIRECT}?pad=${"a".repeat(20_000)}`;
     const { clientId } = await env.OAUTH_PROVIDER.createClient({
       redirectUris: [long], clientName: "Administrator-registered app", tokenEndpointAuthMethod: "none",
     });
-    const html = await consentFor(env, long, clientId);
-    const printed = /<dt>Full address that receives access<\/dt><dd><code>([^<]*)<\/code><\/dd>/.exec(html)?.[1] ?? "";
-    expect(printed).toBe(`${long.slice(0, 2048)}…`);
+    const query = await authorizeQuery(clientId, "verifier");
+    query.set("redirect_uri", long);
+    await expectRedirectRefused(await call(env, `/authorize?${query}`, {}, new Browser()));
   });
 
   it("says a registered client's name was never checked once DCR is off", async () => {

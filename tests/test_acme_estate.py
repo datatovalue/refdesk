@@ -227,16 +227,17 @@ STANDALONE = ROOT / "examples" / "standalone" / "gateway.yaml"
 ANALYTICS = ("group:default/analytics",)
 
 
-def _orders_daily(tmp_path, partition, kind, extra=(), span=None, listed=True):
+def _orders_daily(tmp_path, partition, kind, extra=(), span=None, listed=True, others=True):
     """examples/standalone with orders_daily partitioned on column `partition` of contract type `kind` (None: untyped),
-    left out of the column contract unless `listed`, `extra` (name, type) columns and an optional
-    `max_partition_span_days`. Its executable metric is dropped, since it is bounded on order_date."""
+    left out of the column contract unless `listed`, its other contract columns unless `others`, `extra` (name, type)
+    columns and an optional `max_partition_span_days`. Its executable metric is dropped, since it is bounded on
+    order_date."""
     doc = yaml.safe_load(STANDALONE.read_text(encoding="utf-8"))
     doc.pop("metrics")
     table = doc["tables"][0]
     table["partition_field"] = partition
     table["columns"] = [
-        *(c for c in table["columns"] if c["name"] != "order_date"),
+        *(c for c in table["columns"] if others and c["name"] != "order_date"),
         *([{"name": partition, **({"type": kind} if kind else {})}] if listed else []),
         *({"name": name, "type": type_} for name, type_ in extra),
     ]
@@ -374,6 +375,32 @@ def test_an_ingestion_time_partition_the_contract_lists_passes_the_gateway(tmp_p
     assert sql.startswith("SELECT `orders`, `sessions`, `net_revenue_eur`\n")
     assert f"WHERE `{partition}` BETWEEN " in sql
     assert _gateway_accepts(config, sql, ANALYTICS).has_date_filter
+
+
+@pytest.mark.parametrize(("partition", "alias"), [("_PARTITIONTIME", "partition_time"), ("_PARTITIONDATE", "partition_date")])
+def test_a_pseudo_column_that_is_the_only_readable_one_is_selected_under_an_alias_never_star(tmp_path, partition, alias):
+    """The gateway refuses `SELECT *` on a contracted table, and BigQuery selects a pseudo-column only under an alias."""
+    config = _orders_daily(tmp_path, partition, None, others=False)
+    sql = _ambiguity_ticket(config, column=partition).acceptance_sql
+    assert sql.startswith(f"SELECT `{partition}` AS {alias}\nFROM `acme-dwh.curated.orders_daily`\nWHERE `{partition}` BETWEEN ")
+    assert "*" not in sql
+    assert _gateway_accepts(config, sql, ANALYTICS).has_date_filter
+
+
+def test_a_contract_with_no_readable_column_selects_a_constant_never_star(tmp_path):
+    from refdesk.triage import _readable_columns
+
+    doc = yaml.safe_load(STANDALONE.read_text(encoding="utf-8"))
+    doc.pop("metrics")
+    table = doc["tables"][0]
+    table["require_partition_filter"] = False
+    table["columns"] = [c for c in table["columns"] if c["name"] == "buyer_email_hash"]  # personal data: forbidden
+    (tmp_path / "gateway.yaml").write_text(yaml.safe_dump(doc), encoding="utf-8")
+    config = load_gateway_config(tmp_path / "gateway.yaml")
+    spec = config.tables[0]
+    columns = _readable_columns(spec, PolicyEngine(config), ANALYTICS)
+    assert columns == "1 AS row_present"
+    _gateway_accepts(config, f"SELECT {columns}\nFROM `{spec.fq_name}`\nLIMIT 10", ANALYTICS)
 
 
 @pytest.mark.parametrize(("entity", "column"), [

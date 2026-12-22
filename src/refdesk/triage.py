@@ -305,8 +305,10 @@ _MAX_ACCEPTANCE_COLUMNS = 10
 
 
 # Ingestion-time partitioning's pseudo-columns have fixed types. The gateway refuses them like any other column
-# until the table's column contract lists them, and BigQuery selects them only under an alias.
+# until the table's column contract lists them, and always under `strict_flat_schema`, whose live-schema check never
+# finds them; BigQuery selects them only under an alias.
 _PSEUDO_PARTITION_TYPES = {"_PARTITIONTIME": "TIMESTAMP", "_PARTITIONDATE": "DATE"}
+_PSEUDO_PARTITION_ALIASES = {"_PARTITIONTIME": "partition_time", "_PARTITIONDATE": "partition_date"}
 _PLAIN_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
@@ -352,6 +354,13 @@ def _partition_note(spec: TableSpec | None, config: GatewayConfig) -> str:
     if spec is None or not (spec.require_partition_filter and spec.partition_field):
         return ""
     field_name = spec.partition_field
+    if config.strict_flat_schema and field_name.upper() in _PSEUDO_PARTITION_TYPES:
+        return (
+            "-- bigquery.strict_flat_schema checks every column a query reads against BigQuery's live table schema,\n"
+            f"-- which never lists the ingestion-time pseudo-column {field_name}, so Refdesk refuses this check even\n"
+            "-- once the column contract lists it: run it directly in BigQuery, or partition the table on a column of\n"
+            "-- its schema.\n"
+        )
     if spec.columns and field_name.upper() in _PSEUDO_PARTITION_TYPES and field_name.lower() not in spec.column_map():
         return (
             f"-- Prerequisite: add {field_name} to the column contract of {spec.short_name}. Refdesk refuses a column\n"
@@ -368,16 +377,16 @@ def _partition_note(spec: TableSpec | None, config: GatewayConfig) -> str:
 
 
 def _readable_columns(spec: TableSpec | None, engine: PolicyEngine, groups: tuple[str, ...]) -> str:
-    """The first contracted columns `groups` may read on `spec`, quoted, since the gateway refuses `SELECT *` on a
-    contracted table; `*` on a table without a contract. Pseudo-columns are left out: BigQuery needs an alias to
-    select them."""
+    """The first contracted columns `groups` may read on `spec`, quoted; `*` only on a table without a contract,
+    since the gateway refuses `SELECT *` on a contracted one. Pseudo-columns appear only when nothing else is
+    readable, under the alias BigQuery requires to select them; with no readable column at all, `1 AS row_present`."""
     if spec is None or not spec.columns:
         return "*"
-    names = [
-        _ident(c.name) for c in spec.columns
-        if c.name.upper() not in _PSEUDO_PARTITION_TYPES and engine.can_access_column(groups, spec, c).allowed
+    readable = [c.name for c in spec.columns if engine.can_access_column(groups, spec, c).allowed]
+    names = [_ident(name) for name in readable if name.upper() not in _PSEUDO_PARTITION_TYPES] or [
+        f"{_ident(name)} AS {_PSEUDO_PARTITION_ALIASES[name.upper()]}" for name in readable
     ]
-    return ", ".join(names[:_MAX_ACCEPTANCE_COLUMNS]) or "*"
+    return ", ".join(names[:_MAX_ACCEPTANCE_COLUMNS]) or "1 AS row_present"
 
 
 def _where(*conditions: str) -> str:
