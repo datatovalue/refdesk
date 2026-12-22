@@ -579,6 +579,18 @@ def test_release_version_and_pypi_install_agree_across_package_site_docs_and_rel
     assert "url: https://pypi.org/p/refdesk\n" in release
 
 
+def test_direct_idp_terraform_recipes_set_the_resource_their_host_check_needs():
+    # Terraform admits only an explicit oauth_resource's host in REFDESK_ALLOWED_HOSTS, never one copied from the
+    # audience (behind the Worker that host is the Worker's), so a direct-IdP recipe without one gets 421 on its host.
+    text = (ROOT / "site" / "src" / "content" / "docs" / "docs" / "deploy-gcp.mdx").read_text(encoding="utf-8")
+    section = text.split("\n## Per-user OAuth\n", 1)[1].split("\n## ", 1)[0]
+    blocks = re.findall(r"```hcl\n(.*?)```", section, re.S)
+    recipes = [block for block in blocks if re.search(r"^oauth_require_group_map\s+= true$", block, re.M)]
+    assert len(recipes) == 2  # Entra ID and Okta
+    for block in recipes:
+        assert re.search(r'^oauth_resource\s+= "https://[^"]+"$', block, re.M), block
+
+
 @pytest.mark.parametrize("flag", ["--version", "-V"])
 def test_cli_version_flag_prints_the_package_version(capsys, flag):
     from refdesk import __version__

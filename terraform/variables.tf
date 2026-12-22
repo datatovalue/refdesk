@@ -111,9 +111,18 @@ variable "oauth_resource" {
   type        = string
   default     = ""
 
+  # The gateway's own URL rule (auth.py _require_https_url): a DNS name or bracketed IPv6 authority, a port from 1 to
+  # 65535, printable ASCII without backslashes, and no fragment beyond an empty trailing "#".
   validation {
-    condition     = var.oauth_resource == "" || can(regex("^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[!-~]*)?$", var.oauth_resource))
-    error_message = "oauth_resource must be an https:// URL, such as https://mcp.acme.example/mcp."
+    condition = var.oauth_resource == "" || (
+      can(regex("^https://(?:[A-Za-z0-9.-]+|\\[[0-9A-Fa-f.]*:[0-9A-Fa-f:.]*\\])(?::[0-9]+)?(?:[/?][!-\"$-\\[\\]-~]*)?#?$", var.oauth_resource)) &&
+      try(
+        tonumber(regex("^https://(?:[A-Za-z0-9.-]+|\\[[^\\]]*\\]):([0-9]+)", var.oauth_resource)[0]) >= 1 &&
+        tonumber(regex("^https://(?:[A-Za-z0-9.-]+|\\[[^\\]]*\\]):([0-9]+)", var.oauth_resource)[0]) <= 65535,
+        true # no explicit port
+      )
+    )
+    error_message = "oauth_resource must be an https:// URL with a host name or bracketed IPv6 address, a port from 1 to 65535 and no #fragment, such as https://mcp.acme.example/mcp."
   }
 }
 
@@ -132,6 +141,13 @@ variable "oauth_scopes" {
     condition     = !contains(regexall("\\S+", var.oauth_scopes), "offline_access")
     error_message = "oauth_scopes must not list offline_access: protected resources should not advertise it (MCP 2026-07-28). A client that wants refresh tokens asks its authorization server for it."
   }
+
+  # The gateway splits REFDESK_OAUTH_SCOPES on commas, so a comma here would hide a scope (such as
+  # mcp,offline_access) from the check above.
+  validation {
+    condition     = !strcontains(var.oauth_scopes, ",")
+    error_message = "oauth_scopes is space-separated and must not contain commas."
+  }
 }
 
 variable "oauth_group_map" {
@@ -145,11 +161,20 @@ variable "oauth_authorization_servers" {
   type        = list(string)
   default     = []
 
+  # The same URL rule as oauth_resource; a comma would split one entry in two (REFDESK_OAUTH_AUTH_SERVERS).
   validation {
     condition = alltrue([
-      for server in var.oauth_authorization_servers : can(regex("^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[!-~]*)?$", server)) && !strcontains(server, ",")
+      for server in var.oauth_authorization_servers : (
+        can(regex("^https://(?:[A-Za-z0-9.-]+|\\[[0-9A-Fa-f.]*:[0-9A-Fa-f:.]*\\])(?::[0-9]+)?(?:[/?][!-\"$-\\[\\]-~]*)?#?$", server)) &&
+        try(
+          tonumber(regex("^https://(?:[A-Za-z0-9.-]+|\\[[^\\]]*\\]):([0-9]+)", server)[0]) >= 1 &&
+          tonumber(regex("^https://(?:[A-Za-z0-9.-]+|\\[[^\\]]*\\]):([0-9]+)", server)[0]) <= 65535,
+          true # no explicit port
+        ) &&
+        !strcontains(server, ",")
+      )
     ])
-    error_message = "oauth_authorization_servers must contain only https:// URLs without commas."
+    error_message = "oauth_authorization_servers must contain only https:// URLs with a host name or bracketed IPv6 address, a port from 1 to 65535, no #fragment and no commas."
   }
 }
 

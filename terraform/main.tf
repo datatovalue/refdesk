@@ -14,7 +14,8 @@ locals {
   # an Entra application ID, is never copied: Refdesk then derives the resource from the allowed Cloud Run host.
   oauth_resource = var.oauth_resource != "" ? var.oauth_resource : (startswith(var.oauth_audience, "https://") ? var.oauth_audience : "")
   # An explicit oauth_resource on its own (custom) domain reaches Cloud Run with that Host: the Host check admits it.
-  oauth_resource_host = var.oauth_issuer != "" ? try(regex("^https://([^/]+)", var.oauth_resource)[0], "") : ""
+  # The authority ends at the first /, ? or #, and keeps any port and IPv6 brackets, as the Host header carries them.
+  oauth_resource_host = var.oauth_issuer != "" ? try(regex("^https://([^/?#]+)", var.oauth_resource)[0], "") : ""
   allowed_hosts       = distinct(compact([local.gateway_host, local.oauth_resource_host]))
 }
 
@@ -228,8 +229,9 @@ resource "google_cloud_run_v2_service" "gateway" {
       error_message = "oauth_jwks_uri and oauth_audience must be set when oauth_issuer is set."
     }
     precondition {
-      condition     = var.oauth_issuer == "" || !var.oauth_require_group_map || var.oauth_group_map != ""
-      error_message = "oauth_require_group_map needs oauth_group_map."
+      # keys() fails on anything but a JSON object, so an array, invalid JSON or "{}" all fail here, as at gateway startup.
+      condition     = var.oauth_issuer == "" || !var.oauth_require_group_map || try(length(keys(jsondecode(var.oauth_group_map))) > 0, false)
+      error_message = "oauth_require_group_map needs oauth_group_map to be a non-empty JSON object."
     }
     precondition {
       condition     = var.oauth_issuer == "" || var.oauth_subject_claim != "oid" || length(var.oauth_required_scopes) > 0

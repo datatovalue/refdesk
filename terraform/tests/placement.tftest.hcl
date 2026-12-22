@@ -367,6 +367,7 @@ run "enable_okta_direct_oauth" {
     oauth_issuer            = "https://acme.okta.com/oauth2/aus1a2b3c4d5e6f7g8h9"
     oauth_jwks_uri          = "https://acme.okta.com/oauth2/aus1a2b3c4d5e6f7g8h9/v1/keys"
     oauth_audience          = "https://mcp.acme.example/mcp"
+    oauth_resource          = "https://mcp.acme.example/mcp"
     oauth_algorithms        = "RS256"
     oauth_scopes            = "mcp:read"
     oauth_required_scopes   = ["mcp:read"]
@@ -382,14 +383,22 @@ run "enable_okta_direct_oauth" {
       REFDESK_OAUTH_ISSUER            = var.oauth_issuer
       REFDESK_OAUTH_JWKS_URI          = var.oauth_jwks_uri
       REFDESK_OAUTH_AUDIENCE          = var.oauth_audience
-      REFDESK_OAUTH_RESOURCE          = var.oauth_audience
+      REFDESK_OAUTH_RESOURCE          = "https://mcp.acme.example/mcp"
       REFDESK_OAUTH_ALGORITHMS        = "RS256"
       REFDESK_OAUTH_SCOPES            = "mcp:read"
       REFDESK_OAUTH_REQUIRED_SCOPES   = "mcp:read"
       REFDESK_OAUTH_GROUP_MAP         = var.oauth_group_map
       REFDESK_OAUTH_REQUIRE_GROUP_MAP = "true"
     })
-    error_message = "An Okta profile must use its HTTPS audience as the resource and leave unset settings at the gateway's defaults."
+    error_message = "An Okta profile must advertise its public HTTPS URL as the resource and leave unset settings at the gateway's defaults."
+  }
+
+  assert {
+    condition = one([
+      for env in one(one(google_cloud_run_v2_service.gateway[0].template).containers).env : env.value
+      if env.name == "REFDESK_ALLOWED_HOSTS"
+    ]) == "refdesk-123456789012.europe-west4.run.app,mcp.acme.example"
+    error_message = "The Okta resource's public host must pass the gateway's Host check, or its requests get 421."
   }
 }
 
@@ -447,6 +456,75 @@ run "reject_advertised_offline_access" {
   expect_failures = [var.oauth_scopes]
 }
 
+run "reject_comma_joined_scopes" {
+  command = plan
+
+  variables {
+    # The gateway would split this into mcp and offline_access.
+    oauth_scopes = "mcp,offline_access"
+  }
+
+  expect_failures = [var.oauth_scopes]
+}
+
+run "reject_oauth_url_ports_out_of_range" {
+  command = plan
+
+  variables {
+    oauth_resource              = "https://mcp.acme.example:65536/mcp"
+    oauth_authorization_servers = ["https://login.example.com:65536/tenant"]
+  }
+
+  expect_failures = [var.oauth_resource, var.oauth_authorization_servers]
+}
+
+run "reject_oauth_url_fragments" {
+  command = plan
+
+  variables {
+    oauth_resource              = "https://mcp.acme.example/mcp#frag"
+    oauth_authorization_servers = ["https://login.example.com/tenant#frag"]
+  }
+
+  expect_failures = [var.oauth_resource, var.oauth_authorization_servers]
+}
+
+run "accept_bracketed_ipv6_and_boundary_port_urls" {
+  command = plan
+
+  variables {
+    oauth_issuer                = "https://acme.okta.com/oauth2/aus1a2b3c4d5e6f7g8h9"
+    oauth_jwks_uri              = "https://acme.okta.com/oauth2/aus1a2b3c4d5e6f7g8h9/v1/keys"
+    oauth_audience              = "https://[2001:db8::1]:8443/mcp"
+    oauth_resource              = "https://[2001:db8::1]:8443/mcp"
+    oauth_authorization_servers = ["https://[2001:db8::2]/tenant", "https://login.example.com:65535/tenant"]
+  }
+
+  assert {
+    condition = one([
+      for env in one(one(google_cloud_run_v2_service.gateway[0].template).containers).env : env.value
+      if env.name == "REFDESK_OAUTH_RESOURCE"
+    ]) == "https://[2001:db8::1]:8443/mcp"
+    error_message = "A bracketed IPv6 resource the gateway accepts must reach it unchanged."
+  }
+
+  assert {
+    condition = one([
+      for env in one(one(google_cloud_run_v2_service.gateway[0].template).containers).env : env.value
+      if env.name == "REFDESK_OAUTH_AUTH_SERVERS"
+    ]) == "https://[2001:db8::2]/tenant,https://login.example.com:65535/tenant"
+    error_message = "Authorization servers with an IPv6 host or the highest port must reach the gateway unchanged."
+  }
+
+  assert {
+    condition = one([
+      for env in one(one(google_cloud_run_v2_service.gateway[0].template).containers).env : env.value
+      if env.name == "REFDESK_ALLOWED_HOSTS"
+    ]) == "refdesk-123456789012.europe-west4.run.app,[2001:db8::1]:8443"
+    error_message = "The Host check must admit the IPv6 resource authority with its brackets and port, as the Host header carries them."
+  }
+}
+
 run "reject_malformed_direct_idp_settings" {
   command = plan
 
@@ -474,6 +552,20 @@ run "reject_required_group_map_without_a_map" {
     oauth_issuer            = "https://acme.okta.com/oauth2/aus1a2b3c4d5e6f7g8h9"
     oauth_jwks_uri          = "https://acme.okta.com/oauth2/aus1a2b3c4d5e6f7g8h9/v1/keys"
     oauth_audience          = "https://mcp.acme.example/mcp"
+    oauth_require_group_map = true
+  }
+
+  expect_failures = [google_cloud_run_v2_service.gateway]
+}
+
+run "reject_required_group_map_with_an_empty_map" {
+  command = plan
+
+  variables {
+    oauth_issuer            = "https://acme.okta.com/oauth2/aus1a2b3c4d5e6f7g8h9"
+    oauth_jwks_uri          = "https://acme.okta.com/oauth2/aus1a2b3c4d5e6f7g8h9/v1/keys"
+    oauth_audience          = "https://mcp.acme.example/mcp"
+    oauth_group_map         = "{}"
     oauth_require_group_map = true
   }
 

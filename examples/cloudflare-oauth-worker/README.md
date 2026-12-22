@@ -179,6 +179,14 @@ so a user suspended at the identity provider keeps access for the rest of that w
 unless you remove them from the Worker's settings or revoke their grants (see
 [Operate](#operate)). A refreshed access token never outlives the grant.
 
+A grant's refresh window is fixed at its code exchange, and refreshing never moves it.
+Changing one positive `REFRESH_TOKEN_TTL_SECONDS` to another applies to new sign-ins
+only. Lowering `"604800"` to `"960"` leaves every existing grant refreshable until its
+original seven-day expiry, and raising it does not lengthen existing grants either. For
+an immediate cutover to the shorter window,
+[revoke the existing grants in KV](#revoke-grants-in-kv) after the new setting is live,
+and their users sign in again.
+
 ### Upgrading from the seven-day default
 
 Earlier versions issued one-hour access tokens and, by default, seven-day refresh
@@ -189,8 +197,10 @@ tokens. Once the new Worker is live:
   redeemed under the new settings: 15 minutes, no refresh token.
 - **Access tokens issued before the upgrade** keep their own expiry, up to an hour.
 - **Refresh tokens issued before the upgrade** are refused with `invalid_grant` the first
-  time a client presents one, and the Worker revokes that grant and its access tokens.
-  Turning refresh back on later cannot revive it.
+  time a client presents one, once the Worker has deleted that grant and its access tokens.
+  Turning refresh back on later cannot revive it. If KV fails while deleting them, the
+  client gets a retryable `503 temporarily_unavailable` instead. The grant goes first, so
+  a failure after that still leaves nothing to revive.
 - **A grant whose client never refreshes while refresh is off** stays in `OAUTH_KV` until
   its original expiry, up to seven days after its code exchange. If you turn refresh back
   on before then, that client can refresh again. To end such sessions, revoke them in KV.
@@ -287,15 +297,32 @@ requester's email, delete their rows from the sink table.
 
 Access tokens are checked against their own `token:` keys and refresh against `grant:`
 keys, so delete both. `<user>` is `google%3A<sub>` or `entra%3A<oid>`; use the bare
-prefixes `grant:` and `token:` to sign everyone out. Delete the grants first, so no refresh
-mints a new token while you list the tokens:
+prefixes `grant:` and `token:` to sign everyone out.
 
-```sh
-npx wrangler@4.174.0 kv key list --binding OAUTH_KV --remote --prefix "grant:<user>:" > grants.json
-npx wrangler@4.174.0 kv bulk delete grants.json --binding OAUTH_KV --remote
-npx wrangler@4.174.0 kv key list --binding OAUTH_KV --remote --prefix "token:<user>:" > tokens.json
-npx wrangler@4.174.0 kv bulk delete tokens.json --binding OAUTH_KV --remote
-```
+A refresh that read a grant before you deleted it writes that grant back to KV, with a new
+access token, when it finishes. A sweep that races a refresh can therefore leave a working
+session behind, so stop new token exchanges first and check afterwards:
 
-KV deletions usually propagate within 60 seconds. Keep the `client:` keys: they are
-the client registrations.
+1. **Stop new token exchanges.** Deploy settings that refuse them: remove the user from
+   `USER_GROUPS_JSON` where no default or Entra pass-through groups cover them, or set
+   `REFRESH_TOKEN_TTL_SECONDS` to `"0"` to stop every refresh. The second also signs out
+   any other user whose client refreshes before you restore the setting. With refresh
+   off (the default) there are no refresh tokens to race, and removed settings also
+   refuse a sign-in in progress.
+2. **Let in-flight requests finish.** Wait until
+   `npx wrangler@4.174.0 deployments status` shows only the new version, then about a
+   minute more, so a token request that started under the old settings has written
+   whatever it was going to write.
+3. **Sweep.** Delete the grants first, then the tokens:
+
+   ```sh
+   npx wrangler@4.174.0 kv key list --binding OAUTH_KV --remote --prefix "grant:<user>:" > grants.json
+   npx wrangler@4.174.0 kv bulk delete grants.json --binding OAUTH_KV --remote
+   npx wrangler@4.174.0 kv key list --binding OAUTH_KV --remote --prefix "token:<user>:" > tokens.json
+   npx wrangler@4.174.0 kv bulk delete tokens.json --binding OAUTH_KV --remote
+   ```
+
+4. **Verify.** KV deletions usually propagate within 60 seconds. After that, list both
+   prefixes again; if either still has keys, repeat steps 3 and 4.
+
+Keep the `client:` keys: they are the client registrations.

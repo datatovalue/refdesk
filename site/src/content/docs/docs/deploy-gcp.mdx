@@ -155,6 +155,7 @@ Okta, a [pilot recipe](/docs/authentication/#okta-pilot):
 oauth_issuer            = "https://acme.okta.com/oauth2/<authorization-server-id>"
 oauth_jwks_uri          = "https://acme.okta.com/oauth2/<authorization-server-id>/v1/keys"
 oauth_audience          = "https://mcp.acme.example/mcp"
+oauth_resource          = "https://mcp.acme.example/mcp"
 oauth_algorithms        = "RS256"
 oauth_scopes            = "mcp:read"
 oauth_required_scopes   = ["mcp:read"]
@@ -164,7 +165,7 @@ oauth_require_group_map = true
 
 - Optional settings reach Cloud Run only when set, so an unset one keeps the gateway's default.
 - `oauth_resource` must be an `https://` URL. When it is empty, Terraform uses `oauth_audience` only if that is an `https://` URL; an application ID is never copied, and Refdesk then derives the resource from the Cloud Run host.
-- The host of an explicit `oauth_resource` joins the Cloud Run host in `REFDESK_ALLOWED_HOSTS`. Point that domain at the service with a [Cloud Run domain mapping](https://cloud.google.com/run/docs/mapping-custom-domains) or a load balancer.
+- The host of an explicit `oauth_resource` joins the Cloud Run host in `REFDESK_ALLOWED_HOSTS`. Point that domain at the service with a [Cloud Run domain mapping](https://cloud.google.com/run/docs/mapping-custom-domains) or a load balancer. A resource copied from `oauth_audience` never widens the list, because behind the Worker that host is the Worker's, so a direct IdP whose audience is the public URL still sets `oauth_resource` to it, as the Okta recipe does. Without it, requests to that host get `421` before discovery or sign-in.
 - `oauth_scopes` must not list `offline_access`, which a protected resource should not advertise.
 - The plan fails if `oauth_require_group_map` is set without `oauth_group_map`, or `oauth_subject_claim = "oid"` without `oauth_required_scopes`.
 
