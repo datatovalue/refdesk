@@ -69,6 +69,14 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         # The declarations the gateway serves: a `gateway.yaml` overlay supersedes its table's ODCS contract.
         for t in cfg.physical_tables().values()
     ]
+    # A table outside the data project is a valid cross-project read, or an estate written for another environment
+    # whose project nobody mapped: say so, without failing the build.
+    warnings = [
+        f"Table `{t.fq_name}` is in project `{t.project}`, not the data project `{cfg.data_project}`. If the estate "
+        "names another environment's project, map it with `bigquery.project_map` or REFDESK_PROJECT_MAP."
+        for t in cfg.physical_tables().values()
+        if t.project.lower() != cfg.data_project.lower()
+    ]
     payload = {
         "server_name": cfg.server_name,
         "org": cfg.org,
@@ -77,6 +85,7 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         "data_project": cfg.data_project,
         "location": cfg.location,
         "allowed_datasets": [f"{p}.{d}" for p, d in cfg.allowed_datasets],
+        "project_map": dict(cfg.project_map),
         # The limits this config resolves to, defaults included, so a build log shows the caps the image enforces.
         "effective_limits": {
             "max_bytes_billed_gib": cfg.limits.max_bytes_billed / 2**30,
@@ -97,7 +106,10 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         "metrics": [{"id": m.metric_id, "name": m.name, "synonyms": list(m.synonyms)} for m in cfg.metrics],
         "concepts": [c.concept_id for c in cfg.concepts],
         "policies": [r.rule_id for r in cfg.policies],
+        "warnings": warnings,
     }
+    for warning in warnings:
+        print(f"Warning: {warning}", file=sys.stderr)
     print(json.dumps(payload, indent=2))
     return 0
 

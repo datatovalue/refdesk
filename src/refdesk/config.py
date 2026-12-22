@@ -469,8 +469,12 @@ class GatewayConfig:
     # and of those only columns whose declared type is a flat scalar; nothing is reused between queries (no result
     # cache, no shared in-flight result, no BigQuery query cache), so a policy tag attached a moment ago applies at once.
     strict_flat_schema: bool = False
+    # 0.3.3: `bigquery.project_map` (or REFDESK_PROJECT_MAP), source project -> target project. `load_gateway_config`
+    # has already rewritten every project reference above with it; kept for inspect, spec-check and the digest.
+    project_map: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        normalize_project_map(self.project_map, "bigquery.project_map")  # the loader's rules, for direct callers too
         if not isinstance(self.disable_run_query, bool):
             raise ValueError(f"`server.disable_run_query` must be true or false (got {self.disable_run_query!r}).")
         if not isinstance(self.strict_flat_schema, bool):
@@ -564,8 +568,199 @@ class GatewayConfig:
 _DIGEST_FIELDS = (
     "org", "billing_project", "data_project", "default_dataset", "location", "allowed_datasets",
     "authorized_view_upstream_datasets", "limits", "tables", "policies", "stringline_root", "default_allow_dataset",
-    "strict_flat_schema",
+    "strict_flat_schema", "project_map",
 )
+
+
+# A project ID `bigquery.project_map` may name: ASCII letters, digits, `-` and `_`, so no whitespace, dot, backtick,
+# quote, colon or slash can change how a rewritten `project.dataset.table` reads.
+PROJECT_MAP_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", re.ASCII)
+
+
+def normalize_project_map(raw: Any, setting: str) -> dict[str, str]:
+    """`raw` as a project map, source project (lowercased) -> target project, or ValueError naming `setting`.
+
+    Fails closed on anything that is not a mapping (a YAML `project_map:` with nothing under it too), a key or value
+    that is not a project ID (`PROJECT_MAP_ID`), a source given twice in any letter case, two sources with one target,
+    and a chained or swapped map: a non-identity entry's target may not be another entry's source, nor its source
+    another entry's target. An identity entry (`acme-prod: acme-prod`, in any letter case) is a no-op that still
+    counts as its target's one source."""
+    if not isinstance(raw, dict):
+        raise ValueError(f"`{setting}` must be a mapping of source project -> target project (got {raw!r:.80}).")
+    out: dict[str, str] = {}
+    for source, target in raw.items():
+        for value in (source, target):
+            if not isinstance(value, str) or not PROJECT_MAP_ID.fullmatch(value):
+                raise ValueError(
+                    f"`{setting}`: {value!r:.80} is not a project ID (1-128 ASCII letters, digits, `-` or `_`, "
+                    "starting with a letter or digit)."
+                )
+        if source.lower() in out:
+            raise ValueError(f"`{setting}` lists source project `{source}` twice (letter case aside).")
+        out[source.lower()] = target
+    owners: dict[str, str] = {}
+    for source, target in out.items():
+        if (other := owners.setdefault(target.lower(), source)) != source:
+            raise ValueError(
+                f"`{setting}` maps both `{other}` and `{source}` to `{target}`: their tables could no longer be told "
+                "apart. Map each source project to its own target."
+            )
+    for source, target in out.items():
+        if source == target.lower():
+            continue
+        if target.lower() in out or source in owners:
+            raise ValueError(
+                f"`{setting}` chains or swaps `{source}` -> `{target}`: a mapped target project cannot also be a "
+                "source, nor a mapped source a target. Map each declared project straight to its final project."
+            )
+    return out
+
+
+def _parse_project_map_env(raw: str) -> dict[str, str]:
+    """REFDESK_PROJECT_MAP, a JSON object, as a project map (`normalize_project_map`). Set but blank fails closed
+    rather than meaning "no map", and a key given twice, exactly or in another letter case, fails before JSON's
+    last-one-wins could hide it."""
+    if not raw.strip():
+        raise ValueError(
+            "REFDESK_PROJECT_MAP is set but empty. Unset it to use `bigquery.project_map` from gateway.yaml, or set "
+            "it to '{}' for an empty map."
+        )
+
+    def unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        seen: set[str] = set()
+        for key, _ in pairs:
+            if key.lower() in seen:
+                raise ValueError(f"REFDESK_PROJECT_MAP lists project {key!r:.80} twice (letter case aside).")
+            seen.add(key.lower())
+        return dict(pairs)
+
+    try:
+        parsed = json.loads(raw, object_pairs_hook=unique_keys)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"REFDESK_PROJECT_MAP must be a JSON object ({exc.msg} at position {exc.pos}).") from None
+    if not isinstance(parsed, dict):
+        raise ValueError(f"REFDESK_PROJECT_MAP must be a JSON object of source -> target project (got {raw!r:.80}).")
+    return normalize_project_map(parsed, "REFDESK_PROJECT_MAP")
+
+
+def _load_project_map(bq_cfg: dict[str, Any]) -> dict[str, str]:
+    """REFDESK_PROJECT_MAP when set, else `bigquery.project_map` (default `{}`). gateway.yaml's map is validated
+    either way, so a broken one never hides behind the environment variable."""
+    from_file = normalize_project_map(bq_cfg["project_map"], "bigquery.project_map") if "project_map" in bq_cfg else {}
+    if "REFDESK_PROJECT_MAP" in os.environ:
+        return _parse_project_map_env(os.environ["REFDESK_PROJECT_MAP"])
+    return from_file
+
+
+class _ProjectMapper:
+    """Rewrites a loaded config's table, dataset and policy project references with a project map, failing closed
+    (`billing_project`, policy-tag taxonomies, metric SQL and free text stay as written). A declaration that
+    already names a mapped target project (a key of `sources_of`) fails the load: once mapped, it could collide with a
+    mapped table, or be served through a mapped `allowed_datasets` entry it was never allowed by."""
+
+    def __init__(self, project_map: dict[str, str]):
+        # Identity entries (`acme-prod: ACME-PROD` too) map nothing: they rewrite no spelling and name no target.
+        self.project_map = {src.lower(): dst for src, dst in project_map.items() if src.lower() != dst.lower()}
+        self.sources_of = {dst.lower(): src for src, dst in self.project_map.items()}
+
+    def project(self, project: str) -> str:
+        return self.project_map.get(project.lower(), project)
+
+    def _refuse_target(self, project: str, what: str) -> None:
+        if (source := self.sources_of.get(project.lower())) is not None:
+            raise ValueError(
+                f"{what} names project `{project}`, which `project_map` maps `{source}` to. Declare it in `{source}` "
+                "(the map rewrites it), or leave it out: an unmapped declaration in a target project could collide "
+                "with, or be served as, a mapped one."
+            )
+
+    def datasets(
+        self, pairs: tuple[tuple[str, str], ...], setting: str, owners: dict[tuple[str, str], tuple[str, str]]
+    ) -> tuple[tuple[str, str], ...]:
+        """Each `(project, dataset)` mapped. `owners` (mapped dataset -> pre-map project and setting) is shared by
+        `allowed_datasets` and `authorized_view_upstream_datasets`, so two entries from different projects that map to
+        one dataset fail across both lists too: an upstream-only dataset must never merge into a directly allowed one.
+        The same dataset of the same pre-map project may sit in both lists."""
+        out: list[tuple[str, str]] = []
+        for project, dataset in pairs:
+            mapped = (self.project(project), dataset)
+            other, other_setting = owners.setdefault(dataset_key(*mapped), (project, setting))
+            if other.lower() != project.lower():
+                where = f"`{setting}`" if other_setting == setting else f"`{other_setting}` and `{setting}`"
+                raise ValueError(
+                    f"{where}: `{other}.{dataset}` and `{project}.{dataset}` both map to "
+                    f"`{mapped[0]}.{dataset}`. List the dataset once, in its source project."
+                )
+            out.append(mapped)
+        return tuple(dict.fromkeys(out))
+
+    def tables(self, tables: list[TableSpec]) -> list[TableSpec]:
+        """Each table in its mapped project, and a 3-part `id` alias (`acme-prod.curated.orders_v1`) with it, since a
+        policy may name the table by that alias. Two declarations from different projects that map to one table fail;
+        an overlay of the same table from the same project stays an overlay."""
+        owners: dict[str, str] = {}
+        out: list[TableSpec] = []
+        for t in tables:
+            self._refuse_target(t.project, f"Table `{t.fq_name}` (declared, or inherited from `data_project`)")
+            # Parsed exactly like the rules (`policy_name`), so an alias and a rule spelled alike stay alike. An alias
+            # naming a target could, once its rules are rewritten, be matched by a mapped table's `permit`.
+            dataset_id = self.policy_name(t.dataset_id, f"Table `{t.fq_name}` id")
+            project = self.project(t.project)
+            mapped = t if (project, dataset_id) == (t.project, t.dataset_id) else dataclasses.replace(
+                t, project=project, dataset_id=dataset_id)
+            other = owners.setdefault(mapped.physical_key.lower(), t.project)
+            if other.lower() != t.project.lower():
+                raise ValueError(
+                    f"Tables `{other}.{t.dataset}.{t.table}` and `{t.fq_name}` both map to `{mapped.fq_name}`."
+                )
+            out.append(mapped)
+        return out
+
+    def table_ref(self, ref: str, where: str) -> str:
+        """A 3-part `project.dataset.table` reference in its mapped project; any other reference (`dataset.table`, a
+        Stringline `dataset:...` ID) unchanged."""
+        cleaned = ref.strip().strip("`")
+        parts = cleaned.split(".")
+        if ":" in cleaned or len(parts) != 3 or not all(parts):
+            return ref
+        self._refuse_target(parts[0], f"{where} `{cleaned}`")
+        mapped = self.project(parts[0])
+        return ref if mapped == parts[0] else ".".join((mapped, parts[1], parts[2]))
+
+    def policy_name(self, name: str, where: str) -> str:
+        """A name a policy matches a table by (a rule's `resource_id`, a table's `id` alias) in its mapped project.
+        It is read as `PolicyEngine._table_matches` reads it: as written (no stripping of backticks or whitespace), no
+        `:`, exactly three dot-separated parts, even empty ones. A rule and an alias spelled alike therefore stay alike,
+        and keep the decision they had before mapping. Any other name is returned unchanged."""
+        parts = name.split(".") if ":" not in name else []
+        if len(parts) != 3:
+            return name
+        self._refuse_target(parts[0], f"{where} `{name}`")
+        mapped = self.project(parts[0])
+        return name if mapped == parts[0] else ".".join((mapped, parts[1], parts[2]))
+
+    def policy(self, rule: PolicyRule) -> PolicyRule:
+        """A rule naming a table as `project.dataset.table` follows that table to its mapped project, so a `forbid` or
+        `permit` stays bound to it."""
+        if rule.resource_id is None:
+            return rule
+        resource_id = self.policy_name(rule.resource_id, f"Policy `{rule.rule_id}` resource")
+        return rule if resource_id == rule.resource_id else dataclasses.replace(rule, resource_id=resource_id)
+
+
+def map_shipped_entries(entries: Iterable[ShippedEntry], project_map: dict[str, str]) -> tuple[ShippedEntry, ...]:
+    """`shipped.yaml` entries with each `project.dataset.table` in its mapped project, so they name the tables of a
+    config loaded with `project_map`; ValueError on one that already names a mapped target project. The loader, the
+    What's New notice, `notify-shipped` and `spec-check` all read entries through it."""
+    if not project_map:
+        return tuple(entries)
+    mapper = _ProjectMapper(project_map)
+    return tuple(
+        dataclasses.replace(entry, tables=tuple(
+            mapper.table_ref(ref, f"shipped.yaml entry `{entry.id}` table") for ref in entry.tables
+        ))
+        for entry in entries
+    )
 
 
 def yaml_text(value: Any) -> str:
@@ -615,7 +810,7 @@ _TOP_LEVEL_KEYS = frozenset({
 _SERVER_KEYS = frozenset({"name", "instructions", "instructions_file", "allowed_hosts", "disable_run_query"})
 _BIGQUERY_KEYS = frozenset({
     "billing_project", "data_project", "location", "default_dataset", "allowed_datasets",
-    "authorized_view_upstream_datasets", "limits", "strict_flat_schema", "default_allow_dataset",
+    "authorized_view_upstream_datasets", "limits", "strict_flat_schema", "default_allow_dataset", "project_map",
 })
 _LIMITS_KEYS = frozenset({
     "max_bytes_billed_gib", "max_rows", "default_rows", "query_timeout_s", "max_sql_chars", "max_dry_run_bytes",
@@ -901,33 +1096,83 @@ def _load_whats_new(raw: dict[str, Any]) -> WhatsNewConfig:
     return WhatsNewConfig(**_section(raw, "whats_new", {f.name for f in dataclasses.fields(WhatsNewConfig)}))
 
 
+class _GatewayYamlLoader(yaml.SafeLoader):
+    """SafeLoader that refuses a key given twice on the way to `bigquery.project_map`, which PyYAML would resolve
+    last-wins: a second source (directly or through a `<<` merge), `project_map:` or `bigquery:` must never silently
+    pick one target. Elsewhere in gateway.yaml a repeated key still keeps the last, as before."""
+
+    def construct_document(self, node):
+        current, path = node, []
+        # At the top level only `bigquery` is checked, inside it only `project_map`, and inside the map every key.
+        for name in ("bigquery", "project_map", None):
+            if not isinstance(current, yaml.MappingNode):
+                break
+            self.flatten_mapping(current)  # resolves `<<` merges in place, as construction would
+            seen: dict[str, yaml.Node] = {}
+            for key_node, value_node in current.value:
+                if not isinstance(key_node, yaml.ScalarNode) or name not in (None, key_node.value):
+                    continue
+                if key_node.value in seen:
+                    raise ValueError(
+                        f"gateway.yaml line {key_node.start_mark.line + 1}: {'.'.join(path) or 'the top level'} gives "
+                        f"key {key_node.value!r:.80} twice, and YAML would silently keep the last. List it once."
+                    )
+                seen[key_node.value] = value_node
+            if name is None or name not in seen:
+                break
+            current = seen[name]
+            path.append(name)
+        return super().construct_document(node)
+
+
 def load_gateway_config(config_path: str | Path) -> GatewayConfig:
     """Load gateway.yaml, optionally merging a Stringline estate and the `shipped.yaml` next to it."""
     from refdesk.shipped import load_shipped
     from refdesk.stringline_loader import PolicyParseError, load_stringline_estate
 
     path = Path(config_path).resolve()
-    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    raw = yaml.load(path.read_text(encoding="utf-8"), Loader=_GatewayYamlLoader)  # a SafeLoader subclass
     raw = _known_keys({} if raw is None else raw, _TOP_LEVEL_KEYS, "gateway.yaml")
     base_dir = path.parent
 
     bq_cfg = _mapping(raw, "bigquery", _BIGQUERY_KEYS)
+    project_map = _load_project_map(bq_cfg)
+    mapper = _ProjectMapper(project_map)
     billing_project = os.environ.get("REFDESK_BILLING_PROJECT") or bq_cfg["billing_project"]
-    data_project = os.environ.get("REFDESK_DATA_PROJECT") or bq_cfg.get("data_project", billing_project)
+    env_data_project = os.environ.get("REFDESK_DATA_PROJECT")
+    raw_data_project = env_data_project or bq_cfg.get("data_project", billing_project)
+    data_project = mapper.project(raw_data_project) if project_map else raw_data_project
     location = os.environ.get("REFDESK_LOCATION") or bq_cfg.get("location", "US")
     default_dataset = os.environ.get("REFDESK_DEFAULT_DATASET") or bq_cfg["default_dataset"]
+    # The project unqualified declarations (and Stringline contracts naming none) sit in before mapping. When
+    # REFDESK_DATA_PROJECT names a map target that gateway.yaml's own data_project maps to, as a Terraform deployment
+    # of a shared estate sets it, they stay in the file's project, which the map rewrites to that same target.
+    source_project = raw_data_project
+    file_data_project = bq_cfg.get("data_project", bq_cfg.get("billing_project"))
+    if (
+        env_data_project
+        and isinstance(file_data_project, str)
+        and env_data_project.lower() in mapper.sources_of
+        and project_map.get(file_data_project.lower(), "").lower() == env_data_project.lower()
+    ):
+        source_project = file_data_project
 
     # Declared tables never widen this boundary: contracts outside it (e.g. raw/staging) stay unqueryable.
     allowed_datasets = _as_dataset_pairs(
-        bq_cfg.get("allowed_datasets", [f"{data_project}.{default_dataset}"]),
-        default_project=data_project,
+        bq_cfg.get("allowed_datasets", [f"{source_project}.{default_dataset}"]),
+        default_project=source_project,
         setting="bigquery.allowed_datasets",
     )
     upstream_datasets = _as_dataset_pairs(
         bq_cfg.get("authorized_view_upstream_datasets", []),
-        default_project=data_project,
+        default_project=source_project,
         setting="bigquery.authorized_view_upstream_datasets",
     )
+    if project_map:
+        dataset_owners: dict[tuple[str, str], tuple[str, str]] = {}
+        allowed_datasets = mapper.datasets(allowed_datasets, "bigquery.allowed_datasets", dataset_owners)
+        upstream_datasets = mapper.datasets(
+            upstream_datasets, "bigquery.authorized_view_upstream_datasets", dataset_owners)
 
     lim_raw = _mapping(bq_cfg, "limits", _LIMITS_KEYS, "bigquery.limits")
     cap_gib = lim_raw.get("max_bytes_billed_gib", 10)
@@ -991,7 +1236,7 @@ def load_gateway_config(config_path: str | Path) -> GatewayConfig:
         stringline_root = str(sl_dir)
         estate = load_stringline_estate(
             sl_dir,
-            default_project=data_project,
+            default_project=source_project,
             default_dataset=default_dataset,
             dataset_map=sl_cfg.get("dataset_map", {}),
         )
@@ -1003,7 +1248,7 @@ def load_gateway_config(config_path: str | Path) -> GatewayConfig:
         codeowners.update(estate.codeowners)
 
     # Merge any standalone declarations (allows standalone mode OR hybrid overlays)
-    tables.extend(_load_standalone_tables(raw.get("tables", []), data_project, default_dataset))
+    tables.extend(_load_standalone_tables(raw.get("tables", []), source_project, default_dataset))
     metrics.extend(_load_standalone_metrics(raw.get("metrics", [])))
     concepts.extend(_load_standalone_concepts(raw.get("concepts", [])))
     policies.extend(_load_standalone_policies(raw.get("policies", [])))
@@ -1034,6 +1279,18 @@ def load_gateway_config(config_path: str | Path) -> GatewayConfig:
     whats_new = _load_whats_new(raw)
     shipped = load_shipped(base_dir / "shipped.yaml", missing_ok=True)
 
+    if project_map:
+        # Before any access check: every table, metric source, policy and shipped entry names its mapped project.
+        tables = mapper.tables(tables)
+        metrics = [
+            dataclasses.replace(m, source_tables=tuple(
+                mapper.table_ref(ref, f"Metric `{m.name}` source table") for ref in m.source_tables
+            ))
+            for m in metrics
+        ]
+        policies = [mapper.policy(rule) for rule in policies]
+        shipped = map_shipped_entries(shipped, project_map)
+
     return GatewayConfig(
         server_name=srv_cfg.get("name", f"BigQuery {data_project} - governed"),
         billing_project=billing_project,
@@ -1063,4 +1320,5 @@ def load_gateway_config(config_path: str | Path) -> GatewayConfig:
         demand=demand,
         whats_new=whats_new,
         shipped=shipped,
+        project_map=project_map,
     )

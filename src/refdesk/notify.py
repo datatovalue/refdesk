@@ -33,7 +33,7 @@ from google.cloud import bigquery
 from refdesk import evidence
 from refdesk import shipped as shipped_mod
 from refdesk import spec as spec_mod
-from refdesk.config import GatewayConfig, load_gateway_config, load_schema
+from refdesk.config import GatewayConfig, load_gateway_config, load_schema, map_shipped_entries
 from refdesk.feedback import is_valid_requester_email
 from refdesk.policy import PolicyEngine
 from refdesk.semantic import SemanticEngine
@@ -473,6 +473,11 @@ def notify_shipped(
     webhook = webhook_url_from_env(slack_webhook_env) if slack_webhook_env and not dry_run else ""
     token = _secret_from_env(slack_token_env, "--slack-token-env") if dm and not dry_run else ""
     with config_at_commit(config_path, diff.head_sha) as config:
+        try:
+            # Entries name the head config's tables as the gateway reads them, `bigquery.project_map` applied.
+            new_entries = map_shipped_entries(diff.new_entries, config.project_map)
+        except ValueError:
+            raise NotifyError(f"shipped.yaml at {diff.head_sha[:12]} names a mapped project. Nothing was sent.") from None
         if billing_project:
             config = replace(config, billing_project=billing_project)
         if dm and bq_client is None:
@@ -481,25 +486,25 @@ def notify_shipped(
             except Exception:
                 # SDK errors can include config or credential details.
                 raise NotifyError("Could not initialize the BigQuery requester client. Nothing was sent.") from None
-        visible = {entry.id: entry_visible(config, entry) for entry in diff.new_entries}
+        visible = {entry.id: entry_visible(config, entry) for entry in new_entries}
         result: dict[str, Any] = {
             "status": "dry_run" if dry_run else "sent",
             "base": diff.base_sha,
             "head": diff.head_sha,
-            "new_entries": [entry.id for entry in diff.new_entries],
+            "new_entries": [entry.id for entry in new_entries],
             "visible_to_default_groups": sum(visible.values()),
         }
         if dry_run:
-            result["messages"] = [entry_message(config, e, visible=visible[e.id]) for e in diff.new_entries]
+            result["messages"] = [entry_message(config, e, visible=visible[e.id]) for e in new_entries]
         webhook_counts = {"posted": 0, "failed": 0}
         if webhook:
-            for entry in diff.new_entries:
+            for entry in new_entries:
                 ok = post_webhook(webhook, entry_message(config, entry, visible=visible[entry.id]), http=http)
                 webhook_counts["posted" if ok else "failed"] += 1
             result["webhook"] = webhook_counts
         if dm:
             result["dm"] = dm_requesters(
-                bq_client, config, diff.new_entries, visible=visible, token=token, http=http, dry_run=dry_run,
+                bq_client, config, new_entries, visible=visible, token=token, http=http, dry_run=dry_run,
             )
         if webhook_counts["failed"] or (dm and (result["dm"]["failed"] or result["dm"]["lookup_failed"])):
             result["status"] = "partial_failure"

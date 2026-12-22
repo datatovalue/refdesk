@@ -16,8 +16,8 @@ new entries than `--max-posts` (default 10) refuses the whole run.
   fail instead of announcing everything.
 - **Pinned actions.** `actions/checkout` and `actions/setup-python` are pinned to full commit SHAs, with the
   version as a comment.
-- **Pinned refdesk.** The workflow installs the exact PyPI release, `"refdesk==0.3.2"`. For a strict lock, commit a
-  `requirements.txt` holding `refdesk==0.3.2 --hash=sha256:<digest>` and every dependency with its hash (for
+- **Pinned refdesk.** The workflow installs the exact PyPI release, `"refdesk==0.3.3"`. For a strict lock, commit a
+  `requirements.txt` holding `refdesk==0.3.3 --hash=sha256:<digest>` and every dependency with its hash (for
   example from `uv pip compile --generate-hashes`), and install with `pip install --require-hashes -r requirements.txt`.
   To install from source instead, pin the tag's full commit SHA
   (`git+https://github.com/datatovalue/refdesk@<full commit sha>`).

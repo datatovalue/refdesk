@@ -247,6 +247,63 @@ variable "actor_hash_salt_secret_id" {
   default     = "refdesk-actor-hash-salt"
 }
 
+variable "secret_replica_locations" {
+  description = "Secret Manager replica locations for the gateway keys secret and, with oauth_issuer set, the actor hash salt secret. Empty (the default) uses automatic replication. Non-empty uses user-managed replication with one replica per GCP location (for example [\"europe-west4\"]), for organizations whose constraints/gcp.resourceLocations policy rejects automatic replication. Changing replication on an existing secret replaces the secret (ForceNew) and destroys all its versions: export each version the service reads (latest, or a pinned number) before applying, then add the same bytes again, the actor hash salt identical (a new salt changes every pseudonymous actor_id), and repoint any pinned version. New Cloud Run instances cannot start until those versions are back."
+  type        = list(string)
+  default     = []
+  nullable    = false
+
+  validation {
+    condition     = alltrue([for location in var.secret_replica_locations : can(regex("^[a-z][a-z0-9-]{1,62}$", location))])
+    error_message = "secret_replica_locations must contain only GCP location IDs such as europe-west4: lowercase letters, digits and hyphens, starting with a letter."
+  }
+
+  validation {
+    condition     = length(distinct(var.secret_replica_locations)) == length(var.secret_replica_locations)
+    error_message = "secret_replica_locations must not list a location twice."
+  }
+}
+
+variable "project_map" {
+  description = "Optional map rewriting the BigQuery project IDs a shared estate declares (for example { \"acme-prod\" = \"acme-dev\" }) when deploying it to another environment. Passed to Cloud Run as REFDESK_PROJECT_MAP (JSON) only when non-empty; it then overrides bigquery.project_map in gateway.yaml."
+  type        = map(string)
+  default     = {}
+  nullable    = false
+
+  # The gateway's own rules (config.normalize_project_map), so a map it would refuse at startup fails the plan instead.
+  validation {
+    condition = alltrue(flatten([
+      for source, target in var.project_map : [
+        can(regex("^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$", source)),
+        can(regex("^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$", target)),
+      ]
+    ]))
+    error_message = "project_map keys and values must be BigQuery project IDs: 1-128 ASCII letters, digits, hyphens or underscores, starting with a letter or digit."
+  }
+
+  validation {
+    condition     = length(distinct([for source in keys(var.project_map) : lower(source)])) == length(keys(var.project_map))
+    error_message = "project_map must not list the same source project twice in different letter case."
+  }
+
+  validation {
+    condition     = length(distinct([for target in values(var.project_map) : lower(target)])) == length(values(var.project_map))
+    error_message = "project_map must not map two source projects to the same target project (letter case aside)."
+  }
+
+  # A non-identity entry's target must not be another entry's source, and its source must not be another entry's
+  # target: chained ({ a = b, b = c }) and swapped ({ a = b, b = a }) maps fail. An identity entry (a = a) is a no-op.
+  validation {
+    condition = alltrue([
+      for source, target in var.project_map : lower(source) == lower(target) || (
+        !contains([for other in keys(var.project_map) : lower(other) if other != source], lower(target)) &&
+        !contains([for other, other_target in var.project_map : lower(other_target) if other != source], lower(source))
+      )
+    ])
+    error_message = "project_map must not chain or swap mappings: a mapped target project cannot also be a source project, and a mapped source project cannot also be a target."
+  }
+}
+
 variable "enable_query_quotas" {
   description = "Set daily BigQuery query quotas on a dedicated billing project."
   type        = bool

@@ -47,6 +47,8 @@ If approved views in `curated_mart` read tables in `staging`, also list `"acme-a
 - `min_instances` (default `0`, range `0`–`10`): set `1` to keep a warm instance for shared Claude Data dashboards.
 - `max_instances` (default `3`, range `1`–`50`): at or above `min_instances`.
 - `grant_upstream_metadata_viewer` (default `false`): lets `run_query` read upstream modification times for `data_as_of_utc` on authorized views. It adds only `roles/bigquery.metadataViewer` on the datasets in `authorized_dataset_grants` and keeps their view grants.
+- `secret_replica_locations` (default `[]`, automatic replication): Secret Manager replica locations such as `["europe-west4"]`, for an organization policy on `constraints/gcp.resourceLocations` that rejects automatic replication. Changing it on an existing deployment replaces both secrets and destroys their versions: follow [Upgrading to 0.3.3](#upgrading-to-033) to export them first.
+- `project_map` (default `{}`): serves an estate written for another project, such as `{ "acme-prod" = "acme-dev" }`, by setting `REFDESK_PROJECT_MAP`. HCL keeps the last of two identical keys without an error, unlike `REFDESK_PROJECT_MAP` and `gateway.yaml`, so list each source once. See [One estate in several environments](/docs/semantic-layer/#one-estate-in-several-environments).
 
 ## Three-stage rollout
 
@@ -84,7 +86,7 @@ From the Refdesk repository root, place your estate directory inside the build c
 gcloud builds submit \
   --project=acme-analytics-mcp \
   --config=cloudbuild.yaml \
-  --substitutions=_REGION=europe-west4,_REPO=refdesk,_IMAGE=gateway,_TAG=v0.3.2,_ESTATE_DIR=./estate
+  --substitutions=_REGION=europe-west4,_REPO=refdesk,_IMAGE=gateway,_TAG=v0.3.3,_ESTATE_DIR=./estate
 ```
 
 Deploy Cloud Run with that image, run the smoke test, then send one permitted `run_query` and one `report_feedback` so Cloud Logging creates both sink tables:
@@ -92,7 +94,7 @@ Deploy Cloud Run with that image, run the smoke test, then send one permitted `r
 ```bash
 cd terraform
 terraform apply -var-file=terraform.tfvars \
-  -var="gateway_image_uri=europe-west4-docker.pkg.dev/acme-analytics-mcp/refdesk/gateway:v0.3.2"
+  -var="gateway_image_uri=europe-west4-docker.pkg.dev/acme-analytics-mcp/refdesk/gateway:v0.3.3"
 
 export REFDESK_URL="$(terraform output -raw mcp_endpoint_url)"
 REFDESK_KEY="<smoke-test-key>" ../scripts/smoke_test.py   # static-key smoke test
@@ -125,7 +127,7 @@ After 1–2 minutes, Cloud Logging has created `mcp_telemetry.run_googleapis_com
 
 ```bash
 terraform apply -var-file=terraform.tfvars \
-  -var="gateway_image_uri=europe-west4-docker.pkg.dev/acme-analytics-mcp/refdesk/gateway:v0.3.2" \
+  -var="gateway_image_uri=europe-west4-docker.pkg.dev/acme-analytics-mcp/refdesk/gateway:v0.3.3" \
   -var="create_ri_views=true"
 ```
 
@@ -186,6 +188,36 @@ oauth_require_group_map = true
 - The host of an explicit `oauth_resource` joins the Cloud Run host in `REFDESK_ALLOWED_HOSTS`. Point that domain at the service with a [Cloud Run domain mapping](https://cloud.google.com/run/docs/mapping-custom-domains) or a load balancer. A resource copied from `oauth_audience` never widens the list, because behind the Worker that host is the Worker's, so a direct IdP whose audience is the public URL still sets `oauth_resource` to it, as the Okta recipe does. Without it, requests to that host get `421` before discovery or sign-in.
 - `oauth_scopes` must not list `offline_access`, which a protected resource should not advertise.
 - The plan fails if `oauth_require_group_map` is set without `oauth_group_map`, or `oauth_subject_claim = "oid"` without `oauth_required_scopes`.
+
+## Upgrading to 0.3.3
+
+No configuration change is required unless your `gateway.yaml` repeats a top-level `bigquery:` or `bigquery.project_map:` key (which now fails the load). `refdesk inspect` adds `project_map` and `warnings` to its JSON and prints each warning on stderr.
+
+Setting or changing `secret_replica_locations` on an existing deployment replaces both secrets, and `terraform apply` destroys all their versions, the only copies. Until the versions the service reads are back, new Cloud Run instances cannot start. Before applying:
+
+1. **Find every version in use across serving revisions.** A service can split traffic across more than one revision, each with its own `secret_key_ref` (`latest` by default, or a [pinned numeric version](https://github.com/datatovalue/refdesk/blob/main/terraform/README.md#secret-versions)). List every serving revision from the service's traffic status, then inspect each revision to record every secret and version it reads:
+
+   ```bash
+   gcloud run services describe refdesk \
+     --project=acme-analytics-mcp --region=europe-west4 \
+     --format='value(status.traffic[].revisionName)'
+   gcloud run revisions describe <REVISION> \
+     --project=acme-analytics-mcp --region=europe-west4 --format=yaml
+   ```
+
+   With `latest`, instances started before your last `gcloud secrets versions add` may still hold the version before it.
+2. **Export each distinct version in use** to its own file only you can read, outside the repository. Replace `latest` with each pinned number you recorded:
+
+   ```bash
+   KEYS_FILE="$(mktemp)" SALT_FILE="$(mktemp)"
+   gcloud secrets versions access latest --secret=refdesk-keys \
+     --project=acme-analytics-mcp --out-file="$KEYS_FILE"
+   gcloud secrets versions access latest --secret=refdesk-actor-hash-salt \
+     --project=acme-analytics-mcp --out-file="$SALT_FILE"   # OAuth mode only
+   ```
+
+3. **Apply, then restore the same bytes.** Run `terraform apply`, then `gcloud secrets versions add <secret> --project=acme-analytics-mcp --data-file=<file>` for each export, the one `latest` should resolve to last. The salt must come back unchanged: a new one, as `openssl rand` would make, changes every pseudonymous `actor_id` in telemetry and feedback.
+4. **Repoint any pin and route traffic to replacement revisions.** A recreated secret numbers its versions from `1` again, and existing Cloud Run revisions are immutable. If any restored version number changed, update each pinned `version` in `terraform/main.tf` to the number `versions add` printed, apply, and route traffic to replacement revisions using the corrected pins. Then `rm -f "$KEYS_FILE" "$SALT_FILE"`.
 
 ## Upgrading to 0.3.2
 

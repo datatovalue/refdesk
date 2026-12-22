@@ -56,11 +56,14 @@ class PolicyEngine:
         aside. A warehouse name (`project.dataset.table`, `dataset.table` or a `dataset_id` alias) keeps its dataset
         and table spelling: BigQuery names are case-sensitive, so a `permit` on `curated.orders` never grants
         `curated.Orders`. A `forbid` still holds for any spelling (fail closed): a dataset with case-insensitive names
-        reads both as one table."""
+        reads both as one table. A 3-part `dataset_id` alias compares like a physical name, its project ID in any
+        letter case, so a project map that rewrites both the alias and the rule keeps their match."""
         if rule.resource_id is None:
             return True
         target = rule.resource_id
-        names = {table.dataset_id, table.physical_key, table.short_name}
+        alias_parts = table.dataset_id.split(".") if ":" not in table.dataset_id else []
+        alias = physical_key(*alias_parts) if len(alias_parts) == 3 else table.dataset_id
+        names = {alias, table.physical_key, table.short_name}
         if ":" in target or rule.effect == "forbid":
             return target.lower() in {name.lower() for name in names}
         parts = target.split(".")
