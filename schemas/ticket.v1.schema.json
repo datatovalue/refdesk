@@ -43,7 +43,8 @@
         "error_classes": { "type": "array", "items": { "type": "string" } },
         "sql_fingerprints": { "type": "array", "items": { "type": "string" } },
         "related_job_ids": { "type": "array", "items": { "type": "string" } },
-        "summary_quotes": { "type": "array", "items": { "type": "string" } }
+        "summary_quotes": { "type": "array", "items": { "type": "string" } },
+        "suggested_grain": { "type": "string" }
       }
     },
     "warehouse_reality": {

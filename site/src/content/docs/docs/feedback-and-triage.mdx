@@ -45,7 +45,7 @@ triage:
 `synth-ticket` joins four read-only sources and exports no warehouse rows:
 
 1. The feedback record (`--latest`, `--feedback-id fb_...`, or offline `--feedback-json file.json`).
-2. 30 days of related failures, error classes, SQL fingerprints and actor counts from `mcp_telemetry.v_events` and `INFORMATION_SCHEMA.JOBS_BY_PROJECT`. Refused SQL text is available only when `telemetry.log_refused_sql: true` (off by default), and its literals are stripped. Unique actors are distinct pseudonymous OAuth `actor_id`s plus one per static-key client name, so a shared connector counts once however many people use it.
+2. 30 days of related failures, error classes, SQL fingerprints and actor counts from `mcp_telemetry.v_events` and `INFORMATION_SCHEMA.JOBS_BY_PROJECT`. Refused SQL text is available only when `telemetry.log_refused_sql: true` (off by default), and its literals are stripped. Only friction counts as demand: `query_rejected`, `query_error` and `policy_denied` events (all three are failed queries), a `metric_lookup`, `concept_lookup` or `table_inspect` that found nothing, feedback, and the job the feedback names in `related_job_id`. Answered queries and successful lookups on the same tables are not demand. Unique actors are distinct pseudonymous OAuth `actor_id`s plus one per static-key client name among those events, so a shared connector counts once however many people use it.
 3. Live `INFORMATION_SCHEMA.COLUMNS` metadata across `data_project` (with `--live-bq`).
 4. Your Stringline or YAML contracts, policies and `CODEOWNERS`.
 
@@ -65,6 +65,8 @@ refdesk synth-ticket --config gateway.yaml --feedback-id fb_4a91c08e12b34f10 --l
 | `schema_or_skill_ambiguity` | The column is already exposed and permitted to the caller. | ODCS `context.instructions` clarification. |
 | `missing_source_data` | The live probe completed and found no matching column. | Event schema and ingestion checklist. |
 | `unknown` | The probe was skipped, truncated at 50 matches, or inconclusive. | Manual `INFORMATION_SCHEMA.COLUMNS` check. |
+
+The ticket repeats the requester's `suggested_grain`, and its acceptance SQL is written to pass the gateway's own guard once the change ships: it reads only contracted, permitted columns (never `SELECT *` on a contracted table), and on a table with `require_partition_filter` it bounds the partition column to the last 7 days (fewer under a smaller `max_partition_span_days`). For a missing metric it names `get_metric("<slug>")` and leaves the formula as placeholders that do not parse, so it cannot pass before the metric exists.
 
 A column matched outside your ODCS contracts is marked `personal_data: "unclassified"`, never `"none"`. It still classifies as `unexposed_existing_column`, and the ticket warns to verify PII and grain before exposing it.
 

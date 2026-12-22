@@ -4,10 +4,13 @@ from __future__ import annotations
 import hashlib
 import re
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from refdesk.config import ColumnSpec, GatewayConfig, TableSpec
 from refdesk.mcp_common import sanitize_control_and_bidi
+
+if TYPE_CHECKING:
+    from refdesk.policy import PolicyEngine
 
 _UNKNOWN_PRIVACY = "unclassified"
 _PRIVACY_REVIEW = "WARNING: unclassified upstream column — verify PII/privacy status and aggregation grain before exposing"
@@ -139,7 +142,7 @@ class SynthesizedTicket:
             if values := self.demand_evidence.get(key):
                 formatted = ", ".join(_inline_code(value) for value in values)
                 lines.append(f"- **{label}:** {formatted}")
-        for key, label in (("impact", "Impact"), ("goal", "Goal")):
+        for key, label in (("impact", "Impact"), ("goal", "Goal"), ("suggested_grain", "Suggested grain")):
             if value := self.demand_evidence.get(key):
                 lines.append(f"- **{label}:** {_markdown_line(value)}")
         for quote in self.demand_evidence.get("summary_quotes", []):
@@ -297,6 +300,34 @@ def _resolve_owner(config: GatewayConfig, related_tables: tuple[str, ...]) -> st
     return "@data-team"
 
 
+_ACCEPTANCE_DAYS = 7
+_MAX_ACCEPTANCE_COLUMNS = 10
+
+
+def _partition_filter(spec: TableSpec | None, config: GatewayConfig) -> str:
+    """A WHERE condition on `spec`'s partition column that the gateway's partition guard accepts: the last 7
+    partition dates (fewer under a smaller `max_partition_span_days`), bounded on both sides as the guard's own
+    example is. Empty when the table needs no partition filter."""
+    if spec is None or not (spec.require_partition_filter and spec.partition_field):
+        return ""
+    days = min(_ACCEPTANCE_DAYS, config.limits.max_partition_span_days or _ACCEPTANCE_DAYS)
+    return f"{spec.partition_field} BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL {days - 1} DAY) AND CURRENT_DATE()"
+
+
+def _readable_columns(spec: TableSpec | None, engine: PolicyEngine, groups: tuple[str, ...]) -> str:
+    """The first contracted columns `groups` may read on `spec`, since the gateway refuses `SELECT *` on a
+    contracted table; `*` on a table without a contract."""
+    if spec is None or not spec.columns:
+        return "*"
+    names = [c.name for c in spec.columns if engine.can_access_column(groups, spec, c).allowed]
+    return ", ".join(names[:_MAX_ACCEPTANCE_COLUMNS]) or "*"
+
+
+def _where(*conditions: str) -> str:
+    present = [c for c in conditions if c]
+    return f"WHERE {' AND '.join(present)}\n" if present else ""
+
+
 def _compute_priority(fb: FeedbackInput, tel: TelemetryEvidence) -> str:
     if fb.urgency == "high" or fb.impact == "blocked" or tel.unique_actors >= 3 or tel.related_events_30d >= 10:
         return "P1"
@@ -420,7 +451,12 @@ def synthesize_ticket(
                 f"        # {privacy_note}"
             ),
         })
-        acceptance_sql = f"SELECT `{src.column}` FROM `{target.fq_name}` LIMIT 20"
+        acceptance_sql = (
+            f"SELECT `{src.column}`, COUNT(*) AS row_count\n"
+            f"FROM `{target.fq_name}`\n"
+            f"{_where(_partition_filter(target, config))}"
+            f"GROUP BY 1 ORDER BY 2 DESC LIMIT 20"
+        )
 
     elif root_cause == "unexposed_existing_column":
         src = unexposed_elsewhere[0]
@@ -456,6 +492,7 @@ def synthesize_ticket(
         acceptance_sql = (
             f"SELECT {src.column}, COUNT(*) AS row_count\n"
             f"FROM `{target_table_fq}`\n"
+            f"{_where(_partition_filter(target_spec, config))}"
             f"GROUP BY 1 ORDER BY 2 DESC LIMIT 20"
         )
 
@@ -489,10 +526,14 @@ def synthesize_ticket(
                 "snippet": "refdesk export-skill --config gateway.yaml --groups group:default/analytics --out SKILL.md",
             }
         )
+        # Cannot pass before the metric exists: the placeholders do not parse until the canonical SQL replaces them.
         acceptance_sql = (
-            f"-- Verify canonical metric `{metric_slug}` runs cleanly through `run_query`\n"
-            f"SELECT COUNT(*) AS rows_checked FROM `{target_table_fq}` LIMIT 10"
-        )
+            f"-- 1. get_metric(\"{metric_slug}\") returns the canonical definition (not found until it is declared).\n"
+            f"-- 2. Replace the expression with its canonical_sql and compare the result with the expected value.\n"
+            f"SELECT SAFE_DIVIDE(SUM(<numerator>), SUM(<denominator>)) AS {metric_slug}\n"
+            f"FROM `{target_table_fq}`\n"
+            f"{_where(_partition_filter(target_spec, config))}"
+        ).rstrip()
 
     elif root_cause == "policy_restricted":
         rule_ref = policy_rules[0] if policy_rules else "policies/*.cedar"
@@ -523,9 +564,11 @@ def synthesize_ticket(
                 ),
             }
         )
-        acceptance_sql = (
-            telemetry.failed_sql_sample
-            or f"SELECT * FROM `{target_table_fq}` LIMIT 10"
+        acceptance_sql = telemetry.failed_sql_sample or (
+            f"SELECT {_readable_columns(target_spec, pe, actor_groups)}\n"
+            f"FROM `{target_table_fq}`\n"
+            f"{_where(_partition_filter(target_spec, config))}"
+            f"LIMIT 10"
         )
 
     elif root_cause == "unknown":
@@ -551,7 +594,12 @@ def synthesize_ticket(
                 ),
             }
         )
-        acceptance_sql = f"SELECT {entity_label} FROM `{target_table_fq}` WHERE {entity_label} IS NOT NULL LIMIT 10"
+        acceptance_sql = (
+            f"SELECT {entity_label}\n"
+            f"FROM `{target_table_fq}`\n"
+            f"{_where(_partition_filter(target_spec, config), f'{entity_label} IS NOT NULL')}"
+            f"LIMIT 10"
+        )
 
     digest = hashlib.sha256(f"{feedback.feedback_id}:{root_cause}:{entity_label}".encode("utf-8")).hexdigest()[:8]
     ticket_id = f"TKT-{digest.upper()}"
@@ -575,6 +623,7 @@ def synthesize_ticket(
             "summary_quotes": [feedback.summary],
             **({"impact": feedback.impact} if feedback.impact else {}),
             **({"goal": feedback.goal} if feedback.goal else {}),
+            **({"suggested_grain": feedback.suggested_grain} if feedback.suggested_grain else {}),
             **({"actor_provenance": actor_provenance} if actor_provenance else {}),
         },
         warehouse_reality={

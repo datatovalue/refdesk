@@ -109,6 +109,93 @@ def test_acme_synthesize_ticket_with_upstream_match():
     jsonschema.validate(ticket.to_dict(), read_schema("ticket"))
 
 
+MARKETING = ("group:default/marketing",)
+DISCOUNT_CODE = '      - {name: discount_code, logicalType: string, physicalType: STRING, description: "Discount code."}\n'
+
+
+def _estate_with_discount_code(tmp_path):
+    """A copy of the Acme estate whose orders_daily contract exposes discount_code: the ticket, delivered."""
+    import shutil
+
+    root = tmp_path / "acme"
+    shutil.copytree(ESTATE, root)
+    contract = root / "contracts" / "commerce" / "orders_daily.odcs.yaml"
+    contract.write_text(contract.read_text(encoding="utf-8") + DISCOUNT_CODE, encoding="utf-8")
+    return load_gateway_config(root / "gateway.yaml")
+
+
+def _gateway_accepts(config, sql, groups=MARKETING):
+    """Layers 1-3 as `refdesk check-query` and `run_query` run them; raises QueryRejected otherwise."""
+    from refdesk.query_guard import analyze_sql_ast, check_ast_and_policies, check_sql_text
+
+    check_sql_text(sql, max_chars=config.limits.max_sql_chars)
+    facts = analyze_sql_ast(sql, config.data_project, config.default_dataset)
+    check_ast_and_policies(facts, config, PolicyEngine(config), groups)
+    return facts
+
+
+@pytest.mark.parametrize("match", [
+    ColumnLocation("acme-analytics", "staging", "customer_events", "discount_code", "STRING", "staging"),
+    ColumnLocation("acme-analytics", "curated_mart", "orders_daily", "discount_code", "STRING", "curated"),
+], ids=["upstream_model_change", "contract_only_change"])
+def test_the_discount_code_ticket_acceptance_sql_passes_once_its_change_ships(tmp_path, match):
+    from refdesk.query_guard import QueryRejected
+
+    feedback, telemetry = _read_feedback_json(str(FEEDBACK))
+    ticket = synthesize_ticket(
+        config=load_gateway_config(GATEWAY), feedback=feedback, telemetry=telemetry, warehouse_matches=[match],
+    )
+    assert ticket.root_cause == "unexposed_existing_column"
+    assert "order_date BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 6 DAY) AND CURRENT_DATE()" in ticket.acceptance_sql
+    # Before the change ships the column is refused as uncontracted, not for a missing partition filter...
+    with pytest.raises(QueryRejected) as before:
+        _gateway_accepts(load_gateway_config(GATEWAY), ticket.acceptance_sql)
+    assert before.value.error_class == "uncontracted_column"
+    # ...and once the contract exposes discount_code, the ticket's own acceptance SQL passes as the requester.
+    facts = _gateway_accepts(_estate_with_discount_code(tmp_path), ticket.acceptance_sql)
+    assert "discount_code" in facts.referenced_columns and facts.has_date_filter
+    # The requester's grain reaches the engineer.
+    assert ticket.demand_evidence["suggested_grain"] == feedback.suggested_grain
+    assert "- **Suggested grain:** One row per order date, channel, country and discount code" in ticket.to_markdown()
+    jsonschema.validate(ticket.to_dict(), read_schema("ticket"))
+
+
+def test_metric_acceptance_sql_cannot_pass_before_the_metric_exists():
+    from refdesk.query_guard import QueryRejected
+    from refdesk.triage import FeedbackInput, TelemetryEvidence
+
+    config = load_gateway_config(GATEWAY)
+    feedback = FeedbackInput(
+        feedback_id="fb_0123456789abcdef", kind="missing_metric", urgency="normal",
+        summary="We need a promo uplift metric.", stuck_metric="promo uplift",
+        related_tables=("curated_mart.orders_daily",),
+    )
+    ticket = synthesize_ticket(config=config, feedback=feedback, telemetry=TelemetryEvidence(), warehouse_matches=[])
+    assert ticket.root_cause == "missing_metric_definition"
+    assert 'get_metric("promo_uplift")' in ticket.acceptance_sql
+    with pytest.raises(QueryRejected):  # the placeholders do not parse: nothing passes until the formula is filled in
+        _gateway_accepts(config, ticket.acceptance_sql)
+    # With the canonical formula filled in, the same query runs within the partition guard.
+    filled = ticket.acceptance_sql.replace(
+        "SAFE_DIVIDE(SUM(<numerator>), SUM(<denominator>))", "SAFE_DIVIDE(SUM(net_revenue_eur), SUM(orders))")
+    _gateway_accepts(config, filled)
+
+
+def test_schema_ambiguity_acceptance_sql_reads_only_permitted_columns_within_the_partition_guard():
+    from refdesk.triage import FeedbackInput, TelemetryEvidence
+
+    config = load_gateway_config(GATEWAY)
+    feedback = FeedbackInput(
+        feedback_id="fb_0123456789abcdef", kind="wrong_number", urgency="normal",
+        summary="net revenue looks off", missing_entity="net_revenue_eur", related_tables=("curated_mart.orders_daily",),
+    )
+    match = ColumnLocation("acme-analytics", "curated_mart", "orders_daily", "net_revenue_eur", "NUMERIC", "curated")
+    ticket = synthesize_ticket(config=config, feedback=feedback, telemetry=TelemetryEvidence(), warehouse_matches=[match])
+    assert ticket.root_cause == "schema_or_skill_ambiguity"
+    assert "SELECT *" not in ticket.acceptance_sql
+    _gateway_accepts(config, ticket.acceptance_sql)
+
+
 def test_acme_synth_ticket_runs_offline(capsys):
     assert run_cli("synth-ticket", "--feedback-json", str(FEEDBACK), "--format", "json") == 0
     ticket = json.loads(capsys.readouterr().out)

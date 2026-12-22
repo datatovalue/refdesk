@@ -112,6 +112,7 @@ $ refdesk synth-ticket --config gateway.yaml --latest --live-bq
 ## 1. Demand & Friction Evidence (Last 30 Days)
 - **Unique actors affected:** 4
 - **Failed queries:** 5
+- **Suggested grain:** One row per order date, channel, country and discount code
 | **staging** | `acme-analytics.staging.customer_events` | `discount_code` | `STRING` | `none` |
 ### `contracts/commerce/orders_daily.odcs.yaml` — Document `discount_code` in ODCS contract schema
 ```
