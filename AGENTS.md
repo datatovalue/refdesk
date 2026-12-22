@@ -23,7 +23,7 @@ uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python -e ".[de
 ## Verification Commands
 ```bash
 # Python suite (schemas, recipes and the clean-room guard included) and lint
-.venv/bin/pytest -q && .venv/bin/ruff check src tests evals
+.venv/bin/pytest -q && .venv/bin/ruff check src tests evals scripts
 
 # Behaviour evals without a model: 45 scenarios, then the 15 mutations (see evals/README.md)
 .venv/bin/python -m evals verify --budget-s 20 && .venv/bin/python -m evals mutate
