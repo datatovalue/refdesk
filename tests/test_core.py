@@ -654,6 +654,130 @@ def test_load_gateway_config_rejects_non_integer_max_rows(tmp_path, bad_max_rows
         load_gateway_config(cfg_path)
 
 
+def test_a_mistyped_cost_cap_fails_the_load_instead_of_keeping_the_10_gib_default(tmp_path):
+    path = _standalone_edited(tmp_path, lambda doc: doc["bigquery"]["limits"].update(
+        {"max_bytes_billed_gb": 1}) or doc["bigquery"]["limits"].pop("max_bytes_billed_gib"))
+    with pytest.raises(ValueError, match=r"Unknown `bigquery\.limits` keys: \['max_bytes_billed_gb'\]") as exc:
+        load_gateway_config(path)
+    assert "`max_bytes_billed_gb` -> `max_bytes_billed_gib`" in str(exc.value)
+
+
+def _put(path: tuple, key: str):
+    def edit(doc):
+        node = doc
+        for part in path:
+            node = node.setdefault(part, {}) if isinstance(part, str) else node[part]
+        node[key] = 1
+    return edit
+
+
+@pytest.mark.parametrize(("path", "key", "where"), [
+    ((), "bigqeury", "gateway.yaml"),
+    ((), "feedbacks", "gateway.yaml"),
+    (("server",), "disable_run_querry", "server"),
+    (("bigquery",), "strict_flat_schemas", "bigquery"),
+    (("bigquery", "limits"), "max_rows_per_query", "bigquery.limits"),
+    (("bigquery", "limits"), "result_cache_seconds", "bigquery.limits"),
+    (("auth",), "default_group", "auth"),
+    (("telemetry",), "log_refused_sqls", "telemetry"),
+    (("feedback",), "enable", "feedback"),
+    (("triage",), "max_bytes_billed_gb", "triage"),
+    (("demand",), "issue_repository", "demand"),
+    (("whats_new",), "max_age", "whats_new"),
+    (("tables", 0), "partition_column", r"tables\[1\]"),
+    (("tables", 0, "columns", 4), "personal", r"tables\[1\]\.columns\[5\]"),
+    (("metrics", 0), "sql_expression", r"metrics\[1\]"),
+    (("policies", 1), "unless_group", r"policies\[2\]"),
+])
+def test_unknown_gateway_keys_fail_the_load_naming_their_section(tmp_path, path, key, where):
+    with pytest.raises(ValueError, match=rf"Unknown `{where}` keys: \['{key}'\]"):
+        load_gateway_config(_standalone_edited(tmp_path, _put(path, key)))
+
+
+@pytest.mark.parametrize(("section", "extra", "where"), [
+    ("concepts", [{"title": "Order", "descriptoin": "x"}], r"concepts\[1\]"),
+    ("bigquery", {"allowed_datasets": [{"project": "acme-dwh", "dataset": "curated", "region": "EU"}]},
+     r"bigquery\.allowed_datasets\[1\]"),
+])
+def test_unknown_keys_in_list_entries_fail_the_load(tmp_path, section, extra, where):
+    def edit(doc):
+        if section == "bigquery":
+            doc["bigquery"].update(extra)
+        else:
+            doc[section] = extra
+    with pytest.raises(ValueError, match=rf"Unknown `{where}` keys"):
+        load_gateway_config(_standalone_edited(tmp_path, edit))
+
+
+def test_stringline_section_rejects_unknown_keys(tmp_path):
+    root = tmp_path / "acme"
+    shutil.copytree(ROOT / "examples" / "acme-commerce", root)
+    gateway = root / "gateway.yaml"
+    gateway.write_text(gateway.read_text(encoding="utf-8").replace(
+        'estate_dir: "."', 'estate_dir: "."\n  dataset_maps: {}'), encoding="utf-8")
+    with pytest.raises(ValueError, match=r"Unknown `stringline` keys: \['dataset_maps'\]"):
+        load_gateway_config(gateway)
+
+
+def test_every_shipped_gateway_yaml_uses_only_known_keys(tmp_path):
+    configs = sorted(p for p in ROOT.rglob("gateway*.yaml") if not {"node_modules", ".venv", "dist"} & set(p.parts))
+    assert {p.relative_to(ROOT).as_posix() for p in configs} >= {
+        "examples/standalone/gateway.yaml", "examples/acme-commerce/gateway.yaml", "evals/estate/gateway.yaml",
+        "tests/fixtures/acme-observatory/gateway.yaml",
+    }
+    for path in configs:
+        load_gateway_config(path)
+    landing = (ROOT / "site" / "src" / "pages" / "index.astro").read_text(encoding="utf-8")
+    (literal,) = re.findall(r"const gatewayYaml = `(.*?)`;", landing, flags=re.S)
+    (tmp_path / "gateway.yaml").write_text(literal, encoding="utf-8")
+    load_gateway_config(tmp_path / "gateway.yaml")
+
+
+def test_inspect_prints_the_effective_limits(tmp_path, capsys):
+    from refdesk.cli import main
+
+    def inspect(path) -> dict:
+        with pytest.raises(SystemExit) as exc:
+            main(["inspect", "--config", str(path)])
+        assert exc.value.code == 0
+        return json.loads(capsys.readouterr().out)["effective_limits"]
+
+    assert inspect(STANDALONE_CONFIG) == {
+        "max_bytes_billed_gib": 10.0, "max_bytes_billed": 10 * 2**30, "max_dry_run_bytes": None,
+        "max_rows": 1000, "default_rows": 200, "query_timeout_s": 60.0, "max_sql_chars": 100_000,
+        "result_cache_s": 300, "max_partition_span_days": None, "actor_requests_per_minute": None,
+        "strict_flat_schema": False, "disable_run_query": False,
+    }
+    tuned = _standalone_edited(tmp_path, lambda doc: (
+        doc["bigquery"]["limits"].update(max_bytes_billed_gib=0.5, max_dry_run_bytes=2**28, max_rows=50,
+                                         result_cache_s=0, max_partition_span_days=31, actor_requests_per_minute=20),
+        doc["bigquery"].update(strict_flat_schema=True), doc["server"].update(disable_run_query=True)))
+    assert inspect(tuned) == {
+        "max_bytes_billed_gib": 0.5, "max_bytes_billed": 2**29, "max_dry_run_bytes": 2**28,
+        "max_rows": 50, "default_rows": 50, "query_timeout_s": 60.0, "max_sql_chars": 100_000,
+        "result_cache_s": 0, "max_partition_span_days": 31, "actor_requests_per_minute": 20,
+        "strict_flat_schema": True, "disable_run_query": True,
+    }
+
+
+def test_gcloudignore_keeps_connector_keys_out_of_the_cloud_build_upload(tmp_path):
+    # gcloud reads .gcloudignore with .gitignore syntax and then ignores .gitignore, so check it with git's matcher.
+    import subprocess
+
+    (tmp_path / ".gitignore").write_text((ROOT / ".gcloudignore").read_text(encoding="utf-8"), encoding="utf-8")
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    candidates = [
+        "keys.json", "terraform/keys.json", "estate/keys.json", "examples/acme-commerce/keys.json",
+        "refdesk.key.json", "terraform/prod.key.json", ".env", "terraform/.env.local",
+        "Dockerfile", "cloudbuild.yaml", "pyproject.toml", "src/refdesk/cli.py", "estate/gateway.yaml",
+        "examples/acme-commerce/gateway.yaml", "terraform/main.tf",
+    ]
+    result = subprocess.run(["git", "-C", str(tmp_path), "check-ignore", "--no-index", "--stdin"],
+                            input="\n".join(candidates), capture_output=True, text=True, check=False)
+    assert set(result.stdout.split()) == set(candidates[:8])
+    assert {"keys.json", "*.key.json"} <= set((ROOT / ".gitignore").read_text(encoding="utf-8").split())
+
+
 def _standalone_with(tmp_path: Path, **sections) -> Path:
     doc = yaml.safe_load(STANDALONE_CONFIG.read_text(encoding="utf-8"))
     doc.update(sections)

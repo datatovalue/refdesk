@@ -71,10 +71,15 @@ PROJECT_ID = re.compile(r"^[a-z][a-z0-9-]{4,28}[a-z0-9]$")
 _METADATA_PREFIXES = ("INFORMATION_SCHEMA", "__TABLES")
 
 _NAMESPACED_FUNCTION_FAMILIES = frozenset({"ML", "AI", "KEYS", "AEAD", "OBJ"})
-_STANDALONE_BLOCKED_FUNCTIONS = frozenset({"VECTOR_SEARCH", "EXTERNAL_QUERY", "EXTERNAL_OBJECT_TRANSFORM"})
+# Functions that return who runs the query (the gateway's one service account) instead of warehouse data.
+_IDENTITY_FUNCTIONS = frozenset({"SESSION_USER", "SECURE_CONTEXT", "CURRENT_USER"})
+_STANDALONE_BLOCKED_FUNCTIONS = frozenset({"VECTOR_SEARCH", "EXTERNAL_QUERY", "EXTERNAL_OBJECT_TRANSFORM"}) | _IDENTITY_FUNCTIONS
 _BLOCKED_FUNCTIONS = re.compile(
-    r"(?i)\b(?:(ML|AI|KEYS|AEAD|OBJ)\s*\.\s*[A-Za-z_][A-Za-z0-9_]*|(VECTOR_SEARCH|EXTERNAL_QUERY|EXTERNAL_OBJECT_TRANSFORM))\s*\("
+    r"(?i)\b(?:(ML|AI|KEYS|AEAD|OBJ)\s*\.\s*[A-Za-z_][A-Za-z0-9_]*"
+    r"|(VECTOR_SEARCH|EXTERNAL_QUERY|EXTERNAL_OBJECT_TRANSFORM|SESSION_USER|SECURE_CONTEXT|CURRENT_USER))\s*\("
 )
+# A BigQuery system variable (`@@project_id`, `@@session_id`, `@@script.job_id`): the job's environment, not data.
+_SYSTEM_VARIABLE = re.compile(r"@\s*@")
 _IDENT_CHAR = re.compile(r"[A-Za-z0-9_]")
 _EOL = re.compile(r"[\r\n]")
 _UNSAFE_CHAR = re.compile(r"[^\t\n\r\x20-\x7e]")
@@ -100,9 +105,10 @@ _MAX_LISTED_COLUMNS = 100  # bounds rejection messages for very wide contracts
 _OTHER_CLOCK_NODES = (exp.CurrentDatetime, exp.CurrentTime, exp.CurrentTimestamp)
 _OTHER_CLOCK_NAMES = frozenset({"CURRENT_DATETIME", "CURRENT_TIME", "CURRENT_TIMESTAMP"})
 # Expressions that can return another value each time the same SQL runs (`exp.Uuid` is GENERATE_UUID). A pinned
-# CURRENT_DATE is a DATE literal by the time Layer 2 sees it, so only unpinned calls count.
-_VOLATILE_NODES = (exp.CurrentDate, *_OTHER_CLOCK_NODES, exp.Rand, exp.Uuid, exp.SessionUser)
-_VOLATILE_NAMES = _OTHER_CLOCK_NAMES | {"CURRENT_DATE", "RAND", "GENERATE_UUID", "SESSION_USER", "SECURE_CONTEXT"}
+# CURRENT_DATE is a DATE literal by the time Layer 2 sees it, so only unpinned calls count. Identity functions
+# (SESSION_USER, ...) never get this far: `_reject_blocked_calls` refuses them first.
+_VOLATILE_NODES = (exp.CurrentDate, *_OTHER_CLOCK_NODES, exp.Rand, exp.Uuid)
+_VOLATILE_NAMES = _OTHER_CLOCK_NAMES | {"CURRENT_DATE", "RAND", "GENERATE_UUID"}
 
 TableKey = tuple[str, str, str]  # (project, dataset, table) as written, defaults applied
 
@@ -311,8 +317,21 @@ def code_view(sql: str, max_chars: int = 100_000) -> str:
 
 
 def _blocked_function_error(name: str) -> QueryRejected:
+    if name in _IDENTITY_FUNCTIONS:
+        return QueryRejected(
+            f"`{name}()` is not allowed: it returns the identity running the query, not warehouse data.",
+            error_class="blocked_function",
+        )
     return QueryRejected(
         f"`{name}` functions are not allowed; use plain SQL over approved tables.",
+        error_class="blocked_function",
+    )
+
+
+def _system_variable_error() -> QueryRejected:
+    return QueryRejected(
+        "System variables (`@@project_id`, `@@session_id`, ...) are not allowed: they describe the job, not warehouse "
+        "data.",
         error_class="blocked_function",
     )
 
@@ -330,6 +349,8 @@ def check_sql_text(sql: str, max_chars: int = 100_000) -> str:
     blocked = _BLOCKED_FUNCTIONS.search(code)
     if blocked:
         raise _blocked_function_error((blocked.group(1) or blocked.group(2)).upper())
+    if _SYSTEM_VARIABLE.search(code):
+        raise _system_variable_error()
     return code
 
 
@@ -357,8 +378,10 @@ def _dotted_names(node: exp.Expr) -> list[str]:
 
 
 def _reject_blocked_calls(tree: exp.Expr) -> None:
-    """Independent AST check for the Layer 1 function families, plus table-valued functions."""
+    """Independent AST check for the Layer 1 function families and system variables, plus table-valued functions."""
     for node in tree.walk():
+        if isinstance(node, exp.Parameter) and isinstance(node.this, exp.Parameter):  # `@@name`
+            raise _system_variable_error()
         if isinstance(node, exp.Dot) and isinstance(node.expression, exp.Func):
             for part in _dotted_names(node.this):
                 if part.upper() in _NAMESPACED_FUNCTION_FAMILIES:
@@ -531,7 +554,7 @@ def _partition_operand(node: exp.Expr | None) -> exp.Column | None:
 def _is_constant(node: object) -> bool:
     """A partition bound fixed before BigQuery reads a row: literals, casts, intervals, the stable date/time
     functions in `_CONSTANT_NODES` and arithmetic over them. Columns, subqueries, parameters and every other
-    function (`RAND`, `GENERATE_UUID`, `SESSION_USER`, `ERROR`, ...) are not."""
+    function (`RAND`, `GENERATE_UUID`, `ERROR`, ...) are not."""
     if isinstance(node, list):
         return bool(node) and all(_is_constant(v) for v in node)
     if isinstance(node, exp.Var):  # date part keyword: `INTERVAL 1 DAY`, `DATE_TRUNC(d, MONTH)`

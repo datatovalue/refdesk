@@ -64,6 +64,21 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         "data_project": cfg.data_project,
         "location": cfg.location,
         "allowed_datasets": [f"{p}.{d}" for p, d in cfg.allowed_datasets],
+        # The limits this config resolves to, defaults included, so a build log shows the caps the image enforces.
+        "effective_limits": {
+            "max_bytes_billed_gib": cfg.limits.max_bytes_billed / 2**30,
+            "max_bytes_billed": cfg.limits.max_bytes_billed,
+            "max_dry_run_bytes": cfg.limits.max_dry_run_bytes,
+            "max_rows": cfg.limits.max_rows,
+            "default_rows": cfg.limits.default_rows,
+            "query_timeout_s": cfg.limits.query_timeout_s,
+            "max_sql_chars": cfg.limits.max_sql_chars,
+            "result_cache_s": cfg.limits.result_cache_s,
+            "max_partition_span_days": cfg.limits.max_partition_span_days,
+            "actor_requests_per_minute": cfg.limits.actor_requests_per_minute,
+            "strict_flat_schema": cfg.strict_flat_schema,
+            "disable_run_query": cfg.disable_run_query,
+        },
         "tables": [
             {
                 "dataset_id": t.dataset_id,

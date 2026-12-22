@@ -450,7 +450,6 @@ def test_partition_filter_accepted(cfg, where):
         "SELECT path FROM request_activity_daily WHERE observation_date IN (SELECT DATE '2026-11-01')",
         "SELECT path FROM request_activity_daily WHERE observation_date >= DATE_ADD(CURRENT_DATE(), INTERVAL CAST(RAND()*10 AS INT64) DAY)",
         "SELECT path FROM request_activity_daily WHERE observation_date >= DATE_ADD(DATE '2026-11-01', INTERVAL LENGTH(GENERATE_UUID()) DAY)",
-        "SELECT path FROM request_activity_daily WHERE observation_date >= DATE(SESSION_USER())",
         "SELECT path FROM request_activity_daily WHERE observation_date = ERROR('x')",
         "SELECT path FROM request_activity_daily WHERE observation_date >= @start_date",
         # A PIVOT/UNPIVOT output that shares the partition column's name does not bound the partition.
@@ -934,8 +933,6 @@ def test_pin_current_date_never_pins_apart_from_other_clocks(sql):
         ("GENERATE_UUID() AS id", True),
         ("RAND() AS r", True),
         ("SAFE.RAND() AS r", True),
-        ("SESSION_USER() AS u", True),
-        ("secure_context() AS s", True),
         ("CURRENT_TIMESTAMP() AS ts", True),
         ("UNIX_SECONDS(CURRENT_TIMESTAMP) AS s", True),
         ("CURRENT_DATETIME() AS ts", True),
@@ -1008,6 +1005,56 @@ def test_ast_blocks_functions_without_the_lexer(cfg, sql):
     with pytest.raises(QueryRejected) as exc_info:
         analyze_sql_ast(sql, cfg.data_project, cfg.default_dataset)
     assert exc_info.value.error_class == "blocked_function"
+
+
+IDENTITY_PROBES = [
+    f"SELECT SESSION_USER() AS who FROM request_activity_daily WHERE {RECENT}",
+    f"SELECT session_user() AS who FROM request_activity_daily WHERE {RECENT}",
+    f"SELECT Session_User ( ) AS who FROM request_activity_daily WHERE {RECENT}",
+    f"SELECT SESSION_USER/* c */() AS who FROM request_activity_daily WHERE {RECENT}",
+    f"SELECT `SESSION_USER`() AS who FROM request_activity_daily WHERE {RECENT}",
+    f"SELECT SAFE.SESSION_USER() AS who FROM request_activity_daily WHERE {RECENT}",
+    f"WITH w AS (SELECT SESSION_USER() AS who FROM request_activity_daily WHERE {RECENT}) SELECT who FROM w",
+    f"SELECT path FROM (SELECT path, SESSION_USER() AS who FROM request_activity_daily WHERE {RECENT})",
+    f"SELECT (SELECT SESSION_USER()) AS who, path FROM request_activity_daily WHERE {RECENT}",
+    f"SELECT CASE WHEN request_count > 0 THEN SESSION_USER() ELSE path END AS who FROM request_activity_daily WHERE {RECENT}",
+    f"SELECT path FROM request_activity_daily WHERE {RECENT} AND STARTS_WITH(SESSION_USER(), 'a')",
+    f"SELECT CONCAT(path, SESSION_USER()) AS who FROM request_activity_daily WHERE {RECENT}",
+    "SELECT path FROM request_activity_daily WHERE observation_date >= DATE(SESSION_USER())",  # as a partition bound
+    f"SELECT SECURE_CONTEXT() AS ctx FROM request_activity_daily WHERE {RECENT}",
+    f"SELECT CURRENT_USER() AS who FROM request_activity_daily WHERE {RECENT}",
+]
+SYSTEM_VARIABLE_PROBES = [
+    f"SELECT @@project_id AS p FROM request_activity_daily WHERE {RECENT}",
+    f"SELECT @@session_id AS p FROM request_activity_daily WHERE {RECENT}",
+    f"SELECT @@current_job_id AS p FROM request_activity_daily WHERE {RECENT}",
+    f"SELECT @@script.job_id AS p FROM request_activity_daily WHERE {RECENT}",
+    f"SELECT path FROM request_activity_daily WHERE {RECENT} AND @@dataset_id IS NOT NULL",
+]
+
+
+@pytest.mark.parametrize("sql", IDENTITY_PROBES + SYSTEM_VARIABLE_PROBES)
+def test_identity_functions_and_system_variables_never_reach_bigquery(cfg, sql):
+    # Each would return the gateway's service-account email or job environment, not warehouse data. Layer 1 and
+    # Layer 2 each refuse it on its own, before any dry run.
+    with pytest.raises(QueryRejected) as text_exc:
+        check_sql_text(sql)
+    with pytest.raises(QueryRejected) as ast_exc:
+        analyze_sql_ast(sql, cfg.data_project, cfg.default_dataset)
+    assert text_exc.value.error_class == ast_exc.value.error_class == rejected(cfg, sql).error_class == "blocked_function"
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        f"SELECT 'SESSION_USER()' AS note, path FROM request_activity_daily WHERE {RECENT}",
+        f"SELECT '@@project_id' AS note, path FROM request_activity_daily WHERE {RECENT}",
+        f"SELECT path AS session_user FROM request_activity_daily WHERE {RECENT}",
+        f"SELECT path FROM request_activity_daily WHERE {RECENT} -- SESSION_USER() @@project_id",
+    ],
+)
+def test_identity_checks_ignore_literals_comments_and_aliases(cfg, sql):
+    guard(cfg, sql)
 
 
 def test_table_outside_from_clause_fails_closed(cfg):

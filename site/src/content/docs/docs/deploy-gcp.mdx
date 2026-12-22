@@ -62,17 +62,22 @@ terraform init
 terraform apply -var-file=terraform.tfvars
 ```
 
-Add the connector keys to Secret Manager from a file, never on the command line:
+Add the connector keys to Secret Manager from a file, never on the command line. Write the file outside the repository, because Stage 2 uploads the repository root to Cloud Build, and delete it once the secret version exists:
 
 ```bash
+umask 077
+$EDITOR /tmp/refdesk-keys.json   # {"<client>": {"key": "...", "groups": ["group:default/marketing"]}}
 gcloud secrets versions add refdesk-keys \
   --project=acme-analytics-mcp \
-  --data-file=keys.json
+  --data-file=/tmp/refdesk-keys.json
+rm /tmp/refdesk-keys.json
 ```
+
+`.gcloudignore` also excludes `keys.json`, `*.key.json` and `.env` files at any depth, so a copy left in the tree by mistake stays out of the build source archive. A file under any other name would be uploaded.
 
 ### Stage 2 — Image, Cloud Run and the first log events
 
-From the Refdesk repository root, place your estate directory inside the build context (for example `./estate`, or `examples/acme-commerce` for a test build) with `acme-analytics.curated_mart` in `bigquery.allowed_datasets`, then build the image. The build runs `refdesk inspect` on the estate and fails on an invalid one:
+From the Refdesk repository root, place your estate directory inside the build context (for example `./estate`, or `examples/acme-commerce` for a test build) with `acme-analytics.curated_mart` in `bigquery.allowed_datasets`, then build the image. The build runs `refdesk inspect` on the estate and fails on an invalid one, including any misspelled `gateway.yaml` key (`max_bytes_billed_gb` instead of `max_bytes_billed_gib`). Its `effective_limits` output in the build log shows the byte cap, row limits, cache and profile switches the image will enforce:
 
 ```bash
 gcloud builds submit \
