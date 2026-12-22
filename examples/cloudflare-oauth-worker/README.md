@@ -208,16 +208,18 @@ tokens. Once the new Worker is live:
   client next refreshes.
 
   The marker only protects where KV can already see it. KV changes usually reach every
-  Cloudflare location within 60 seconds. Until then, a location that has not seen the
-  marker can refresh a grant that the rollout wrote back, and issue a new access token
-  from it. If the first step fails (the marker write), the `503` means no marker exists
-  yet: the grant stays usable, and turning refresh back on before a successful retry lets
-  it refresh again. If revocation must hold without a gap, keep `REFRESH_TOKEN_TTL_SECONDS`
-  at `"0"` until every client refused with a `503` has retried successfully and at least
-  a minute has passed since the last refusal. The Worker logs
-  `Could not revoke a refused Refdesk OAuth grant` for each `503`. If you cannot confirm
-  the retries, [revoke the grants in KV](#revoke-grants-in-kv), with `/token` blocked,
-  before turning refresh back on.
+  Cloudflare location within 60 seconds, which is a best-effort delay rather than a strict
+  guarantee. Until every edge sees the marker, a location that has not seen it yet can
+  refresh a grant that the rollout wrote back and issue a new access token from it. If
+  the first step fails (the marker write), the `503` means no marker exists yet: the grant
+  stays usable, and turning refresh back on before a successful retry lets it refresh
+  again. The Worker logs `Could not revoke a refused Refdesk OAuth grant` for each `503`.
+  For best-effort re-enablement, keep `REFRESH_TOKEN_TTL_SECONDS` at `"0"` until every
+  client refused with a `503` has retried successfully and allow at least a minute after
+  the last refusal (or [revoke the grants in KV](#revoke-grants-in-kv) with `/token`
+  blocked if you cannot confirm the retries). For a strict cutover with no gap on the
+  existing Worker, keep `REFRESH_TOKEN_TTL_SECONDS` at `"0"` on every serving version
+  until the affected pre-cutover grants have passed their original expiry.
 - **A grant whose client never refreshes while refresh is off** stays in `OAUTH_KV` until
   its original expiry, up to seven days after its code exchange. If you turn refresh back
   on before then, that client can refresh again. To end such sessions, revoke them in KV.
