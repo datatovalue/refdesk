@@ -92,6 +92,7 @@ from refdesk.query_guard import (
     AstFacts,
     DryRunFacts,
     ExecutableMetric,
+    PolicyFacts,
     QueryRejected,
     analyze_sql_ast,
     check_ast_and_policies,
@@ -693,10 +694,14 @@ class GatewayRuntime:
         """Emit one telemetry event under this runtime's own `telemetry.enabled` setting."""
         safe_log(build, enabled=self.config.telemetry.enabled, attach_context=attach_context)
 
-    def _live_table_meta(self, fq_name: str, *, log_failure: bool = True, fresh: bool = False) -> dict[str, Any] | None:
+    def _live_table_meta(
+        self, fq_name: str, *, log_failure: bool = True, fresh: bool = False, required: bool = False,
+    ) -> dict[str, Any] | None:
         """Live BigQuery metadata for `fq_name`, or None when it is missing or unreadable. `log_failure=False` keeps an
         unreadable table out of telemetry, for a caller that logs its own single event for the call; `fresh` reads
-        BigQuery even when a cached copy is still within its TTL."""
+        BigQuery even when a cached copy is still within its TTL. `required` is for a read the call cannot do without:
+        a missing table, API, credential or deadline error propagates to the caller's classified error handling
+        instead of degrading to contract-only metadata."""
         now = time.monotonic()
         with self._lock:  # never held across the BigQuery call below
             cached = self._table_meta_cache.get(fq_name)
@@ -705,10 +710,14 @@ class GatewayRuntime:
         try:
             t = self.bq.get_table(fq_name, retry=_TABLE_METADATA_RETRY, timeout=TABLE_METADATA_TIMEOUT_S)
         except gexc.NotFound:
+            if required:
+                raise
             return None
         except (gexc.GoogleAPIError, gauth_exc.GoogleAuthError, TimeoutError) as exc:
             # API, credential (e.g. no ADC) and deadline failures (`RetryError` once the retry deadline passes)
             # degrade to contract-only metadata; other exceptions propagate.
+            if required:
+                raise
             if not log_failure:
                 return None
             error_class = classify_error(getattr(exc, "message", None) or str(exc) or type(exc).__name__)
@@ -794,7 +803,7 @@ class GatewayRuntime:
 
         slas = [
             (spec.freshness_sla_seconds, spec.freshness)
-            for spec in (self.config.find_table(".".join(key)) for key in ast_facts.direct_tables)
+            for spec in (self.config.find_physical(*key) for key in ast_facts.direct_tables)
             if spec is not None and spec.freshness_sla_seconds is not None
         ]
         sla_seconds = None
@@ -1500,9 +1509,9 @@ class GatewayRuntime:
 
             # Layer 3: Policy engine (dataset + column + SELECT * + partition filter), for every caller,
             # before any shared result can be reached.
-            check_ast_and_policies(ast_facts, self.config, self.policy, groups, now_utc=now_utc)
+            policy_facts = check_ast_and_policies(ast_facts, self.config, self.policy, groups, now_utc=now_utc)
             if self.config.strict_flat_schema:
-                self._check_live_input_types(ast_facts)
+                self._check_live_input_types(policy_facts)
 
             # BigQuery resolves 2-part `dataset.table` names against billing_project, not default_dataset.project.
             exec_sql = (
@@ -1614,33 +1623,18 @@ class GatewayRuntime:
             log_query_error("internal", f"{type(exc).__name__}: {exc}" if log_sql else type(exc).__name__)
             raise ToolError("Internal query execution error.") from exc
 
-    def _check_live_input_types(self, ast_facts: AstFacts) -> None:
+    def _check_live_input_types(self, facts: PolicyFacts) -> None:
         """`bigquery.strict_flat_schema`: every column the query reads is one flat scalar in the live table too, not only
         in its contract, so a contracted STRING the warehouse holds as a RECORD cannot leave through a scalar
-        expression such as TO_JSON_STRING(...). Read fresh; a table whose schema cannot be read is refused."""
-        for key in ast_facts.direct_tables:
-            spec = self.config.find_table(".".join(key))
-            if spec is None:  # unreachable after Layer 3, which refuses a table without a column contract
-                raise QueryRejected("The query reads a table without a column contract.", "internal")
-            live = self._live_table_meta(spec.fq_name, fresh=True)
-            if live is None:
-                raise QueryRejected(
-                    f"This server could not read the live schema of `{spec.short_name}` to confirm the columns the query "
-                    "reads are flat; try again later.",
-                    error_class="internal",
-                    policy_rule="bigquery.strict_flat_schema",
-                    denied_resource=spec.dataset_id,
-                )
+        expression such as TO_JSON_STRING(...). The tables and columns are those Layer 3 resolved (`PolicyFacts`): the
+        physical tables the SQL reads and the names it reads on each. Each schema is read fresh; a missing table or a
+        provider error propagates to the classified error handling."""
+        for key, spec in facts.specs.items():
+            live = self._live_table_meta(spec.fq_name, fresh=True, required=True) or {}
             present = {c["name"].lower() for c in live.get("bq_columns", [])}
             containers = live.get("bq_container_columns", frozenset())
-            # Every contract column Layer 3 may charge to this table: direct reads, USING keys, correlated names.
-            names = (
-                *ast_facts.table_columns.get(key, ()),
-                *(side.key for side in ast_facts.using_sides if key in side.tables),
-                *(ref.name for ref in ast_facts.conditional_refs if ref.table == key and not ref.whole_row),
-            )
             contract = spec.column_map()
-            for column in dict.fromkeys(name.lower() for name in names if name.lower() in contract):
+            for column in (name.lower() for name in facts.reads.get(key, ()) if name.lower() in contract):
                 if column not in present or column in containers:
                     raise QueryRejected(
                         f"Column `{column[:MAX_TABLE_REF_CHARS]}` of `{spec.short_name}` is not one flat scalar value in "

@@ -1083,7 +1083,7 @@ def test_every_example_metric_builds_a_query_that_passes_layers_1_to_3(cfg):
         check_sql_text(sql)
         facts = analyze_sql_ast(sql, cfg.data_project, cfg.default_dataset)
         resolved = check_ast_and_policies(facts, cfg, PolicyEngine(cfg), ANALYTICS)
-        assert [t.fq_name for t in resolved] == [spec.fq_name], metric.metric_id
+        assert [t.fq_name for t in resolved.tables] == [spec.fq_name], metric.metric_id
 
 
 # --- Gate 4 discloses only the names the query itself typed --------------------------------------------------------

@@ -862,7 +862,8 @@ class SemanticEngine:
 
         out.extend(["", "## Approved Tables", "", "| Table | Type | Partition | Instructions |", "|---|---|---|---|"])
         for t in tables:
-            part = f"`{t.partition_field}`" + (" (required)" if t.require_partition_filter else "") if t.partition_field else "—"
+            partition = self._visible_partition(groups, t)
+            part = f"`{partition}`" + (" (required)" if t.require_partition_filter else "") if partition else "—"
             instr = next((text for text in (t.instructions, t.description) if text and not unlisted(text)), "")
             instr = instr.replace("\n", " ").replace("|", "\\|")
             out.append(f"| `{t.short_name}` | {t.physical_type} | {part} | {instr} |")
@@ -955,6 +956,15 @@ class SemanticEngine:
             else self.policy_engine.can_access_table(groups, spec).allowed
         )
         return allowed and bool(self._served([spec]))
+
+    def _visible_partition(self, groups: tuple[str, ...] | None, spec: TableSpec) -> str | None:
+        """The partition field a skill names for `spec`: under `bigquery.strict_flat_schema` only a contract column these
+        groups are served (with no groups, one some caller may read), as list_tables and describe_table decide."""
+        field = spec.partition_field
+        if not field or not self.config.strict_flat_schema:
+            return field
+        served = {c.name.lower() for c in spec.columns} - self._restricted_names(groups, spec)
+        return field if field.lower() in served else None
 
     def _unscoped(self) -> tuple[list[MetricSpec], list[TableSpec]]:
         """The metrics and declared tables `export_claude_skill` lists for no groups in particular: everything inside

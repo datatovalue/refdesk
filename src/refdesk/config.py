@@ -468,15 +468,30 @@ class GatewayConfig:
         return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
     def table_lookup(self) -> dict[str, TableSpec]:
-        """Map multiple convenient identifiers -> TableSpec."""
+        """Map multiple convenient identifiers -> TableSpec. A declared table's physical `project.dataset.table` always
+        names that table: no other table's display alias (a `dataset_id` that reads the same) can take it over."""
         out: dict[str, TableSpec] = {}
         for t in self.tables:
-            out[t.fq_name.lower()] = t
             out[t.short_name.lower()] = t
             out[t.dataset_id.lower()] = t
             if t.dataset == self.default_dataset and t.project == self.data_project:
                 out[t.table.lower()] = t
+        out.update(self.physical_tables())
         return out
+
+    def physical_tables(self) -> dict[str, TableSpec]:
+        """Each declared physical table by its lowercased `project.dataset.table`, in first-declaration order, holding
+        its last declaration: a `gateway.yaml` overlay of the same table overrides its Stringline contract. Keyed by
+        warehouse identity only, never by a display alias such as `dataset_id`, which may read like another table."""
+        out: dict[str, TableSpec] = {}
+        for t in self.tables:
+            out[t.fq_name.lower()] = t
+        return out
+
+    def find_physical(self, project: str, dataset: str, table: str) -> TableSpec | None:
+        """The declaration of the physical table `project.dataset.table`, case aside (see `physical_tables`)."""
+        key = f"{project}.{dataset}.{table}".lower()
+        return next((t for t in reversed(self.tables) if t.fq_name.lower() == key), None)
 
     def find_table(self, name: str, *, allow_unique_name: bool = False) -> TableSpec | None:
         key = (name or "").strip().strip("`").lower()

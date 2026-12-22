@@ -58,9 +58,10 @@ def verify_tags():
     return importlib.import_module("refdesk.verify_tags")
 
 
-def write_config(tmp_path, *, strict=True, cache_s=0, extra=None, columns=(), table_keys=None) -> Path:
+def write_config(tmp_path, *, strict=True, cache_s=0, extra=None, columns=(), table_keys=None, tables=()) -> Path:
     """The standalone example plus container columns, a policy-tagged column and a table without a column contract;
-    `columns` are more orders_daily columns and `table_keys` more (or, set to None, fewer) orders_daily keys."""
+    `columns` are more orders_daily columns, `table_keys` more (or, set to None, fewer) orders_daily keys and `tables`
+    more tables, each permitted to the analytics group by its `id`."""
     doc = json.loads(json.dumps(STANDALONE))
     doc["bigquery"]["limits"]["result_cache_s"] = cache_s
     if strict is not None:
@@ -84,6 +85,12 @@ def write_config(tmp_path, *, strict=True, cache_s=0, extra=None, columns=(), ta
         "id": "yaml.allow_raw", "effect": "permit", "resource_kind": "dataset", "resource_id": "curated.raw_events",
         "groups": list(ANALYTICS),
     })
+    for table in tables:
+        doc["tables"].append(table)
+        doc["policies"].insert(1, {
+            "id": f"yaml.allow_{table['table']}", "effect": "permit", "resource_kind": "dataset",
+            "resource_id": table["id"], "groups": list(ANALYTICS),
+        })
     for key, value in (extra or {}).items():
         doc["bigquery"][key] = value
     path = tmp_path / "gateway.yaml"
@@ -722,7 +729,7 @@ def test_strict_profile_refuses_a_contracted_scalar_the_warehouse_holds_as_a_con
     with pytest.raises(ToolError):
         GatewayRuntime(config, bq_client=missing).run_query(sql)
     unreadable = SchemaFake(live=dict(LIVE, channel_label="STRING"), output=scalar_out, forbidden={ORDERS})
-    with pytest.raises(ToolError, match="could not read the live schema"):
+    with pytest.raises(ToolError, match=r"^BigQuery error \(other\)"):  # classified, never the provider message
         GatewayRuntime(config, bq_client=unreadable).run_query(sql)
     assert _executions(missing) == _executions(unreadable) == []
     # The profile off keeps the earlier behaviour: the contract alone decides.
@@ -818,7 +825,7 @@ def test_verify_tags_canary_reports_drift_when_the_job_reads_after_a_failed_dry_
 
     code, report = run_verify(config, FlakyDryRun({ORDERS: orders_table()}), canary=True)
     (canary,) = [c for c in report["checks"] if c["kind"] == "canary"]
-    assert (canary["status"], canary["reason"], canary["tagged_outcome"]) == ("DRIFT", "tag_not_enforced", "ok")
+    assert (canary["status"], canary["reason"], canary["tagged_outcome"]) == ("DRIFT", "tag_not_enforced", "error/ok")
     assert code == 2 and MARKER not in json.dumps(report)
     # The same transient dry run before a job that is denied stays indeterminate: nothing was read.
     denied = FlakyDryRun({ORDERS: orders_table()}, denied={"card_number"})
@@ -916,3 +923,145 @@ def test_errors_outside_a_job_call_reach_the_caller_classified_with_their_refere
     assert "Internal query execution error" not in message and MARKER not in message + caplog.text
     (failure,) = [e for e in _events(caplog) if e["event"] == "query_error"]
     assert failure["reason"].startswith(f"BigQuery {type(error).__name__} (unknown); error_class ")
+
+
+# --- R2 regressions ---------------------------------------------------------------------------------------------------
+
+SHADOW = "acme-dwh.curated.orders_shadow"
+# A second physical table whose display ID reads exactly like orders_daily's fully qualified name.
+SHADOW_TABLE = {
+    "id": ORDERS, "project": "acme-dwh", "dataset": "curated", "table": "orders_shadow", "description": "Shadow copy.",
+    "columns": [{"name": "order_date", "type": "DATE", "description": "Date"},
+                {"name": "orders", "type": "INT64", "description": "Orders"}],
+}
+
+
+def test_sql_and_verify_tags_resolve_tables_by_physical_identity_never_a_dataset_id_alias(tmp_path):
+    config = strict_config(tmp_path, tables=[SHADOW_TABLE])
+    assert config.find_table(ORDERS).fq_name == ORDERS  # a physical name is never taken over by an alias
+    assert config.find_physical("acme-dwh", "curated", "orders_shadow").fq_name == SHADOW
+    assert config.find_physical("acme-dwh", "curated", "undeclared") is None
+    bq = SchemaFake()
+    GatewayRuntime(config, bq_client=bq).run_query(f"SELECT orders FROM orders_daily WHERE {WINDOW}")
+    # The strict live check reads the table the SQL reads, never the shadow table whose ID aliases it.
+    assert [c["table"] for c in bq.get_table_calls] == [ORDERS]
+
+    warehouse = TagWarehouse({
+        ORDERS: orders_table(),
+        SHADOW: _table([_flat("order_date", "DATE"), _flat("orders", "INT64")], name=SHADOW),
+    })
+    code, report = run_verify(config, warehouse)
+    assert warehouse.get_table_calls == [ORDERS, RAW, SHADOW]  # each physical table once, in declaration order
+    by_table = {(c["table"], c["field"]): c for c in report["checks"]}
+    assert (by_table[(ORDERS, "card_number")]["status"], by_table[(ORDERS, "card_number")]["reason"]) == (
+        "PASS", "tag_present")
+    assert by_table[(SHADOW, "orders")]["status"] == "PASS"
+
+
+def test_verify_tags_canary_needs_both_sibling_phases_to_pass(tmp_path):
+    config = strict_config(tmp_path, strict=False)
+
+    class FlakySiblingDryRun(TagWarehouse):
+        def query(self, sql, job_config=None, timeout=None):
+            if job_config.dry_run and sql.startswith("SELECT `order_date` FROM"):
+                self.queries.append((sql, job_config, "order_date"))
+                raise gexc.InternalServerError(f"Backend error {MARKER}")  # transient, on the sibling only
+            return super().query(sql, job_config=job_config, timeout=timeout)
+
+    code, report = run_verify(config, FlakySiblingDryRun({ORDERS: orders_table()}, denied={"card_number"}), canary=True)
+    (canary,) = [c for c in report["checks"] if c["kind"] == "canary"]
+    assert (canary["status"], canary["reason"]) == ("INDETERMINATE", "probe_error")
+    assert (canary["sibling_outcome"], canary["tagged_outcome"]) == ("error/ok", "denied")
+    assert code == 1 and MARKER not in json.dumps(report)
+
+
+class PerTableLive(SchemaFake):
+    """A SchemaFake whose live schema differs per table: `per_table` maps a fully qualified name to its columns."""
+
+    def __init__(self, per_table, **kwargs):
+        super().__init__(**kwargs)
+        self.per_table = per_table
+
+    def get_table(self, fq_name, retry=None, timeout=None):
+        table = super().get_table(fq_name, retry=retry, timeout=timeout)
+        table.schema = [_field(n, t) for n, t in self.per_table.get(fq_name, self.live).items()]
+        return table
+
+
+def test_strict_live_check_charges_a_correlated_name_to_the_table_layer_3_resolved(tmp_path):
+    channels = {
+        "id": "curated.channels_daily", "project": "acme-dwh", "dataset": "curated", "table": "channels_daily",
+        "description": "Channel labels.",
+        "columns": [{"name": "order_date", "type": "DATE", "description": "Date"},
+                    {"name": "channel_label", "type": "STRING", "description": "Label"}],
+    }
+    label = {"name": "channel_label", "type": "STRING", "description": "Channel label"}
+    config = strict_config(tmp_path, columns=[label], tables=[channels])
+    live = {ORDERS: dict(LIVE, channel_label="RECORD"),  # drifted on the outer table only
+            "acme-dwh.curated.channels_daily": {"order_date": "DATE", "channel_label": "STRING"}}
+    out = (("order_date", "DATE", "NULLABLE"), ("label", "STRING", "NULLABLE"))
+    bq = PerTableLive(live, output=out, rows=[{"order_date": "2026-11-02", "label": "web"}])
+    rt = GatewayRuntime(config, bq_client=bq)
+    # BigQuery resolves the unqualified name in the subquery to its own (flat) table first.
+    inner = ("SELECT order_date, (SELECT MAX(channel_label) FROM channels_daily c WHERE c.order_date = o.order_date) "
+             f"AS label FROM orders_daily o WHERE {WINDOW}")
+    assert rt.run_query(inner)["rows"] == [{"order_date": "2026-11-02", "label": "web"}]
+    # Reading the outer table's drifted column is still refused.
+    outer = ("SELECT order_date, (SELECT MAX(c.order_date) FROM channels_daily c WHERE c.order_date = o.order_date) "
+             f"AS label FROM orders_daily o WHERE {WINDOW} AND o.channel_label IS NOT NULL")
+    with pytest.raises(ToolError, match="not one flat scalar value in the warehouse"):
+        rt.run_query(outer)
+
+
+@pytest.mark.parametrize(("partition", "unscoped_shows"), [("card_number", False), ("buyer_email_hash", True)])
+def test_exported_skills_name_a_partition_field_only_when_it_is_served(tmp_path, partition, unscoped_shows):
+    keys = {"partition_field": partition, "require_partition_filter": False}
+    config = strict_config(tmp_path, table_keys=keys)
+    engine = semantic.SemanticEngine(config, PolicyEngine(config))
+
+    def partition_cell(skill):
+        approved = skill.split("## Approved Tables", 1)[1]
+        row = next(line for line in approved.splitlines() if line.startswith("| `curated.orders_daily`"))
+        return row.split("|")[3].strip()
+
+    assert partition_cell(engine.export_claude_skill(actor_groups=ANALYTICS)) == "—"
+    # Unscoped: a tagged field is served to no one; a personal one is served to the exempt privacy group.
+    assert (partition_cell(engine.export_claude_skill()) == f"`{partition}`") is unscoped_shows
+    served = strict_config(tmp_path, table_keys=dict(keys, partition_field="order_date"))
+    served_engine = semantic.SemanticEngine(served, PolicyEngine(served))
+    assert partition_cell(served_engine.export_claude_skill(actor_groups=ANALYTICS)) == "`order_date`"
+    relaxed = strict_config(tmp_path, strict=False, table_keys=keys)
+    relaxed_engine = semantic.SemanticEngine(relaxed, PolicyEngine(relaxed))
+    assert partition_cell(relaxed_engine.export_claude_skill(actor_groups=ANALYTICS)) == f"`{partition}`"  # off
+
+
+@pytest.mark.parametrize("error", [
+    gexc.RetryError(f"Deadline of 60s exceeded {MARKER}", cause=None),
+    gauth_exc.DefaultCredentialsError(f"Your default credentials were not found {MARKER}"),
+    gexc.Forbidden(f"Access Denied: Table {MARKER}: no bigquery.tables.get"),
+    gexc.NotFound(f"Not found: Table {MARKER}"),
+], ids=lambda e: type(e).__name__)
+def test_a_strict_metadata_read_a_query_needs_fails_with_the_classified_error_and_reference(tmp_path, caplog, error):
+    class Unreadable(SchemaFake):
+        def get_table(self, fq_name, retry=None, timeout=None):
+            self.get_table_calls.append({"table": fq_name, "retry": retry, "timeout": timeout})
+            raise error
+
+    bq = Unreadable()
+    rt = GatewayRuntime(strict_config(tmp_path), bq_client=bq)
+    token = refdesk.server.current_rid.set("rid-strict-meta")
+    try:
+        with caplog.at_level(logging.INFO, logger="refdesk"):
+            with pytest.raises(ToolError) as refused:
+                rt.run_query(f"SELECT orders FROM orders_daily WHERE {WINDOW}")
+    finally:
+        refdesk.server.current_rid.reset(token)
+    message = str(refused.value)
+    assert message.startswith("BigQuery error (") and message.endswith(" Reference: rid-strict-meta.")
+    assert MARKER not in message + caplog.text and _executions(bq) == []
+    (failure,) = [e for e in _events(caplog) if e["event"] == "query_error"]
+    assert failure["reason"].startswith(f"BigQuery {type(error).__name__} ")
+    # Catalog tools still degrade to contract metadata on the same failure.
+    assert [t["table"] for t in rt.list_tables()["tables"]] == ["curated.orders_daily"]
+    assert [c["name"] for c in rt.describe_table("orders_daily")["columns"]] == [
+        "order_date", "orders", "sessions", "net_revenue_eur"]

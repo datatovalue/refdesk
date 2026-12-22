@@ -34,9 +34,10 @@ STATUSES = (PASS, DRIFT, INDETERMINATE, FAIL)
 METADATA_TIMEOUT_S = 30.0
 _METADATA_RETRY = bigquery.DEFAULT_RETRY.with_deadline(METADATA_TIMEOUT_S)
 CANARY_TIMEOUT_S = 30
-# One probe's outcome: both the dry run and the job ran (OK), both were denied access (DENIED), one ran and one was
-# denied (MIXED), or something else failed (ERROR).
-OK, DENIED, MIXED, ERROR = "ok", "denied", "mixed", "error"
+# The outcome of one phase of a probe, its dry run or its job: it ran (OK), it was denied access (DENIED), or something
+# else failed (ERROR). A probe keeps both: (dry run, job).
+OK, DENIED, ERROR = "ok", "denied", "error"
+Phases = tuple[str, str]
 _API_ERRORS = (gexc.GoogleAPIError, gauth_exc.GoogleAuthError, TimeoutError)
 
 
@@ -79,13 +80,12 @@ def client_unavailable(exc: BaseException) -> list[Check]:
 
 def tables_to_verify(config: GatewayConfig) -> list[TableSpec]:
     """Declared tables with a column that expects a policy tag; under the strict profile, also every declared
-    physical table in `allowed_datasets`. Each fully qualified name once, in declaration order, as the declaration
-    the gateway serves: `table_lookup` keeps the last one, so a `gateway.yaml` overlay over a Stringline table wins."""
+    physical table in `allowed_datasets`. Each physical table once, in declaration order, as the declaration the
+    gateway serves (`physical_tables`: the last one, so a `gateway.yaml` overlay over a Stringline table wins, and
+    never another table whose `dataset_id` reads like this one's name)."""
     allowed = {(p.lower(), d.lower()) for p, d in config.allowed_datasets}
-    effective = config.table_lookup()
     out: list[TableSpec] = []
-    for fq in dict.fromkeys(t.fq_name.lower() for t in config.tables):
-        table = effective[fq]
+    for table in config.physical_tables().values():
         tagged = any(c.expected_policy_tag for c in table.columns)
         strict = (
             config.strict_flat_schema and table.physical_type == "table"
@@ -229,9 +229,10 @@ def _denied(exc: BaseException) -> bool:
     return str(getattr(exc, "message", "") or exc).lstrip().lower().startswith(("access denied", "403 access denied"))
 
 
-def run_probe(bq: Any, config: GatewayConfig, sql: str) -> tuple[str, str]:
-    """(outcome, detail) of one canary query: a dry run, then a real job capped at `triage.max_bytes_billed_gib`,
-    both with BigQuery's cache off. The job's single row is read and discarded."""
+def run_probe(bq: Any, config: GatewayConfig, sql: str) -> tuple[Phases, str]:
+    """((dry run outcome, job outcome), detail) of one canary query: a dry run, then a real job capped at
+    `triage.max_bytes_billed_gib`, both with BigQuery's cache off. The job's single row is read and discarded; a job
+    skipped because the dry run reports more bytes than the cap is an ERROR."""
     cap = int(config.triage.max_bytes_billed_gib * 2**30)
     labels = {"source": "refdesk", "purpose": "verify_tags"}
     steps: list[str] = []
@@ -266,15 +267,13 @@ def run_probe(bq: Any, config: GatewayConfig, sql: str) -> tuple[str, str]:
         except _API_ERRORS as exc:
             steps.append(DENIED if _denied(exc) else ERROR)
             details.append(f"job: {_error_detail(exc)}")
-    if steps == [ERROR, OK]:
-        outcome = OK  # the job read the column: a failed dry run before it hides nothing, a tagged column drifted
-    elif ERROR in steps:
-        outcome = ERROR
-    elif len(set(steps)) == 1:
-        outcome = steps[0]
-    else:
-        outcome = MIXED
-    return outcome, "; ".join(details)
+    return (steps[0], steps[1]), "; ".join(details)
+
+
+def phase_text(phases: Phases) -> str:
+    """A probe's phases as the report shows them: one word when the dry run and the job agree, else `<dry run>/<job>`."""
+    dry, job = phases
+    return dry if dry == job else f"{dry}/{job}"
 
 
 def _sibling(table: TableSpec, live: Any | None) -> ColumnSpec | None:
@@ -299,15 +298,16 @@ def _sibling(table: TableSpec, live: Any | None) -> ColumnSpec | None:
     return next((c for c in candidates if c.personal_data.lower() in ("", "none")), None) or next(iter(candidates), None)
 
 
-def canary_verdict(sibling: str | None, tagged: str) -> tuple[str, str]:
-    """(status, reason) of one tagged column from the two probe outcomes; only sibling ok and tagged denied passes."""
-    if tagged in (OK, MIXED):
-        return DRIFT, "tag_not_enforced"       # the reader read the tagged column, by dry run or job
+def canary_verdict(sibling: Phases | None, tagged: Phases) -> tuple[str, str]:
+    """(status, reason) of one tagged column from the phases (dry run, job) of the sibling and tagged probes. Only a
+    sibling whose dry run and job both ran, beside a tagged column denied in both, passes."""
+    if tagged[1] == OK or tagged == (OK, DENIED):
+        return DRIFT, "tag_not_enforced"       # the reader read the tagged column: its job ran, whatever the dry run did
     if sibling is None:
         return INDETERMINATE, "no_permitted_sibling"
-    if tagged == ERROR or sibling in (ERROR, MIXED):
-        return INDETERMINATE, "probe_error"
-    if sibling == DENIED:
+    if tagged != (DENIED, DENIED) or sibling not in ((OK, OK), (DENIED, DENIED)):
+        return INDETERMINATE, "probe_error"    # an error in any phase, or a sibling readable in one phase only
+    if sibling == (DENIED, DENIED):
         return FAIL, "broken_grant"            # both denied: the denial proves nothing about the tag
     return PASS, "tag_enforced"
 
@@ -322,17 +322,18 @@ def verify_canary(bq: Any, config: GatewayConfig, table: TableSpec, live: Any | 
         return [Check("canary", table.fq_name, c.name, INDETERMINATE, "unsafe_identifier") for c in tagged]
     where = _partition_filter(table, live)
     sibling = _sibling(table, live)
-    sibling_outcome, sibling_detail = run_probe(bq, config, canary_sql(table, sibling.name, where)) if sibling else (None, "")
+    sibling_phases, sibling_detail = run_probe(bq, config, canary_sql(table, sibling.name, where)) if sibling else (None, "")
     out = []
     for column in tagged:
         if not COLUMN_IDENTIFIER.fullmatch(column.name):
             out.append(Check("canary", table.fq_name, column.name, INDETERMINATE, "unsafe_identifier"))
             continue
-        outcome, detail = run_probe(bq, config, canary_sql(table, column.name, where))
-        status, reason = canary_verdict(sibling_outcome, outcome)
+        phases, detail = run_probe(bq, config, canary_sql(table, column.name, where))
+        status, reason = canary_verdict(sibling_phases, phases)
         out.append(Check(
             "canary", table.fq_name, column.name, status, reason, expected_policy_tag=column.expected_policy_tag,
-            sibling=sibling.name if sibling else "", sibling_outcome=sibling_outcome or "", tagged_outcome=outcome,
+            sibling=sibling.name if sibling else "", sibling_outcome=phase_text(sibling_phases) if sibling_phases else "",
+            tagged_outcome=phase_text(phases),
             detail="; ".join(d for d in (sibling_detail and f"sibling {sibling_detail}", detail and f"tagged {detail}") if d),
         ))
     return out

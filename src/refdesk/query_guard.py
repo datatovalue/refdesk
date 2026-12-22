@@ -1118,6 +1118,20 @@ def _permitted_columns(spec: TableSpec, restricted: Container[str]) -> str:
     return f"{more}; see describe_table" if tool_visible("describe_table") else more
 
 
+@dataclass(frozen=True)
+class PolicyFacts:
+    """What Layer 3 resolved. `specs`: each real table the query reads, by its AST key, as the declaration of that
+    physical table (`GatewayConfig.find_physical`); `reads`: the lowercased names it may read on each, the ones Layer 3
+    checks against the caller's restricted columns (direct and USING columns, and correlated names the nearest table
+    cannot have resolved), so a name an inner contracted table resolves is never charged to an outer one."""
+    specs: dict[TableKey, TableSpec]
+    reads: dict[TableKey, tuple[str, ...]]
+
+    @property
+    def tables(self) -> list[TableSpec]:
+        return list(self.specs.values())
+
+
 def check_ast_and_policies(
     ast_facts: AstFacts,
     config: GatewayConfig,
@@ -1125,15 +1139,15 @@ def check_ast_and_policies(
     actor_groups: tuple[str, ...] | list[str],
     *,
     now_utc: datetime.datetime | None = None,
-) -> list[TableSpec]:
+) -> PolicyFacts:
     """Layer 3: dataset allowlist, table policies, column policies, contract allowlist and partition filters.
 
     `now_utc` (default: now) is the instant CURRENT_DATE/DATETIME/TIMESTAMP bounds are evaluated at; pass the one
     given to `pin_current_date` so both agree.
     """
     allowed_ds = {(p.lower(), d.lower()) for p, d in config.allowed_datasets}
-    resolved_tables: list[TableSpec] = []
     specs: dict[TableKey, TableSpec] = {}
+    reads: dict[TableKey, tuple[str, ...]] = {}
 
     for key in ast_facts.direct_tables:
         proj, ds, tbl = key
@@ -1150,7 +1164,8 @@ def check_ast_and_policies(
                 denied_resource=f"{proj}.{ds}.{tbl}",
             )
 
-        spec = config.find_table(f"{proj}.{ds}.{tbl}") or TableSpec(
+        # By warehouse identity: never a table whose `dataset_id` alias reads like this one's name.
+        spec = config.find_physical(proj, ds, tbl) or TableSpec(
             dataset_id=f"{ds}.{tbl}", project=proj, dataset=ds, table=tbl
         )
         decision = policy_engine.can_access_table(actor_groups, spec)
@@ -1170,7 +1185,6 @@ def check_ast_and_policies(
                 policy_rule="bigquery.strict_flat_schema",
                 denied_resource=spec.dataset_id,
             )
-        resolved_tables.append(spec)
         specs[key] = spec
 
     # A USING key comes from exactly one table on each join side (BigQuery rejects a key that is ambiguous
@@ -1202,8 +1216,9 @@ def check_ast_and_policies(
                 continue
             possible.append(ref)
 
+        reads[key] = tuple(dict.fromkeys((*columns, *(r.name for r in possible if not r.whole_row))))
         # Rule A: restricted columns for the caller's groups
-        for col_name in (*columns, *(r.name for r in possible if not r.whole_row)):
+        for col_name in reads[key]:
             if col_name in restricted_map:
                 col_spec, col_dec = restricted_map[col_name]
                 raise QueryRejected(
@@ -1292,7 +1307,7 @@ def check_ast_and_policies(
             error_class="partition_span_exceeded",
         )
 
-    return resolved_tables
+    return PolicyFacts(specs=specs, reads=reads)
 
 
 # Shortest and longest length of one INTERVAL unit; calendar units take their extremes so a span is never underestimated,
