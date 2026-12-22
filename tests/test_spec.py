@@ -119,6 +119,11 @@ RELATED_TABLE_CASES = [
     ("discount_code", "", ["orders_daily"], "entity:discount_code"),
     ("discount_code", "", ["a.b.c.d"], "entity:discount_code"),
     ("discount_code", "", ["acme_analytics!.curated_mart.orders_daily"], "entity:discount_code"),
+    # BigQuery TRIM removes Unicode White_Space (tabs, newlines, NBSP, ideographic space), not U+001C..U+001F.
+    ("discount_code", "", ["\tcurated_mart.orders_daily\t"], DISCOUNT),
+    (" Discount_Code\n", "", ["\tCurated_Mart.ORDERS_DAILY\u3000"], DISCOUNT),
+    ("\xa0discount_code", "", [" `curated_mart.orders_daily`\x85"], DISCOUNT),
+    ("discount_code", "", ["\x1fcurated_mart.orders_daily"], "entity:discount_code"),
     ("discount code", "", ["curated_mart.orders_daily"], "entity:discount_code"),
     ("orders_daily.discount_code", "", ["curated_mart.orders_daily"], "entity:orders_daily_discount_code"),
     ("1st_code", "", ["curated_mart.orders_daily"], "entity:1st_code"),
@@ -133,17 +138,6 @@ def test_natural_key_qualifies_a_bare_column_by_its_only_related_table(entity, m
     assert S.natural_key(**kwargs, related_tables=tables) == natural
     if isinstance(tables, list):
         assert S.natural_key(**kwargs, related_tables=tuple(tables)) == natural
-
-
-@pytest.mark.parametrize(("entity", "table"), [
-    # BigQuery TRIM strips Unicode White_Space; the DuckDB harness trims only spaces, so these stay Python-side.
-    (" Discount_Code\n", "\tCurated_Mart.ORDERS_DAILY　"),
-    ("\xa0discount_code", " `curated_mart.orders_daily`\x85"),
-])
-def test_natural_key_trims_unicode_white_space_like_the_view(entity, table):
-    assert S.natural_key(missing_entity=entity, related_tables=[table]) == DISCOUNT
-    assert S.natural_key(missing_entity="discount_code", related_tables=["\x1fcurated_mart.orders_daily"]) == (
-        "entity:discount_code")
 
 
 @pytest.mark.parametrize("tables", [{"curated_mart.orders_daily": 1}, 42, b"curated_mart.orders_daily",

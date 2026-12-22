@@ -772,15 +772,23 @@ def test_gateway_booleans_keep_true_false_and_default_only_when_omitted(tmp_path
 
 
 @pytest.mark.parametrize("section", ["feedback", "telemetry", "auth"])
-@pytest.mark.parametrize("bad", [False, "off", ["enabled"], 0])
+@pytest.mark.parametrize("bad", [None, False, "off", ["enabled"], 0])
 def test_a_present_non_mapping_section_fails_the_load(tmp_path, section, bad):
+    # `feedback: null` failed the 0.2.0 load too; it must not quietly turn collection on with the defaults.
     with pytest.raises(ValueError, match=rf"`{section}` must be a mapping"):
         load_gateway_config(_standalone_edited(tmp_path, lambda doc: doc.update({section: bad})))
 
 
 @pytest.mark.parametrize("section", ["feedback", "telemetry", "auth"])
-def test_an_empty_section_is_all_defaults(tmp_path, section):
-    cfg = load_gateway_config(_standalone_edited(tmp_path, lambda doc: doc.update({section: None})))
+@pytest.mark.parametrize("edit", ["omitted", "empty"])
+def test_an_omitted_or_empty_section_is_all_defaults(tmp_path, section, edit):
+    def change(doc):
+        if edit == "omitted":
+            doc.pop(section, None)
+        else:
+            doc[section] = {}
+
+    cfg = load_gateway_config(_standalone_edited(tmp_path, change))
     assert cfg.feedback.enabled is True and cfg.telemetry.log_refused_sql is False
     assert cfg.allow_static_keys_with_oauth is False
 

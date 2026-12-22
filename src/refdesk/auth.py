@@ -342,12 +342,14 @@ class AuthMiddleware:
         # PyJWT 2.10.0 can accept a partial match when issuer is passed as a string.
         if claims["iss"] != oauth.issuer:
             raise jwt.InvalidIssuerError()
-        return claims
-
-    def _oauth_identity(self, claims: dict[str, Any], oauth: OAuthConfig) -> tuple[str, tuple[str, ...]]:
+        # A token without a usable subject is invalid (401) before any scope or group decision.
         subject = claims["sub"]
         if not isinstance(subject, str) or not subject.strip():
             raise jwt.InvalidTokenError()
+        return claims
+
+    def _oauth_identity(self, claims: dict[str, Any], oauth: OAuthConfig) -> tuple[str, tuple[str, ...]]:
+        subject = claims["sub"]  # a nonblank string: _verify_jwt checked it
         raw_groups = claims.get(oauth.groups_claim)
         if isinstance(raw_groups, str):
             raw_groups = raw_groups.split()

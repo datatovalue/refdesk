@@ -440,6 +440,35 @@ def test_oauth_refuses_static_keys_by_default_and_warns_without_values(monkeypat
     assert response.json() == expected_identity("Person@example.com")
 
 
+# GatewayConfig's fields as 0.2.0 shipped them, in constructor order. New fields go after these.
+V020_GATEWAY_FIELDS = (
+    "server_name", "billing_project", "data_project", "location", "default_dataset", "allowed_datasets",
+    "authorized_view_upstream_datasets", "instructions_extra", "org", "stringline_root", "tables", "metrics",
+    "concepts", "policies", "codeowners", "limits", "feedback", "telemetry", "default_groups", "allowed_hosts",
+    "default_allow_dataset", "triage", "demand", "whats_new", "shipped",
+)
+
+
+def test_a_positional_0_2_0_gateway_config_stays_oauth_only(monkeypatch, signing_keys):
+    import dataclasses
+
+    assert tuple(f.name for f in dataclasses.fields(GatewayConfig))[:len(V020_GATEWAY_FIELDS)] == V020_GATEWAY_FIELDS
+    defaults = _gateway_config()
+    # A 0.2.0 caller passing every field positionally, through default_allow_dataset=True.
+    leading = [getattr(defaults, name) for name in V020_GATEWAY_FIELDS[:V020_GATEWAY_FIELDS.index("default_allow_dataset")]]
+    config = GatewayConfig(*leading, True)
+    assert (config.default_allow_dataset, config.allow_static_keys_with_oauth) == (True, False)
+    assert GatewayConfig(*(getattr(defaults, name) for name in V020_GATEWAY_FIELDS)) == defaults
+
+    _jwks_from(monkeypatch, signing_keys)
+    app = auth.AuthMiddleware(echo_context, config, keys_json=STATIC_KEYS, oauth=oauth_config(group_map={"analyst": GROUP}))
+    client = TestClient(app, base_url="https://request.example.com")
+    assert app.entries == []
+    assert client.post("/mcp", headers={"Authorization": "Bearer static-secret-key"}).status_code == 401
+    response = client.post("/mcp", headers={"Authorization": f"Bearer {token(signing_keys)}"})
+    assert (response.status_code, response.json()) == (200, expected_identity("Person@example.com"))
+
+
 @pytest.mark.parametrize("keys_json", ["", "{}", "  {}  "])
 def test_oauth_with_no_static_keys_mounted_logs_nothing(caplog, keys_json):
     with caplog.at_level("WARNING", logger="refdesk.auth"):
@@ -556,6 +585,17 @@ def test_required_scopes_keep_401_403_and_503_distinct(make_client, signing_keys
     )
     response = TestClient(app).post("/mcp", headers={"Authorization": f"Bearer {token(signing_keys, scope='mcp')}"})
     assert response.status_code == 503
+
+
+@pytest.mark.parametrize("subject", ["", "   ", "\t"])
+def test_a_blank_subject_is_401_even_when_the_required_scope_is_missing(make_client, signing_keys, subject):
+    # The token is invalid whatever scopes it gains, so it never gets a challenge asking for more of them.
+    client = make_client(required_scopes=("mcp",))
+    response = client.post("/mcp", headers={"Authorization": f"Bearer {token(signing_keys, sub=subject)}"})
+    assert (response.status_code, response.json()) == (401, {"error": "unauthorized"})
+    assert response.headers["www-authenticate"] == "Bearer"
+    response = client.post("/mcp", headers={"Authorization": f"Bearer {token(signing_keys, sub=subject, scope='mcp')}"})
+    assert (response.status_code, response.json()) == (401, {"error": "unauthorized"})
 
 
 def test_required_scopes_come_from_their_own_environment_variable(monkeypatch):

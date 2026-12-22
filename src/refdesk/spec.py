@@ -35,6 +35,8 @@ from refdesk.config import (
     load_gateway_config,
     load_schema,
 )
+from refdesk.feedback import WHITE_SPACE as _WHITE_SPACE
+from refdesk.feedback import unquote_table_ref
 from refdesk.policy import PolicyEngine
 
 SPEC_VERSION = 1
@@ -56,11 +58,6 @@ MAX_RELATED_TABLES = 10
 _COL_REF = re.compile(r"(?:[a-z0-9-]+\.)?([a-z0-9_]+\.[a-z0-9_]+\.[a-z0-9_]+)")
 _REL_TABLE = re.compile(r"(?:[a-z0-9-]+\.)?([a-z0-9_]+\.[a-z0-9_]+)")
 _BARE_COLUMN = re.compile(r"[a-z_][a-z0-9_]*")
-# BigQuery TRIM() removes Unicode White_Space; Python's str.strip() would also remove U+001C..U+001F.
-_WHITE_SPACE = (
-    "\t\n\x0b\x0c\r \x85\xa0            "
-    "    　"
-)
 
 # Tier reasons. Each failed gate adds one; Tier A means the list is empty.
 R_DEMAND_TYPE = "demand_type_not_eligible"
@@ -140,10 +137,7 @@ def _related_table(related_tables: Any) -> str | None:
     ref = related_tables[0]
     if not isinstance(ref, str):
         return None
-    ref = ref.strip(_WHITE_SPACE).lower()
-    if len(ref) >= 2 and ref[0] == ref[-1] == "`":
-        ref = ref[1:-1]
-    match = _REL_TABLE.fullmatch(ref)
+    match = _REL_TABLE.fullmatch(unquote_table_ref(ref).lower())
     return match.group(1) if match else None
 
 

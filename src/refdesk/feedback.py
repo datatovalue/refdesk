@@ -20,7 +20,12 @@ _SECRET_RE = re.compile(
     r"|\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis)(?:\+\w+)?://[^\s]+"
     r")"
 )
-_TABLE_REF_RE = re.compile(r"^[A-Za-z0-9_.-]{1,256}$")
+_TABLE_REF_RE = re.compile(r"[A-Za-z0-9_.-]{1,256}")
+# BigQuery TRIM() removes Unicode White_Space; Python's str.strip() would also remove U+001C..U+001F.
+WHITE_SPACE = (
+    "\t\n\x0b\x0c\r \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
+    "\u2028\u2029\u202f\u205f\u3000"
+)
 _JOB_ID_RE = re.compile(r"^[A-Za-z0-9_:-]{1,128}$")
 _URGENCY_VALUES = frozenset({"low", "normal", "high"})
 _IMPACT_VALUES = frozenset({"", "blocked", "worked_around", "friction"})
@@ -73,6 +78,15 @@ class RateLimiter:
                     "Do not retry; ask the user to follow up directly with their data team."
                 )
             window.append(ts)
+
+
+def unquote_table_ref(ref: str) -> str:
+    """A `related_tables` entry as `v_demand_clusters` reads it: BigQuery-trimmed, one enclosing backtick pair
+    removed. The live writer stores exactly this, so a stored row keys like the report that produced it."""
+    ref = ref.strip(WHITE_SPACE)
+    if len(ref) >= 2 and ref[0] == ref[-1] == "`":
+        ref = ref[1:-1]
+    return ref
 
 
 def _check_safe_text(text: str, field_name: str, max_len: int) -> str:
@@ -144,13 +158,17 @@ def build_feedback_event(
     clean_expected = _check_safe_text(expected_vs_actual, "expected_vs_actual", 300) if expected_vs_actual else ""
     clean_grain = _check_safe_text(suggested_grain, "suggested_grain", 120) if suggested_grain else ""
 
+    # Every entry is kept or the report refused: dropping a blank or stray-backtick entry would change how many
+    # tables the report names, and with it the demand cluster `v_demand_clusters` gives it.
     clean_tables: list[str] = []
     for t in (related_tables or [])[:10]:
-        t_clean = (t or "").strip().strip("`")
-        if t_clean and not _TABLE_REF_RE.match(t_clean):
-            raise FeedbackRejected(f"Invalid table reference `{t}` in `related_tables`.")
-        if t_clean:
-            clean_tables.append(t_clean)
+        t_clean = unquote_table_ref(t) if isinstance(t, str) else ""
+        if not _TABLE_REF_RE.fullmatch(t_clean):
+            raise FeedbackRejected(
+                f"Invalid table reference {t!r} in `related_tables`: give `dataset.table` or `project.dataset.table`, "
+                "optionally in one pair of backticks, with no empty entries."
+            )
+        clean_tables.append(t_clean)
 
     clean_job_id = (related_job_id or "").strip()
     if clean_job_id and not _JOB_ID_RE.match(clean_job_id):

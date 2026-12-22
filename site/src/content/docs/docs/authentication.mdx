@@ -61,7 +61,7 @@ Every check fails closed:
 - **Asymmetric algorithms only:** `RS256`, `RS384`, `RS512`, `ES256`, `ES384`, `ES512`, `EdDSA`. `none` and `HS*` are refused at startup.
 - **Claims and keys:** every token needs valid `iss`, `aud`, `exp` (30-second leeway) and a non-empty `sub`, verified against the `https://` `jwks_uri` (10-second fetch timeout, cached). An unreachable JWKS returns `503` without a `WWW-Authenticate` loop.
 - **Configuration:** an unknown `REFDESK_OAUTH_*` variable stops startup, so a typo such as `REFDESK_OAUTH_GROUPS_MAP` cannot silently drop the group map. RFC 9728 metadata lists `scopes_supported` only when `REFDESK_OAUTH_SCOPES` is set; those scopes are advertised, never required.
-- **Required scopes (optional):** `REFDESK_OAUTH_REQUIRED_SCOPES` (comma-separated, empty by default) lists scopes every token must carry, matched exactly and case-sensitively. Refdesk reads the space-delimited `scope` claim, or, only when `scope` is absent, `scp` as a space-delimited string or a list of strings; it never combines the two, and a malformed claim grants nothing. A valid token that lacks one gets `403` with `WWW-Authenticate: Bearer error="insufficient_scope", scope="..."`. Leave it empty behind the Cloudflare Worker below, whose gateway JWTs carry groups and no scope claim.
+- **Required scopes (optional):** `REFDESK_OAUTH_REQUIRED_SCOPES` (comma-separated, unset by default; set but empty stops startup) lists scopes every token must carry, matched exactly and case-sensitively. Refdesk reads the space-delimited `scope` claim, or, only when `scope` is absent, `scp` as a space-delimited string or a list of strings; it never combines the two, and a malformed claim grants nothing. A valid token that lacks one gets `403` with `WWW-Authenticate: Bearer error="insufficient_scope", scope="..."`. Leave it **unset** behind the Cloudflare Worker below, whose gateway JWTs carry groups and no scope claim.
 - **Discovery:** metadata and the `401` challenge name `REFDESK_OAUTH_RESOURCE` when it is set. Without it, Refdesk derives the resource from the request's `Host` only when [allowed hosts](/docs/security-and-limits/#host-and-origin-checks) are configured, so the `Host` has already passed that check; with neither, both metadata paths return `404` and a `401` carries a plain `WWW-Authenticate: Bearer`. `X-Forwarded-Host` is never read.
 - **Actor hashing:** OAuth mode refuses to start without `REFDESK_ACTOR_HASH_SALT`.
 - **Groups:** with `REFDESK_OAUTH_GROUP_MAP` set, only mapped groups count. Without it, claim values must already match `^group:[a-z0-9_-]+/[a-z0-9_.-]+$`. A valid token with zero groups gets `403`.
@@ -76,7 +76,9 @@ auth:
   allow_static_keys_with_oauth: true
 ```
 
-Add the setting before rolling out 0.2.1 if shared connectors, CI or `scripts/smoke_test.py` still use static keys against an OAuth deployment.
+Add the setting before rolling out 0.2.1 if shared connectors, CI jobs or other authenticated static-key `POST /mcp` probes (such as a `curl` call with `Authorization: Bearer <static-key>`) still call an OAuth deployment.
+
+The setting does not make `scripts/smoke_test.py` pass against such a deployment. The script is a static-key-only check that also requires OAuth discovery to return `404`, which an OAuth deployment does only when neither `REFDESK_OAUTH_RESOURCE` nor allowed hosts is set. Check an OAuth deployment with discovery and a signed-in client instead.
 
 ## Cloudflare Worker front door
 

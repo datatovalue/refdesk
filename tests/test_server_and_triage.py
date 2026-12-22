@@ -477,6 +477,28 @@ def test_ticket_synthesizer_classifies_all_five_root_causes(
     assert "## 4. Acceptance Test SQL" in md
 
 
+def test_ticket_snippet_commands_are_shell_safe():
+    import shlex
+
+    ticket = synthesize_ticket(
+        config=load_gateway_config(OBS_CONFIG),
+        feedback=FeedbackInput(
+            feedback_id="fb_1234567890abcdef", kind="missing_metric", urgency="normal",
+            summary="Need a canonical engaged reader conversion rate.", stuck_metric="engaged_reader_conversion_rate",
+            related_tables=("obs_curated.granted_page_views_daily",),
+        ),
+        telemetry=TelemetryEvidence(unique_actors=1, related_events_30d=1),
+        warehouse_matches=[],
+    )
+    (export,) = [c["snippet"] for c in ticket.to_dict()["proposed_changes"] if "export-skill" in c["snippet"]]
+    # Pasted into a shell, `<` and `>` would redirect files; the audience is a real group the operator replaces.
+    assert "<" not in export and ">" not in export
+    assert shlex.split(export, comments=True) == [
+        "refdesk", "export-skill", "--config", "gateway.yaml", "--groups", "group:default/analytics", "--out", "SKILL.md",
+    ]
+    assert "audience groups" in export
+
+
 def test_response_size_truncation_is_not_an_empty_warehouse_result(caplog):
     rt = GatewayRuntime(load_gateway_config(OBS_CONFIG), bq_client=FakeBQClient(rows=[{"blob": "x" * 100_001}]))
     with caplog.at_level(logging.INFO, logger="refdesk"):

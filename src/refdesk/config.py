@@ -331,14 +331,15 @@ class GatewayConfig:
     telemetry: TelemetryConfig = field(default_factory=TelemetryConfig)
     default_groups: tuple[str, ...] = ("group:default/analytics",)
     allowed_hosts: tuple[str, ...] = ()
-    # With OAuth configured, also accept the REFDESK_KEYS static keys (off: OAuth tokens only).
-    allow_static_keys_with_oauth: bool = False
     # Standalone mode with zero dataset rules only: allow undeclared tables inside allowed_datasets.
     default_allow_dataset: bool = False
     triage: TriageConfig = field(default_factory=TriageConfig)
     demand: DemandConfig = field(default_factory=DemandConfig)
     whats_new: WhatsNewConfig = field(default_factory=WhatsNewConfig)
     shipped: tuple[ShippedEntry, ...] = ()   # `shipped.yaml` next to gateway.yaml; empty when absent
+    # New fields go after the 0.2.0 ones, so a positional 0.2.0 constructor call keeps its meaning.
+    # With OAuth configured, also accept the REFDESK_KEYS static keys (off: OAuth tokens only).
+    allow_static_keys_with_oauth: bool = False
 
     @cached_property
     def config_digest(self) -> str:
@@ -580,10 +581,10 @@ def _load_triage(raw_triage: Any) -> TriageConfig:
 
 
 def _mapping(raw: dict[str, Any], name: str) -> dict[str, Any]:
-    """An optional top-level mapping; absent or empty is `{}`, any other non-mapping fails the load."""
-    value = raw.get(name)
-    if value is None:
+    """An optional top-level mapping: omitted is `{}`; a present null or any other non-mapping fails the load."""
+    if name not in raw:
         return {}
+    value = raw[name]
     if not isinstance(value, dict):
         raise ValueError(f"`{name}` must be a mapping (got {value!r}).")
     return value
