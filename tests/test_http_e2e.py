@@ -664,17 +664,14 @@ OBSERVATORY_SMOKE_ENV = {
 ORDERS_DAILY = SimpleNamespace(project="acme-analytics", dataset_id="curated_mart", table_id="orders_daily")
 
 
-@pytest.mark.parametrize(("config", "env", "referenced"), [
-    (ROOT / "examples" / "acme-commerce" / "gateway.yaml", {}, [ORDERS_DAILY]),  # the script's --with-data defaults
-    (OBS_CONFIG, OBSERVATORY_SMOKE_ENV, None),
-])
-def test_smoke_test_script_passes_against_live_server(monkeypatch, capsys, config, env, referenced):
+def _run_smoke_test(monkeypatch, capsys, config: GatewayConfig, args: list[str], env=None, referenced=None):
+    """Run scripts/smoke_test.py unmodified against `config` served by uvicorn; its exit code and report lines."""
     for name in OBSERVATORY_SMOKE_ENV:
         monkeypatch.delenv(name, raising=False)
-    for name, value in env.items():
+    for name, value in (env or {}).items():
         monkeypatch.setenv(name, value)
     bq = FakeBQClient(referenced_tables=referenced)
-    app, _ = build_asgi_app(load_gateway_config(config), bq_client=bq, keys_json=KEYS_JSON)
+    app, _ = build_asgi_app(config, bq_client=bq, keys_json=KEYS_JSON)
     server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning", lifespan="on"))
     thread = threading.Thread(target=server.run, daemon=True)
     thread.start()
@@ -686,11 +683,54 @@ def test_smoke_test_script_passes_against_live_server(monkeypatch, capsys, confi
         port = server.servers[0].sockets[0].getsockname()[1]
         monkeypatch.setenv("REFDESK_URL", f"http://127.0.0.1:{port}/mcp")
         monkeypatch.setenv("REFDESK_KEY", ANALYTICS_KEY)
-        monkeypatch.setattr(sys, "argv", ["smoke_test.py", "--with-data"])
+        monkeypatch.setattr(sys, "argv", ["smoke_test.py", *args])
         exit_code = _load_smoke_test().main()
     finally:
         server.should_exit = True
         thread.join(timeout=10)
     report = [line for line in capsys.readouterr().out.splitlines() if line.startswith(("PASS", "FAIL", "WARN", "SKIP"))]
+    return exit_code, report
+
+
+@pytest.mark.parametrize(("config", "env", "referenced"), [
+    (ROOT / "examples" / "acme-commerce" / "gateway.yaml", {}, [ORDERS_DAILY]),  # the script's --with-data defaults
+    (OBS_CONFIG, OBSERVATORY_SMOKE_ENV, None),
+])
+def test_smoke_test_script_passes_against_live_server(monkeypatch, capsys, config, env, referenced):
+    exit_code, report = _run_smoke_test(monkeypatch, capsys, load_gateway_config(config), ["--with-data"], env, referenced)
     assert exit_code == 0, report
     assert len(report) == 11 and all(line.startswith("PASS") for line in report), report
+
+
+def _metrics_only_acme() -> GatewayConfig:
+    """acme-commerce with net_revenue executable and no free-form SQL (`server.disable_run_query`)."""
+    acme = load_gateway_config(ROOT / "examples" / "acme-commerce" / "gateway.yaml")
+    metrics = tuple(
+        replace(m, executable=True, date_field="order_date") if m.name == "net_revenue" else m for m in acme.metrics
+    )
+    return replace(acme, metrics=metrics, disable_run_query=True)
+
+
+def test_smoke_test_script_has_a_metrics_only_expectation(monkeypatch, capsys):
+    metrics_only = _metrics_only_acme()
+    exit_code, report = _run_smoke_test(monkeypatch, capsys, metrics_only, ["--metrics-only"])
+    assert exit_code == 0, report
+    assert len(report) == 8 and all(line.startswith("PASS") for line in report), report
+
+    # The default expectation still wants free-form SQL, so it fails a metrics-only server ...
+    exit_code, report = _run_smoke_test(monkeypatch, capsys, metrics_only, [])
+    assert exit_code == 1 and "FAIL MCP tools/list — missing tools: run_query" in report, report
+    # ... and the metrics-only expectation fails a server that offers run_query or lacks run_metric.
+    acme = load_gateway_config(ROOT / "examples" / "acme-commerce" / "gateway.yaml")
+    exit_code, report = _run_smoke_test(monkeypatch, capsys, acme, ["--metrics-only"])
+    assert exit_code == 1 and "FAIL MCP tools/list — missing tools: run_metric" in report, report
+    with_sql = replace(metrics_only, disable_run_query=False)
+    exit_code, report = _run_smoke_test(monkeypatch, capsys, with_sql, ["--metrics-only"])
+    assert exit_code == 1 and any(
+        line.startswith("FAIL MCP tools/list — run_query is offered") for line in report
+    ), report
+    # --with-data's queries need run_query, so the two flags are refused together before any request.
+    exit_code, report = _run_smoke_test(monkeypatch, capsys, metrics_only, ["--metrics-only", "--with-data"])
+    assert exit_code == 1 and report == [
+        "FAIL setup — --with-data runs run_query, which a metrics-only server does not offer"
+    ], report

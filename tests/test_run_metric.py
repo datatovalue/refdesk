@@ -405,7 +405,9 @@ def test_csat_is_the_response_weighted_ratio_not_the_average_of_averages(estate,
     valid_telemetry(events)
 
 
-def test_a_metric_on_an_authorized_view_passes_layer_4_and_an_unauthorized_upstream_is_refused_opaquely(estate, wh):
+def test_a_metric_on_an_authorized_view_passes_layer_4_and_an_unauthorized_upstream_reads_like_an_unknown_metric(
+    estate, wh, events,
+):
     cfg = executable(estate, conversion_rate="session_date")
     view = "acme-analytics.curated_mart.web_sessions_daily"
     rows = raw(wh.inner, f"SELECT checkout_completions, sessions FROM `{view}` "
@@ -414,10 +416,17 @@ def test_a_metric_on_an_authorized_view_passes_layer_4_and_an_unauthorized_upstr
     result = as_groups(MARKETING, GatewayRuntime(cfg, bq_client=wh).run_metric, "conversion_rate", *NOV)
     assert result["value"] == pytest.approx(expected, rel=1e-12)
 
-    closed = dataclasses.replace(cfg, authorized_view_upstream_datasets=())
-    message = refusal(GatewayRuntime(closed, bq_client=wh).run_metric, "conversion_rate", *NOV)
-    assert "outside the approved datasets that it does not name itself" in message
-    assert "raw_web" not in message and "sessions" not in message.replace("web_sessions", "")
+    # Without the upstream grant Layer 4 refuses the view. The caller gets exactly the unknown-metric answer, which
+    # tells them nothing about the view or what is behind it; the telemetry keeps Layer 4's diagnosis.
+    closed = GatewayRuntime(dataclasses.replace(cfg, authorized_view_upstream_datasets=()), bq_client=wh)
+    message = refusal(closed.run_metric, "conversion_rate", *NOV)
+    assert message == refusal(closed.run_metric, "no_such_metric", *NOV)
+    assert "conversion_rate" not in message and "view" not in message and "raw_web" not in message
+    (layer4,) = [e for e in events if e.get("error_class") == "outside_dataset"]
+    assert (layer4["event"], layer4["tool"], layer4["metric_query"], layer4["denied_resource"]) == (
+        "query_rejected", "run_metric", "metric:commerce/conversion_rate", "upstream_outside_allowed_datasets",
+    )
+    valid_telemetry(events)
 
 
 def test_count_distinct_on_a_personal_column_runs_only_for_the_privacy_group(estate, wh):
@@ -517,6 +526,39 @@ def test_numeric_values_stay_exact_decimal_strings(estate):
     assert result["value"] == "12345678901234567890.123456789"
     empty = FakeBQClient(rows=[{"metric_value": None}], referenced_tables=[orders])
     assert as_groups(MARKETING, GatewayRuntime(cfg, bq_client=empty).run_metric, "net_revenue", *NOV)["value"] is None
+    # The formula, not run_metric, decides what an empty period gives: COUNT gives 0, so null is not promised.
+    described = refdesk.server.RunMetricOutput.model_fields["value"].description
+    assert "COUNT and COUNTIF give 0" in described and "null when no rows matched" not in described
+
+
+def test_a_value_too_large_to_return_is_an_error_fresh_or_cached_never_a_null(estate, events):
+    """MAX over a long contracted STRING column can return one non-null cell larger than the result budget. The
+    shared row fit then keeps zero rows; that must fail, for the caller that ran the job and for the cache hit, while
+    a genuine SQL NULL stays a successful null."""
+    cfg = executable(estate, net_revenue="order_date")
+    orders = SimpleNamespace(project="acme-analytics", dataset_id="curated_mart", table_id="orders_daily")
+    bq = FakeBQClient(rows=[{"metric_value": "9" * 70_000}], referenced_tables=[orders])
+    rt = GatewayRuntime(cfg, bq_client=bq)
+    fresh = refusal(rt.run_metric, "net_revenue", *NOV)
+    cached = refusal(rt.run_metric, "net_revenue", *NOV)
+    assert fresh == cached == refdesk.mcp_common.oversize_text(refdesk.server.RUN_METRIC_OVERSIZE_HINT)
+    assert len(bq.job_configs) == 1  # the second answer came from the shared entry, and failed the same way
+    run_metric_events = [e for e in events if e.get("tool") == "run_metric"]
+    assert [e["event"] for e in run_metric_events] == ["query_error", "query_error"]
+    assert {e["error_class"] for e in run_metric_events} == {"other"}
+
+    # No row at all is impossible for an aggregate without GROUP BY; it fails closed instead of reading as null.
+    no_row = FakeBQClient(rows=[], referenced_tables=[orders])
+    assert refusal(GatewayRuntime(cfg, bq_client=no_row).run_metric, "net_revenue", *NOV) == (
+        "Internal query execution error."
+    )
+
+    null = FakeBQClient(rows=[{"metric_value": None}], referenced_tables=[orders])
+    rt = GatewayRuntime(cfg, bq_client=null)
+    assert as_groups(MARKETING, rt.run_metric, "net_revenue", *NOV)["value"] is None
+    cached_null = as_groups(MARKETING, rt.run_metric, "net_revenue", *NOV)
+    assert cached_null["value"] is None and cached_null["served_from"] == "refdesk_cache"
+    valid_telemetry(events)
 
 
 # --- Metrics-only servers over HTTP ----------------------------------------------------------------------------
@@ -631,8 +673,53 @@ def test_the_throttle_window_slides():
     clock.now = 1059.9
     assert throttle.admit("a") == 1
     clock.now = 1060.0
-    assert throttle.admit("a") is None  # the first bucket left the window
+    assert throttle.admit("a") is None  # the first call left the window
     assert refdesk.server.RequestThrottle(None).admit("a") is None
+
+
+def test_the_throttle_window_is_exact_to_the_fraction_of_a_second():
+    """With a limit of one, calls 59.02 seconds apart are still inside one rolling minute."""
+    clock = SimpleNamespace(now=10.99)
+    throttle = refdesk.server.RequestThrottle(1)
+    seen_under_lock = []
+
+    def read_clock() -> float:
+        seen_under_lock.append(throttle._lock.locked())  # timestamps are read under the lock, so windows stay ordered
+        return clock.now
+
+    throttle._clock = read_clock
+    assert throttle.admit("a") is None
+    clock.now = 70.01
+    assert throttle.admit("a") == 1  # 0.98 s to go, rounded up
+    clock.now = 70.5
+    assert throttle.admit("a") == 1
+    clock.now = 71.0
+    assert throttle.admit("a") is None  # 60.01 s after the admitted call
+    exact = refdesk.server.RequestThrottle(1, clock=lambda: clock.now)
+    clock.now = 100.5
+    assert exact.admit("b") is None
+    clock.now = 160.5
+    assert exact.admit("b") is None  # exactly 60 s later the earlier call has left the window
+    assert seen_under_lock and all(seen_under_lock)
+
+
+def test_the_throttle_forgets_idle_callers_and_never_drops_an_active_window():
+    clock = SimpleNamespace(now=0.0)
+    throttle = refdesk.server.RequestThrottle(1, clock=lambda: clock.now)
+    assert throttle.admit("first") is None
+    for n in range(5000):  # more distinct callers in one minute than any fixed table would hold
+        clock.now = 1.0 + n / 1000
+        assert throttle.admit(f"caller-{n}") is None
+    clock.now = 30.0
+    assert throttle.admit("first") == 30  # still counted: an active caller is never evicted to make room
+    assert len(throttle._windows) == 5001
+    clock.now = 70.0
+    assert throttle.admit("late") is None
+    # Every admitted call so far is over 60 s old (the refused call at 30 s counted nothing), so all are forgotten.
+    assert list(throttle._windows) == ["late"]
+    clock.now = 75.0
+    assert throttle.admit("first") is None
+    assert throttle.admit("late") == 55 and list(throttle._windows) == ["first", "late"]
 
 
 def test_the_throttle_is_off_by_default(estate):
@@ -655,8 +742,10 @@ def test_run_query_and_run_metric_share_one_budget_per_caller(events):
         as_groups(MARKETING, rt.run_metric, "net_revenue", *NOV)
         as_groups(MARKETING, rt.run_query, "SELECT order_date FROM orders_daily WHERE order_date = DATE '2026-11-01'")
         message = refusal(rt.run_metric, "net_revenue", *NOV)
-        assert message.startswith("Rate limit: this server allows 2 queries") and "Wait" in message
-        assert refusal(rt.run_query, "SELECT 1").startswith("Rate limit: this server allows 2 queries")
+        assert message.startswith("Rate limit: this server allows 2 queries per minute per caller") and "Wait" in message
+        assert re.sub(r"Wait \d+s", "", refusal(rt.run_query, "SELECT 1")) == re.sub(r"Wait \d+s", "", message)
+        # Tool-neutral: a metrics-only server must not name run_query, which it does not offer.
+        assert "run_query" not in message and "run_metric" not in message
     finally:
         telemetry.current_client.reset(token)
     token = telemetry.current_client.set("beta")  # another caller has its own budget

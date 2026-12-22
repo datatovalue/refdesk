@@ -14,6 +14,8 @@ EXPECTED_TOOLS = {
     "list_tables", "describe_table", "list_metrics", "get_metric",
     "get_concept", "run_query", "report_feedback",
 }
+# --metrics-only: a server with `server.disable_run_query` runs approved metrics and offers no free-form SQL.
+METRICS_ONLY_TOOLS = (EXPECTED_TOOLS - {"run_query"}) | {"run_metric"}
 PERSONAL_DATA_RULE = "global.personal_data_restricted"
 # --with-data defaults target the synthetic examples/acme-commerce estate; a key in group:default/analytics can read
 # both tables, and global.personal_data_restricted still denies it customer_email. Override them for your own estate.
@@ -143,7 +145,15 @@ def main():
         help="run an allowed and a personal-data query and submit one feedback record (acme-commerce defaults; "
              "override with REFDESK_SMOKE_SQL, REFDESK_SMOKE_PII_SQL and REFDESK_SMOKE_TABLE)",
     )
+    parser.add_argument(
+        "--metrics-only", action="store_true",
+        help="expect a metrics-only server (server.disable_run_query): run_metric offered and run_query absent; "
+             "not combinable with --with-data, whose queries use run_query",
+    )
     args = parser.parse_args()
+    if args.metrics_only and args.with_data:
+        print("FAIL setup — --with-data runs run_query, which a metrics-only server does not offer")
+        return 1
 
     url = os.environ.get("REFDESK_URL", "").rstrip("/")
     key = os.environ.get("REFDESK_KEY", "")
@@ -190,8 +200,10 @@ def main():
         tools = gateway.rpc("tools/list").get("tools")
         require(isinstance(tools, list), "expected an MCP tool list")
         names = {tool["name"] for tool in tools if isinstance(tool, dict) and isinstance(tool.get("name"), str)}
-        missing = EXPECTED_TOOLS - names
+        missing = (METRICS_ONLY_TOOLS if args.metrics_only else EXPECTED_TOOLS) - names
         require(not missing, f"missing tools: {', '.join(sorted(missing))}")
+        if args.metrics_only:
+            require("run_query" not in names, "run_query is offered; a metrics-only server offers no free-form SQL")
 
     def list_tables():
         gateway.call_tool("list_tables", {})

@@ -133,7 +133,11 @@ IMPACT_LEVELS = Literal["", "blocked", "worked_around", "friction"]
 # than any serverInfo stamp `apply_contract` accepts, since that stamp must leave a 2 KiB error result room for text.
 CONSERVATIVE_STAMP_RESERVE = MAX_ERROR_BYTES
 RUN_QUERY_OVERSIZE_HINT = "Select fewer or narrower columns, or aggregate in SQL."
-RUN_METRIC_OVERSIZE_HINT = "The metric's caveats or labels exceed the 64 KiB limit; ask the data team."
+RUN_METRIC_OVERSIZE_HINT = "The metric's value, caveats or labels exceed the 64 KiB limit; ask the data team."
+# Refusals run_metric answers like an unknown metric: access policy (Layer 3) and dataset or view containment (Layer 4).
+METRIC_ACCESS_REFUSALS = frozenset(
+    {"policy_denied", "select_star_restricted", "uncontracted_column", "outside_dataset", "wildcard_or_metadata"}
+)
 # The recovery sentence each gateway tool's oversized result ends with (create_mcp_server keeps the registered ones).
 OVERSIZE_HINTS = {
     "describe_table": "Table instructions exceed the 64 KiB limit; ask the data team.",
@@ -242,39 +246,42 @@ class RequestThrottle:
     seconds, counted in this process only.
 
     Every instance counts on its own, so N instances admit up to N times the limit: a guard against one runaway
-    agent, not a distributed byte or cost cap (`maximum_bytes_billed` and the dry-run cap bound each query). Calls are
-    counted in one-second buckets, so a caller costs at most 60 buckets whatever the limit; at most MAX_KEYS callers
-    are tracked, least recently seen dropped first. Only admitted calls count.
+    agent, not a distributed byte or cost cap (`maximum_bytes_billed` and the dry-run cap bound each query). Each
+    admitted call keeps the exact monotonic time it was admitted at, read under the lock, so a call is admitted only
+    when fewer than the limit were admitted in the 60 seconds before it. Only admitted calls count. A caller is
+    forgotten once its last admitted call has left the window; an active caller's window is never dropped, so what is
+    kept follows the calls admitted in the last minute or two, not a fixed number of callers.
     """
 
     WINDOW_S = 60
-    MAX_KEYS = 4096
 
     def __init__(self, per_minute: int | None, clock: Callable[[], float] = time.monotonic):
         self.per_minute = per_minute
         self._clock = clock
         self._lock = threading.Lock()
-        self._windows: OrderedDict[str, deque[list[int]]] = OrderedDict()  # key -> [second, admitted] oldest first
+        # caller key -> times of its admitted calls, oldest first; the least recently seen caller first.
+        self._windows: OrderedDict[str, deque[float]] = OrderedDict()
 
     def admit(self, key: str) -> int | None:
         """None when the call is admitted (and counted); else the whole seconds until the caller may call again."""
         if self.per_minute is None:
             return None
-        now = self._clock()
-        second = int(now)
         with self._lock:
+            now = self._clock()  # read under the lock, so every window's times are in order
+            horizon = now - self.WINDOW_S
+            # Forget idle callers, least recently seen first. Every caller behind the first active one was seen later.
+            while self._windows:
+                oldest = next(iter(self._windows.values()))
+                if oldest and oldest[-1] > horizon:
+                    break
+                self._windows.popitem(last=False)
             window = self._windows.pop(key, None) or deque()
             self._windows[key] = window  # most recently seen last
-            while window and window[0][0] <= second - self.WINDOW_S:
+            while window and window[0] <= horizon:
                 window.popleft()
-            if sum(count for _, count in window) >= self.per_minute:
-                return max(1, math.ceil(window[0][0] + self.WINDOW_S - now))
-            if window and window[-1][0] == second:
-                window[-1][1] += 1
-            else:
-                window.append([second, 1])
-            while len(self._windows) > self.MAX_KEYS:
-                self._windows.popitem(last=False)
+            if len(window) >= self.per_minute:
+                return max(1, math.ceil(window[0] + self.WINDOW_S - now))
+            window.append(now)
             return None
 
 
@@ -437,7 +444,10 @@ class RunMetricOutput(_Output):
     metric_id: str
     display_name: str
     value: bool | int | float | str | None = Field(
-        description="The metric's value; NUMERIC and BIGNUMERIC as exact decimal strings, null when no rows matched.",
+        description=(
+            "The metric's value; NUMERIC and BIGNUMERIC as exact decimal strings. For a period with no rows the formula "
+            "decides: SUM, AVG, MIN, MAX and SAFE_DIVIDE give null, COUNT and COUNTIF give 0, COALESCE its fallback."
+        ),
     )
     start_date: str
     end_date: str
@@ -1178,9 +1188,9 @@ class GatewayRuntime:
                 "sql": str(sql)[:4000] if sql is not None and self.config.telemetry.log_refused_sql else None,
             }
         )
-        raise ToolError(
-            f"Rate limit: this server allows {per_minute} queries (run_query and run_metric together) per minute per "
-            f"caller. Wait {retry_after}s, then try again; do not retry in a loop."
+        raise ToolError(  # names no tool: the budget is shared, and run_query may not be offered at all
+            f"Rate limit: this server allows {per_minute} queries per minute per caller. Wait {retry_after}s, then try "
+            "again; do not retry in a loop."
         )
 
     def run_query(
@@ -1214,8 +1224,9 @@ class GatewayRuntime:
         """The guarded executor behind run_query and run_metric (see `run_query`).
 
         With `metric` (run_metric), `sql` is that metric's compiled query: it must still name exactly the metric's
-        table (Layer 2), every telemetry event names the tool and metric, a policy refusal reads like an unknown metric,
-        and `shape` turns this caller's fitted response into its own result before the size check and the log.
+        table (Layer 2), every telemetry event names the tool and metric, an access refusal (`METRIC_ACCESS_REFUSALS`,
+        Layer 3 or 4) reads like an unknown metric, and `shape` turns this caller's fitted response into its own result
+        before the size check and the log.
         """
         groups = self._groups()
         actor_id = current_actor_id.get()
@@ -1491,7 +1502,8 @@ class GatewayRuntime:
                     "sql": str(sql)[:4000] if log_sql else None,
                 }
             )
-            if metric is not None and denied:  # a metric these groups may not run reads like one that does not exist
+            if metric is not None and exc.error_class in METRIC_ACCESS_REFUSALS:
+                # A metric these groups may not run reads like one that does not exist; the event above keeps why.
                 raise ToolError(self._no_runnable_metric_text()) from exc
             raise ToolError(f"Query rejected: {exc}") from exc
 
@@ -1624,8 +1636,14 @@ class GatewayRuntime:
         spec = compiled.metric
 
         def envelope(response: dict[str, Any]) -> dict[str, Any]:
+            # An aggregate without GROUP BY returns exactly one row. A row cut for size, or any other shape, is an
+            # error, fresh or cached: a missing row must never read as a null metric.
+            if response["truncated_reason"] == "response_size_cap":
+                raise ResponseTooLarge(RUN_METRIC_OVERSIZE_HINT)
             rows = response["rows"]
-            value = rows[0].get(METRIC_VALUE_COLUMN) if rows else None
+            if response["truncated"] or len(rows) != 1 or METRIC_VALUE_COLUMN not in rows[0]:
+                raise RuntimeError("A metric query must return exactly one metric_value row.")
+            value = rows[0][METRIC_VALUE_COLUMN]
             if isinstance(value, float) and not math.isfinite(value):
                 value = str(decimal.Decimal(value))  # NaN and infinities as BigQuery's REST API writes them
             out = {

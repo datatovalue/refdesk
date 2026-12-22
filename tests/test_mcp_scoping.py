@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import threading
 import time
 from collections.abc import Iterator
@@ -28,6 +29,7 @@ from starlette.responses import JSONResponse
 from starlette.testclient import TestClient
 from test_server_and_triage import ROOT, FakeBQClient
 
+import refdesk.mcp_common
 from refdesk import auth, telemetry
 from refdesk.config import ColumnSpec, GatewayConfig, PolicyRule, load_gateway_config
 from refdesk.mcp_common import CURSOR_ERROR
@@ -265,6 +267,14 @@ def test_invalid_selectors_get_one_static_400(version):
         for query, headers in MISMATCHES:
             _assert_invalid(raw_post(gw.client, version, query, headers=list(headers.items())))
         assert raw_post(gw.client, version).status_code == 200  # the control
+
+
+def test_the_oauth_worker_gives_the_same_selector_guidance_as_the_gateway():
+    """The example OAuth Worker answers a malformed selector header itself; its allowed values must be the gateway's."""
+    source = (ROOT / "examples" / "cloudflare-oauth-worker" / "src" / "index.ts").read_text(encoding="utf-8")
+    block = source.split("const INVALID_SELECTOR = {", 1)[1].split("\n};", 1)[0]
+    worker = {name: json.loads(values) for name, values in re.findall(r"(read_only|toolsets): (\[[^\]]*\])", block)}
+    assert worker == INVALID_SELECTOR["allowed"] == refdesk.mcp_common.invalid_selector_body()["allowed"]
 
 
 @pytest.mark.parametrize("version", VERSIONS)

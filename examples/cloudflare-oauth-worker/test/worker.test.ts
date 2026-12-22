@@ -1132,7 +1132,7 @@ describe("POST /mcp", () => {
 describe("POST /mcp tool selectors and 2026-07-28 routing", () => {
   const INVALID_SELECTOR = {
     error: "invalid_selector",
-    allowed: { read_only: ["true", "false"], toolsets: ["catalog", "metrics", "concepts", "query", "feedback"] },
+    allowed: { read_only: ["true", "false"], toolsets: ["catalog", "metrics", "concepts", "query", "metric_query", "feedback"] },
   };
 
   async function signedIn() {
