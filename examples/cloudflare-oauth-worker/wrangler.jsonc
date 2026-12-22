@@ -26,6 +26,10 @@
     // "true" (Google only) adds the user's verified email to each Refdesk JWT. Refdesk records it on
     // feedback only when gateway.yaml also sets feedback.requester_identity: email. See README.
     "FORWARD_REQUESTER_EMAIL": "false",
+    // "0" (also the default when unset): no refresh tokens, so a grant ends with its 15-minute access token and every
+    // user signs in again. A whole number of seconds from "960" to "2592000" opts in to refresh for that long: refresh
+    // re-checks Worker group settings and Entra groups captured at sign-in, never Google or Entra itself. See README.
+    "REFRESH_TOKEN_TTL_SECONDS": "0",
     "REFDESK_ORIGIN": "https://acme-refdesk.example",
     "REFDESK_AUDIENCE": "https://mcp.acme.example/mcp"
   }

@@ -113,6 +113,61 @@ terraform apply -var-file=terraform.tfvars \
 
 `v_feedback_requesters` holds requester emails only when [requester email](/docs/authentication/#requester-email) is on.
 
+## Per-user OAuth
+
+Setting `oauth_issuer` turns on [OAuth](/docs/authentication/#oauth-21--oidc-jwt). Terraform then creates the `refdesk-actor-hash-salt` secret (`actor_hash_salt_secret_id`) and gives the reader access to it; add a random version before the gateway starts:
+
+```bash
+openssl rand -base64 32 | tr -d '\n' | gcloud secrets versions add refdesk-actor-hash-salt \
+  --project=acme-analytics-mcp --data-file=-
+```
+
+Behind the [Cloudflare Worker](/docs/authentication/#cloudflare-worker-front-door):
+
+```hcl
+oauth_issuer     = "https://mcp.acme.example"
+oauth_jwks_uri   = "https://mcp.acme.example/.well-known/jwks.json"
+oauth_audience   = "https://mcp.acme.example/mcp"
+oauth_algorithms = "ES256"
+```
+
+Microsoft Entra ID, a [pilot recipe](/docs/authentication/#microsoft-entra-id-pilot):
+
+```hcl
+oauth_issuer                = "https://login.microsoftonline.com/<tenant-id>/v2.0"
+oauth_jwks_uri              = "https://login.microsoftonline.com/<tenant-id>/discovery/v2.0/keys"
+oauth_audience              = "<refdesk-api-application-id>"
+oauth_resource              = "https://mcp.acme.example/mcp"
+oauth_authorization_servers = ["https://login.microsoftonline.com/<tenant-id>/oauth21/2026-08"]
+oauth_algorithms            = "RS256"
+oauth_scopes                = "https://mcp.acme.example/mcp/mcp.access"
+oauth_required_scopes       = ["mcp.access"]
+oauth_subject_claim         = "oid"
+oauth_tenant_id             = "<tenant-id>"
+oauth_groups_claim          = "roles"
+oauth_group_map             = "{\"Refdesk.Analytics\":\"group:default/analytics\"}"
+oauth_require_group_map     = true
+```
+
+Okta, a [pilot recipe](/docs/authentication/#okta-pilot):
+
+```hcl
+oauth_issuer            = "https://acme.okta.com/oauth2/<authorization-server-id>"
+oauth_jwks_uri          = "https://acme.okta.com/oauth2/<authorization-server-id>/v1/keys"
+oauth_audience          = "https://mcp.acme.example/mcp"
+oauth_algorithms        = "RS256"
+oauth_scopes            = "mcp:read"
+oauth_required_scopes   = ["mcp:read"]
+oauth_group_map         = "{\"refdesk-analysts\":\"group:default/analytics\"}"
+oauth_require_group_map = true
+```
+
+- Optional settings reach Cloud Run only when set, so an unset one keeps the gateway's default.
+- `oauth_resource` must be an `https://` URL. When it is empty, Terraform uses `oauth_audience` only if that is an `https://` URL; an application ID is never copied, and Refdesk then derives the resource from the Cloud Run host.
+- The host of an explicit `oauth_resource` joins the Cloud Run host in `REFDESK_ALLOWED_HOSTS`. Point that domain at the service with a [Cloud Run domain mapping](https://cloud.google.com/run/docs/mapping-custom-domains) or a load balancer.
+- `oauth_scopes` must not list `offline_access`, which a protected resource should not advertise.
+- The plan fails if `oauth_require_group_map` is set without `oauth_group_map`, or `oauth_subject_claim = "oid"` without `oauth_required_scopes`.
+
 ## Upgrading from 0.2.0
 
 0.2.1 changes three things a running deployment can observe:

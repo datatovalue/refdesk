@@ -1,6 +1,6 @@
 ---
 title: Authentication
-description: Static Bearer keys for shared connectors, OAuth 2.1 / OIDC JWTs for per-user identity, the Cloudflare Worker front door, and requester email.
+description: Static Bearer keys for shared connectors, OAuth 2.1 / OIDC JWTs for per-user identity, the Cloudflare Worker front door, direct Entra ID and Okta pilot recipes, and requester email.
 ---
 
 Refdesk accepts two kinds of credential on `POST /mcp`. Static Bearer keys are the default. Once OAuth 2.1 / OIDC JWT verification is configured, Refdesk accepts only OAuth tokens unless `auth.allow_static_keys_with_oauth: true` in `gateway.yaml` keeps the static keys working alongside them.
@@ -9,7 +9,7 @@ Refdesk accepts two kinds of credential on `POST /mcp`. Static Bearer keys are t
 |---|---|---|
 | **Best for** | Shared Claude for Teams connectors, CI smoke tests, local dev | Per-user groups and per-user demand attribution |
 | **Groups** | Bound per key | Mapped from the verified JWT `groups_claim` |
-| **Telemetry `actor_id`** | Empty (`actor_provenance: "shared_connector"`) | `a_<32hex>`: salted HMAC-SHA256 of case-preserving `issuer\|sub`, never a raw email or `sub` |
+| **Telemetry `actor_id`** | Empty (`actor_provenance: "shared_connector"`) | `a_<32hex>`: salted HMAC-SHA256 of case-preserving `issuer\|subject` (`sub`, or Entra's `oid`), never a raw email or subject |
 | **`/.well-known/oauth-protected-resource`** | `404`, so clients never start OAuth discovery | `200` with RFC 9728 metadata when `REFDESK_OAUTH_RESOURCE` or allowed hosts are set, otherwise `404` |
 | **`401` responses** | No `WWW-Authenticate` header | `WWW-Authenticate: Bearer resource_metadata="..."`, or a plain `Bearer` without a resource or allowed hosts |
 
@@ -59,12 +59,14 @@ REFDESK_ACTOR_HASH_SALT="<random-secret-from-secret-manager>"
 Every check fails closed:
 
 - **Asymmetric algorithms only:** `RS256`, `RS384`, `RS512`, `ES256`, `ES384`, `ES512`, `EdDSA`. `none` and `HS*` are refused at startup.
-- **Claims and keys:** every token needs valid `iss`, `aud`, `exp` (30-second leeway) and a non-empty `sub`, verified against the `https://` `jwks_uri` (10-second fetch timeout, cached). An unreachable JWKS returns `503` without a `WWW-Authenticate` loop.
-- **Configuration:** an unknown `REFDESK_OAUTH_*` variable stops startup, so a typo such as `REFDESK_OAUTH_GROUPS_MAP` cannot silently drop the group map. RFC 9728 metadata lists `scopes_supported` only when `REFDESK_OAUTH_SCOPES` is set; those scopes are advertised, never required.
-- **Required scopes (optional):** `REFDESK_OAUTH_REQUIRED_SCOPES` (comma-separated, unset by default; set but empty stops startup) lists scopes every token must carry, matched exactly and case-sensitively. Refdesk reads the space-delimited `scope` claim, or, only when `scope` is absent, `scp` as a space-delimited string or a list of strings; it never combines the two, and a malformed claim grants nothing. A valid token that lacks one gets `403` with `WWW-Authenticate: Bearer error="insufficient_scope", scope="..."`. Leave it **unset** behind the Cloudflare Worker below, whose gateway JWTs carry groups and no scope claim.
+- **Claims and keys:** every token needs valid `iss`, `aud`, `exp` (30-second leeway) and a non-empty subject, verified against the `https://` `jwks_uri` (10-second fetch timeout, cached). An unreachable JWKS returns `503` without a `WWW-Authenticate` loop.
+- **Subject claim (optional):** `REFDESK_OAUTH_SUBJECT_CLAIM` is `sub` (the default) or `oid`, Entra's object ID for the user in its tenant. With `oid`, a token without a non-empty string `oid` gets `401`, even when it carries a `sub`; Refdesk never falls back. Because Entra also issues `oid` to service principals, `oid` needs `REFDESK_OAUTH_REQUIRED_SCOPES` (the delegated scope) or startup fails.
+- **Tenant (optional):** with `REFDESK_OAUTH_TENANT_ID` set, a token's `tid` claim must equal it exactly, or the token gets `401` before any scope check. Set but empty stops startup.
+- **Configuration:** an unknown `REFDESK_OAUTH_*` variable stops startup, so a typo such as `REFDESK_OAUTH_GROUPS_MAP` cannot silently drop the group map. RFC 9728 metadata lists `scopes_supported` only when `REFDESK_OAUTH_SCOPES` is set; those scopes are advertised and named in `insufficient_scope` challenges, never required. Don't list `offline_access`: a protected resource should not advertise it (MCP `2026-07-28`), and Terraform refuses it.
+- **Required scopes (optional):** `REFDESK_OAUTH_REQUIRED_SCOPES` (comma-separated, unset by default; set but empty stops startup) lists scopes every token must carry, matched exactly and case-sensitively. Refdesk reads the space-delimited `scope` claim, or, only when `scope` is absent, `scp` as a space-delimited string or a list of strings; it never combines the two, and a malformed claim grants nothing. A valid token that lacks one gets `403` with `WWW-Authenticate: Bearer error="insufficient_scope", scope="..."`, naming the `REFDESK_OAUTH_SCOPES` a client should request when set, otherwise the required scopes. The two can differ: Entra clients request `https://mcp.acme.example/mcp/mcp.access`, and the token carries `scp: "mcp.access"`. Leave it **unset** behind the Cloudflare Worker below, whose gateway JWTs carry groups and no scope claim.
 - **Discovery:** metadata and the `401` challenge name `REFDESK_OAUTH_RESOURCE` when it is set. Without it, Refdesk derives the resource from the request's `Host` only when [allowed hosts](/docs/security-and-limits/#host-and-origin-checks) are configured, so the `Host` has already passed that check; with neither, both metadata paths return `404` and a `401` carries a plain `WWW-Authenticate: Bearer`. `X-Forwarded-Host` is never read.
 - **Actor hashing:** OAuth mode refuses to start without `REFDESK_ACTOR_HASH_SALT`.
-- **Groups:** with `REFDESK_OAUTH_GROUP_MAP` set, only mapped groups count. Without it, claim values must already match `^group:[a-z0-9_-]+/[a-z0-9_.-]+$`. A valid token with zero groups gets `403`.
+- **Groups:** with `REFDESK_OAUTH_GROUP_MAP` set, only mapped groups count. Without it, claim values must already match `^group:[a-z0-9_-]+/[a-z0-9_.-]+$`, which suits the Worker, whose JWTs carry Refdesk groups. A valid token with zero groups gets `403`. `REFDESK_OAUTH_REQUIRE_GROUP_MAP="true"` (`"true"` or `"false"`; default `false`) turns that pass-through off for a direct identity provider: startup fails unless the map is set, non-empty and maps every IdP value to a Refdesk group (`group:<ns>/<name>`), so a typo fails closed.
 - **OAuth only by default:** with `REFDESK_OAUTH_*` set, a mounted `REFDESK_KEYS` is ignored without being parsed, and startup logs one warning that names no client or key. To accept both, set `auth.allow_static_keys_with_oauth: true` (a YAML Boolean): the keys are then validated as usual, checked first, then the JWT, and a rejected JWT is never retried as a static key.
 
 ### Upgrading a mixed deployment from 0.2.0
@@ -95,7 +97,11 @@ CIMD requires Cloudflare's `global_fetch_strictly_public` compatibility flag, wh
 
 `global_fetch_strictly_public` controls same-zone routing rather than IP blocking and applies to every global `fetch()` in the Worker, including the proxy call to `REFDESK_ORIGIN`. A fetch to a proxied hostname on the Worker's own zone goes back out through Cloudflare's public front door (WAF, Access and Worker routes apply, and can loop back to the Worker). The example uses a separate origin hostname, so it is unaffected; if `REFDESK_ORIGIN` is a proxied hostname on the Worker's own zone, test `POST /mcp` on a deployed Worker, because local `workerd` (`wrangler dev`) ignores the flag and cannot exercise same-zone routing.
 
-Set `REFRESH_TOKEN_TTL_SECONDS` on the Worker to configure the refresh window from code exchange. It defaults to seven days when unset or empty. Use a quoted string in `wrangler.jsonc`. Use `"0"` to disable refresh or a whole number of seconds from `"3660"` to `"2592000"` (30 days). Changes to the Worker's group mappings apply on every MCP request and refresh.
+**Token lifetimes.** Worker access tokens last 15 minutes, and by default the Worker issues no refresh tokens (`REFRESH_TOKEN_TTL_SECONDS: "0"`), so a grant ends with its access token and the user signs in again. To trade that for fewer sign-ins, set `REFRESH_TOKEN_TTL_SECONDS` to a whole number of seconds from `"960"` to `"2592000"` (30 days, a quoted string in `wrangler.jsonc`): clients can then refresh for that long after the code exchange. Refresh re-checks the Worker's current group settings and any Entra groups captured at sign-in, never Google or Entra, so a refresh window is also how long an account suspended only at the identity provider keeps access. Changes to the Worker's group mappings apply on every MCP request, code exchange and refresh.
+
+**Upgrading from the seven-day default.** Earlier Worker versions issued one-hour access tokens and seven-day refresh tokens by default. After the upgrade, new sign-ins and authorization codes issued before it get 15-minute tokens without refresh; access tokens issued before it keep their own expiry, up to an hour; and a refresh token issued before it is refused with `invalid_grant` the first time it is presented, which revokes that grant, so turning refresh back on later cannot revive it. A grant whose client never refreshes while refresh is off stays until its original expiry (up to seven days) and could refresh again if you turned refresh back on before then. To sign everyone out at the upgrade, delete the `grant:` and `token:` keys in `OAUTH_KV`; the Worker README lists the commands. To keep the old behaviour, set `REFRESH_TOKEN_TTL_SECONDS: "604800"` explicitly.
+
+**A second cloud on the data path.** Every MCP request body and every Refdesk response, query results included, passes through the Worker on Cloudflare between the client and Cloud Run. The Worker never logs them; `OAUTH_KV` holds client registrations and grants with encrypted identity props. If data must stay on Google Cloud, use a [direct identity provider](#direct-identity-providers-pilot-recipes).
 
 Point Refdesk at the Worker:
 
@@ -111,11 +117,86 @@ REFDESK_ACTOR_HASH_SALT="<random-secret-from-secret-manager>"
 
 Set `REFDESK_OAUTH_GROUP_MAP` only when Entra group IDs pass through. With a map set, Refdesk drops every group the map does not list.
 
-**Offboard users.** Refresh re-checks the stored grant against current Worker group settings and never contacts Google or Entra. Suspending or deleting an account at the identity provider alone can leave it with access for the full refresh window, especially with `DEFAULT_DOMAIN_GROUPS` or Entra pass-through groups captured at sign-in. Allow up to 10 minutes for an outstanding authorization code to be exchanged and account for any access token still within its lifetime.
+**Offboard users.** The Worker never contacts Google or Entra after sign-in. Suspending or deleting an account at the identity provider alone leaves it with access until its access token expires (15 minutes) or, with refresh turned on, for the rest of the refresh window, especially with `DEFAULT_DOMAIN_GROUPS` or Entra pass-through groups captured at sign-in. Allow up to 10 minutes for an outstanding authorization code to be exchanged as well.
 
-To cut access sooner, remove the user from `USER_GROUPS_JSON` if no default or Entra pass-through groups cover them. Otherwise, delete all their `grant:<user>:*` and matching `token:<user>:*` keys in `OAUTH_KV`, using `google%3A<sub>` or `entra%3A<oid>` for `<user>`. KV deletions usually propagate within 60 seconds. Setting `REFRESH_TOKEN_TTL_SECONDS` to `"0"` blocks refreshes for everyone once the new settings are live. Active access tokens can still last up to an hour.
+To cut access sooner, remove the user from `USER_GROUPS_JSON` if no default or Entra pass-through groups cover them. Otherwise, delete all their `grant:<user>:*` keys and then their `token:<user>:*` keys in `OAUTH_KV`, using `google%3A<sub>` or `entra%3A<oid>` for `<user>` (the Worker README has the `wrangler kv` commands). KV deletions usually propagate within 60 seconds. Setting `REFRESH_TOKEN_TTL_SECONDS` back to `"0"` stops refreshes for everyone once the new settings are live; access tokens already issued keep their own expiry.
 
 > **Claude connectors and Data Artifacts.** As a precaution, give the connector a display name of letters, numbers and spaces only; Anthropic does not document a naming rule, and whether punctuation affects how live Artifacts match its tools is unverified. An Artifact that declares only read-only tools such as `run_query` shows a **Read only** permission prompt, even when `report_feedback` is available in chat. Dashboard editors can share results of fixed queries with viewers who lack source access; admins control this under **Organization settings → Artifacts → Templates → Data** ([Claude Data sharing settings](https://support.claude.com/en/articles/17454700-get-started-with-claude-data)).
+
+## Direct identity providers (pilot recipes)
+
+Refdesk can verify access tokens from Microsoft Entra ID or Okta directly, with no Worker in between, so MCP traffic stays between the client and Cloud Run. The two recipes below are **pilot recipes**: their Refdesk side is covered by automated tests, but no client has been verified end to end against either provider. Run the [acceptance steps](#pilot-acceptance) in a test tenant with every client you plan to support before you rely on one.
+
+Both recipes trust exactly one issuer, one audience and one resource per deployment, require a delegated scope, and map every group explicitly (`REFDESK_OAUTH_REQUIRE_GROUP_MAP="true"`). Serve Refdesk on the resource URL's own domain (a Cloud Run domain mapping or a load balancer) and add that host to the allowed hosts; Terraform admits the host of `oauth_resource` for you (see [Deploy on GCP](/docs/deploy-gcp/#per-user-oauth)). If Cloud Run IAM is on (`allow_unauthenticated = false`), Cloud Run refuses the IdP's bearer token before Refdesk sees it.
+
+### Microsoft Entra ID (pilot)
+
+In a single tenant ([Microsoft's MCP server guide](https://learn.microsoft.com/en-us/entra/agent-id/secure-mcp-server-with-entra-id)):
+
+1. Register the Refdesk API as a single-tenant application. Set `requestedAccessTokenVersion` to `2` in its manifest, and its Application ID URI to the canonical MCP URL on a verified domain, without a trailing slash: `https://mcp.acme.example/mcp`.
+2. Expose the delegated scope `mcp.access`. Clients request `https://mcp.acme.example/mcp/mcp.access`; the access token carries the short `scp: "mcp.access"`.
+3. Define user-assignable app roles such as `Refdesk.Analytics`, assign users or groups to them on the enterprise application, and turn on **Assignment required**. Roles stay small and avoid the groups claim's 200-group overage. With the groups claim instead, map group object IDs; Refdesk denies a token whose claim is missing (overage) and never follows its `_claim_sources` link. Test your largest supported identity through the real client, proxies and load balancer, since a large claim can exceed header limits before Refdesk sees it.
+4. Pre-register each client application with its exact redirect URIs and permission to `mcp.access`. Entra's [Client ID Metadata Document support](https://learn.microsoft.com/en-us/entra/agent-id/configure-client-id-metadata-document) is a preview with tenant consent prerequisites; keep a pre-registered path. Refdesk does not check which client (`azp`) obtained a token, so restrict clients in Entra with admin consent and assignment.
+
+```bash
+REFDESK_OAUTH_ISSUER="https://login.microsoftonline.com/<tenant-id>/v2.0"
+REFDESK_OAUTH_JWKS_URI="https://login.microsoftonline.com/<tenant-id>/discovery/v2.0/keys"
+REFDESK_OAUTH_AUDIENCE="<refdesk-api-application-id>"
+REFDESK_OAUTH_RESOURCE="https://mcp.acme.example/mcp"
+REFDESK_OAUTH_AUTH_SERVERS="https://login.microsoftonline.com/<tenant-id>/oauth21/2026-08"
+REFDESK_OAUTH_ALGORITHMS="RS256"
+REFDESK_OAUTH_SCOPES="https://mcp.acme.example/mcp/mcp.access"
+REFDESK_OAUTH_REQUIRED_SCOPES="mcp.access"
+REFDESK_OAUTH_SUBJECT_CLAIM="oid"
+REFDESK_OAUTH_TENANT_ID="<tenant-id>"
+REFDESK_OAUTH_GROUPS_CLAIM="roles"
+REFDESK_OAUTH_GROUP_MAP='{"Refdesk.Analytics": "group:default/analytics", "Refdesk.Privacy": "group:default/privacy"}'
+REFDESK_OAUTH_REQUIRE_GROUP_MAP="true"
+REFDESK_ACTOR_HASH_SALT="<random-secret-from-secret-manager>"
+```
+
+Refdesk then requires an RS256 signature from the tenant's keys, the exact `v2.0` issuer, the application ID as audience, `tid` equal to the tenant, a non-empty `oid`, `mcp.access` in `scp` and a mapped role. An app-only token (application permissions in `roles`, no `scp`) gets `403 insufficient_scope` and never becomes an actor; an ID token fails the audience check.
+
+Entra access tokens usually last 60 to 90 minutes ([token lifetime](https://learn.microsoft.com/en-us/entra/identity-platform/access-tokens)). Refdesk verifies them offline and does not support Continuous Access Evaluation or claims challenges, so removing a role or disabling an account takes effect when the user's current token expires.
+
+### Okta (pilot)
+
+With API Access Management:
+
+1. Create a custom authorization server, not the org server or the shared `default` audience, with the canonical MCP URL `https://mcp.acme.example/mcp` as its audience, and set its resource validation mode to `STRICT`. The default, `LENIENT`, can fall back to another audience for an unknown resource ([resource validation](https://developer.okta.com/docs/api/openapi/okta-management/management/tags/authorizationserver/other/createauthorizationserver)).
+2. Add the scope `mcp:read` and an access policy that grants it to your assigned users and clients. Okta access tokens carry scopes as an `scp` array.
+3. Add a `groups` claim to **access** tokens with a filter that matches a small, admin-governed set of groups. A filter that matches more than 100 groups fails token issuance ([group filters](https://developer.okta.com/docs/guides/customize-authz-server/main/)).
+4. Pre-register a public client with PKCE, or register the client's exact metadata document URL following [Okta's CIMD guide](https://developer.okta.com/docs/guides/app-cimd-registration/main/). Converting an existing app integration is permanent, so test with a new one.
+
+```bash
+REFDESK_OAUTH_ISSUER="https://acme.okta.com/oauth2/<authorization-server-id>"
+REFDESK_OAUTH_JWKS_URI="https://acme.okta.com/oauth2/<authorization-server-id>/v1/keys"
+REFDESK_OAUTH_AUDIENCE="https://mcp.acme.example/mcp"
+REFDESK_OAUTH_RESOURCE="https://mcp.acme.example/mcp"
+REFDESK_OAUTH_ALGORITHMS="RS256"
+REFDESK_OAUTH_SCOPES="mcp:read"
+REFDESK_OAUTH_REQUIRED_SCOPES="mcp:read"
+REFDESK_OAUTH_GROUP_MAP='{"refdesk-analysts": "group:default/analytics"}'
+REFDESK_OAUTH_REQUIRE_GROUP_MAP="true"
+REFDESK_ACTOR_HASH_SALT="<random-secret-from-secret-manager>"
+```
+
+Okta custom authorization servers issue access tokens that last from 5 minutes to 24 hours, as the access policy sets ([token lifetimes](https://developer.okta.com/docs/api/openapi/okta-oauth/guides/overview/)). Refdesk honours `exp` and does not re-check Okta, so a removed user keeps access until their current token expires.
+
+### Pilot acceptance
+
+Before you rely on either recipe, test one browser-based and one native client against a single test tenant, and record each result per client, client version, registration mode (pre-registered or CIMD) and identity provider. Keep raw tokens out of the evidence.
+
+1. Discovery: `GET /.well-known/oauth-protected-resource/mcp` names the resource, the authorization server and the scope; the authorization server's metadata advertises `S256`.
+2. Sign-in: PKCE `S256`, the exact redirect, and a code exchange bound to the resource.
+3. An authenticated `tools/list`, one governed tool call, `gateway_context` showing the expected groups, then a refresh and a re-consent.
+4. Refusals: a missing or wrong delegated scope (`403 insufficient_scope`), the wrong audience or tenant, an ID token and an app-only token (`401` or `403`, never a tool result), and an empty, unmapped or overage group claim (`403`).
+5. Offboarding: remove a role or group and confirm when the last access token issued before the change stops working.
+6. Entra only: confirm `oid` and `tid` in a real delegated access token from each client, and that one user gets the same telemetry `actor_id` from every client.
+
+### Switching issuer or subject claim
+
+Refdesk hashes `issuer|subject` under `REFDESK_ACTOR_HASH_SALT`. Moving from the Worker to a direct provider changes the issuer, and `REFDESK_OAUTH_SUBJECT_CLAIM` changes the subject (`sub` to `oid`), so every user gets a new `actor_id` from the switch: demand and adoption views count them as new actors, and earlier telemetry does not join to later telemetry. Do not join across the switch on email instead. [Requester email](#requester-email) still needs a Boolean `email_verified: true`, which Entra access tokens do not carry.
 
 ## Requester email
 

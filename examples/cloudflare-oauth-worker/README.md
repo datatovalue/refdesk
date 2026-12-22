@@ -6,6 +6,13 @@ Refdesk a 60-second ES256 JWT carrying the user's subject and Refdesk groups. Cl
 Run verifies that JWT against the Worker's public key. The Worker never forwards
 Google or Entra tokens and never logs MCP bodies.
 
+**A second cloud on the data path.** Every MCP request body and every Refdesk response, query
+results included, passes through this Worker on Cloudflare on its way between the client and
+Cloud Run. `OAUTH_KV` holds client registrations and grants, with each grant's identity props
+(subject, groups, email key) encrypted under its tokens. If your data must stay on Google
+Cloud, use a [direct identity provider](https://refdesk.dev/docs/authentication/#direct-identity-providers-pilot-recipes)
+instead.
+
 Built on [`@cloudflare/workers-oauth-provider`](https://github.com/cloudflare/workers-oauth-provider/tree/v1.4.2)
 (client registration, tokens, consent and state helpers) and [`jose`](https://github.com/panva/jose)
 (JWT verification and signing over Web Crypto).
@@ -31,8 +38,9 @@ Built on [`@cloudflare/workers-oauth-provider`](https://github.com/cloudflare/wo
    tenant lock (`hd` plus `email_verified` for Google, `tid` for Entra). A user with no
    groups gets a `403` and no grant.
 5. At `/token`, the Worker checks the grant's tenant and the user's current groups
-   before exchanging the code for a one-hour access token and on every refresh.
-   By default, clients can refresh within seven days of exchanging the code.
+   before exchanging the code for a 15-minute access token, and on every refresh.
+   By default it issues no refresh token: the grant ends with that access token and
+   the user signs in again (see [Token lifetimes](#token-lifetimes-and-refresh)).
 6. On each `POST /mcp`, the Worker validates the token and checks the tenant and
    groups again.
    `USER_GROUPS_JSON` takes precedence, followed by any Entra groups captured at
@@ -132,7 +140,7 @@ groups. To give a user groups directly, key `USER_GROUPS_JSON` by their object I
 | `USER_GROUPS_JSON` | var or secret | `{"alice@acme.example":["group:default/analytics"]}` | Groups per user; replaces Entra token groups for that user |
 | `DEFAULT_DOMAIN_GROUPS` | var | `group:default/analytics` | Groups for allowed users with no other groups |
 | `FORWARD_REQUESTER_EMAIL` | var | `false` | `true` adds the verified Google email to each Refdesk JWT; see below |
-| `REFRESH_TOKEN_TTL_SECONDS` | var | `"604800"` | Defaults to seven days when unset or empty. In `wrangler.jsonc` use a quoted string. Use `"0"` to disable refresh or a whole number of seconds from `"3660"` to `"2592000"` (30 days). |
+| `REFRESH_TOKEN_TTL_SECONDS` | var | `"0"` | `"0"`, the default when unset or empty, issues no refresh tokens. A whole number of seconds from `"960"` to `"2592000"` (30 days) opts in to refresh for that long after the code exchange; see [Token lifetimes](#token-lifetimes-and-refresh). In `wrangler.jsonc` use a quoted string. |
 | `REFDESK_ORIGIN` | var | `https://acme-refdesk.example` | Cloud Run origin, HTTPS, no path |
 | `REFDESK_AUDIENCE` | var | `https://mcp.acme.example/mcp` | This Worker's MCP URL: the OAuth resource and the JWT audience |
 | `REFDESK_SIGNING_PRIVATE_JWK` | secret | generated below | ES256 private JWK with a `kid` |
@@ -155,6 +163,41 @@ npx wrangler@4.174.0 deploy
 
 `wrangler.jsonc` serves the Worker on its custom domain only (`workers_dev` and
 `preview_urls` are off), because tokens are bound to `REFDESK_AUDIENCE`.
+
+## Token lifetimes and refresh
+
+Access tokens last 15 minutes (900 seconds). By default the Worker issues no refresh
+token, so a grant ends with its access token and the client sends the user through
+sign-in again. The 60-second Refdesk JWT the Worker mints for each forwarded request
+(Refdesk allows 30 seconds of clock skew) is used once and never reaches the client.
+
+Refresh is an explicit trade-off. Set `REFRESH_TOKEN_TTL_SECONDS` to a whole number of
+seconds from `"960"` to `"2592000"` and clients can refresh for that long after the code
+exchange, without signing in. Refresh re-checks the grant against the Worker's current
+group settings and the Entra groups captured at sign-in. It never asks Google or Entra,
+so a user suspended at the identity provider keeps access for the rest of that window
+unless you remove them from the Worker's settings or revoke their grants (see
+[Operate](#operate)). A refreshed access token never outlives the grant.
+
+### Upgrading from the seven-day default
+
+Earlier versions issued one-hour access tokens and, by default, seven-day refresh
+tokens. Once the new Worker is live:
+
+- **New sign-ins** get a 15-minute access token and no refresh token.
+- **Authorization codes issued before the upgrade** (at most 10 minutes old) are
+  redeemed under the new settings: 15 minutes, no refresh token.
+- **Access tokens issued before the upgrade** keep their own expiry, up to an hour.
+- **Refresh tokens issued before the upgrade** are refused with `invalid_grant` the first
+  time a client presents one, and the Worker revokes that grant and its access tokens.
+  Turning refresh back on later cannot revive it.
+- **A grant whose client never refreshes while refresh is off** stays in `OAUTH_KV` until
+  its original expiry, up to seven days after its code exchange. If you turn refresh back
+  on before then, that client can refresh again. To end such sessions, revoke them in KV.
+
+To make everyone sign in again at the upgrade, delete every `grant:` and then every
+`token:` key ([Revoke grants](#revoke-grants-in-kv)). To keep the old behaviour, set
+`REFRESH_TOKEN_TTL_SECONDS` to `"604800"` explicitly.
 
 ## Configure Refdesk on Cloud Run
 
@@ -197,8 +240,8 @@ feedback by email, turn on both settings. With only one, no email is recorded.
 
 The consent page says the email is sent. Grants issued before you turn this on keep
 working and forward the email from their next request, without new consent. For everyone to
-see the new consent text, delete the `grant:` and `token:` keys in `OAUTH_KV` first, so
-everyone signs in again.
+see the new consent text, [delete the `grant:` and `token:` keys](#revoke-grants-in-kv) in
+`OAUTH_KV` first, so everyone signs in again.
 
 Where the email ends up: the feedback log line reaches the `mcp_feedback` sink table and also
 stays in the project's `_Default` log bucket for its retention period. Whoever can read that
@@ -216,19 +259,18 @@ requester's email, delete their rows from the sink table.
   each with its own group snapshot. Grants whose hosted domain or tenant no longer
   matches need a new sign-in.
 
-  Refresh re-checks the stored grant against current Worker group settings and never
-  contacts Google or Entra. Suspending or deleting an account at the identity provider
-  alone can leave it with access for the full `REFRESH_TOKEN_TTL_SECONDS` window,
-  especially with `DEFAULT_DOMAIN_GROUPS` or Entra groups captured at sign-in. Allow
-  up to 10 minutes for an outstanding authorization code to be exchanged and account
-  for any access token still within its lifetime.
+  The Worker never contacts Google or Entra after sign-in. Suspending or deleting an
+  account at the identity provider alone leaves it with access until its access token
+  expires (15 minutes) or, with refresh turned on, for the rest of the
+  `REFRESH_TOKEN_TTL_SECONDS` window, especially with `DEFAULT_DOMAIN_GROUPS` or Entra
+  groups captured at sign-in. Allow up to 10 minutes for an outstanding authorization
+  code to be exchanged as well.
 
   To cut access sooner, remove the user from `USER_GROUPS_JSON` if no default or
-  Entra pass-through groups cover them. Otherwise, delete all their `grant:<user>:*`
-  and matching `token:<user>:*` keys in `OAUTH_KV`. Use `google%3A<sub>` or
-  `entra%3A<oid>` for `<user>`. KV deletions usually propagate within 60 seconds.
-  Setting `REFRESH_TOKEN_TTL_SECONDS` to `"0"` blocks refreshes for everyone once
-  the new settings are live. Active access tokens can still last up to an hour.
+  Entra pass-through groups cover them. Otherwise, [revoke their grants in KV](#revoke-grants-in-kv).
+  Setting `REFRESH_TOKEN_TTL_SECONDS` back to `"0"` stops refreshes for everyone once
+  the new settings are live and revokes each grant whose refresh token is presented.
+  Access tokens already issued keep their own expiry.
 - **Rotate the signing key.** Store a new JWK with a new `kid`. Refdesk refetches the
   JWKS when it sees an unknown `kid`. JWTs are minted per request, so only requests from
   Worker instances still running the old key during the rollout can fail.
@@ -240,3 +282,20 @@ requester's email, delete their rows from the sink table.
   Object for an atomic claim.
 - **Test.** `npm ci && npm test && npm run typecheck` run the Worker offline against
   in-memory KV and simulated Google, Entra and Refdesk endpoints.
+
+### Revoke grants in KV
+
+Access tokens are checked against their own `token:` keys and refresh against `grant:`
+keys, so delete both. `<user>` is `google%3A<sub>` or `entra%3A<oid>`; use the bare
+prefixes `grant:` and `token:` to sign everyone out. Delete the grants first, so no refresh
+mints a new token while you list the tokens:
+
+```sh
+npx wrangler@4.174.0 kv key list --binding OAUTH_KV --remote --prefix "grant:<user>:" > grants.json
+npx wrangler@4.174.0 kv bulk delete grants.json --binding OAUTH_KV --remote
+npx wrangler@4.174.0 kv key list --binding OAUTH_KV --remote --prefix "token:<user>:" > tokens.json
+npx wrangler@4.174.0 kv bulk delete tokens.json --binding OAUTH_KV --remote
+```
+
+KV deletions usually propagate within 60 seconds. Keep the `client:` keys: they are
+the client registrations.

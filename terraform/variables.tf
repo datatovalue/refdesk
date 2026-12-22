@@ -101,33 +101,108 @@ variable "oauth_jwks_uri" {
 }
 
 variable "oauth_audience" {
-  description = "Expected JWT aud claim (typically https://mcp.acme.example/mcp; required when oauth_issuer is set)."
+  description = "Expected JWT aud claim (required when oauth_issuer is set): the Worker's https://mcp.acme.example/mcp, or a direct IdP's API identifier such as an Entra application (client) ID."
   type        = string
   default     = ""
 }
 
 variable "oauth_resource" {
-  description = "Canonical RFC 9728 protected resource URL (defaults to oauth_audience when omitted)."
+  description = "Canonical RFC 9728 protected resource URL, such as https://mcp.acme.example/mcp. Defaults to oauth_audience only when that is an https:// URL; otherwise Refdesk derives it from the Cloud Run host. Its host is admitted by the gateway's Host check."
   type        = string
   default     = ""
+
+  validation {
+    condition     = var.oauth_resource == "" || can(regex("^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[!-~]*)?$", var.oauth_resource))
+    error_message = "oauth_resource must be an https:// URL, such as https://mcp.acme.example/mcp."
+  }
 }
 
 variable "oauth_algorithms" {
-  description = "Comma-separated allowed asymmetric JWT algorithms for OAuth."
+  description = "Comma-separated allowed asymmetric JWT algorithms for OAuth: ES256 for the Cloudflare Worker, RS256 for Entra ID and Okta."
   type        = string
   default     = "ES256"
 }
 
 variable "oauth_scopes" {
-  description = "Space-separated OAuth scopes advertised in RFC 9728 metadata."
+  description = "Space-separated OAuth scopes advertised in RFC 9728 metadata and named in insufficient_scope challenges (never offline_access: a protected resource should not advertise it)."
   type        = string
   default     = "mcp"
+
+  validation {
+    condition     = !contains(regexall("\\S+", var.oauth_scopes), "offline_access")
+    error_message = "oauth_scopes must not list offline_access: protected resources should not advertise it (MCP 2026-07-28). A client that wants refresh tokens asks its authorization server for it."
+  }
 }
 
 variable "oauth_group_map" {
   description = "Optional JSON object mapping IdP group IDs (e.g. Entra GUIDs) to Refdesk groups."
   type        = string
   default     = ""
+}
+
+variable "oauth_authorization_servers" {
+  description = "Optional authorization server issuer URLs advertised in RFC 9728 metadata (defaults to oauth_issuer), such as Entra's https://login.microsoftonline.com/<tenant>/oauth21/2026-08."
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition = alltrue([
+      for server in var.oauth_authorization_servers : can(regex("^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[!-~]*)?$", server)) && !strcontains(server, ",")
+    ])
+    error_message = "oauth_authorization_servers must contain only https:// URLs without commas."
+  }
+}
+
+variable "oauth_groups_claim" {
+  description = "Optional JWT claim holding the caller's groups (Refdesk defaults to groups), such as roles for Entra app roles."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = var.oauth_groups_claim == "" || trimspace(var.oauth_groups_claim) != ""
+    error_message = "oauth_groups_claim must be empty or a claim name."
+  }
+}
+
+variable "oauth_required_scopes" {
+  description = "Optional scope values every token must carry in its scope or scp claim, such as [\"mcp.access\"] for Entra. Leave empty behind the Cloudflare Worker, whose JWTs carry no scope."
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition = alltrue([
+      for scope in var.oauth_required_scopes : scope != "" && !can(regex("[^!-~]", scope)) && !strcontains(scope, "\"") && !strcontains(scope, "\\") && !strcontains(scope, ",")
+    ])
+    error_message = "oauth_required_scopes must contain only scope tokens: printable ASCII without spaces, quotes, backslashes or commas."
+  }
+}
+
+variable "oauth_subject_claim" {
+  description = "Optional claim that identifies the user: sub (Refdesk's default) or oid for Entra ID, which then needs oauth_required_scopes."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = contains(["", "sub", "oid"], var.oauth_subject_claim)
+    error_message = "oauth_subject_claim must be empty, sub or oid."
+  }
+}
+
+variable "oauth_tenant_id" {
+  description = "Optional Entra tenant ID that every token's tid claim must equal exactly."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = var.oauth_tenant_id == "" || can(regex("^[!-~]{1,128}$", var.oauth_tenant_id))
+    error_message = "oauth_tenant_id must be empty or 1-128 printable ASCII characters without spaces."
+  }
+}
+
+variable "oauth_require_group_map" {
+  description = "Require a non-empty oauth_group_map whose values are all Refdesk groups (group:<ns>/<name>), so raw IdP claim values never pass through. Set true for direct Entra ID or Okta."
+  type        = bool
+  default     = false
 }
 
 variable "actor_hash_salt_secret_id" {

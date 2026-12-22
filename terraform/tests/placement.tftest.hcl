@@ -185,6 +185,14 @@ run "legacy_bearer_gateway" {
     ])
     error_message = "Leaving OAuth disabled must preserve the static Bearer gateway environment."
   }
+
+  assert {
+    condition = one([
+      for env in one(one(google_cloud_run_v2_service.gateway[0].template).containers).env : env.value
+      if env.name == "REFDESK_ALLOWED_HOSTS"
+    ]) == "refdesk-123456789012.europe-west4.run.app"
+    error_message = "The gateway must admit only its Cloud Run host by default."
+  }
 }
 
 run "enable_gateway_oauth" {
@@ -227,6 +235,14 @@ run "enable_gateway_oauth" {
   }
 
   assert {
+    condition = one([
+      for env in one(one(google_cloud_run_v2_service.gateway[0].template).containers).env : env.value
+      if env.name == "REFDESK_ALLOWED_HOSTS"
+    ]) == "refdesk-123456789012.europe-west4.run.app"
+    error_message = "A resource copied from the Worker audience must not widen the gateway's Host allowlist."
+  }
+
+  assert {
     condition = tomap({
       for env in one(one(google_cloud_run_v2_service.gateway[0].template).containers).env :
       env.name => {
@@ -258,7 +274,7 @@ run "enable_oauth_with_custom_resource" {
     oauth_audience   = "https://mcp.acme.example/mcp"
     oauth_resource   = "https://gateway.acme.example/mcp"
     oauth_algorithms = "ES256,RS256"
-    oauth_scopes     = "mcp offline_access"
+    oauth_scopes     = "mcp refdesk:read"
   }
 
   assert {
@@ -271,10 +287,211 @@ run "enable_oauth_with_custom_resource" {
       REFDESK_OAUTH_AUDIENCE   = var.oauth_audience
       REFDESK_OAUTH_RESOURCE   = var.oauth_resource
       REFDESK_OAUTH_ALGORITHMS = var.oauth_algorithms
-      REFDESK_OAUTH_SCOPES     = "mcp,offline_access"
+      REFDESK_OAUTH_SCOPES     = "mcp,refdesk:read"
     })
     error_message = "Explicit OAuth settings must be used and an omitted group map must stay absent."
   }
+
+  assert {
+    condition = one([
+      for env in one(one(google_cloud_run_v2_service.gateway[0].template).containers).env : env.value
+      if env.name == "REFDESK_ALLOWED_HOSTS"
+    ]) == "refdesk-123456789012.europe-west4.run.app,gateway.acme.example"
+    error_message = "The gateway must admit the explicit resource's host beside its Cloud Run host."
+  }
+}
+
+run "enable_entra_direct_oauth" {
+  command = plan
+
+  variables {
+    oauth_issuer                = "https://login.microsoftonline.com/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee/v2.0"
+    oauth_jwks_uri              = "https://login.microsoftonline.com/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee/discovery/v2.0/keys"
+    oauth_audience              = "11111111-2222-4333-8444-555555555555"
+    oauth_resource              = "https://mcp.acme.example/mcp"
+    oauth_authorization_servers = ["https://login.microsoftonline.com/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee/oauth21/2026-08"]
+    oauth_algorithms            = "RS256"
+    oauth_scopes                = "https://mcp.acme.example/mcp/mcp.access"
+    oauth_required_scopes       = ["mcp.access"]
+    oauth_groups_claim          = "roles"
+    oauth_group_map             = "{\"Refdesk.Analytics\":\"group:default/analytics\"}"
+    oauth_subject_claim         = "oid"
+    oauth_tenant_id             = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+    oauth_require_group_map     = true
+  }
+
+  assert {
+    condition = tomap({
+      for env in one(one(google_cloud_run_v2_service.gateway[0].template).containers).env :
+      env.name => env.value if startswith(env.name, "REFDESK_OAUTH_")
+      }) == tomap({
+      REFDESK_OAUTH_ISSUER            = var.oauth_issuer
+      REFDESK_OAUTH_JWKS_URI          = var.oauth_jwks_uri
+      REFDESK_OAUTH_AUDIENCE          = "11111111-2222-4333-8444-555555555555"
+      REFDESK_OAUTH_RESOURCE          = "https://mcp.acme.example/mcp"
+      REFDESK_OAUTH_AUTH_SERVERS      = "https://login.microsoftonline.com/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee/oauth21/2026-08"
+      REFDESK_OAUTH_ALGORITHMS        = "RS256"
+      REFDESK_OAUTH_SCOPES            = "https://mcp.acme.example/mcp/mcp.access"
+      REFDESK_OAUTH_REQUIRED_SCOPES   = "mcp.access"
+      REFDESK_OAUTH_GROUPS_CLAIM      = "roles"
+      REFDESK_OAUTH_GROUP_MAP         = var.oauth_group_map
+      REFDESK_OAUTH_SUBJECT_CLAIM     = "oid"
+      REFDESK_OAUTH_TENANT_ID         = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+      REFDESK_OAUTH_REQUIRE_GROUP_MAP = "true"
+    })
+    error_message = "An Entra profile must pass every direct-IdP setting, the application ID as audience and the explicit HTTPS resource."
+  }
+
+  assert {
+    condition = one([
+      for env in one(one(google_cloud_run_v2_service.gateway[0].template).containers).env : env.value
+      if env.name == "REFDESK_ALLOWED_HOSTS"
+    ]) == "refdesk-123456789012.europe-west4.run.app,mcp.acme.example"
+    error_message = "The Entra resource's custom domain must pass the gateway's Host check."
+  }
+
+  assert {
+    condition = (
+      google_project_iam_member.reader_job_user.role == "roles/bigquery.jobUser" &&
+      toset(keys(google_bigquery_dataset_iam_member.approved_dataset_viewer)) == toset(["curated"]) &&
+      length(google_secret_manager_secret_iam_member.reader_salt_access) == 1
+    )
+    error_message = "A direct IdP must not change the gateway reader's IAM."
+  }
+}
+
+run "enable_okta_direct_oauth" {
+  command = plan
+
+  variables {
+    oauth_issuer            = "https://acme.okta.com/oauth2/aus1a2b3c4d5e6f7g8h9"
+    oauth_jwks_uri          = "https://acme.okta.com/oauth2/aus1a2b3c4d5e6f7g8h9/v1/keys"
+    oauth_audience          = "https://mcp.acme.example/mcp"
+    oauth_algorithms        = "RS256"
+    oauth_scopes            = "mcp:read"
+    oauth_required_scopes   = ["mcp:read"]
+    oauth_group_map         = "{\"refdesk-analysts\":\"group:default/analytics\"}"
+    oauth_require_group_map = true
+  }
+
+  assert {
+    condition = tomap({
+      for env in one(one(google_cloud_run_v2_service.gateway[0].template).containers).env :
+      env.name => env.value if startswith(env.name, "REFDESK_OAUTH_")
+      }) == tomap({
+      REFDESK_OAUTH_ISSUER            = var.oauth_issuer
+      REFDESK_OAUTH_JWKS_URI          = var.oauth_jwks_uri
+      REFDESK_OAUTH_AUDIENCE          = var.oauth_audience
+      REFDESK_OAUTH_RESOURCE          = var.oauth_audience
+      REFDESK_OAUTH_ALGORITHMS        = "RS256"
+      REFDESK_OAUTH_SCOPES            = "mcp:read"
+      REFDESK_OAUTH_REQUIRED_SCOPES   = "mcp:read"
+      REFDESK_OAUTH_GROUP_MAP         = var.oauth_group_map
+      REFDESK_OAUTH_REQUIRE_GROUP_MAP = "true"
+    })
+    error_message = "An Okta profile must use its HTTPS audience as the resource and leave unset settings at the gateway's defaults."
+  }
+}
+
+run "never_copy_a_non_url_audience_into_the_resource" {
+  command = plan
+
+  variables {
+    oauth_issuer   = "https://login.microsoftonline.com/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee/v2.0"
+    oauth_jwks_uri = "https://login.microsoftonline.com/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee/discovery/v2.0/keys"
+    oauth_audience = "11111111-2222-4333-8444-555555555555"
+  }
+
+  assert {
+    condition = (
+      !contains([for env in one(one(google_cloud_run_v2_service.gateway[0].template).containers).env : env.name], "REFDESK_OAUTH_RESOURCE") &&
+      one([
+        for env in one(one(google_cloud_run_v2_service.gateway[0].template).containers).env : env.value
+        if env.name == "REFDESK_ALLOWED_HOSTS"
+      ]) == "refdesk-123456789012.europe-west4.run.app"
+    )
+    error_message = "An application ID audience must not become the resource URL; Refdesk then derives it from the allowed Cloud Run host."
+  }
+}
+
+run "reject_non_https_oauth_resource" {
+  command = plan
+
+  variables {
+    oauth_issuer   = "https://login.microsoftonline.com/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee/v2.0"
+    oauth_jwks_uri = "https://login.microsoftonline.com/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee/discovery/v2.0/keys"
+    oauth_audience = "11111111-2222-4333-8444-555555555555"
+    oauth_resource = "api://11111111-2222-4333-8444-555555555555"
+  }
+
+  expect_failures = [var.oauth_resource]
+}
+
+run "reject_plain_http_oauth_resource" {
+  command = plan
+
+  variables {
+    oauth_resource = "http://mcp.acme.example/mcp"
+  }
+
+  expect_failures = [var.oauth_resource]
+}
+
+run "reject_advertised_offline_access" {
+  command = plan
+
+  variables {
+    oauth_scopes = "mcp offline_access"
+  }
+
+  expect_failures = [var.oauth_scopes]
+}
+
+run "reject_malformed_direct_idp_settings" {
+  command = plan
+
+  variables {
+    oauth_authorization_servers = ["http://login.example.com/tenant"]
+    oauth_required_scopes       = ["mcp.access,other"]
+    oauth_subject_claim         = "email"
+    oauth_tenant_id             = "tenant with spaces"
+    oauth_groups_claim          = " "
+  }
+
+  expect_failures = [
+    var.oauth_authorization_servers,
+    var.oauth_required_scopes,
+    var.oauth_subject_claim,
+    var.oauth_tenant_id,
+    var.oauth_groups_claim,
+  ]
+}
+
+run "reject_required_group_map_without_a_map" {
+  command = plan
+
+  variables {
+    oauth_issuer            = "https://acme.okta.com/oauth2/aus1a2b3c4d5e6f7g8h9"
+    oauth_jwks_uri          = "https://acme.okta.com/oauth2/aus1a2b3c4d5e6f7g8h9/v1/keys"
+    oauth_audience          = "https://mcp.acme.example/mcp"
+    oauth_require_group_map = true
+  }
+
+  expect_failures = [google_cloud_run_v2_service.gateway]
+}
+
+run "reject_entra_object_id_without_a_delegated_scope" {
+  command = plan
+
+  variables {
+    oauth_issuer        = "https://login.microsoftonline.com/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee/v2.0"
+    oauth_jwks_uri      = "https://login.microsoftonline.com/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee/discovery/v2.0/keys"
+    oauth_audience      = "11111111-2222-4333-8444-555555555555"
+    oauth_resource      = "https://mcp.acme.example/mcp"
+    oauth_subject_claim = "oid"
+  }
+
+  expect_failures = [google_cloud_run_v2_service.gateway]
 }
 
 run "reject_oauth_without_jwks_uri" {

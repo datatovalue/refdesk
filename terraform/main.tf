@@ -10,6 +10,12 @@
 
 locals {
   gateway_host = "${var.service_name}-${data.google_project.billing.number}.${var.region}.run.app"
+  # The RFC 9728 resource: oauth_resource, else an https:// audience (the Worker's MCP URL). A non-URL audience, such as
+  # an Entra application ID, is never copied: Refdesk then derives the resource from the allowed Cloud Run host.
+  oauth_resource = var.oauth_resource != "" ? var.oauth_resource : (startswith(var.oauth_audience, "https://") ? var.oauth_audience : "")
+  # An explicit oauth_resource on its own (custom) domain reaches Cloud Run with that Host: the Host check admits it.
+  oauth_resource_host = var.oauth_issuer != "" ? try(regex("^https://([^/]+)", var.oauth_resource)[0], "") : ""
+  allowed_hosts       = distinct(compact([local.gateway_host, local.oauth_resource_host]))
 }
 
 data "google_project" "billing" {
@@ -153,7 +159,7 @@ resource "google_cloud_run_v2_service" "gateway" {
       }
       env {
         name  = "REFDESK_ALLOWED_HOSTS"
-        value = local.gateway_host
+        value = join(",", local.allowed_hosts)
       }
       env {
         name = "REFDESK_KEYS"
@@ -165,16 +171,26 @@ resource "google_cloud_run_v2_service" "gateway" {
         }
       }
 
+      # Optional settings are set only when configured, so an unset one keeps the gateway's own default.
       dynamic "env" {
-        for_each = var.oauth_issuer != "" ? merge({
-          REFDESK_OAUTH_ISSUER     = var.oauth_issuer
-          REFDESK_OAUTH_JWKS_URI   = var.oauth_jwks_uri
-          REFDESK_OAUTH_AUDIENCE   = var.oauth_audience
-          REFDESK_OAUTH_RESOURCE   = var.oauth_resource != "" ? var.oauth_resource : var.oauth_audience
-          REFDESK_OAUTH_ALGORITHMS = var.oauth_algorithms
-          # The gateway parses this environment variable as a comma-separated list.
-          REFDESK_OAUTH_SCOPES = join(",", regexall("\\S+", var.oauth_scopes))
-        }, var.oauth_group_map != "" ? { REFDESK_OAUTH_GROUP_MAP = var.oauth_group_map } : {}) : {}
+        for_each = var.oauth_issuer != "" ? merge(
+          {
+            REFDESK_OAUTH_ISSUER     = var.oauth_issuer
+            REFDESK_OAUTH_JWKS_URI   = var.oauth_jwks_uri
+            REFDESK_OAUTH_AUDIENCE   = var.oauth_audience
+            REFDESK_OAUTH_ALGORITHMS = var.oauth_algorithms
+            # The gateway parses these environment variables as comma-separated lists.
+            REFDESK_OAUTH_SCOPES = join(",", regexall("\\S+", var.oauth_scopes))
+          },
+          local.oauth_resource != "" ? { REFDESK_OAUTH_RESOURCE = local.oauth_resource } : {},
+          var.oauth_group_map != "" ? { REFDESK_OAUTH_GROUP_MAP = var.oauth_group_map } : {},
+          length(var.oauth_authorization_servers) > 0 ? { REFDESK_OAUTH_AUTH_SERVERS = join(",", var.oauth_authorization_servers) } : {},
+          var.oauth_groups_claim != "" ? { REFDESK_OAUTH_GROUPS_CLAIM = var.oauth_groups_claim } : {},
+          length(var.oauth_required_scopes) > 0 ? { REFDESK_OAUTH_REQUIRED_SCOPES = join(",", var.oauth_required_scopes) } : {},
+          var.oauth_subject_claim != "" ? { REFDESK_OAUTH_SUBJECT_CLAIM = var.oauth_subject_claim } : {},
+          var.oauth_tenant_id != "" ? { REFDESK_OAUTH_TENANT_ID = var.oauth_tenant_id } : {},
+          var.oauth_require_group_map ? { REFDESK_OAUTH_REQUIRE_GROUP_MAP = "true" } : {},
+        ) : {}
         content {
           name  = env.key
           value = env.value
@@ -210,6 +226,14 @@ resource "google_cloud_run_v2_service" "gateway" {
     precondition {
       condition     = var.oauth_issuer == "" || (var.oauth_jwks_uri != "" && var.oauth_audience != "")
       error_message = "oauth_jwks_uri and oauth_audience must be set when oauth_issuer is set."
+    }
+    precondition {
+      condition     = var.oauth_issuer == "" || !var.oauth_require_group_map || var.oauth_group_map != ""
+      error_message = "oauth_require_group_map needs oauth_group_map."
+    }
+    precondition {
+      condition     = var.oauth_issuer == "" || var.oauth_subject_claim != "oid" || length(var.oauth_required_scopes) > 0
+      error_message = "oauth_subject_claim = \"oid\" needs oauth_required_scopes: Entra issues oid to service principals too, so only the delegated scope proves a user's grant."
     }
   }
 

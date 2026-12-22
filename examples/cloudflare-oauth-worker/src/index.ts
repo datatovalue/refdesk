@@ -14,7 +14,10 @@ const MCP_PATH = "/mcp";
 const MCP_SCOPE = "mcp";
 const CALLBACK_PATH = "/oidc/callback";
 const JWKS_PATH = "/.well-known/jwks.json";
-const ACCESS_TOKEN_TTL_SECONDS = 3600;
+// Short-lived access and, by default, no refresh: a grant ends 15 minutes after the code exchange unless the operator
+// opts in to REFRESH_TOKEN_TTL_SECONDS, which keeps sign-in group snapshots usable for that long.
+const ACCESS_TOKEN_TTL_SECONDS = 900;
+const DEFAULT_REFRESH_TOKEN_TTL_SECONDS = 0;
 const MIN_REFRESH_TOKEN_TTL_SECONDS = ACCESS_TOKEN_TTL_SECONDS + 60;
 const REFDESK_JWT_TTL_SECONDS = 60;
 const UPSTREAM_TIMEOUT_MS = 10_000;
@@ -179,7 +182,7 @@ function parseForwardRequesterEmail(raw: string | undefined, idp: IdentityProvid
 }
 
 function parseRefreshTokenTtl(raw: string | undefined): number {
-  if (raw === undefined || raw === "") return 604800;
+  if (raw === undefined || raw === "") return DEFAULT_REFRESH_TOKEN_TTL_SECONDS;
   const invalid = new ConfigError(
     `REFRESH_TOKEN_TTL_SECONDS must be 0 or a whole number from ${MIN_REFRESH_TOKEN_TTL_SECONDS} to 2592000.`,
   );
@@ -705,16 +708,15 @@ function createProvider(config: Config): OAuthProvider<Env> {
     accessTokenTTL: ACCESS_TOKEN_TTL_SECONDS,
     refreshTokenTTL: config.refreshTokenTtlSeconds,
     tokenExchangeCallback: ({ grantType, props }) => {
+      // The provider catches invalid_grant and revokes this grant, with its tokens, before replying.
+      if (config.refreshTokenTtlSeconds === 0 && grantType === GrantType.REFRESH_TOKEN) {
+        // A refresh token from before refresh was turned off: revoked, so turning refresh back on cannot revive it.
+        throw new OAuthError("invalid_grant", { description: "Refresh tokens are disabled. Sign in again to use Refdesk." });
+      }
       if (isGrantProps(props, config.idp)) {
         const groups = resolveCurrentGroups(config, props);
-        if (groups.length > 0) {
-          if (config.refreshTokenTtlSeconds === 0 && grantType === GrantType.REFRESH_TOKEN) {
-            throw new OAuthError("unsupported_grant_type", { description: "Refresh tokens are disabled. Sign in again to use Refdesk." });
-          }
-          return { newProps: { ...props, groups } };
-        }
+        if (groups.length > 0) return { newProps: { ...props, groups } };
       }
-      // The provider catches invalid_grant and revokes this grant before replying.
       throw new OAuthError("invalid_grant", { description: "Sign in again to use Refdesk." });
     },
   });
