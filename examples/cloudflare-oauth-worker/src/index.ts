@@ -44,6 +44,10 @@ const KEY_ID = /^[A-Za-z0-9._-]{1,64}$/;
 const GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const EMAIL = /^[^\s@]+@[^\s@]+$/;
 const HOSTNAME = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
+// The loopback hosts ALLOWED_REDIRECT_HOSTS accepts besides public hostnames, for MCP clients that run locally.
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1"]);
+// Longest redirect URI, as written or percent-encoded, that DCR registers and an authorization request may use.
+const MAX_REDIRECT_URI_CHARS = 2048;
 // Personal Microsoft accounts sign in through this tenant. Allowing it would admit any consumer account.
 const MICROSOFT_CONSUMER_TENANT = "9188040d-6c67-4c5b-b112-36a304b66dad";
 const NO_STORE = { "Cache-Control": "no-store" };
@@ -61,6 +65,10 @@ export interface Env {
   /** "true" adds the verified Google email to each Refdesk JWT; anything but "true", "false" or unset fails. */
   FORWARD_REQUESTER_EMAIL?: string;
   REFRESH_TOKEN_TTL_SECONDS?: string;
+  /** "true" turns Dynamic Client Registration off; anything but "true", "false" or unset fails. */
+  DISABLE_DCR?: string;
+  /** Comma-separated exact hostnames client redirect URIs may use; empty or unset allows any host. */
+  ALLOWED_REDIRECT_HOSTS?: string;
   REFDESK_ORIGIN: string;
   REFDESK_AUDIENCE: string;
   REFDESK_SIGNING_PRIVATE_JWK: string;
@@ -95,6 +103,10 @@ interface Config {
   /** Google only: Entra email claims are not verified, so Entra never forwards one. */
   forwardRequesterEmail: boolean;
   refreshTokenTtlSeconds: number;
+  /** Whether /register is served and advertised (DISABLE_DCR unset or "false"). */
+  dcrEnabled: boolean;
+  /** Hostnames a client redirect URI must use, or null when any host may receive access. */
+  allowedRedirectHosts: Set<string> | null;
   issuer: string;
   resource: string;
   callbackUrl: string;
@@ -196,6 +208,77 @@ function parseRefreshTokenTtl(raw: string | undefined): number {
   return seconds;
 }
 
+function parseDisableDcr(raw: string | undefined): boolean {
+  if (raw === undefined || raw === "" || raw === "false") return false;
+  if (raw !== "true") throw new ConfigError('DISABLE_DCR must be "true" or "false".');
+  return true;
+}
+
+function parseAllowedRedirectHosts(raw: string | undefined): Set<string> | null {
+  if (raw === undefined || !raw.trim()) return null;
+  const hosts = raw.split(",").map((host) => host.trim().toLowerCase());
+  if (!hosts.every((host) => HOSTNAME.test(host) || LOOPBACK_HOSTS.has(host))) {
+    throw new ConfigError(
+      "ALLOWED_REDIRECT_HOSTS must be comma-separated exact hostnames (or localhost, 127.0.0.1), without schemes, ports, paths or wildcards.",
+    );
+  }
+  return new Set(hosts);
+}
+
+/**
+ * Whether ALLOWED_REDIRECT_HOSTS lets `redirectUri` receive access: any URI when unset, else an https URI (or http on
+ * localhost or 127.0.0.1) whose hostname is listed exactly. A custom scheme never matches, even on a listed host
+ * (`myapp://client.example/cb` has hostname `client.example`).
+ */
+function redirectAllowed(config: Config, redirectUri: unknown): boolean {
+  if (config.allowedRedirectHosts === null) return true;
+  if (typeof redirectUri !== "string") return false;
+  try {
+    const url = new URL(redirectUri);
+    const web = url.protocol === "https:" || (url.protocol === "http:" && LOOPBACK_HOSTS.has(url.hostname));
+    return web && config.allowedRedirectHosts.has(url.hostname);
+  } catch {
+    return false;
+  }
+}
+
+/** Whether `redirectUri` is an http(s) URI, the only kind the provider sends a code to (private-use URIs are off). */
+function isWebRedirect(redirectUri: string): boolean {
+  try {
+    return ["https:", "http:"].includes(new URL(redirectUri).protocol);
+  } catch {
+    return true; // unparseable: judged, and refused, as if it could receive a code
+  }
+}
+
+/**
+ * The redirect URI as the consent page prints it: the parsed URL, which is ASCII (punycode host, percent-encoded path
+ * and query), so a bidi override or a look-alike letter in the path cannot disguise it; the raw string if it does not
+ * parse. The provider has already parsed a URI it signs in with, so that fallback is never printed in practice.
+ */
+function serializedRedirect(redirectUri: string): string {
+  try {
+    return new URL(redirectUri).href;
+  } catch {
+    return redirectUri;
+  }
+}
+
+/** Whether `redirectUri` is longer than MAX_REDIRECT_URI_CHARS as written or as the consent page prints it. */
+function redirectTooLong(redirectUri: string): boolean {
+  return redirectUri.length > MAX_REDIRECT_URI_CHARS || serializedRedirect(redirectUri).length > MAX_REDIRECT_URI_CHARS;
+}
+
+/**
+ * Whether an authorization request's redirect URI may receive access: allowed by ALLOWED_REDIRECT_HOSTS and no longer
+ * than MAX_REDIRECT_URI_CHARS, so the consent page always prints it whole. DCR registers nothing longer, but a client
+ * listed by a CIMD document or registered another way can hold a longer one, and a loopback client may add any port at
+ * /authorize (RFC 8252), which can push a URI registered at the limit past it.
+ */
+function authorizationRedirectAllowed(config: Config, redirectUri: string): boolean {
+  return !redirectTooLong(redirectUri) && redirectAllowed(config, redirectUri);
+}
+
 function parseHttpsUrl(value: string | undefined, setting: string): URL {
   let url: URL | undefined;
   try {
@@ -253,6 +336,8 @@ async function loadConfig(env: Env): Promise<Config> {
     defaultGroups: parseDefaultGroups(env.DEFAULT_DOMAIN_GROUPS),
     forwardRequesterEmail: parseForwardRequesterEmail(env.FORWARD_REQUESTER_EMAIL, idp),
     refreshTokenTtlSeconds: parseRefreshTokenTtl(env.REFRESH_TOKEN_TTL_SECONDS),
+    dcrEnabled: !parseDisableDcr(env.DISABLE_DCR),
+    allowedRedirectHosts: parseAllowedRedirectHosts(env.ALLOWED_REDIRECT_HOSTS),
     issuer: resource.origin,
     resource: resource.href,
     callbackUrl: `${resource.origin}${CALLBACK_PATH}`,
@@ -303,6 +388,15 @@ function clientMetadataError(headers?: Headers): Response {
 }
 
 /**
+ * A redirect URI outside ALLOWED_REDIRECT_HOSTS or longer than MAX_REDIRECT_URI_CHARS: refused here, never redirected
+ * to (the provider's cookies kept).
+ */
+function redirectNotAllowed(headers?: Headers): Response {
+  headers?.delete("Location");
+  return errorPage(400,"This app's redirect address is not allowed on this Refdesk server. Ask your administrator.", headers);
+}
+
+/**
  * What the pinned provider (1.4.2) throws, as a plain Error, when completeAuthorization finds that the client's current
  * registration no longer lists the redirect URI the sign-in started with: a Client ID Metadata Document refetched
  * after its operator rotated `redirect_uris` while the user was at the identity provider, or a client that is gone.
@@ -330,14 +424,26 @@ function consentPage(details: ConsentDescription, handle: string, config: Config
   const loopback = details.redirectIsLoopback
     ? "<p><strong>This sends access to an app on your computer.</strong> Continue only if you just started connecting from it.</p>"
     : "";
+  // Only a CIMD client's domain is checked. Any other client chose its own name, ID and redirect URI when it was
+  // registered: by itself through DCR, or before DCR was turned off.
+  const how = config.dcrEnabled
+    ? "Any app can register itself here under any name."
+    : "Its name was chosen when it was registered and was never checked.";
+  const unverified = details.clientDomain
+    ? ""
+    : `<p><strong>This app is not verified.</strong> ${how} Continue only if you just started connecting from it and recognize the address below.</p>\n`;
   return `<!doctype html>
 <html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Connect to Refdesk</title>
-<style>body{font:16px/1.5 system-ui,sans-serif;max-width:34rem;margin:3rem auto;padding:0 1rem}button{font:inherit;padding:.5rem 1rem;margin-right:.5rem}</style>
+<style>body{font:16px/1.5 system-ui,sans-serif;max-width:34rem;margin:3rem auto;padding:0 1rem}button{font:inherit;padding:.5rem 1rem;margin-right:.5rem}code{overflow-wrap:anywhere}dd{margin:0 0 .5rem}</style>
 <h1>Allow ${name} to use Refdesk as you?</h1>
-<p>Its name is not verified.${source} Access will be sent to <strong>${host}</strong>.</p>
+${unverified}<p>Its name is not verified.${source} Access will be sent to <strong>${host}</strong>.</p>
+<dl>
+<dt>Full address that receives access</dt><dd><code>${escapeHtml(serializedRedirect(details.redirectUri))}</code></dd>
+<dt>App ID</dt><dd><code>${escapeHtml(details.clientId)}</code></dd>
+</dl>
 ${loopback}<p>You will sign in with ${signIn}. ${receives}</p>
 <form method="post" action="/authorize">
 <input type="hidden" name="handle" value="${escapeHtml(handle)}">
@@ -348,16 +454,22 @@ ${loopback}<p>You will sign in with ${signIn}. ${receives}</p>
 }
 
 async function showConsent(request: Request, oauth: OAuthHelpers, config: Config): Promise<Response> {
+  // Enforce the length cap on the requested redirect_uri before parseAuthRequest can turn a later error into a 302.
+  const requestedRedirect = new URL(request.url).searchParams.get("redirect_uri");
+  if (requestedRedirect !== null && redirectTooLong(requestedRedirect)) return redirectNotAllowed();
   let authRequest;
   try {
     authRequest = await oauth.parseAuthRequest(request);
   } catch (error) {
-    // Redirect only to a validated client redirect URI; render everything else here.
-    if (error instanceof AuthorizationError && error.redirectTo) return Response.redirect(error.redirectTo, 302);
+    // Redirect only to a validated client redirect URI on an allowed host; render everything else here.
+    if (error instanceof AuthorizationError && error.redirectTo) {
+      return redirectAllowed(config, error.redirectTo) ? Response.redirect(error.redirectTo, 302) : redirectNotAllowed();
+    }
     if (error instanceof CimdFetchError) return clientMetadataError();
     if (error instanceof AuthorizationError) return errorPage(400, "This authorization request is invalid.");
     throw error;
   }
+  if (!authorizationRedirectAllowed(config, authRequest.redirectUri)) return redirectNotAllowed();
   let details: ConsentDescription;
   try {
     // Without the Cache API (or on a miss) the provider fetches the document again here.
@@ -384,11 +496,14 @@ async function submitConsent(request: Request, oauth: OAuthHelpers, config: Conf
   const handle = form.get("handle");
   if (typeof handle !== "string") return errorPage(400, "This consent form is invalid.");
   try {
+    // Checked again in case ALLOWED_REDIRECT_HOSTS changed while the consent page was open.
     if (form.get("decision") !== "approve") {
       const denied = await oauth.denyConsent(request, handle);
+      if (!authorizationRedirectAllowed(config, denied.request.redirectUri)) return redirectNotAllowed(denied.headers);
       return new Response(null, { status: 302, headers: denied.headers });
     }
     const approved = await oauth.approveConsent(request, handle, { scope: [MCP_SCOPE] });
+    if (!authorizationRedirectAllowed(config, approved.request.redirectUri)) return redirectNotAllowed(approved.headers);
     const data: UpstreamData = { nonce: randomToken(), codeVerifier: randomToken() };
     const { state, headers } = await oauth.beginUpstream(approved.request, { data, headers: approved.headers });
     const authorize = new URL(config.idp.authorizeUrl);
@@ -506,6 +621,7 @@ async function finishSignIn(request: Request, oauth: OAuthHelpers, config: Confi
     throw error;
   }
   const { request: authRequest, data, headers } = resumed;
+  if (!authorizationRedirectAllowed(config, authRequest.redirectUri)) return redirectNotAllowed(headers);
   const params = new URL(request.url).searchParams;
   if (params.has("error")) {
     headers.set("Location", authorizationErrorRedirect(authRequest, "access_denied"));
@@ -693,6 +809,30 @@ function fetchesStrictlyPublic(): boolean {
   return typeof Cloudflare !== "undefined" && Cloudflare.compatibilityFlags?.global_fetch_strictly_public === true;
 }
 
+/**
+ * DCR refuses (RFC 7591 `invalid_redirect_uri`) a redirect URI longer than MAX_REDIRECT_URI_CHARS as written or as
+ * the consent page prints it (percent-encoding can triple a Unicode path), so the page never cuts a registered one;
+ * and, with ALLOWED_REDIRECT_HOSTS, a client whose http(s) redirect URIs are not all allowed or that lists no allowed
+ * one. A private-use URI beside them (Cursor lists `cursor://anysphere.cursor-mcp/oauth/callback`) is ignored: the
+ * provider never sends it a code, and /authorize, consent and the callback refuse it on their own.
+ */
+function refuseDisallowedRedirects(config: Config) {
+  return ({ clientMetadata }: { clientMetadata: Record<string, unknown> }) => {
+    const uris: unknown[] = Array.isArray(clientMetadata.redirect_uris) ? clientMetadata.redirect_uris : [];
+    if (uris.some((uri) => typeof uri === "string" && redirectTooLong(uri))) {
+      return {
+        code: "invalid_redirect_uri",
+        description: `A redirect URI is longer than ${MAX_REDIRECT_URI_CHARS} characters as written or percent-encoded.`,
+        status: 400,
+      };
+    }
+    if (config.allowedRedirectHosts === null) return undefined;
+    const web = uris.filter((uri) => typeof uri !== "string" || isWebRedirect(uri));
+    if (web.length > 0 && web.every((uri) => redirectAllowed(config, uri))) return undefined;
+    return { code: "invalid_redirect_uri", description: "A redirect URI's host is not allowed on this server.", status: 400 };
+  };
+}
+
 function createProvider(config: Config): OAuthProvider<Env> {
   return new OAuthProvider<Env>({
     apiRoute: MCP_PATH,
@@ -700,7 +840,10 @@ function createProvider(config: Config): OAuthProvider<Env> {
     defaultHandler: { fetch: (request, env) => routeDefault(request, env, config) },
     authorizeEndpoint: "/authorize",
     tokenEndpoint: "/token",
-    clientRegistrationEndpoint: "/register", // Dynamic Client Registration stays for clients without CIMD.
+    // Dynamic Client Registration, for clients without CIMD, unless DISABLE_DCR: then /register is not advertised and
+    // answers 404, while CIMD clients and clients already registered keep signing in.
+    ...(config.dcrEnabled ? { clientRegistrationEndpoint: "/register" } : {}),
+    clientRegistrationCallback: refuseDisallowedRedirects(config),
     clientIdMetadataDocumentEnabled: fetchesStrictlyPublic(),
     // No last-good copy in OAUTH_KV: once the provider's per-location cache of a document lapses, an outage at its
     // host blocks that client's sign-ins and refreshes until the host is back.

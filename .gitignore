@@ -31,3 +31,7 @@ node_modules/
 .env
 .env.*
 .DS_Store
+
+# Connector keys (REFDESK_KEYS) never belong in the repository
+keys.json
+*.key.json

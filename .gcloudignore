@@ -11,3 +11,11 @@ terraform/backend_override.tf
 *.tfstate
 *.tfstate.*
 evals/
+# Connector keys never enter a Cloud Build source upload, wherever an operator leaves them.
+keys.json
+**/keys.json
+*.key.json
+**/*.key.json
+terraform/keys.json
+.env
+.env.*

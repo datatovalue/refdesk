@@ -599,7 +599,7 @@ def test_cli_version_flag_prints_the_package_version(capsys, flag):
     with pytest.raises(SystemExit) as exc:
         main([flag])
     assert exc.value.code == 0
-    assert capsys.readouterr().out == f"refdesk {__version__}\n" == "refdesk 0.3.0\n"
+    assert capsys.readouterr().out == f"refdesk {__version__}\n" == "refdesk 0.3.1\n"
 
 
 def test_docs_site_ships_crawl_share_and_not_found_settings():
@@ -641,6 +641,8 @@ def test_dockerfile_pins_its_base_and_runs_as_a_dedicated_user():
     assert lines.index("USER refdesk") > max(i for i, line in enumerate(lines) if line.startswith(("RUN ", "COPY ")))
     ignored = set((ROOT / ".dockerignore").read_text(encoding="utf-8").split())
     assert {".git", ".github/", "tests/", "evals/", ".eval-runs/", "scripts/", "**/*.tfvars", "**/.env"} <= ignored
+    # A local `docker build` copies the estate into the image: keep keys and .env files out, as Cloud Build does.
+    assert {"**/keys.json", "**/*.key.json", "**/.env.*"} <= ignored
 
 
 @pytest.mark.parametrize("bad_max_rows", ["true", "2.9", "0", "'500'"])
@@ -652,6 +654,230 @@ def test_load_gateway_config_rejects_non_integer_max_rows(tmp_path, bad_max_rows
     cfg_path.write_text(mutated, encoding="utf-8")
     with pytest.raises(ValueError, match="max_rows"):
         load_gateway_config(cfg_path)
+
+
+def test_a_mistyped_cost_cap_fails_the_load_instead_of_keeping_the_10_gib_default(tmp_path):
+    path = _standalone_edited(tmp_path, lambda doc: doc["bigquery"]["limits"].update(
+        {"max_bytes_billed_gb": 1}) or doc["bigquery"]["limits"].pop("max_bytes_billed_gib"))
+    with pytest.raises(ValueError, match=r"Unknown `bigquery\.limits` keys: \['max_bytes_billed_gb'\]") as exc:
+        load_gateway_config(path)
+    assert "`max_bytes_billed_gb` -> `max_bytes_billed_gib`" in str(exc.value)
+
+
+def _blank(path: tuple[str, ...]):
+    def edit(doc):
+        node = doc
+        for part in path[:-1]:
+            node = node[part]
+        node[path[-1]] = None
+    return edit
+
+
+def _drop(path: tuple[str, ...]):
+    def edit(doc):
+        node = doc
+        for part in path[:-1]:
+            node = node[part]
+        node.pop(path[-1], None)
+    return edit
+
+
+@pytest.mark.parametrize(("path", "where"), [
+    (("bigquery",), "bigquery"),
+    (("bigquery", "limits"), "bigquery.limits"),
+    (("server",), "server"),
+    (("feedback",), "feedback"),
+    (("telemetry",), "telemetry"),
+    (("auth",), "auth"),
+])
+def test_a_blanked_section_fails_the_load_instead_of_switching_its_defaults_back_on(tmp_path, path, where):
+    """`limits:` with nothing under it would otherwise mean a 10 GiB cap and no span or request limit, and a
+    blank `server:` would re-enable `run_query`; only leaving the section out means "use the defaults"."""
+    with pytest.raises(ValueError, match=rf"^`{re.escape(where)}` must be a mapping \(got None\)"):
+        load_gateway_config(_standalone_edited(tmp_path, _blank(path)))
+
+
+@pytest.mark.parametrize("path", [("bigquery", "limits"), ("server",), ("feedback",), ("telemetry",), ("auth",)])
+def test_an_omitted_optional_section_still_loads_with_its_defaults(tmp_path, path):
+    cfg = load_gateway_config(_standalone_edited(tmp_path, _drop(path)))
+    if path == ("bigquery", "limits"):
+        assert (cfg.limits.max_bytes_billed, cfg.limits.max_rows) == (10 * 2**30, 1000)
+    if path == ("server",):
+        assert cfg.disable_run_query is False
+
+
+def _put(path: tuple, key: str):
+    def edit(doc):
+        node = doc
+        for part in path:
+            node = node.setdefault(part, {}) if isinstance(part, str) else node[part]
+        node[key] = 1
+    return edit
+
+
+@pytest.mark.parametrize(("path", "key", "where"), [
+    ((), "bigqeury", "gateway.yaml"),
+    ((), "feedbacks", "gateway.yaml"),
+    (("server",), "disable_run_querry", "server"),
+    (("bigquery",), "strict_flat_schemas", "bigquery"),
+    (("bigquery", "limits"), "max_rows_per_query", "bigquery.limits"),
+    (("bigquery", "limits"), "result_cache_seconds", "bigquery.limits"),
+    (("auth",), "default_group", "auth"),
+    (("telemetry",), "log_refused_sqls", "telemetry"),
+    (("feedback",), "enable", "feedback"),
+    (("triage",), "max_bytes_billed_gb", "triage"),
+    (("demand",), "issue_repository", "demand"),
+    (("whats_new",), "max_age", "whats_new"),
+    (("tables", 0), "partition_column", r"tables\[1\]"),
+    (("tables", 0, "columns", 4), "personal", r"tables\[1\]\.columns\[5\]"),
+    (("metrics", 0), "sql_expression", r"metrics\[1\]"),
+    (("policies", 1), "unless_group", r"policies\[2\]"),
+])
+def test_unknown_gateway_keys_fail_the_load_naming_their_section(tmp_path, path, key, where):
+    with pytest.raises(ValueError, match=rf"Unknown `{where}` keys: \['{key}'\]"):
+        load_gateway_config(_standalone_edited(tmp_path, _put(path, key)))
+
+
+@pytest.mark.parametrize(("section", "extra", "where"), [
+    ("concepts", [{"title": "Order", "descriptoin": "x"}], r"concepts\[1\]"),
+    ("bigquery", {"allowed_datasets": [{"project": "acme-dwh", "dataset": "curated", "region": "EU"}]},
+     r"bigquery\.allowed_datasets\[1\]"),
+])
+def test_unknown_keys_in_list_entries_fail_the_load(tmp_path, section, extra, where):
+    def edit(doc):
+        if section == "bigquery":
+            doc["bigquery"].update(extra)
+        else:
+            doc[section] = extra
+    with pytest.raises(ValueError, match=rf"Unknown `{where}` keys"):
+        load_gateway_config(_standalone_edited(tmp_path, edit))
+
+
+def test_stringline_section_rejects_unknown_keys(tmp_path):
+    root = tmp_path / "acme"
+    shutil.copytree(ROOT / "examples" / "acme-commerce", root)
+    gateway = root / "gateway.yaml"
+    gateway.write_text(gateway.read_text(encoding="utf-8").replace(
+        'estate_dir: "."', 'estate_dir: "."\n  dataset_maps: {}'), encoding="utf-8")
+    with pytest.raises(ValueError, match=r"Unknown `stringline` keys: \['dataset_maps'\]"):
+        load_gateway_config(gateway)
+
+
+def test_every_shipped_gateway_yaml_uses_only_known_keys(tmp_path):
+    # Only the directories the repo ships: an operator's own `estate/gateway.yaml` (deploy guide) is not ours to load.
+    configs = sorted(p for top in ("examples", "tests/fixtures", "evals") for p in (ROOT / top).rglob("gateway*.yaml")
+                     if not {"node_modules", ".venv", "dist"} & set(p.parts))
+    assert {p.relative_to(ROOT).as_posix() for p in configs} >= {
+        "examples/standalone/gateway.yaml", "examples/acme-commerce/gateway.yaml", "evals/estate/gateway.yaml",
+        "tests/fixtures/acme-observatory/gateway.yaml",
+    }
+    for path in configs:
+        load_gateway_config(path)
+    landing = (ROOT / "site" / "src" / "pages" / "index.astro").read_text(encoding="utf-8")
+    (literal,) = re.findall(r"const gatewayYaml = `(.*?)`;", landing, flags=re.S)
+    (tmp_path / "gateway.yaml").write_text(literal, encoding="utf-8")
+    load_gateway_config(tmp_path / "gateway.yaml")
+
+
+def test_inspect_prints_the_effective_limits(tmp_path, capsys):
+    from refdesk.cli import main
+
+    def inspect(path) -> dict:
+        with pytest.raises(SystemExit) as exc:
+            main(["inspect", "--config", str(path)])
+        assert exc.value.code == 0
+        return json.loads(capsys.readouterr().out)["effective_limits"]
+
+    assert inspect(STANDALONE_CONFIG) == {
+        "max_bytes_billed_gib": 10.0, "max_bytes_billed": 10 * 2**30, "max_dry_run_bytes": None,
+        "max_rows": 1000, "default_rows": 200, "query_timeout_s": 60.0, "max_sql_chars": 100_000,
+        "result_cache_s": 300, "max_partition_span_days": None, "actor_requests_per_minute": None,
+        "strict_flat_schema": False, "disable_run_query": False,
+    }
+    tuned = _standalone_edited(tmp_path, lambda doc: (
+        doc["bigquery"]["limits"].update(max_bytes_billed_gib=0.5, max_dry_run_bytes=2**28, max_rows=50,
+                                         result_cache_s=0, max_partition_span_days=31, actor_requests_per_minute=20),
+        doc["bigquery"].update(strict_flat_schema=True), doc["server"].update(disable_run_query=True)))
+    assert inspect(tuned) == {
+        "max_bytes_billed_gib": 0.5, "max_bytes_billed": 2**29, "max_dry_run_bytes": 2**28,
+        "max_rows": 50, "default_rows": 50, "query_timeout_s": 60.0, "max_sql_chars": 100_000,
+        "result_cache_s": 0, "max_partition_span_days": 31, "actor_requests_per_minute": 20,
+        "strict_flat_schema": True, "disable_run_query": True,
+    }
+
+
+def test_gcloudignore_keeps_connector_keys_out_of_the_cloud_build_upload(tmp_path):
+    # gcloud reads .gcloudignore with .gitignore syntax and then ignores .gitignore, so check it with git's matcher.
+    import subprocess
+
+    (tmp_path / ".gitignore").write_text((ROOT / ".gcloudignore").read_text(encoding="utf-8"), encoding="utf-8")
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    candidates = [
+        "keys.json", "terraform/keys.json", "estate/keys.json", "examples/acme-commerce/keys.json",
+        "refdesk.key.json", "terraform/prod.key.json", ".env", "terraform/.env.local",
+        "Dockerfile", "cloudbuild.yaml", "pyproject.toml", "src/refdesk/cli.py", "estate/gateway.yaml",
+        "examples/acme-commerce/gateway.yaml", "terraform/main.tf",
+    ]
+    result = subprocess.run(["git", "-C", str(tmp_path), "check-ignore", "--no-index", "--stdin"],
+                            input="\n".join(candidates), capture_output=True, text=True, check=False)
+    assert set(result.stdout.split()) == set(candidates[:8])
+    assert {"keys.json", "*.key.json"} <= set((ROOT / ".gitignore").read_text(encoding="utf-8").split())
+
+
+DEPLOY_GUIDE = ROOT / "site" / "src" / "content" / "docs" / "docs" / "deploy-gcp.mdx"
+
+
+def test_deploy_guide_stages_connector_keys_in_a_private_unique_temp_file():
+    # A fixed /tmp name can be pre-created or shared by two rollouts; mktemp makes a new 0600 file each time.
+    guide = DEPLOY_GUIDE.read_text(encoding="utf-8")
+    for line in ('KEYS_FILE="$(mktemp)"', '${EDITOR:-vi} "$KEYS_FILE" && test -s "$KEYS_FILE" &&',
+                 '--data-file="$KEYS_FILE"', 'rm -f "$KEYS_FILE"'):
+        assert line in guide
+    assert "/tmp/refdesk-keys.json" not in guide and "umask" not in guide
+
+
+_FAKE_EDITORS = {
+    "vi": 'printf \'{"acme": {"key": "k"}}\' > "$1"',  # EDITOR unset
+    "code": '[ "$1" = --wait ] && shift; printf \'{"acme": {"key": "k"}}\' > "$1"',  # EDITOR='code --wait'
+    "quit-unsaved": "exit 0",
+    "crash": 'printf \'{"acme": \' > "$1"; exit 1',
+}
+
+
+@pytest.mark.parametrize(("editor", "uploaded"), [
+    (None, True), ("code --wait", True), ("quit-unsaved", False), ("crash", False),
+])
+def test_deploy_guide_uploads_connector_keys_only_after_a_clean_edit_and_always_deletes_them(tmp_path, editor, uploaded):
+    """The guide's own snippet, run by bash with stand-in editors and gcloud: an unset EDITOR falls back to vi, an
+    EDITOR with arguments works, an empty or failed edit uploads nothing, and the keys file never outlives it."""
+    import os
+    import subprocess
+
+    guide = DEPLOY_GUIDE.read_text(encoding="utf-8")
+    snippet = re.search(r'```bash\n(KEYS_FILE="\$\(mktemp\)".*?)```', guide, re.S).group(1)
+    bin_dir, temp_dir, log = tmp_path / "bin", tmp_path / "tmp", tmp_path / "gcloud.log"
+    bin_dir.mkdir()
+    temp_dir.mkdir()
+    stand_ins = {
+        **_FAKE_EDITORS,
+        # Logs its arguments, then the file its last one (--data-file) names.
+        "gcloud": f'printf "%s\\n" "$@" > {shlex.quote(str(log))}; for a; do :; done; cat "${{a#--data-file=}}" >> {shlex.quote(str(log))}',
+        # The real mktemp, in a directory this test can inspect (macOS's ignores TMPDIR).
+        "mktemp": f'exec /usr/bin/mktemp {shlex.quote(str(temp_dir))}/tmp.XXXXXXXX',
+    }
+    for name, body in stand_ins.items():
+        (bin_dir / name).write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+        (bin_dir / name).chmod(0o755)
+    env = {"PATH": f"{bin_dir}{os.pathsep}/usr/bin{os.pathsep}/bin"}
+    if editor:
+        env["EDITOR"] = editor
+    subprocess.run(["bash", "-c", snippet], env=env, check=False, capture_output=True, timeout=30)
+    assert log.exists() is uploaded
+    if uploaded:
+        assert re.fullmatch(rf'secrets\nversions\nadd\nrefdesk-keys\n--project=acme-analytics-mcp\n'
+                            rf'--data-file={re.escape(str(temp_dir))}/tmp\.\w+\n{{"acme": {{"key": "k"}}}}',
+                            log.read_text(encoding="utf-8"))
+    assert list(temp_dir.iterdir()) == []
 
 
 def _standalone_with(tmp_path: Path, **sections) -> Path:

@@ -23,9 +23,11 @@ Built on [`@cloudflare/workers-oauth-provider`](https://github.com/cloudflare/wo
    protected resource metadata, identifies itself with a
    [client metadata document or registers at `/register`](#client-registration-cimd-and-dcr),
    and opens `/authorize`.
-2. The Worker shows a consent page naming the client and the host that will receive
-   access. The client's name is self-asserted, so the page says it is not verified. For a
-   CIMD client it also shows the domain its metadata document comes from.
+2. The Worker shows a consent page naming the client, the host that will receive
+   access, the full redirect URI (as percent-encoded ASCII, so a bidi control or a
+   look-alike letter in its path cannot disguise it) and the client ID. The client's name is self-asserted,
+   so the page says it is not verified. For a CIMD client it also shows the domain its
+   metadata document comes from; any other client gets an **unverified app** warning.
    Nothing is sent to the identity provider until the user selects **Continue**.
 3. On **Continue**, the Worker creates a random `state`, OIDC `nonce` and PKCE verifier,
    stores them encrypted in `OAUTH_KV` for 10 minutes, binds them to the browser with
@@ -71,6 +73,38 @@ Clients register in one of two ways:
   and refreshes. If the document cannot be fetched or is invalid, the user gets a plain
   error page.
 - **Dynamic Client Registration (DCR)** at `/register`, for clients without CIMD.
+  `DISABLE_DCR: "true"` turns it off: the authorization server metadata drops
+  `registration_endpoint` and `/register` answers `404`. CIMD clients, and clients
+  registered before you turned DCR off, keep signing in. Because a DCR client picks its
+  own name, ID and redirect URI, the consent page marks every client without a CIMD
+  domain as unverified and shows its full redirect URI and client ID. A redirect URI
+  longer than 2,048 characters as written or percent-encoded is refused: by DCR
+  (`invalid_redirect_uri`), and by `/authorize`, consent and the callback (`400`, no
+  redirect) for a client listed by CIMD or registered another way, or a loopback client
+  whose port pushes it past the limit. The consent page always prints the address whole.
+
+`ALLOWED_REDIRECT_HOSTS` limits where access can be sent: a comma-separated list of
+exact hostnames, such as `claude.ai,localhost`. `localhost` and `127.0.0.1` are the only
+non-public entries; schemes, ports, paths and wildcards fail the configuration. With it
+set, a redirect URI is allowed only as `https` on a listed host, or `http` on a listed
+`localhost` or `127.0.0.1`; a custom scheme never counts, even on a listed host
+(`myapp://client.example/cb`). DCR refuses a client whose `https` or `http` redirect URIs
+are not all allowed (`invalid_redirect_uri`), and `/authorize`, the consent form and the
+callback refuse any client whose redirect URI is not allowed, CIMD and earlier
+registrations included, with an error page instead of a redirect. Empty or unset allows
+every host.
+
+- **Private-use callbacks.** DCR ignores a private-use redirect URI listed beside allowed
+  ones, as Cursor lists `cursor://anysphere.cursor-mcp/oauth/callback` beside its `https`
+  callback: the Worker never sends a code to one, and a client that lists only private-use
+  URIs is refused (`invalid_client_metadata`).
+- **Ports.** A listed host allows any port: `https://client.example:8443/cb` passes with
+  `client.example` listed, and a local client on `localhost` may use any port.
+- **What cannot be listed.** `[::1]` and hosts with an internationalized (`xn--`) top-level domain
+  fail the configuration; list `127.0.0.1` or `localhost` instead.
+- **Existing grants.** Setting it does not revoke grants issued before: their access
+  tokens, and refresh tokens if refresh is on, keep working until they expire. Revoke
+  them in `OAUTH_KV` ([Revoke grants in KV](#revoke-grants-in-kv)) to cut them off at once.
 
 CIMD needs the `global_fetch_strictly_public` compatibility flag, which `wrangler.jsonc`
 sets. The Worker turns CIMD on only when the running Worker reports that flag. Without
@@ -140,6 +174,8 @@ groups. To give a user groups directly, key `USER_GROUPS_JSON` by their object I
 | `USER_GROUPS_JSON` | var or secret | `{"alice@acme.example":["group:default/analytics"]}` | Groups per user; replaces Entra token groups for that user |
 | `DEFAULT_DOMAIN_GROUPS` | var | `group:default/analytics` | Groups for allowed users with no other groups |
 | `FORWARD_REQUESTER_EMAIL` | var | `false` | `true` adds the verified Google email to each Refdesk JWT; see below |
+| `DISABLE_DCR` | var | `false` | `true` turns off Dynamic Client Registration at `/register`; see [Client registration](#client-registration-cimd-and-dcr) |
+| `ALLOWED_REDIRECT_HOSTS` | var | `claude.ai,localhost` | Exact hostnames client redirect URIs may use; empty or unset allows any; see [Client registration](#client-registration-cimd-and-dcr) |
 | `REFRESH_TOKEN_TTL_SECONDS` | var | `"0"` | `"0"`, the default when unset or empty, issues no refresh tokens. A whole number of seconds from `"960"` to `"2592000"` (30 days) opts in to refresh for that long after the code exchange; see [Token lifetimes](#token-lifetimes-and-refresh). In `wrangler.jsonc` use a quoted string. |
 | `REFDESK_ORIGIN` | var | `https://acme-refdesk.example` | Cloud Run origin, HTTPS, no path |
 | `REFDESK_AUDIENCE` | var | `https://mcp.acme.example/mcp` | This Worker's MCP URL: the OAuth resource and the JWT audience |

@@ -13,6 +13,10 @@ tests/
 **/*.tfstate
 **/*.tfstate.*
 **/.env
+**/.env.*
+# Connector keys left in an estate directory never reach the image (parity with .gcloudignore).
+**/keys.json
+**/*.key.json
 **/.DS_Store
 evals/
 .eval-runs/

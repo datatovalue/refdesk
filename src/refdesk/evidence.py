@@ -258,6 +258,32 @@ def _denied_resource_matches(
     return requests_whole_table(table_names)
 
 
+_FAILED_QUERY_EVENTS = ("query_rejected", "query_error", "policy_denied")
+_QUERY_TOOLS = ("run_query", "run_metric")
+_LOOKUP_EVENTS = ("metric_lookup", "concept_lookup", "table_inspect")
+
+
+def _is_failed_query(row: dict[str, Any]) -> bool:
+    """A refused or failed query. A policy denial is one only when a query tool logged it: a denied describe_table,
+    get_metric or get_concept is friction, not a failed query. run_query denials name their tool from 0.3.1 on; an
+    older one without a tool counts when it carries a SQL fingerprint, which only query tools log."""
+    event = row.get("event")
+    if event != "policy_denied":
+        return event in _FAILED_QUERY_EVENTS
+    tool = row.get("tool")
+    return tool in _QUERY_TOOLS if tool else bool(row.get("sql_fingerprint"))
+
+
+def _is_friction(row: dict[str, Any], related_job_id: str) -> bool:
+    event = row.get("event")
+    return (
+        event in _FAILED_QUERY_EVENTS
+        or event == "feedback"
+        or (event in _LOOKUP_EVENTS and row.get("found") is False)
+        or bool(related_job_id and row.get("job_id") == related_job_id)
+    )
+
+
 def fetch_telemetry_evidence(
     bq_client: bigquery.Client,
     config: GatewayConfig,
@@ -347,7 +373,8 @@ def fetch_telemetry_evidence(
         params.append(bigquery.ScalarQueryParameter("client", "STRING", fb.client))
     where_match = "\n            OR ".join(predicates)
     sql = f"""
-        SELECT event, client, actor_id, job_id, error_class, sql_fingerprint, policy_rule, denied_resource, refused_sql
+        SELECT event, client, actor_id, job_id, error_class, sql_fingerprint, policy_rule, denied_resource, refused_sql,
+          found, tool
         FROM `{config.billing_project}.mcp_telemetry.v_events`
         WHERE timestamp >= TIMESTAMP_SUB(@fb_time, INTERVAL @window_days DAY)
           AND timestamp <= TIMESTAMP_ADD(@fb_time, INTERVAL 2 HOUR)
@@ -368,6 +395,9 @@ def fetch_telemetry_evidence(
                 target_dataset_ids=target_dataset_ids, tokens=tokens, policy_rule=row.get("policy_rule"),
             )
         ]
+    # Only friction is demand: a refused, failed or denied attempt, a lookup that found nothing, feedback, or the job
+    # the feedback names. Healthy traffic on the same tables (answered queries, successful lookups) is not.
+    rows = [row for row in rows if _is_friction(row, fb.related_job_id)]
     actors = set()
     shared_clients = set()
     for row in rows:
@@ -384,7 +414,7 @@ def fetch_telemetry_evidence(
     return TelemetryEvidence(
         unique_actors=len(actors) + len(shared_clients),
         related_events_30d=len(rows),
-        failed_query_count=sum(row["event"] in ("query_rejected", "query_error") for row in rows),
+        failed_query_count=sum(_is_failed_query(row) for row in rows),
         error_classes=values("error_class"),
         sql_fingerprints=values("sql_fingerprint"),
         related_job_ids=values("job_id"),

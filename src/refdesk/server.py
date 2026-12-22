@@ -34,7 +34,7 @@ import re
 import threading
 import time
 from collections import OrderedDict, deque
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from concurrent.futures import Future
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
@@ -394,6 +394,30 @@ def _with_cursor(result: dict[str, Any], next_cursor: str | None) -> dict[str, A
     if next_cursor:
         result["next_cursor"] = next_cursor
     return result
+
+
+class _LazyEntries(Sequence):
+    """Listing entries each built on first read, once: a `list_tables` page reads live BigQuery metadata only for the
+    tables it measures, never for the unread rest of the catalog."""
+
+    def __init__(self, keyed: list[tuple[str, Callable[[], dict[str, Any]]]]) -> None:
+        self.keys = [key for key, _ in keyed]  # each entry's unique key, known before the entry is built
+        self._builders = [build for _, build in keyed]
+        self._built: dict[int, dict[str, Any]] = {}
+
+    def __len__(self) -> int:
+        return len(self._builders)
+
+    def __getitem__(self, index):  # type: ignore[override]
+        if isinstance(index, slice):
+            return [self[i] for i in range(*index.indices(len(self)))]
+        if index < 0:
+            index += len(self)
+        if not 0 <= index < len(self):
+            raise IndexError(index)
+        if index not in self._built:
+            self._built[index] = self._builders[index]()
+        return self._built[index]
 
 
 class _Output(BaseModel):
@@ -831,8 +855,18 @@ class GatewayRuntime:
         return fields, data_as_of, sla_seconds
 
     def list_tables(self) -> dict[str, Any]:
+        """The whole catalog for this caller, every entry read: the MCP tool pages `table_catalog` instead."""
+        listing, entries = self.table_catalog()
+        return {**listing, "tables": list(entries)}
+
+    def table_catalog(self) -> tuple[dict[str, Any], _LazyEntries]:
+        """The `list_tables` listing for this caller (its `tables` still empty) and its entries in order.
+
+        Which tables are listed is settled here from contracts, policy and dataset listings alone; each entry reads
+        its live BigQuery metadata only when first read, so a page costs one `tables.get` per table it measures,
+        never one per table in the catalog."""
         groups = self._groups()
-        out: list[dict[str, Any]] = []
+        builders: list[tuple[str, Callable[[], dict[str, Any]]]] = []  # (fq_name, entry builder)
         seen_fq: set[str] = set()
 
         strict = self.config.strict_flat_schema
@@ -842,26 +876,7 @@ class GatewayRuntime:
             if strict and not spec.columns:
                 continue
             seen_fq.add(spec.physical_key)
-            live = self._live_table_meta(spec.fq_name) or {}
-            is_view = spec.physical_type == "view" or bool(live.get("is_view"))
-            partition, _ = self._visible_layout(spec, live, self._strict_served(spec, groups, live) if strict else set())
-            entry = {
-                "table": spec.short_name,
-                "fq_name": spec.fq_name,
-                "dataset_id": spec.dataset_id,
-                "physical_type": spec.physical_type,
-                "description": (spec.description or live.get("bq_description", ""))[:400],
-                "instructions": spec.instructions[:400],
-                "owner": spec.owner,
-                "freshness_sla": spec.freshness,
-                "partition_field": partition,
-                "require_partition_filter": spec.require_partition_filter or bool(live.get("require_partition_filter")),
-                "rows": None if is_view else live.get("rows"),
-                "last_refreshed_utc": None if is_view else live.get("last_refreshed_utc"),
-            }
-            if is_view:
-                entry["metadata_note"] = self._view_metadata_note()
-            out.append(entry)
+            builders.append((spec.fq_name, functools.partial(self._declared_catalog_entry, spec, groups)))
 
         # 2. If standalone mode without explicit table contracts, discover from allowed_datasets (never under the strict
         # profile, which serves no undeclared table)
@@ -870,25 +885,12 @@ class GatewayRuntime:
             for proj, ds in self.config.allowed_datasets:
                 try:
                     for item in self.bq.list_tables(f"{proj}.{ds}"):
-                        fq = f"{proj}.{ds}.{item.table_id}"
                         if physical_key(proj, ds, item.table_id) in seen_fq:
                             continue
                         spec = TableSpec(dataset_id=f"{ds}.{item.table_id}", project=proj, dataset=ds, table=item.table_id)
                         if not self.policy.can_access_table(groups, spec).allowed:
                             continue
-                        live = self._live_table_meta(fq) or {}
-                        entry = {
-                            "table": spec.short_name,
-                            "fq_name": spec.fq_name,
-                            "dataset_id": spec.dataset_id,
-                            "physical_type": "table",
-                            "description": (live.get("bq_description") or "")[:400],
-                            "rows": live.get("rows"),
-                            "last_refreshed_utc": live.get("last_refreshed_utc"),
-                        }
-                        if live.get("is_view"):
-                            entry["metadata_note"] = self._view_metadata_note()
-                        out.append(entry)
+                        builders.append((spec.fq_name, functools.partial(self._discovered_catalog_entry, spec)))
                 except Exception:
                     discovery_failed = True
 
@@ -900,17 +902,58 @@ class GatewayRuntime:
                 "actor_groups": list(groups),
                 "tool": "list_tables",
                 "found": True,
-                "rows_returned": len(out),
+                "rows_returned": len(builders),
             }
         )
         # claude.ai ignores server.instructions for custom connectors, so estate notes travel here.
-        result: dict[str, Any] = {"estate_notes": self.config.instructions_extra.strip(), "tables": out}
+        listing: dict[str, Any] = {"estate_notes": self.config.instructions_extra.strip(), "tables": []}
         whats_new = self._whats_new(groups)
         if whats_new:
-            result["whats_new"] = whats_new
-        if not out:
-            result["hint"] = self._empty_catalog_hint(discovery_failed)
-        return result
+            listing["whats_new"] = whats_new
+        if not builders:
+            listing["hint"] = self._empty_catalog_hint(discovery_failed)
+        return listing, _LazyEntries(builders)
+
+    def _declared_catalog_entry(self, spec: TableSpec, groups: tuple[str, ...]) -> dict[str, Any]:
+        live = self._live_table_meta(spec.fq_name) or {}
+        is_view = spec.physical_type == "view" or bool(live.get("is_view"))
+        strict = self.config.strict_flat_schema
+        partition, _ = self._visible_layout(spec, live, self._strict_served(spec, groups, live) if strict else set())
+        entry = {
+            "table": spec.short_name,
+            "fq_name": spec.fq_name,
+            "dataset_id": spec.dataset_id,
+            "physical_type": spec.physical_type,
+            "description": (spec.description or live.get("bq_description", ""))[:400],
+            "instructions": spec.instructions[:400],
+            "owner": spec.owner,
+            "freshness_sla": spec.freshness,
+            "partition_field": partition,
+            "require_partition_filter": spec.require_partition_filter or bool(live.get("require_partition_filter")),
+            "rows": None if is_view else live.get("rows"),
+            "last_refreshed_utc": None if is_view else live.get("last_refreshed_utc"),
+        }
+        if is_view:
+            entry["metadata_note"] = self._view_metadata_note()
+        return entry
+
+    def _discovered_catalog_entry(self, spec: TableSpec) -> dict[str, Any]:
+        try:
+            live = self._live_table_meta(spec.fq_name) or {}
+        except Exception:  # a discovered table whose metadata read fails is still listed, as discovery always did
+            live = {}
+        entry = {
+            "table": spec.short_name,
+            "fq_name": spec.fq_name,
+            "dataset_id": spec.dataset_id,
+            "physical_type": "table",
+            "description": (live.get("bq_description") or "")[:400],
+            "rows": live.get("rows"),
+            "last_refreshed_utc": live.get("last_refreshed_utc"),
+        }
+        if live.get("is_view"):
+            entry["metadata_note"] = self._view_metadata_note()
+        return entry
 
     def _empty_catalog_hint(self, discovery_failed: bool) -> str:
         """Why `list_tables` found no table: discovery failed, this caller has no grant, or nothing was discovered.
@@ -1309,7 +1352,8 @@ class GatewayRuntime:
         groups = self._groups()
         actor_id = current_actor_id.get()
         tool = "run_query" if metric is None else "run_metric"
-        # run_query events stay exactly as they were; run_metric events name the tool and the metric.
+        # run_metric events name the tool and the metric; run_query events name no tool, except a policy denial, which
+        # names it so demand evidence can tell a denied query from a denied metadata lookup.
         extras: dict[str, Any] = (
             {} if metric is None
             else {"tool": tool, "metric_query": metric.metric.metric_id[:160], "matched_metrics": [metric.metric.metric_id[:160]]}
@@ -1582,6 +1626,7 @@ class GatewayRuntime:
                     "actor_id": actor_id,
                     "actor_groups": list(groups),
                     **extras,
+                    **({"tool": tool} if denied else {}),
                     "sql_fingerprint": fp,
                     "question_category": question_category,
                     "error_class": exc.error_class,
@@ -1903,25 +1948,26 @@ def create_mcp_server(config: GatewayConfig, bq_client: Any | None = None, *, cu
     def listing_page(
         tool: str, cursor: str, params: dict[str, Any], discover: Callable[[], tuple[Any, ...]],
     ) -> CallToolResult:
-        """One page of a gateway listing. `discover()` returns its items, their unique key, the listing revision and
-        the page builder; it runs only once a cursor's signature, version and tool check out, so a malformed or forged
-        cursor never reaches the catalog or BigQuery. Listings are recomputed under this caller's own grants on every
+        """One page of a gateway listing. `discover()` returns its items, their unique keys in the same order, the
+        listing revision and the page builder; it runs only once a cursor's signature, version and tool check out, so
+        a malformed or forged cursor never reaches the catalog or BigQuery. Cursors are placed and resumed over the
+        keys alone, so `page` reads only the items it measures (`list_tables` entries read BigQuery when read). Listings are recomputed under this caller's own grants on every
         call; a cursor resumes only for the same client, actor, groups, visible tools (after selectors), policy,
         listing revision and arguments, after the last item it returned."""
         try:
             if cursor:
                 verify_cursor(signer, cursor, tool=tool)
-            items, key, revision, build = discover()
+            items, keys, revision, build = discover()
             binding = binding_digest(
                 client=current_client.get(), actor=current_actor_id.get(), groups=rt._groups(),
                 visible_tools=visible_tools(tool_names), config_digest=config.config_digest, listing_revision=revision,
                 tool=tool, params=params,
             )
-            start = resume_offset(items, decode_cursor(signer, cursor, tool=tool, binding=binding), key) if cursor else 0
+            start = resume_offset(keys, decode_cursor(signer, cursor, tool=tool, binding=binding), str) if cursor else 0
             return tool_result(page(
                 items, start, build, stamp_reserve=reserve,
                 make_cursor=lambda end: encode_cursor(
-                    signer, tool=tool, binding=binding, position=list_position(items, end, key),
+                    signer, tool=tool, binding=binding, position=list_position(keys, end, str),
                 ),
             ))
         except CursorError:
@@ -1950,11 +1996,12 @@ def create_mcp_server(config: GatewayConfig, bq_client: Any | None = None, *, cu
     )
     def list_tables(cursor: Cursor = "") -> Annotated[CallToolResult, ListTablesOutput]:
         def discover() -> tuple[Any, ...]:
-            listing = rt.list_tables()
+            # Entries read live metadata as `page` measures them: only this page's tables reach BigQuery.
+            listing, entries = rt.table_catalog()
             visible = sorted(spec.physical_key for spec in rt.policy.visible_tables(rt._groups()))
             header = {name: value for name, value in listing.items() if name != "tables"}
             return (  # keyed by the exact name: `curated.Orders` and `curated.orders` are two tables
-                listing["tables"], lambda entry: entry["fq_name"], listing_revision([visible, header]),
+                entries, entries.keys, listing_revision([visible, header]),
                 lambda tables, next_cursor: _with_cursor({**listing, "tables": tables}, next_cursor),
             )
 
@@ -1985,7 +2032,8 @@ def create_mcp_server(config: GatewayConfig, bq_client: Any | None = None, *, cu
             # outlive.
             contract = {name: value for name, value in described.items() if name not in ("rows", "last_refreshed_utc")}
             return (
-                described["columns"], lambda column: column["name"].lower(), listing_revision(contract),
+                described["columns"], [column["name"].lower() for column in described["columns"]],
+                listing_revision(contract),
                 lambda columns, next_cursor: _with_cursor({**described, "columns": columns}, next_cursor),
             )
 
@@ -2018,7 +2066,7 @@ def create_mcp_server(config: GatewayConfig, bq_client: Any | None = None, *, cu
             # Metric definitions are outside config_digest: any change to a visible one ends its open cursors.
             definitions = [dataclasses.asdict(m) for m in config.metrics if rt.semantic.is_metric_visible(m, groups)]
             return (
-                metrics, lambda metric: metric["metric_id"], listing_revision(definitions),
+                metrics, [metric["metric_id"] for metric in metrics], listing_revision(definitions),
                 lambda items, next_cursor: _with_cursor({"metrics": items}, next_cursor),
             )
 

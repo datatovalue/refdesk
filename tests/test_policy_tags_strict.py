@@ -764,6 +764,56 @@ def test_strict_profile_refuses_a_contracted_scalar_the_warehouse_holds_as_a_con
     assert GatewayRuntime(relaxed, bq_client=swapped).run_query(sql)["rows"] == [{"label": "web"}]
 
 
+def test_strict_profile_refuses_an_ingestion_time_partition_and_the_ticket_says_so_listed_or_not(tmp_path):
+    """tables.get never returns `_PARTITIONTIME`, so the live-schema check refuses it even once the contract lists it:
+    the ticket says so instead of asking for a contract change that would not help."""
+    from refdesk.triage import ColumnLocation, FeedbackInput, TelemetryEvidence, synthesize_ticket
+
+    note = (
+        "-- bigquery.strict_flat_schema checks every column a query reads against BigQuery's live table schema,\n"
+        "-- which never lists the ingestion-time pseudo-column _PARTITIONTIME, so Refdesk refuses this check even\n"
+        "-- once the column contract lists it: run it directly in BigQuery, or partition the table on a column of\n"
+        "-- its schema.\n"
+        "SELECT `order_date`, `orders`, `sessions`, `net_revenue_eur`\n"
+    )
+    feedback = FeedbackInput(
+        feedback_id="fb_0123456789abcdef", kind="wrong_number", urgency="normal", summary="Orders look off.",
+        missing_entity="orders", related_tables=("curated.orders_daily",),
+    )
+    match = [ColumnLocation("acme-dwh", "curated", "orders_daily", "orders", "INT64", "curated")]
+    pseudo = {"name": "_PARTITIONTIME", "type": "TIMESTAMP", "description": "Ingestion time"}
+
+    def partitioned_on_ingestion_time(*, listed, strict=True):
+        """orders_daily partitioned on `_PARTITIONTIME`, without the executable metric bounded on order_date."""
+        path = write_config(tmp_path, strict=strict, table_keys={"partition_field": "_PARTITIONTIME"},
+                            columns=[pseudo] if listed else [])
+        doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+        doc.pop("metrics")
+        path.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+        return load_gateway_config(path)
+
+    for listed in (False, True):
+        config = partitioned_on_ingestion_time(listed=listed)
+        ticket = synthesize_ticket(config=config, feedback=feedback, telemetry=TelemetryEvidence(), warehouse_matches=match)
+        assert ticket.root_cause == "schema_or_skill_ambiguity"
+        assert ticket.acceptance_sql.startswith(note)
+    # Listed, the pseudo-column passes Layers 1-3...
+    sql = ticket.acceptance_sql
+    query_guard.check_sql_text(sql, max_chars=config.limits.max_sql_chars)
+    facts = query_guard.analyze_sql_ast(sql, config.data_project, config.default_dataset)
+    query_guard.check_ast_and_policies(facts, config, PolicyEngine(config), ANALYTICS)
+    # ...and run_query still refuses it: the live table's schema (every other column it reads is flat) lacks it.
+    bq = SchemaFake(live=dict(LIVE, sessions="INT64"))
+    with pytest.raises(ToolError, match=r"^Query rejected: Column `_partitiontime` of `curated.orders_daily` is not one flat scalar value"):
+        GatewayRuntime(config, bq_client=bq).run_query(sql)
+    assert _executions(bq) == []
+    # Without the strict profile, the listed pseudo-column needs no note.
+    relaxed = partitioned_on_ingestion_time(listed=True, strict=False)
+    relaxed_sql = synthesize_ticket(
+        config=relaxed, feedback=feedback, telemetry=TelemetryEvidence(), warehouse_matches=match).acceptance_sql
+    assert relaxed_sql.startswith("SELECT ")
+
+
 def test_strict_profile_checks_the_executed_job_schema_before_reading_a_row(tmp_path, caplog):
     config = strict_config(tmp_path)
     sql = f"SELECT orders FROM orders_daily WHERE {WINDOW}"

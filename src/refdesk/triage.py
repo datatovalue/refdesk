@@ -4,10 +4,13 @@ from __future__ import annotations
 import hashlib
 import re
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from refdesk.config import ColumnSpec, GatewayConfig, TableSpec
+from refdesk.config import ColumnSpec, GatewayConfig, TableSpec, canonical_type
 from refdesk.mcp_common import sanitize_control_and_bidi
+
+if TYPE_CHECKING:
+    from refdesk.policy import PolicyEngine
 
 _UNKNOWN_PRIVACY = "unclassified"
 _PRIVACY_REVIEW = "WARNING: unclassified upstream column — verify PII/privacy status and aggregation grain before exposing"
@@ -139,7 +142,7 @@ class SynthesizedTicket:
             if values := self.demand_evidence.get(key):
                 formatted = ", ".join(_inline_code(value) for value in values)
                 lines.append(f"- **{label}:** {formatted}")
-        for key, label in (("impact", "Impact"), ("goal", "Goal")):
+        for key, label in (("impact", "Impact"), ("goal", "Goal"), ("suggested_grain", "Suggested grain")):
             if value := self.demand_evidence.get(key):
                 lines.append(f"- **{label}:** {_markdown_line(value)}")
         for quote in self.demand_evidence.get("summary_quotes", []):
@@ -297,6 +300,100 @@ def _resolve_owner(config: GatewayConfig, related_tables: tuple[str, ...]) -> st
     return "@data-team"
 
 
+_ACCEPTANCE_DAYS = 7
+_MAX_ACCEPTANCE_COLUMNS = 10
+
+
+# Ingestion-time partitioning's pseudo-columns have fixed types. The gateway refuses them like any other column
+# until the table's column contract lists them, and always under `strict_flat_schema`, whose live-schema check never
+# finds them; BigQuery selects them only under an alias.
+_PSEUDO_PARTITION_TYPES = {"_PARTITIONTIME": "TIMESTAMP", "_PARTITIONDATE": "DATE"}
+_PSEUDO_PARTITION_ALIASES = {"_PARTITIONTIME": "partition_time", "_PARTITIONDATE": "partition_date"}
+_PLAIN_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def _ident(name: str) -> str:
+    """`name` as a quoted BigQuery identifier, so reserved words (`group`), names starting with a digit and
+    other names that are not plain identifiers still parse."""
+    return "`" + name.replace("\\", "\\\\").replace("`", "\\`") + "`"
+
+
+def _partition_type(spec: TableSpec) -> str:
+    """The canonical type of `spec`'s partition column; DATE when the contract does not type it."""
+    field_name = spec.partition_field or ""
+    if field_name.upper() in _PSEUDO_PARTITION_TYPES:
+        return _PSEUDO_PARTITION_TYPES[field_name.upper()]
+    column = spec.column_map().get(field_name.lower())
+    return (canonical_type(column.data_type) if column else None) or "DATE"
+
+
+def _partition_filter(spec: TableSpec | None, config: GatewayConfig) -> str:
+    """A WHERE condition on `spec`'s partition column that BigQuery type-checks and the gateway's partition guard
+    accepts: the last 7 partition dates (fewer under a smaller `max_partition_span_days`), bounded on both sides
+    as the guard's own example is, with bounds of the column's contracted type. A TIMESTAMP or DATETIME range starts
+    at midnight UTC of its first date, so even a one-day span reads all of today. An integer-range partition gets
+    placeholders the engineer replaces, since no range follows from the contract. Empty when the table needs no
+    partition filter."""
+    if spec is None or not (spec.require_partition_filter and spec.partition_field):
+        return ""
+    days = min(_ACCEPTANCE_DAYS, config.limits.max_partition_span_days or _ACCEPTANCE_DAYS)
+    column, kind = _ident(spec.partition_field), _partition_type(spec)
+    if kind == "INT64":
+        return f"{column} BETWEEN <min_partition_int> AND <max_partition_int> /* replace with a valid INT64 partition range */"
+    first_date = f"DATE_SUB(CURRENT_DATE(), INTERVAL {days - 1} DAY)"
+    if kind == "TIMESTAMP":  # BigQuery does not coerce DATE to TIMESTAMP
+        return f"{column} BETWEEN CAST({first_date} AS TIMESTAMP) AND CURRENT_TIMESTAMP()"
+    if kind == "DATETIME":
+        return f"{column} BETWEEN CAST({first_date} AS DATETIME) AND CURRENT_DATETIME()"
+    return f"{column} BETWEEN {first_date} AND CURRENT_DATE()"
+
+
+def _partition_note(spec: TableSpec | None, config: GatewayConfig) -> str:
+    """SQL comment lines on why the gateway would still refuse `_partition_filter`'s condition, to head the
+    acceptance SQL; empty when nothing stands in its way."""
+    if spec is None or not (spec.require_partition_filter and spec.partition_field):
+        return ""
+    field_name = spec.partition_field
+    if config.strict_flat_schema and field_name.upper() in _PSEUDO_PARTITION_TYPES:
+        return (
+            "-- bigquery.strict_flat_schema checks every column a query reads against BigQuery's live table schema,\n"
+            f"-- which never lists the ingestion-time pseudo-column {field_name}, so Refdesk refuses this check even\n"
+            "-- once the column contract lists it: run it directly in BigQuery, or partition the table on a column of\n"
+            "-- its schema.\n"
+        )
+    if spec.columns and field_name.upper() in _PSEUDO_PARTITION_TYPES and field_name.lower() not in spec.column_map():
+        return (
+            f"-- Prerequisite: add {field_name} to the column contract of {spec.short_name}. Refdesk refuses a column\n"
+            "-- the contract does not list, ingestion-time pseudo-columns included, so this check fails through Refdesk\n"
+            "-- until then.\n"
+        )
+    if _partition_type(spec) == "INT64" and config.limits.max_partition_span_days:
+        return (
+            "-- bigquery.limits.max_partition_span_days evaluates only date and time partition bounds, so Refdesk\n"
+            "-- refuses this integer-range filter whatever range it covers: run this check directly in BigQuery, or\n"
+            "-- through a Refdesk gateway without a day-span cap.\n"
+        )
+    return ""
+
+
+def _readable_columns(spec: TableSpec | None, engine: PolicyEngine, groups: tuple[str, ...]) -> str:
+    """The first contracted columns `groups` may read on `spec`, quoted; `*` only on a table without a contract,
+    since the gateway refuses `SELECT *` on a contracted one. Pseudo-columns appear only when nothing else is
+    readable, under the alias BigQuery requires to select them; with no readable column at all, `1 AS row_present`."""
+    if spec is None or not spec.columns:
+        return "*"
+    readable = [c.name for c in spec.columns if engine.can_access_column(groups, spec, c).allowed]
+    names = [_ident(name) for name in readable if name.upper() not in _PSEUDO_PARTITION_TYPES] or [
+        f"{_ident(name)} AS {_PSEUDO_PARTITION_ALIASES[name.upper()]}" for name in readable
+    ]
+    return ", ".join(names[:_MAX_ACCEPTANCE_COLUMNS]) or "1 AS row_present"
+
+
+def _where(*conditions: str) -> str:
+    present = [c for c in conditions if c]
+    return f"WHERE {' AND '.join(present)}\n" if present else ""
+
+
 def _compute_priority(fb: FeedbackInput, tel: TelemetryEvidence) -> str:
     if fb.urgency == "high" or fb.impact == "blocked" or tel.unique_actors >= 3 or tel.related_events_30d >= 10:
         return "P1"
@@ -420,7 +517,14 @@ def synthesize_ticket(
                 f"        # {privacy_note}"
             ),
         })
-        acceptance_sql = f"SELECT `{src.column}` FROM `{target.fq_name}` LIMIT 20"
+        # A plain projection: BigQuery cannot GROUP BY a GEOGRAPHY or JSON column, both valid contract types.
+        acceptance_sql = (
+            f"{_partition_note(target, config)}"
+            f"SELECT {_ident(src.column)}\n"
+            f"FROM `{target.fq_name}`\n"
+            f"{_where(_partition_filter(target, config))}"
+            f"LIMIT 20"
+        )
 
     elif root_cause == "unexposed_existing_column":
         src = unexposed_elsewhere[0]
@@ -454,13 +558,15 @@ def synthesize_ticket(
             }
         )
         acceptance_sql = (
-            f"SELECT {src.column}, COUNT(*) AS row_count\n"
+            f"{_partition_note(target_spec, config)}"
+            f"SELECT {_ident(src.column)}, COUNT(*) AS row_count\n"
             f"FROM `{target_table_fq}`\n"
+            f"{_where(_partition_filter(target_spec, config))}"
             f"GROUP BY 1 ORDER BY 2 DESC LIMIT 20"
         )
 
     elif root_cause == "missing_metric_definition":
-        metric_slug = re.sub(r"[^a-z0-9_]+", "_", (feedback.stuck_metric or entity_label).lower()).strip("_")
+        metric_slug = re.sub(r"[^a-z0-9_]+", "_", (feedback.stuck_metric or entity_label).lower()).strip("_") or "metric_value"
         title = f"Add canonical metric {_code(metric_slug)} to semantic layer"
         proposed.append(
             {
@@ -489,10 +595,15 @@ def synthesize_ticket(
                 "snippet": "refdesk export-skill --config gateway.yaml --groups group:default/analytics --out SKILL.md",
             }
         )
+        # Cannot pass before the metric exists: the placeholders do not parse until the canonical SQL replaces them.
         acceptance_sql = (
-            f"-- Verify canonical metric `{metric_slug}` runs cleanly through `run_query`\n"
-            f"SELECT COUNT(*) AS rows_checked FROM `{target_table_fq}` LIMIT 10"
-        )
+            f"{_partition_note(target_spec, config)}"
+            f"-- 1. get_metric(\"{metric_slug}\") returns the canonical definition (not found until it is declared).\n"
+            f"-- 2. Replace the expression with its canonical_sql and compare the result with the expected value.\n"
+            f"SELECT SAFE_DIVIDE(SUM(<numerator>), SUM(<denominator>)) AS {_ident(metric_slug)}\n"
+            f"FROM `{target_table_fq}`\n"
+            f"{_where(_partition_filter(target_spec, config))}"
+        ).rstrip()
 
     elif root_cause == "policy_restricted":
         rule_ref = policy_rules[0] if policy_rules else "policies/*.cedar"
@@ -523,9 +634,12 @@ def synthesize_ticket(
                 ),
             }
         )
-        acceptance_sql = (
-            telemetry.failed_sql_sample
-            or f"SELECT * FROM `{target_table_fq}` LIMIT 10"
+        acceptance_sql = telemetry.failed_sql_sample or (
+            f"{_partition_note(target_spec, config)}"
+            f"SELECT {_readable_columns(target_spec, pe, actor_groups)}\n"
+            f"FROM `{target_table_fq}`\n"
+            f"{_where(_partition_filter(target_spec, config))}"
+            f"LIMIT 10"
         )
 
     elif root_cause == "unknown":
@@ -551,7 +665,16 @@ def synthesize_ticket(
                 ),
             }
         )
-        acceptance_sql = f"SELECT {entity_label} FROM `{target_table_fq}` WHERE {entity_label} IS NOT NULL LIMIT 10"
+        # A single plain name is quoted, so a reserved word (`group`) parses; a dotted or free-text label is left
+        # for the engineer to turn into a column reference.
+        field_sql = _ident(entity_label) if _PLAIN_IDENTIFIER.fullmatch(entity_label) else entity_label
+        acceptance_sql = (
+            f"{_partition_note(target_spec, config)}"
+            f"SELECT {field_sql}\n"
+            f"FROM `{target_table_fq}`\n"
+            f"{_where(_partition_filter(target_spec, config), f'{field_sql} IS NOT NULL')}"
+            f"LIMIT 10"
+        )
 
     digest = hashlib.sha256(f"{feedback.feedback_id}:{root_cause}:{entity_label}".encode("utf-8")).hexdigest()[:8]
     ticket_id = f"TKT-{digest.upper()}"
@@ -575,6 +698,7 @@ def synthesize_ticket(
             "summary_quotes": [feedback.summary],
             **({"impact": feedback.impact} if feedback.impact else {}),
             **({"goal": feedback.goal} if feedback.goal else {}),
+            **({"suggested_grain": feedback.suggested_grain} if feedback.suggested_grain else {}),
             **({"actor_provenance": actor_provenance} if actor_provenance else {}),
         },
         warehouse_reality={

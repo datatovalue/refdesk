@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.3.1
+
+Hardening from a blind review of 0.3.0: misspelled settings fail the load, identity functions never reach BigQuery, ticket acceptance SQL passes the guard, demand counts only friction, `list_tables` reads metadata per page, and the OAuth Worker can turn off DCR and pin redirect hosts.
+
+- **Unknown `gateway.yaml` keys fail the load.** Every mapping is checked: the top level, `server`, `bigquery`, `bigquery.limits`, `stringline`, `auth`, `telemetry`, `feedback`, `triage`, `demand`, and each entry of `tables`, `tables[].columns`, `metrics`, `concepts`, `policies` and `allowed_datasets`. The error names the section, the unknown keys and the closest known key, so `max_bytes_billed_gb: 1` no longer leaves the 10 GiB default in force. A `bigquery`, `bigquery.limits` or `server` key with nothing under it (`limits:`) fails the load with the section's name, as `auth`, `telemetry` and `feedback` do, and never stands for the defaults (a 10 GiB cap, `run_query` on); leaving a section out still means its defaults.
+- **`refdesk inspect` shows `effective_limits`**: the byte caps (in bytes and GiB), row and SQL limits, timeout, result cache, partition span, per-caller throttle, strict profile and `disable_run_query` the gateway actually enforces.
+- **Identity functions are refused.** `SESSION_USER()`, `SECURE_CONTEXT()`, `CURRENT_USER()` and `@@` system variables are `blocked_function` in the lexer, the AST and the full guard, wherever they appear (including a partition bound), so a query can no longer read the gateway's own service-account identity. A bare `current_user` without parentheses is a column, as in GoogleSQL, and is checked against the contract like any other.
+- **Connector keys stay out of Cloud Build and local images.** `.gcloudignore` excludes `keys.json`, `*.key.json`, `terraform/keys.json` and `.env` files, `.dockerignore` excludes the same key and `.env.*` files at any depth, and the deploy guide writes the keys file to a private `mktemp` file and deletes it after `gcloud secrets versions add`.
+- **Ticket acceptance SQL passes the guard.** Synthesized tickets bound a required partition filter to the last 7 dates (fewer under a smaller `max_partition_span_days`) with bounds of the partition column's contracted type (`DATE`, or a `TIMESTAMP` or `DATETIME` range from midnight UTC of its first date, so a one-day span still reads all of today; placeholders to fill in for an integer-range partition). They quote contracted column, partition column and metric alias names, and a requested missing column given as a single name (`group`), never `SELECT *` a contracted table, and check a contract-only column with a plain projection that `GEOGRAPHY` and `JSON` columns allow. When the gateway would still refuse the check, its SQL says why first: an ingestion-time `_PARTITIONTIME` or `_PARTITIONDATE` partition that the table's column contract does not list yet, or any such partition under `strict_flat_schema`, whose live-schema check never finds a pseudo-column; or an integer-range partition under `max_partition_span_days`, which evaluates only date and time bounds. A `missing_metric` check names `get_metric` plus a formula placeholder that cannot pass before the metric exists. The feedback's `suggested_grain` is carried into `demand_evidence` and the ticket Markdown, and `synthesize_ticket` strips control, bidi and tag characters from it.
+- **Demand counts friction only.** `policy_denied` refusals from `run_query` and `run_metric` count as failed queries; a denied `describe_table`, `get_metric` or `get_concept` is friction but not a failed query. Healthy traffic (answered queries, successful lookups) on the feedback's tables no longer adds actors, related events or priority. `run_query`'s `policy_denied` event now names its `tool`, and the `v_events` view has a new `tool` column.
+- **`list_tables` reads metadata per page.** A cold page calls `tables.get` only for the tables it measures, not once per catalog table; cursors and the 64 KiB page contract are unchanged.
+- **OAuth Worker consent and registration.** The consent page shows the full redirect URI, as percent-encoded ASCII so Unicode in its path cannot disguise it, and the client ID, and marks every client without a CIMD domain as unverified. A redirect URI longer than 2,048 characters as written or percent-encoded is refused at DCR (`invalid_redirect_uri`) and at `/authorize`, consent and the callback, whatever registered the client and whatever port a loopback client adds, so the page never shows a cut address. Optional `DISABLE_DCR: "true"` stops advertising and serving `/register` (CIMD and existing clients keep working); optional `ALLOWED_REDIRECT_HOSTS` limits registration, `/authorize`, consent and the callback to `https` (or loopback `http`) redirect URIs on exact hostnames, and DCR ignores a private-use callback listed beside them, such as Cursor's.
+- **Docs.** A credential-free 5-minute demo (`python -m evals serve`), the Terraform stack's release pin, and the landing diagram's cost claim (`Bounded dry-run caps`).
+
+### Upgrading
+
+1. **Configuration.** Run `refdesk inspect --config gateway.yaml` before deploying: a key the gateway never read before (a typo, or a setting from another tool) now fails the load with its name and section. Check `effective_limits` against the caps you meant to set.
+2. **Queries.** SQL that called `SESSION_USER()`, `SECURE_CONTEXT()`, `CURRENT_USER()` or read `@@` variables is now refused before BigQuery.
+3. **Triage.** Priorities can drop for feedback whose evidence was mostly healthy traffic on the same tables, or whose failed-query count came from denied metadata lookups. Re-apply the Terraform views (`create_ri_views = true`) before running 0.3.1's `refdesk synth-ticket` or `triage-mcp`'s `synthesize_ticket` against live telemetry: their evidence query reads the new `v_events.tool` column.
+
+Install it from PyPI:
+
+```sh
+uv tool install refdesk==0.3.1
+# or
+pip install refdesk==0.3.1
+```
+
 ## 0.3.0
 
 Executable metrics, operator-owned BigQuery policy tags with a strict flat-schema profile and `verify-tags`, a fail-closed Tier A tag probe, direct Entra ID and Okta pilots, and an OAuth Worker without refresh tokens by default.

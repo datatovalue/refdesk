@@ -36,7 +36,7 @@ from test_server_and_triage import ROOT, FakeBQClient
 
 import refdesk.server as server_module
 from refdesk import evidence, issues
-from refdesk.config import ColumnSpec, GatewayConfig, load_gateway_config
+from refdesk.config import ColumnSpec, GatewayConfig, TableSpec, load_gateway_config
 from refdesk.mcp_common import (
     MAX_ERROR_BYTES,
     StrictArgModelBase,
@@ -111,10 +111,15 @@ VALID_ARGS = {
 }
 GATEWAY_KEY = "test-key-acme-contract-0123456789"
 GATEWAY_KEYS_JSON = json.dumps({"acme": {"key": GATEWAY_KEY, "groups": ["group:default/marketing"]}})
-RUNTIME_ENTRYPOINTS = (
-    "list_tables", "describe_table", "gateway_context", "list_metrics", "get_metric", "get_concept", "run_query",
-    "run_metric", "report_feedback",
-)
+# Each gateway tool's GatewayRuntime entry point; `list_tables` pages the lazily read catalog.
+RUNTIME_ENTRYPOINTS = {
+    "list_tables": "table_catalog", **{
+        name: name for name in (
+            "describe_table", "gateway_context", "list_metrics", "get_metric", "get_concept", "run_query",
+            "run_metric", "report_feedback",
+        )
+    },
+}
 LAUNCHER = Path(__file__).with_name("triage_stdio_launcher.py")
 MODERN_META = {"io.modelcontextprotocol/protocolVersion": MODERN, "io.modelcontextprotocol/clientCapabilities": {}}
 
@@ -329,12 +334,12 @@ def surface(request, monkeypatch, triage_processes) -> Surface:
         return Surface(wire, tools, hidden, lambda: _spy_entries(spy))
 
     recorded: list[dict[str, Any]] = []
-    for name in RUNTIME_ENTRYPOINTS:
-        def recording(self, *args, _name=name, _original=getattr(GatewayRuntime, name), **kwargs):
+    for name, method in RUNTIME_ENTRYPOINTS.items():
+        def recording(self, *args, _name=name, _original=getattr(GatewayRuntime, method), **kwargs):
             recorded.append({"dispatch": _name})
             return _original(self, *args, **kwargs)
 
-        monkeypatch.setattr(GatewayRuntime, name, recording)
+        monkeypatch.setattr(GatewayRuntime, method, recording)
     bq = FakeBQClient()
     for op in ("query", "get_table"):  # the only BigQuery calls GatewayRuntime makes
         def recording_op(*args, _op=op, _original=getattr(bq, op), **kwargs):
@@ -981,7 +986,57 @@ def test_list_tables_pages_a_large_discovered_estate_once_in_order():
     assert all(page["estate_notes"] == pages[0]["estate_notes"] for page in pages)
 
 
-NO_GRANT_KEYS = json.dumps({"acme": {"key": GATEWAY_KEY, "groups": ["group:default/nobody"]}})
+class WideMetadataBQ(ListingBQ):
+    """Every table's live description fills its catalog entry's 400 characters, so a page holds a few dozen tables."""
+
+    def get_table(self, fq_name, retry=None, timeout=None):
+        return SimpleNamespace(**{**vars(super().get_table(fq_name, retry=retry, timeout=timeout)), "description": "d" * 400})
+
+
+CATALOG_250 = [f"t{i:03d}" for i in range(250)]
+DECLARED_250 = replace(STANDALONE, tables=tuple(
+    TableSpec(dataset_id=f"ds.{name}", project="data-proj", dataset="ds", table=name, instructions="i" * 400)
+    for name in CATALOG_250
+))
+
+
+@pytest.mark.parametrize("config", [DECLARED_250, STANDALONE], ids=["declared", "discovered"])
+def test_list_tables_reads_live_metadata_only_for_the_tables_a_page_measures(config):
+    """A 250-table catalog's first page calls `tables.get` only for its own tables and the boundary items `page`
+    measures (the one that did not fit and the one given back for the cursor), the next page only for the tables
+    after those, and warm repeats for none: never once per catalog table on a cold call."""
+    bq = WideMetadataBQ(CATALOG_250)
+    catalog = [f"data-proj.ds.{name}" for name in CATALOG_250]
+    boundary = 1  # the one entry `page` measures and cannot fit
+
+    def names(page):
+        return [table["fq_name"] for table in page["tables"]]
+
+    def reads():
+        made = [call["table"] for call in bq.get_table_calls]
+        bq.get_table_calls.clear()
+        return made
+
+    with _wire(_gateway(config, bq=bq)) as wire:
+        reads()
+        first = _success(_call(wire, "list_tables", {}))
+        first_reads = reads()
+        assert 0 < len(first["tables"]) <= 60 and first["next_cursor"]
+        assert names(first) == catalog[: len(first["tables"])]
+        assert first_reads == catalog[: len(first["tables"]) + boundary]  # not 250
+
+        second = _success(_call(wire, "list_tables", {"cursor": first["next_cursor"]}))
+        second_reads = reads()
+        end = len(first["tables"]) + len(second["tables"])
+        assert names(second) == catalog[len(first["tables"]) : end]  # resumes right after page 1
+        assert second_reads == catalog[len(first_reads) : end + boundary]  # only tables not read before
+
+        assert _success(_call(wire, "list_tables", {})) == first
+        assert _success(_call(wire, "list_tables", {"cursor": first["next_cursor"]})) == second
+        assert reads() == []  # warm repeats stay inside the metadata cache
+
+
+NO_GRANT_KEYS =json.dumps({"acme": {"key": GATEWAY_KEY, "groups": ["group:default/nobody"]}})
 NO_GRANT = "No tables are granted to this caller."
 
 

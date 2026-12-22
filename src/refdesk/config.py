@@ -10,12 +10,14 @@ Supports two equally first-class modes:
 from __future__ import annotations
 
 import dataclasses
+import difflib
 import hashlib
 import importlib.resources
 import json
 import math
 import os
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
@@ -581,9 +583,46 @@ def load_schema(name: str) -> dict[str, Any]:
     return json.loads(text)
 
 
-def _as_dataset_pairs(items: list[Any], default_project: str) -> tuple[tuple[str, str], ...]:
+# Every key gateway.yaml may hold, per mapping. Each mapping is read with these, so a misspelled setting fails the
+# load rather than silently keeping its default. `stringline.dataset_map` and `triage.dataset_layers` are free-form.
+_TOP_LEVEL_KEYS = frozenset({
+    "server", "bigquery", "stringline", "auth", "telemetry", "feedback", "triage", "demand", "whats_new",
+    "tables", "metrics", "concepts", "policies",
+})
+_SERVER_KEYS = frozenset({"name", "instructions", "instructions_file", "allowed_hosts", "disable_run_query"})
+_BIGQUERY_KEYS = frozenset({
+    "billing_project", "data_project", "location", "default_dataset", "allowed_datasets",
+    "authorized_view_upstream_datasets", "limits", "strict_flat_schema", "default_allow_dataset",
+})
+_LIMITS_KEYS = frozenset({
+    "max_bytes_billed_gib", "max_rows", "default_rows", "query_timeout_s", "max_sql_chars", "max_dry_run_bytes",
+    "max_partition_span_days", "result_cache_s", "actor_requests_per_minute",
+})
+_DATASET_REF_KEYS = frozenset({"project", "dataset"})
+_STRINGLINE_KEYS = frozenset({"estate_dir", "dataset_map"})
+_AUTH_KEYS = frozenset({"default_groups", "default_allow_dataset", "allow_static_keys_with_oauth"})
+_TELEMETRY_KEYS = frozenset({"enabled", "actor_id_mode", "actor_hash_salt", "log_refused_sql", "log_sql_fingerprint"})
+_FEEDBACK_KEYS = frozenset({
+    "enabled", "max_summary_chars", "rate_limit_per_hour", "sovereignty_mode", "allowed_kinds", "requester_identity",
+})
+_TABLE_KEYS = frozenset({
+    "id", "project", "dataset", "table", "physical_type", "description", "instructions", "owner", "freshness",
+    "partition_field", "require_partition_filter", "columns",
+})
+_COLUMN_KEYS = frozenset({"name", "type", "description", "personal_data", "classification", "expected_policy_tag"})
+_METRIC_KEYS = frozenset({
+    "id", "name", "display_name", "description", "sql", "datatype", "source_tables", "synonyms", "concept", "owner",
+    "caveats", "executable", "date_field",
+})
+_CONCEPT_KEYS = frozenset({"id", "title", "description", "owner", "body", "agent_rules", "not_to_be_confused_with"})
+_POLICY_KEYS = frozenset({
+    "id", "effect", "resource_kind", "resource_id", "groups", "unless_groups", "personal_data_ne_none", "columns",
+})
+
+
+def _as_dataset_pairs(items: list[Any], default_project: str, setting: str) -> tuple[tuple[str, str], ...]:
     pairs: list[tuple[str, str]] = []
-    for item in items or []:
+    for idx, item in enumerate(items or [], start=1):
         if isinstance(item, str):
             if "." in item:
                 p, d = item.split(".", 1)
@@ -591,6 +630,7 @@ def _as_dataset_pairs(items: list[Any], default_project: str) -> tuple[tuple[str
             else:
                 pairs.append((default_project, item.strip()))
         elif isinstance(item, dict):
+            _known_keys(item, _DATASET_REF_KEYS, f"{setting}[{idx}]")
             pairs.append((item.get("project", default_project), item["dataset"]))
     return tuple(dict.fromkeys(pairs))
 
@@ -598,9 +638,13 @@ def _as_dataset_pairs(items: list[Any], default_project: str) -> tuple[tuple[str
 def _load_standalone_tables(raw_tables: list[dict[str, Any]], default_project: str, default_dataset: str) -> list[TableSpec]:
     out: list[TableSpec] = []
     for idx, item in enumerate(raw_tables or [], start=1):
+        _known_keys(item, _TABLE_KEYS, f"tables[{idx}]")
         proj = item.get("project", default_project)
         ds = item.get("dataset", default_dataset)
         tbl = item["table"]
+        raw_columns = item.get("columns", [])
+        for cidx, c in enumerate(raw_columns, start=1):
+            _known_keys(c, _COLUMN_KEYS, f"tables[{idx}].columns[{cidx}]")
         cols = tuple(
             ColumnSpec(
                 name=c["name"],
@@ -612,7 +656,7 @@ def _load_standalone_tables(raw_tables: list[dict[str, Any]], default_project: s
                 # Uncoerced, so ColumnSpec rejects a number or a list; an empty YAML value means "none".
                 expected_policy_tag="" if c.get("expected_policy_tag") is None else c["expected_policy_tag"],
             )
-            for c in item.get("columns", [])
+            for c in raw_columns
         )
         out.append(
             TableSpec(
@@ -637,6 +681,7 @@ def _load_standalone_tables(raw_tables: list[dict[str, Any]], default_project: s
 def _load_standalone_metrics(raw_metrics: list[dict[str, Any]]) -> list[MetricSpec]:
     out: list[MetricSpec] = []
     for idx, m in enumerate(raw_metrics or [], start=1):
+        _known_keys(m, _METRIC_KEYS, f"metrics[{idx}]")
         date_field = m.get("date_field", "")
         if not isinstance(date_field, str):
             raise ValueError(f"`metrics[{idx}].date_field` must be a column name (got {date_field!r}).")
@@ -662,7 +707,8 @@ def _load_standalone_metrics(raw_metrics: list[dict[str, Any]]) -> list[MetricSp
 
 def _load_standalone_concepts(raw_concepts: list[dict[str, Any]]) -> list[ConceptSpec]:
     out: list[ConceptSpec] = []
-    for c in raw_concepts or []:
+    for idx, c in enumerate(raw_concepts or [], start=1):
+        _known_keys(c, _CONCEPT_KEYS, f"concepts[{idx}]")
         out.append(
             ConceptSpec(
                 concept_id=c.get("id", f"concept:{c['title'].lower().replace(' ', '_')}"),
@@ -689,8 +735,7 @@ def _load_standalone_policies(raw_policies: list[dict[str, Any]]) -> list[Policy
     """Validate YAML policies strictly: a rule refdesk would silently not enforce raises ValueError."""
     out: list[PolicyRule] = []
     for idx, p in enumerate(raw_policies or [], start=1):
-        if not isinstance(p, dict):
-            raise ValueError(f"policies[{idx}] must be a mapping (got {p!r}).")
+        _known_keys(p, _POLICY_KEYS, f"policies[{idx}]")
         rule_id = str(p.get("id") or f"yaml.rule_{idx}")
         effect = p.get("effect")
         if effect not in ("permit", "forbid"):
@@ -737,11 +782,7 @@ def _load_default_allow_dataset(auth_cfg: dict[str, Any], bq_cfg: dict[str, Any]
 def _load_triage(raw_triage: Any) -> TriageConfig:
     if raw_triage is None:
         return TriageConfig()
-    if not isinstance(raw_triage, dict):
-        raise ValueError(f"`triage` must be a mapping (got {raw_triage!r}).")
-    unknown = set(raw_triage) - {"max_bytes_billed_gib", "dataset_layers"}
-    if unknown:
-        raise ValueError(f"Unknown `triage` keys: {sorted(unknown)}.")
+    _known_keys(raw_triage, {"max_bytes_billed_gib", "dataset_layers"}, "triage")
     cap = raw_triage.get("max_bytes_billed_gib", TriageConfig.max_bytes_billed_gib)
     min_gib = BQ_MIN_BYTES_BILLED / 2**30
     if isinstance(cap, bool) or not isinstance(cap, (int, float)) or not math.isfinite(cap) or not min_gib <= cap <= 1024:
@@ -762,14 +803,29 @@ def _load_triage(raw_triage: Any) -> TriageConfig:
     return TriageConfig(max_bytes_billed_gib=float(cap), dataset_layers=layers)
 
 
-def _mapping(raw: dict[str, Any], name: str) -> dict[str, Any]:
-    """An optional top-level mapping: omitted is `{}`; a present null or any other non-mapping fails the load."""
+def _known_keys(value: Any, allowed: Iterable[str], path: str) -> dict[str, Any]:
+    """`value`, which must be a mapping holding only `allowed` keys. A misspelled setting (`max_bytes_billed_gb`)
+    fails the load, naming where it is, instead of silently leaving its default in force."""
+    if not isinstance(value, dict):
+        raise ValueError(f"`{path}` must be a mapping (got {value!r}).")
+    allowed = sorted(allowed)
+    unknown = sorted(str(key) for key in value if key not in allowed)
+    if unknown:
+        hints = [f"`{key}` -> `{close[0]}`" for key in unknown if (close := difflib.get_close_matches(key, allowed, 1))]
+        raise ValueError(
+            f"Unknown `{path}` keys: {unknown}."
+            + (f" Did you mean {', '.join(hints)}?" if hints else "")
+            + f" Known keys: {', '.join(allowed)}."
+        )
+    return value
+
+
+def _mapping(raw: dict[str, Any], name: str, allowed: Iterable[str], path: str = "") -> dict[str, Any]:
+    """An optional mapping of `allowed` keys: omitted is `{}`; a present null (`limits:` with nothing under it)
+    or any other non-mapping fails the load, so a blanked section never switches its defaults back on."""
     if name not in raw:
         return {}
-    value = raw[name]
-    if not isinstance(value, dict):
-        raise ValueError(f"`{name}` must be a mapping (got {value!r}).")
-    return value
+    return _known_keys(raw[name], allowed, path or name)
 
 
 def _require_bool(section: dict[str, Any], key: str, default: bool, path: str) -> bool:
@@ -783,17 +839,11 @@ def _require_bool(section: dict[str, Any], key: str, default: bool, path: str) -
     return value
 
 
-def _section(raw: dict[str, Any], name: str, allowed: set[str]) -> dict[str, Any]:
-    """An optional top-level mapping whose unknown keys fail the load; absent or empty is `{}`."""
+def _section(raw: dict[str, Any], name: str, allowed: Iterable[str], path: str = "") -> dict[str, Any]:
+    """An optional mapping whose unknown keys fail the load; absent or empty is `{}`. Only for sections whose
+    defaults grant nothing (`demand`, `whats_new`); limits and access settings use `_mapping`."""
     value = raw.get(name)
-    if value is None:
-        return {}
-    if not isinstance(value, dict):
-        raise ValueError(f"`{name}` must be a mapping (got {value!r}).")
-    unknown = set(value) - allowed
-    if unknown:
-        raise ValueError(f"Unknown `{name}` keys: {sorted(map(str, unknown))}.")
-    return value
+    return {} if value is None else _known_keys(value, allowed, path or name)
 
 
 def _str_list(value: Any, setting: str) -> tuple[str, ...]:
@@ -823,10 +873,11 @@ def load_gateway_config(config_path: str | Path) -> GatewayConfig:
     from refdesk.stringline_loader import PolicyParseError, load_stringline_estate
 
     path = Path(config_path).resolve()
-    raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    raw = _known_keys({} if raw is None else raw, _TOP_LEVEL_KEYS, "gateway.yaml")
     base_dir = path.parent
 
-    bq_cfg = raw.get("bigquery", {})
+    bq_cfg = _mapping(raw, "bigquery", _BIGQUERY_KEYS)
     billing_project = os.environ.get("REFDESK_BILLING_PROJECT") or bq_cfg["billing_project"]
     data_project = os.environ.get("REFDESK_DATA_PROJECT") or bq_cfg.get("data_project", billing_project)
     location = os.environ.get("REFDESK_LOCATION") or bq_cfg.get("location", "US")
@@ -836,13 +887,15 @@ def load_gateway_config(config_path: str | Path) -> GatewayConfig:
     allowed_datasets = _as_dataset_pairs(
         bq_cfg.get("allowed_datasets", [f"{data_project}.{default_dataset}"]),
         default_project=data_project,
+        setting="bigquery.allowed_datasets",
     )
     upstream_datasets = _as_dataset_pairs(
         bq_cfg.get("authorized_view_upstream_datasets", []),
         default_project=data_project,
+        setting="bigquery.authorized_view_upstream_datasets",
     )
 
-    lim_raw = bq_cfg.get("limits", {})
+    lim_raw = _mapping(bq_cfg, "limits", _LIMITS_KEYS, "bigquery.limits")
     cap_gib = lim_raw.get("max_bytes_billed_gib", 10)
     if isinstance(cap_gib, bool) or not isinstance(cap_gib, (int, float)) or not math.isfinite(cap_gib):
         raise ValueError(f"`bigquery.limits.max_bytes_billed_gib` must be a number (got {cap_gib!r}).")
@@ -863,7 +916,7 @@ def load_gateway_config(config_path: str | Path) -> GatewayConfig:
         actor_requests_per_minute=lim_raw.get("actor_requests_per_minute"),
     )
 
-    fb_raw = _mapping(raw, "feedback")
+    fb_raw = _mapping(raw, "feedback", _FEEDBACK_KEYS)
     feedback = FeedbackConfig(
         enabled=_require_bool(fb_raw, "enabled", True, "feedback.enabled"),
         max_summary_chars=int(fb_raw.get("max_summary_chars", 500)),
@@ -873,7 +926,7 @@ def load_gateway_config(config_path: str | Path) -> GatewayConfig:
         requester_identity=fb_raw.get("requester_identity", FeedbackConfig.requester_identity),
     )
 
-    tel_raw = _mapping(raw, "telemetry")
+    tel_raw = _mapping(raw, "telemetry", _TELEMETRY_KEYS)
     actor_id_mode = tel_raw.get("actor_id_mode", "hashed")
     if actor_id_mode != "hashed":
         # `none` and `raw` were never applied: OAuth callers are always hashed and static keys carry no actor.
@@ -899,6 +952,7 @@ def load_gateway_config(config_path: str | Path) -> GatewayConfig:
     if sl_cfg is not None:
         if not isinstance(sl_cfg, dict) or not sl_cfg.get("estate_dir"):
             raise ValueError("`stringline` is configured but `stringline.estate_dir` is missing.")
+        _known_keys(sl_cfg, _STRINGLINE_KEYS, "stringline")
         sl_dir = (base_dir / sl_cfg["estate_dir"]).resolve()
         stringline_root = str(sl_dir)
         estate = load_stringline_estate(
@@ -927,7 +981,7 @@ def load_gateway_config(config_path: str | Path) -> GatewayConfig:
             "refusing to load a policy set that grants no access."
         )
 
-    srv_cfg = raw.get("server", {})
+    srv_cfg = _mapping(raw, "server", _SERVER_KEYS)
     instructions_extra = yaml_text(srv_cfg.get("instructions"))
     if srv_cfg.get("instructions_file"):
         instructions_extra = (base_dir / srv_cfg["instructions_file"]).read_text(encoding="utf-8")
@@ -935,7 +989,7 @@ def load_gateway_config(config_path: str | Path) -> GatewayConfig:
     env_hosts = [h.strip() for h in os.environ.get("REFDESK_ALLOWED_HOSTS", "").split(",") if h.strip()]
     allowed_hosts = tuple(env_hosts or srv_cfg.get("allowed_hosts", []))
 
-    auth_cfg = _mapping(raw, "auth")
+    auth_cfg = _mapping(raw, "auth", _AUTH_KEYS)
     default_groups = tuple(auth_cfg.get("default_groups", ["group:default/analytics"]))
     default_allow_dataset = _load_default_allow_dataset(auth_cfg, bq_cfg)
     allow_static_keys_with_oauth = _require_bool(

@@ -207,12 +207,12 @@ def test_telemetry_filters_and_aggregates_shared_actor_evidence():
         {"actor_id": None, "client": "shared", "event": "query", "job_id": FEEDBACK.related_job_id,
          "sql_fingerprint": "fingerprint"},
         {"actor_id": "shared", "client": "another", "event": "query_error", "error_class": "syntax_error"},
-        {"actor_id": "shared", "client": "another", "event": "metric_lookup"},
-        {"actor_id": None, "client": None, "event": "table_inspect"},
+        {"actor_id": "shared", "client": "another", "event": "metric_lookup", "found": True},  # healthy: not demand
+        {"actor_id": None, "client": None, "event": "table_inspect", "found": True},
     ])
     result = fetch_telemetry_evidence(bq, CONFIG, FEEDBACK, NOW, window_days=9)
     assert result == TelemetryEvidence(
-        unique_actors=2, related_events_30d=5, failed_query_count=2,
+        unique_actors=2, related_events_30d=3, failed_query_count=2,
         error_classes=("missing_column", "syntax_error"), sql_fingerprints=("fingerprint",),
         related_job_ids=(FEEDBACK.related_job_id,), policy_rules_hit=("rule",),
         failed_sql_sample="SELECT cache_hit_count", actor_provenance="shared_connector",
@@ -357,11 +357,11 @@ def test_telemetry_denied_resource_matches_feedback_anchors(acme, entity, tables
     bq = FakeBigQuery([
         dict(denial, denied_resource=resource, policy_rule="resource_policy"),
         dict(denial, job_id="other-job", denied_resource="dataset:archive/obsolete_table", policy_rule="unrelated_policy"),
-        {"event": "query", "actor_id": feedback.actor_id, "denied_resource": ""},
+        {"event": "query", "actor_id": feedback.actor_id, "denied_resource": ""},  # answered: never demand
     ])
     evidence = fetch_telemetry_evidence(bq, acme, feedback, NOW)
     assert evidence.policy_rules_hit == (("resource_policy",) if keep else ())
-    assert evidence.related_events_30d == (2 if keep else 1)
+    assert evidence.related_events_30d == (1 if keep else 0)
     ticket = synthesize_ticket(config=acme, feedback=feedback, telemetry=evidence, warehouse_matches=[])
     assert (ticket.root_cause == "policy_restricted") is keep
 
@@ -486,6 +486,89 @@ def test_telemetry_unanchored_denials_still_use_actor_or_client_window(acme, act
     scope = "actor_id = @actor_id" if actor else "client = @client"
     assert scope in sql
     assert "TIMESTAMP_SUB(@fb_time, INTERVAL 2 HOUR) AND TIMESTAMP_ADD(@fb_time, INTERVAL 2 HOUR)" in sql
+
+
+DISCOUNT_FEEDBACK = FeedbackInput(
+    feedback_id="fb_cac4e9037251d8b6", kind="data_gap", urgency="low", summary="Need orders by discount code.",
+    missing_entity="discount_code", related_tables=("curated_mart.orders_daily",),
+)
+
+
+def test_policy_denied_refusals_count_as_failed_queries(acme):
+    from refdesk.evidence import fetch_telemetry_evidence
+
+    # What run_query logs for an uncontracted column: `policy_denied`, not `query_rejected`.
+    denials = [{
+        "event": "policy_denied", "actor_id": f"analyst_{i}", "client": "claude_ai", "error_class": "uncontracted_column",
+        "policy_rule": "contract.uncontracted_column", "denied_resource": "curated_mart.orders_daily.discount_code",
+        "sql_fingerprint": f"fp{i}",
+    } for i in range(5)]
+    evidence = fetch_telemetry_evidence(FakeBigQuery(denials), acme, DISCOUNT_FEEDBACK, NOW)
+    assert evidence.failed_query_count == 5
+    assert (evidence.unique_actors, evidence.related_events_30d) == (5, 5)
+    assert evidence.error_classes == ("uncontracted_column",)
+
+
+def _denials(tool: str | None, *, fingerprint: bool) -> list[dict]:
+    return [{
+        "event": "policy_denied", "actor_id": f"analyst_{i}", "client": "claude_ai",
+        "policy_rule": "global.personal_data_restricted", "denied_resource": "curated_mart.orders_daily.discount_code",
+        **({"tool": tool} if tool else {}), **({"sql_fingerprint": f"fp{i}"} if fingerprint else {}),
+    } for i in range(3)]
+
+
+@pytest.mark.parametrize("tool", ["describe_table", "get_metric", "get_concept"])
+def test_a_denied_metadata_lookup_is_friction_but_not_a_failed_query(acme, tool):
+    from refdesk.evidence import fetch_telemetry_evidence
+
+    bq = FakeBigQuery(_denials(tool, fingerprint=False))
+    evidence = fetch_telemetry_evidence(bq, acme, DISCOUNT_FEEDBACK, NOW)
+    assert "tool" in sqlglot.parse_one(bq.calls[0][0], read="bigquery").named_selects  # v_events.tool
+    assert (evidence.unique_actors, evidence.related_events_30d, evidence.failed_query_count) == (3, 3, 0)
+    assert evidence.policy_rules_hit == ("global.personal_data_restricted",)
+
+
+@pytest.mark.parametrize(("tool", "fingerprint"), [
+    ("run_query", True), ("run_query", False), ("run_metric", False),
+    (None, True),  # a run_query denial logged before 0.3.1 names no tool; only query tools log a fingerprint
+])
+def test_a_denied_query_is_friction_and_a_failed_query(acme, tool, fingerprint):
+    from refdesk.evidence import fetch_telemetry_evidence
+
+    evidence = fetch_telemetry_evidence(FakeBigQuery(_denials(tool, fingerprint=fingerprint)), acme, DISCOUNT_FEEDBACK, NOW)
+    assert (evidence.unique_actors, evidence.related_events_30d, evidence.failed_query_count) == (3, 3, 3)
+
+
+def test_healthy_traffic_on_the_related_table_is_not_demand(acme):
+    from refdesk.evidence import fetch_telemetry_evidence
+
+    bq = FakeBigQuery([])
+    fetch_telemetry_evidence(bq, acme, DISCOUNT_FEEDBACK, NOW)
+    assert "found" in sqlglot.parse_one(bq.calls[0][0], read="bigquery").named_selects  # lookups carry their outcome
+
+    healthy = [{
+        "event": "query", "actor_id": f"reader_{i}", "client": "claude_ai", "job_id": f"job_{i}",
+        "referenced_tables": ["acme-analytics.curated_mart.orders_daily"], "sql_fingerprint": f"fp{i}",
+    } for i in range(20)]
+    lookups = [
+        {"event": "table_inspect", "actor_id": "reader_0", "table_name": "curated_mart.orders_daily", "found": True},
+        {"event": "metric_lookup", "actor_id": "reader_1", "metric_query": "discount_code", "found": True},
+    ]
+    evidence = fetch_telemetry_evidence(FakeBigQuery(healthy + lookups), acme, DISCOUNT_FEEDBACK, NOW)
+    assert evidence == TelemetryEvidence(unique_actors=0, related_events_30d=0, failed_query_count=0)
+    ticket = synthesize_ticket(config=acme, feedback=DISCOUNT_FEEDBACK, telemetry=evidence, warehouse_matches=[])
+    assert ticket.priority == "P3"  # 20 readers of orders_daily made it P1 before
+    assert (ticket.demand_evidence["unique_actors"], ticket.demand_evidence["related_events_30d"]) == (0, 0)
+
+    # A lookup that found nothing is friction; the job the feedback names counts even when it succeeded.
+    misses = [
+        {"event": "metric_lookup", "actor_id": "asker_1", "metric_query": "discount_code", "found": False},
+        {"event": "query", "actor_id": "asker_2", "job_id": "job_named", "sql_fingerprint": "named"},
+    ]
+    named = replace(DISCOUNT_FEEDBACK, related_job_id="job_named")
+    evidence = fetch_telemetry_evidence(FakeBigQuery(healthy + misses), acme, named, NOW)
+    assert (evidence.unique_actors, evidence.related_events_30d, evidence.failed_query_count) == (2, 2, 0)
+    assert evidence.related_job_ids == ("job_named",)
 
 
 def test_job_metadata_is_bounded_and_permission_is_best_effort():
@@ -673,12 +756,14 @@ def test_uncontracted_column_rejection_flows_to_an_expose_column_ticket(caplog):
     with caplog.at_level(logging.INFO, logger="refdesk"), pytest.raises(ToolError, match="report_feedback"):
         GatewayRuntime(CONFIG, bq_client=object()).run_query(f"SELECT cache_hit_count FROM {TARGET.short_name}")
     (event,) = [json.loads(r.getMessage()) for r in caplog.records if r.name == "refdesk"]
-    assert (event["event"], event["policy_rule"]) == ("policy_denied", "contract.uncontracted_column")
+    assert (event["event"], event["policy_rule"], event["tool"]) == ("policy_denied", "contract.uncontracted_column", "run_query")
 
-    # 2. The sink row comes back as live telemetry evidence (v_events columns).
-    row = {k: event.get(k) for k in ("event", "client", "actor_id", "job_id", "error_class", "sql_fingerprint", "policy_rule")}
+    # 2. The sink row comes back as live telemetry evidence (v_events columns), a failed query by its tool.
+    row = {k: event.get(k) for k in (
+        "event", "client", "actor_id", "job_id", "error_class", "sql_fingerprint", "policy_rule", "tool")}
     evidence = fetch_telemetry_evidence(FakeBigQuery([dict(row, refused_sql=event.get("sql"))]), CONFIG, FEEDBACK, NOW)
     assert evidence.policy_rules_hit == ("contract.uncontracted_column",)
+    assert evidence.failed_query_count == 1
 
     # 3. With the column present on the target table, the ticket exposes it in the contract.
     target_column = ColumnLocation(TARGET.project, TARGET.dataset, TARGET.table, "cache_hit_count", "INT64", "curated")
@@ -985,7 +1070,7 @@ def test_github_issue_cli_never_publishes_failed_sql_sample(monkeypatch, capsys,
     _run(*args, "--create-github-issue", "--dry-run", "--out", str(out))
     published = capsys.readouterr().out
     assert "# [P2] Clarify schema / agent instructions on `curated.activity` for `request_count`" in published
-    assert f"SELECT * FROM `{TARGET.fq_name}` LIMIT 10" in published
+    assert f"SELECT `request_count`\nFROM `{TARGET.fq_name}`\nLIMIT 10" in published  # never SELECT * on a contract
     assert sentinel not in published and sentinel not in out.read_text()
 
 

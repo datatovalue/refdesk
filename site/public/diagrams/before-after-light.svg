@@ -175,7 +175,7 @@
   <rect x="524" y="252" width="174" height="68" rx="6" class="ba-card" />
   <text x="538" y="272" class="ba-h">Read-Only BigQuery</text>
   <text x="538" y="290" class="ba-sub">Approved marts only</text>
-  <text x="538" y="308" class="ba-code-pass">✓ Zero bad scans</text>
+  <text x="538" y="308" class="ba-code-pass">✓ Bounded dry-run caps</text>
 
   <rect x="714" y="252" width="174" height="68" rx="6" class="ba-card-muted" />
   <text x="728" y="271" class="ba-pill-h">4 · Usage Telemetry</text>

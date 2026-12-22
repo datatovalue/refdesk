@@ -62,23 +62,29 @@ terraform init
 terraform apply -var-file=terraform.tfvars
 ```
 
-Add the connector keys to Secret Manager from a file, never on the command line:
+Add the connector keys to Secret Manager from a file, never on the command line. Write the file outside the repository, because Stage 2 uploads the repository root to Cloud Build, and delete it afterwards. `mktemp` creates a new file with a unique name that only you can read, so two rollouts on one machine never share it. The upload runs only if the editor exits cleanly and the file is not empty, and the file is deleted either way:
 
 ```bash
-gcloud secrets versions add refdesk-keys \
-  --project=acme-analytics-mcp \
-  --data-file=keys.json
+KEYS_FILE="$(mktemp)"
+# Write {"<client>": {"key": "...", "groups": ["group:default/marketing"]}} to the file, then save and quit.
+${EDITOR:-vi} "$KEYS_FILE" && test -s "$KEYS_FILE" &&
+  gcloud secrets versions add refdesk-keys \
+    --project=acme-analytics-mcp \
+    --data-file="$KEYS_FILE"
+rm -f "$KEYS_FILE"
 ```
+
+`.gcloudignore` also excludes `keys.json`, `*.key.json` and `.env` files at any depth, so a copy left in the tree by mistake stays out of the build source archive. A file under any other name would be uploaded.
 
 ### Stage 2 — Image, Cloud Run and the first log events
 
-From the Refdesk repository root, place your estate directory inside the build context (for example `./estate`, or `examples/acme-commerce` for a test build) with `acme-analytics.curated_mart` in `bigquery.allowed_datasets`, then build the image. The build runs `refdesk inspect` on the estate and fails on an invalid one:
+From the Refdesk repository root, place your estate directory inside the build context (for example `./estate`, or `examples/acme-commerce` for a test build) with `acme-analytics.curated_mart` in `bigquery.allowed_datasets`, then build the image. The build runs `refdesk inspect` on the estate and fails on an invalid one, including any misspelled `gateway.yaml` key (`max_bytes_billed_gb` instead of `max_bytes_billed_gib`). Its `effective_limits` output in the build log shows the byte cap, row limits, cache and profile switches the image will enforce:
 
 ```bash
 gcloud builds submit \
   --project=acme-analytics-mcp \
   --config=cloudbuild.yaml \
-  --substitutions=_REGION=europe-west4,_REPO=refdesk,_IMAGE=gateway,_TAG=v0.3.0,_ESTATE_DIR=./estate
+  --substitutions=_REGION=europe-west4,_REPO=refdesk,_IMAGE=gateway,_TAG=v0.3.1,_ESTATE_DIR=./estate
 ```
 
 Deploy Cloud Run with that image, run the smoke test, then send one permitted `run_query` and one `report_feedback` so Cloud Logging creates both sink tables:
@@ -86,7 +92,7 @@ Deploy Cloud Run with that image, run the smoke test, then send one permitted `r
 ```bash
 cd terraform
 terraform apply -var-file=terraform.tfvars \
-  -var="gateway_image_uri=europe-west4-docker.pkg.dev/acme-analytics-mcp/refdesk/gateway:v0.3.0"
+  -var="gateway_image_uri=europe-west4-docker.pkg.dev/acme-analytics-mcp/refdesk/gateway:v0.3.1"
 
 export REFDESK_URL="$(terraform output -raw mcp_endpoint_url)"
 REFDESK_KEY="<smoke-test-key>" ../scripts/smoke_test.py   # static-key smoke test
@@ -107,7 +113,7 @@ After 1–2 minutes, Cloud Logging has created `mcp_telemetry.run_googleapis_com
 
 ```bash
 terraform apply -var-file=terraform.tfvars \
-  -var="gateway_image_uri=europe-west4-docker.pkg.dev/acme-analytics-mcp/refdesk/gateway:v0.3.0" \
+  -var="gateway_image_uri=europe-west4-docker.pkg.dev/acme-analytics-mcp/refdesk/gateway:v0.3.1" \
   -var="create_ri_views=true"
 ```
 
