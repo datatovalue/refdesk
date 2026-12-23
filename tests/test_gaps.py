@@ -589,6 +589,23 @@ def test_a_large_table_still_fits_on_its_page_beside_known_gaps(estate):
     assert 0 < len(large_page["known_gaps"]) < len(other_page["known_gaps"])
 
 
+def test_list_tables_omits_cursor_when_second_table_fits_beside_trimmed_gaps(estate):
+    """When a large first table trims known_gaps so both remaining tables fit under 64 KiB, list_tables returns both
+    on one page with no unnecessary next_cursor."""
+    cfg, rendered, _ = _large_gaps_config(estate)
+    long_table = cfg.find_table(f"{LONG_DATASET}.{LONG_TABLE}")
+    sessions = cfg.find_table(SESSIONS)
+    # 385 supplementary chars each (~18.5 KB): trims gaps to a prefix that leaves enough room for `sessions` too.
+    large_first = replace(long_table, description="\U0001F600" * 385, instructions="\U0001F4C8" * 385)
+    cfg = replace(cfg, tables=(large_first, sessions))
+    with _wire(_gateway(cfg)) as wire:
+        pages = _pages(wire, "list_tables", {}, "tables")
+    assert len(pages) == 1
+    assert "next_cursor" not in pages[0]
+    assert [t["table"] for t in pages[0]["tables"]] == [f"{LONG_DATASET}.{LONG_TABLE}", SESSIONS]
+    assert 0 < len(pages[0]["known_gaps"]) < len(rendered)
+
+
 def test_gaps_that_cannot_fit_are_left_out_whole():
     gap = {"id": "gift-wrap", "status": "open", "tables": [ORDERS]}
     assert _fitting_gaps({"note": "n" * 100}, [gap, gap], stamp_reserve=0) == [gap, gap]

@@ -420,25 +420,34 @@ def _fitting_gaps(
 def _catalog_page_builder(
     listing: dict[str, Any], *, stamp_reserve: int,
 ) -> Callable[[list[dict[str, Any]], str | None], dict[str, Any]]:
-    """`page`'s builder for `list_tables`. Each page shows the longest leading run of the listing's `known_gaps` that
-    fits beside that page's first table and the longest cursor, so a large table still fits on its page; the rest of
-    the page fills as usual. The listing revision covers the full gap list, so a cursor stays valid when pages show
-    different runs."""
+    """`page`'s builder for `list_tables`. After the resume offset is known (`prepare`), each page fits the longest
+    leading run of the listing's `known_gaps` beside that page's actual first table and the longest cursor, and reuses
+    that run for both empty sizing probes and the final payload so every remaining table that fits stays on the page.
+    The listing revision covers the full gap list, so a cursor stays valid when pages show different runs."""
     gaps = listing.get("known_gaps") or []
     base = {name: value for name, value in listing.items() if name != "known_gaps"}
-    fitted: dict[int | None, list[dict[str, Any]]] = {}  # by the identity of the page's first table
+    page_gaps: list[dict[str, Any]] | None = None
+
+    def prepare(items: Sequence[dict[str, Any]], start: int) -> None:
+        nonlocal page_gaps
+        if not gaps:
+            page_gaps = []
+            return
+        first_table = [items[start]] if start < len(items) else []
+        page_gaps = _fitting_gaps(
+            {**base, "tables": first_table, "next_cursor": "x" * CURSOR_MAX_CHARS}, gaps, stamp_reserve=stamp_reserve,
+        )
 
     def build(tables: list[dict[str, Any]], next_cursor: str | None) -> dict[str, Any]:
-        first = id(tables[0]) if tables else None
-        if first not in fitted:
-            fitted[first] = _fitting_gaps(
-                {**base, "tables": tables[:1], "next_cursor": "x" * CURSOR_MAX_CHARS}, gaps, stamp_reserve=stamp_reserve,
-            )
+        fitted = page_gaps if page_gaps is not None else _fitting_gaps(
+            {**base, "tables": tables[:1], "next_cursor": "x" * CURSOR_MAX_CHARS}, gaps, stamp_reserve=stamp_reserve,
+        )
         result = {**base, "tables": tables}
-        if fitted[first]:
-            result["known_gaps"] = fitted[first]
+        if fitted:
+            result["known_gaps"] = fitted
         return _with_cursor(result, next_cursor)
 
+    build.prepare = prepare  # type: ignore[attr-defined]
     return build
 
 
@@ -2071,6 +2080,8 @@ def create_mcp_server(config: GatewayConfig, bq_client: Any | None = None, *, cu
                 tool=tool, params=params,
             )
             start = resume_offset(keys, decode_cursor(signer, cursor, tool=tool, binding=binding), str) if cursor else 0
+            if hasattr(build, "prepare"):
+                build.prepare(items, start)
             return tool_result(page(
                 items, start, build, stamp_reserve=reserve,
                 make_cursor=lambda end: encode_cursor(
