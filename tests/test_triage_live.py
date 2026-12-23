@@ -816,12 +816,120 @@ def test_the_fallback_stops_at_51_matches_and_counts_unprobed_datasets():
     assert _limits(bq) == [51, 51, 21]
     assert len(bq.calls) == 3  # the third dataset is never read once 51 matches are in
     assert (len(matches), truncated) == (50, True)
-    assert "1 more allowed dataset(s) were not probed." in note
+    assert "1 more allowed dataset(s) were not probed: the probe already holds more than 50 matches." in note
 
     ticket = synthesize_ticket(config=config, feedback=FEEDBACK, telemetry=TelemetryEvidence(), warehouse_matches=matches,
                                probe_truncated=truncated, probe_note=note)
     body = ticket.to_markdown()
-    assert "were not probed." in body and "truncated to 50 matches" in body
+    assert "were not probed: the probe already holds more than 50 matches." in body
+    assert "truncated to 50 matches" in body
+
+
+def test_the_fallback_probes_every_allowed_dataset_however_long_the_list():
+    """A match in the eleventh allowed dataset counts: YAML order never decides what the ticket finds."""
+    datasets = tuple(("data-project", f"area_{i:02d}") for i in range(11))
+    config = replace(FALLBACK_CONFIG, allowed_datasets=datasets)
+    found = dict(COLUMN, table_schema="area_10", table_name="events")
+    bq = FakeBigQuery(_refused(), *([[]] * 10), [found])
+    matches, truncated, note = probe_bigquery_columns_live(bq, config, ["cache_hit_count"])
+    assert _views(bq)[1:] == [f"data-project.area_{i:02d}.INFORMATION_SCHEMA.COLUMNS" for i in range(11)]
+    assert [(m.dataset, m.table) for m in matches] == [("area_10", "events")] and not truncated
+    assert "were not probed" not in note and "`data-project.area_10`" in note
+
+
+class AtSubmit:
+    """A `PhasedBigQuery` result that `query()` itself raises, as BigQuery does when it refuses to create the job."""
+
+    def __init__(self, error):
+        self.error = error
+
+
+class PhasedBigQuery(FakeBigQuery):
+    def query(self, sql, *, job_config=None, timeout=None):
+        upcoming = next(self.results)
+        if isinstance(upcoming, AtSubmit):
+            self.calls.append((sql, job_config, timeout))
+            raise upcoming.error
+        self.results = iter([upcoming, *self.results])
+        return super().query(sql, job_config=job_config, timeout=timeout)
+
+
+THREE_DATASETS = replace(FALLBACK_CONFIG, allowed_datasets=(
+    (TARGET.project, TARGET.dataset), STAGING_AREA, ("data-project", "third"),
+))
+
+
+@pytest.mark.parametrize("at_submit", [False, True])
+@pytest.mark.parametrize("error", [
+    pytest.param(requests.exceptions.ConnectionError("connection reset"), id="requests"),
+    pytest.param(TimeoutError("job.result timed out"), id="timeout"),
+    pytest.param(RefreshError("token expired"), id="auth"),
+])
+def test_a_transport_failure_ends_the_fallback(error, at_submit):
+    """A network or auth outage would hold every later dataset too: the fallback stops and counts what it skipped."""
+    bq = PhasedBigQuery(_refused(), [COLUMN], AtSubmit(error) if at_submit else error, [COLUMN])
+    matches, truncated, note = probe_bigquery_columns_live(bq, THREE_DATASETS, ["cache_hit_count"])
+    assert len(bq.calls) == 3  # region, curated, staging_area; never the third dataset
+    assert [m.dataset for m in matches] == ["curated"] and not truncated
+    assert f"Could not be read: `data-project.staging_area` ({type(error).__name__})." in note
+    assert "1 more allowed dataset(s) were not probed after that transport or authentication failure." in note
+    assert str(error) not in note
+
+
+def test_an_api_error_on_one_dataset_does_not_end_the_fallback():
+    bq = FakeBigQuery(_refused(), [COLUMN], ServiceUnavailable("backend"), [])
+    _, _, note = probe_bigquery_columns_live(bq, THREE_DATASETS, ["cache_hit_count"])
+    assert len(bq.calls) == 4
+    assert "Could not be read: `data-project.staging_area` (ServiceUnavailable)." in note
+    assert "were not probed" not in note
+
+
+def test_a_refused_job_submission_names_the_job_user_role_not_metadata_viewer():
+    """A 403 when the job is created means the caller may not run jobs in the billing project: granting metadata
+    access would not help, and every later dataset would be refused the same way."""
+    refusal = _refused("Project billing-project")
+    bq = PhasedBigQuery(AtSubmit(refusal), AtSubmit(refusal), AtSubmit(refusal), AtSubmit(refusal))
+    matches, truncated, note = probe_bigquery_columns_live(bq, THREE_DATASETS, ["cache_hit_count"])
+    assert (matches, truncated, len(bq.calls)) == ([], False, 2)  # region and the first dataset only
+    assert note.startswith(
+        f"The region-wide metadata probe (`{REGION_VIEW}`) was refused (403) when its query job was submitted: the "
+        "caller may lack roles/bigquery.jobUser (bigquery.jobs.create) on `billing-project`."
+    )
+    assert "Refused at job submission (403, needs roles/bigquery.jobUser on `billing-project`): `data-project.curated`." in note
+    assert "2 more allowed dataset(s) were not probed after BigQuery refused to start a query job." in note
+    assert "No column metadata was read: the caller needs roles/bigquery.jobUser on `billing-project`" in note
+    assert "may lack roles/bigquery.metadataViewer" not in note and LEAKY_IDENTITY not in note
+
+    # Metadata refused for the region, then a dataset's job refused at submission: each named as observed.
+    bq = PhasedBigQuery(_refused(), [COLUMN], AtSubmit(refusal), [COLUMN])
+    matches, _, note = probe_bigquery_columns_live(bq, THREE_DATASETS, ["cache_hit_count"])
+    assert len(bq.calls) == 3 and [m.dataset for m in matches] == ["curated"]
+    assert "the caller may lack roles/bigquery.metadataViewer on `data-project`." in note
+    assert "Refused at job submission (403, needs roles/bigquery.jobUser on `billing-project`): `data-project.staging_area`." in note
+    assert "1 more allowed dataset(s) were not probed after BigQuery refused to start a query job." in note
+
+    # A quota 403 at submission is not a permission problem: no fallback, no role named.
+    quota = Forbidden("Exceeded rate limits", errors=[{"reason": "quotaExceeded"}])
+    bq = PhasedBigQuery(AtSubmit(quota))
+    _, _, note = probe_bigquery_columns_live(bq, THREE_DATASETS, ["cache_hit_count"])
+    assert note == "The warehouse metadata probe was refused (Forbidden (quotaExceeded)): no column metadata was read."
+
+
+@pytest.mark.parametrize(("reasons", "tag"), [
+    (["accessDenied"], "Forbidden (accessDenied)"),
+    (["user:sentinel@example.com"], "Forbidden"),                    # a hostile proxy echoing an identity
+    (["user:sentinel@example.com", "quotaExceeded"], "Forbidden (quotaExceeded)"),
+    (["a.b", "x y", "bad-dash", "1digit", "x" * 33, 7, None], "Forbidden"),
+    (["rateLimitExceeded", "rateLimitExceeded"], "Forbidden (rateLimitExceeded)"),
+])
+def test_error_tags_keep_only_reason_codes(reasons, tag):
+    from refdesk.triage import _error_tag
+
+    error = Forbidden("User: sentinel@example.com", errors=[{"reason": r} for r in reasons])
+    assert _error_tag(error) == tag
+    bq = FakeBigQuery(error, [], [])  # an access-denied refusal falls back to the two allowed datasets
+    _, _, note = probe_bigquery_columns_live(bq, FALLBACK_CONFIG, ["cache_hit_count"])
+    assert "sentinel" not in note and "example.com" not in note
 
 
 def test_an_invalid_allowed_dataset_is_never_spliced_into_sql():
@@ -1081,7 +1189,10 @@ def test_markdown_sanitizes_feedback_in_heading_details_and_snippets():
     assert ticket.demand_evidence["goal"] == payload
     body = ticket.to_markdown()
     assert "@HERE" not in body and "<script>" not in body and "\x1b" not in body
-    assert "@\u200bHERE &lt;tag&gt;" in body.splitlines()[0]
+    # In the heading's code span the tag is shown as typed (Markdown renders no HTML there), one line, no backticks.
+    heading = body.splitlines()[0]
+    assert heading == "# [P1] Investigate ingestion for missing source field `@\u200bHERE <tag>`"
+    assert "<tag>" not in _rendered_markdown_text(heading)
     assert "> @\u200bHERE &lt;script&gt;" in body
     assert "- **Impact:** blocked" in body
     assert "**Goal:** @\u200bHERE &lt;script&gt;" in body
@@ -1130,10 +1241,13 @@ def test_a_data_gap_in_words_becomes_an_actionable_ticket(acme, probe, root_caus
         assert line in snippet.splitlines()
     if note := probe.get("probe_note"):
         assert f"  {note}" in snippet.splitlines()
-    assert ticket.acceptance_sql.startswith("-- No column was named or found for this report")
-    assert "SELECT" not in ticket.acceptance_sql
+    assert ticket.acceptance_sql == ""  # nothing to query yet; the change says when it is done
     rendered = json.dumps(ticket.to_dict()) + ticket.to_markdown()
     assert "requested_field" not in rendered
+    section_4 = ticket.to_markdown().split("## 4. Acceptance Test SQL\n", 1)[1]
+    assert section_4 == ("Pending a concrete target column or metric once the gap is scoped.\n"
+                         if root_cause == "missing_source_data" else "Pending a complete warehouse metadata check.\n")
+    assert "Run through the MCP gateway" not in ticket.to_markdown()
 
     body = ticket.to_markdown()
     assert body.splitlines()[0] == (
@@ -1173,15 +1287,51 @@ def test_a_data_gap_naming_a_metric_but_no_column_keeps_its_named_title(acme):
     ("frustration", {"probe_executed": False}, "Frustration (user report): `The dashboard numbers never load`",
      "Check the relevant datasets"),
     ("wrong_number", {"probe_executed": True}, "Wrong number (user report): `The dashboard numbers never load`",
-     "Capture `requested_field` upstream"),
+     "Capture the reported field upstream"),
 ])
 def test_other_kinds_without_an_entity_take_their_title_from_the_report(acme, kind, probe, title, check):
     feedback = FeedbackInput("fb_00000000000000aa", kind, "low", "The dashboard numbers never load!! Help.")
     ticket = synthesize_ticket(config=acme, feedback=feedback, telemetry=NO_TELEMETRY, warehouse_matches=[], **probe)
     assert ticket.title == title
     assert check in ticket.proposed_changes[0]["action"]
-    assert "requested_field" not in ticket.acceptance_sql  # never `SELECT requested_field`
+    assert ticket.acceptance_sql == ""  # never `SELECT requested_field`
+    assert "requested_field" not in json.dumps(ticket.to_dict()) + ticket.to_markdown()
     assert ticket.demand_evidence["unique_actors"] == 1
+
+
+UNLABELLED = TelemetryEvidence(policy_rules_hit=("policy.unlabelled_personal_data",))
+DENIED = TelemetryEvidence(policy_rules_hit=("global.personal_data_restricted",))
+
+
+@pytest.mark.parametrize(("kind", "telemetry", "probe", "root_cause", "change"), [
+    ("access_request", NO_TELEMETRY, {"probe_executed": False}, "policy_restricted", "policies/*.cedar"),
+    ("data_gap", DENIED, {"probe_executed": True}, "policy_restricted", "policies/*.cedar"),
+    ("data_gap", UNLABELLED, {"probe_executed": True}, "policy_restricted", "contracts/commerce/orders_daily.odcs.yaml"),
+    ("missing_metric", NO_TELEMETRY, {"probe_executed": True}, "missing_metric_definition", "semantic/commerce.ossie.yaml"),
+    ("data_gap", NO_TELEMETRY, {"probe_executed": True}, "missing_source_data", "contracts/commerce/orders_daily.odcs.yaml"),
+    ("data_gap", NO_TELEMETRY, {"probe_executed": False}, "unknown", "contracts/commerce/orders_daily.odcs.yaml"),
+])
+def test_a_report_in_words_is_titled_by_its_summary_whatever_the_root_cause(acme, kind, telemetry, probe, root_cause,
+                                                                          change):
+    """No column, metric or match: the title quotes the report, while the classification and remediation stay."""
+    feedback = replace(WORDS_GAP, kind=kind, related_tables=("curated_mart.orders_daily",))
+    ticket = synthesize_ticket(config=acme, feedback=feedback, telemetry=telemetry, warehouse_matches=[], **probe)
+    assert ticket.root_cause == root_cause
+    label = {"access_request": "Access request", "missing_metric": "Missing metric"}.get(kind, "Data gap")
+    assert ticket.title == f"{label} (user report): `We need daily discount usage per channel for the promo review`"
+    assert ticket.proposed_changes[0]["file"] == change
+    assert "requested_field" not in json.dumps(ticket.to_dict()) + ticket.to_markdown()
+    jsonschema.validate(ticket.to_dict(), TICKET_SCHEMA)
+    if root_cause == "missing_metric_definition":
+        assert ticket.proposed_changes[0]["snippet"].startswith("  - name: <metric_name>\n")
+        assert ticket.acceptance_sql == ""  # no metric named: nothing to check yet
+    if telemetry is DENIED:  # the rule the title used to name stays in the remediation
+        assert ticket.proposed_changes[0]["action"].startswith("Review access policy `global.personal_data_restricted`: ")
+
+    # A named entity keeps the classic title.
+    named = synthesize_ticket(config=acme, feedback=replace(feedback, missing_entity="discount_code"),
+                              telemetry=telemetry, warehouse_matches=[], **probe)
+    assert "(user report)" not in named.title and "discount_code" in named.title
 
 
 @pytest.mark.parametrize(("summary", "sentence"), [
@@ -1192,6 +1342,19 @@ def test_other_kinds_without_an_entity_take_their_title_from_the_report(acme, ki
     ("`code` \x1b[31mred\x1b[0m \u202etext\u202c...", "code red text"),
     ("Need " + "very " * 30 + "much.", "Need " + "very " * 18 + "very…"),
     ("x" * 150, "x" * 100 + "…"),
+    # A sentence ends before a lowercase start too; abbreviations do not end one.
+    ("Missing by channel. iOS users need this today.", "Missing by channel"),
+    ("Is it gone? maybe not", "Is it gone"),
+    ("We need the U.S. Revenue split. Thanks", "We need the U.S. Revenue split"),
+    ("Order No. 5 is missing. More later", "Order No. 5 is missing"),
+    ("Revenue is off by approx. 5% vs. Google Ads. Fix it", "Revenue is off by approx. 5% vs. Google Ads"),
+    ("Daily, i.e. per calendar day. Then weekly", "Daily, i.e. per calendar day"),
+    ("Say no. Then stop", "Say no"),
+    ("Add table X. Then more", "Add table X"),
+    ("Need\u2028a second line", "Need"),
+    # Invisible characters are dropped, and a single long word is cut, not reduced to its first word.
+    ("Need\u200b daily\u2060 revenue\ufeff.", "Need daily revenue"),
+    ("a " + "y" * 300, "a " + "y" * 98 + "…"),
 ])
 def test_a_report_title_is_the_first_sentence_on_one_bounded_line(summary, sentence):
     from refdesk.triage import _first_sentence
@@ -1200,11 +1363,119 @@ def test_a_report_title_is_the_first_sentence_on_one_bounded_line(summary, sente
     assert len(_first_sentence(summary)) <= 101
 
 
-def test_a_summary_without_words_keeps_the_placeholder_title(acme):
-    feedback = replace(WORDS_GAP, summary="... !!!")
+@pytest.mark.parametrize("summary", ["... !!!", "\u200b\u200b\u200b", "\u200b.\u2060 \ufeff?", "", "```"])
+def test_a_summary_without_words_keeps_the_placeholder_title(acme, summary):
+    from refdesk.triage import _first_sentence
+
+    assert _first_sentence(summary) == ""
+    feedback = replace(WORDS_GAP, summary=summary)
     ticket = synthesize_ticket(config=acme, feedback=feedback, telemetry=NO_TELEMETRY, warehouse_matches=[],
                                probe_executed=False)
     assert ticket.title == "Verify warehouse availability of `requested_field`"
+
+
+def test_the_triage_mcp_cleans_related_tables_like_the_other_report_fields(acme):
+    """`report_feedback` validates related_tables on write; a row written another way is cleaned on the way out."""
+    from refdesk.triage_mcp import _clean_ticket
+
+    hostile = ("curated_mart.orders_daily", "x\x1b[31mred\x1b[0m\u202eevil\u202c\U000e0041", "\x1b]8;;https://evil.example\x07y")
+    ticket = synthesize_ticket(config=acme, feedback=replace(WORDS_GAP, related_tables=hostile), telemetry=NO_TELEMETRY,
+                               warehouse_matches=[], probe_executed=False).to_dict()
+    assert ticket["demand_evidence"]["related_tables"] == list(hostile)
+    cleaned = _clean_ticket(ticket)
+    assert cleaned["demand_evidence"]["related_tables"] == ["curated_mart.orders_daily", "xredevil", "y"]
+    jsonschema.validate(cleaned, TICKET_SCHEMA)
+    assert "related_tables" not in _clean_ticket(synthesize_ticket(
+        config=acme, feedback=replace(WORDS_GAP, related_tables=()), telemetry=NO_TELEMETRY, warehouse_matches=[],
+        probe_executed=False,
+    ).to_dict())["demand_evidence"]
+
+
+STANDALONE = ROOT / "examples" / "standalone" / "gateway.yaml"
+
+
+def test_a_data_gap_on_a_standalone_table_points_at_its_gateway_yaml_entry():
+    """A table declared in gateway.yaml has no ODCS contract the gateway reads: the change names its YAML entry."""
+    config = load_gateway_config(STANDALONE)
+    [table] = [t for t in config.tables if t.table == "orders_daily"]
+    assert not table.contract_file and not config.stringline_root
+    for related, entry in (((table.short_name,), f"the `tables[]` entry of {table.short_name}"),
+                           ((), "a `tables[]` entry for the table")):
+        feedback = replace(WORDS_GAP, related_tables=related)
+        ticket = synthesize_ticket(config=config, feedback=feedback, telemetry=NO_TELEMETRY, warehouse_matches=[],
+                                   probe_executed=False)
+        [change] = ticket.proposed_changes
+        assert change["file"] == "gateway.yaml"
+        assert (f"  2. gateway.yaml lists each new column under {entry} (`columns[]`) with a reviewed personal_data "
+                "label.") in change["snippet"].splitlines()
+        assert "odcs" not in change["snippet"].lower() and "customProperties" not in change["snippet"]
+        assert "### `gateway.yaml` — Close the reported data gap" in ticket.to_markdown()
+
+
+def test_a_data_gap_in_a_stringline_estate_keeps_the_odcs_contract(acme):
+    assert acme.stringline_root
+    for related, file, label in (
+        (("curated_mart.orders_daily",), "contracts/commerce/orders_daily.odcs.yaml",
+         "  2. contracts/commerce/orders_daily.odcs.yaml lists each new column with a reviewed personalData label "
+         "(customProperties)."),
+        ((), "contracts/<domain>/<table>.odcs.yaml",
+         "  2. Its ODCS contract lists each new column with a reviewed personalData label (customProperties)."),
+    ):
+        ticket = synthesize_ticket(config=acme, feedback=replace(WORDS_GAP, related_tables=related),
+                                   telemetry=NO_TELEMETRY, warehouse_matches=[], probe_executed=False)
+        [change] = ticket.proposed_changes
+        assert change["file"] == file and label in change["snippet"].splitlines()
+
+
+AMPERSAND_GAP = replace(WORDS_GAP, summary="Need revenue for R&D cost centers where orders > 100 and < 500. More later.")
+
+
+def test_a_report_title_keeps_ampersands_and_angle_brackets_readable(acme):
+    ticket = synthesize_ticket(config=acme, feedback=AMPERSAND_GAP, telemetry=NO_TELEMETRY, warehouse_matches=[],
+                               probe_executed=False)
+    expected = "Data gap (user report): `Need revenue for R&D cost centers where orders > 100 and < 500`"
+    assert ticket.title == expected and ticket.markdown_title() == expected
+    assert ticket.to_markdown().splitlines()[0] == f"# [P2] {expected}"
+    # Entities the user typed stay as typed: a code span shows them literally, never decoded into `@` or a tag.
+    typed = replace(WORDS_GAP, summary="&#64;octocat &lt;b&gt; @octocat [x](https://evil.example) <img src=x>")
+    heading = synthesize_ticket(config=acme, feedback=typed, telemetry=NO_TELEMETRY, warehouse_matches=[],
+                                probe_executed=False).to_markdown().splitlines()[0]
+    assert heading == ("# [P2] Data gap (user report): `&#64;octocat &lt;b&gt; @\u200boctocat [x](https://evil.example) "
+                       "<img src=x>`")
+    assert _rendered_markdown_text(heading) == "# [P2] Data gap (user report): "
+
+
+def test_markdown_title_escapes_text_outside_code_spans_and_cleans_inside():
+    from refdesk.triage import SynthesizedTicket
+
+    def title(text):
+        return SynthesizedTicket("TKT-1", ["fb"], text, "unknown", "P3", "@data-team", {}, {}).markdown_title()
+
+    assert title("Label `a&b\n<c>\x1b[31m\u202e\u200b`") == "Label `a&b <c>`"
+    assert title("<b>R&D</b> `x`") == "&lt;b&gt;R&amp;D&lt;/b&gt; `x`"
+    assert title("odd ` backtick <x>") == "odd ` backtick &lt;x&gt;"  # no trusted span: everything escaped
+    assert title("`@here and @octocat`") == "`@\u200bhere and @\u200boctocat`"
+
+
+def test_gh_issue_create_gets_the_readable_title(monkeypatch, tmp_path, acme):
+    import subprocess
+
+    monkeypatch.setattr("refdesk.cli.load_gateway_config", lambda _: acme)
+    feedback = tmp_path / "feedback.json"
+    feedback.write_text(json.dumps({"kind": "data_gap", "summary": AMPERSAND_GAP.summary}))
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append(command)
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    _run("synth-ticket", "--config", "unused", "--feedback-json", str(feedback), "--create-github-issue",
+         "--repo", "acme/data")
+    [command] = [c for c in calls if c[:3] == ["gh", "issue", "create"]]
+    title = command[command.index("--title") + 1]
+    assert title == "Data gap (user report): `Need revenue for R&D cost centers where orders > 100 and < 500`"
+    assert "&amp;" not in title and "&gt;" not in title and "&lt;" not in title
 
 
 INJECTION = (
@@ -1227,9 +1498,10 @@ def test_a_data_gap_in_words_neutralizes_links_markup_fences_and_mentions(acme):
     assert re.search(r"(?<![A-Za-z0-9])@[A-Za-z0-9]", rendered) is None, rendered
     assert "<img" not in rendered and "<script" not in rendered and "<!--" not in rendered and "&#64;" not in rendered
     assert "\u202e" not in body and "\x1b" not in body
-    assert sum(line.startswith("```") for line in body.splitlines()) == 4  # the template's fence and the SQL's
+    assert sum(line.startswith("```") for line in body.splitlines()) == 2  # the template's fence; no SQL yet
     heading = body.splitlines()[0]
-    assert heading.startswith("# [P2] Data gap (user report): `Need [click](https://evil.example) &lt;img")
+    # Inside the title's code span the text is shown as typed: Markdown renders no tag, link or entity there.
+    assert heading.startswith("# [P2] Data gap (user report): `Need [click](https://evil.example) <img src=x")
     assert "evil.example" not in _rendered_markdown_text(heading)
     related = next(line for line in body.splitlines() if line.startswith("- **Related tables:**"))
     assert related == "- **Related tables:** `curated_mart.orders_daily`, `x [y](https://evil.example) @\u200boctocat`"
@@ -1246,11 +1518,11 @@ def test_a_data_gap_in_words_neutralizes_links_markup_fences_and_mentions(acme):
     assert "- **Goal:** &lt;script&gt;@\u200bhere&lt;/script&gt;" in body
     assert "```" not in "\n".join(line for line in body.splitlines() if line.startswith("- **"))
 
-    # A triple-backtick fence in any field opens no block either: still exactly the two expected fences.
+    # A triple-backtick fence in any field opens no block either: still exactly the expected fence.
     triple = replace(feedback, summary=INJECTION.replace("````", "```"), goal="```", suggested_grain="```")
     body = synthesize_ticket(config=acme, feedback=triple, telemetry=NO_TELEMETRY, warehouse_matches=[],
                              probe_executed=False).to_markdown()
-    assert sum(line.startswith("```") for line in body.splitlines()) == 4
+    assert sum(line.startswith("```") for line in body.splitlines()) == 2
 
 
 def test_synth_ticket_cli_renders_a_data_gap_reported_in_words(monkeypatch, capsys, tmp_path, acme):
@@ -1422,7 +1694,8 @@ def test_github_issue_cli_uses_same_sanitized_payload_for_preview_and_creation(
     assert argv[3:5] == ["--repo", "owner/repo"]
     assert argv[-2:] == ["--body-file", "-"]
     title = argv[argv.index("--title") + 1]
-    assert "@\u200bHERE &lt;tag&gt;" in title and "\n" not in title
+    # A plain-text issue title shows `<tag>` as typed inside its code span, on one line, mention broken.
+    assert title == "Verify warehouse availability of `count @\u200bHERE <tag>`"
     assert "@\u200bchannel &lt;script&gt;" in body
     assert "- **Impact:** blocked" in body and "Review @\u200beveryone" in body
     assert "\x00" not in body

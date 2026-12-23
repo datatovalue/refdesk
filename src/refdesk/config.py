@@ -1125,8 +1125,21 @@ class _GatewayYamlLoader(yaml.SafeLoader):
         return super().construct_document(node)
 
 
+@dataclass(frozen=True)
+class ConfigLoadFacts:
+    """What one `load_gateway_config_with_meta` pass found in the files it read, for `refdesk inspect`."""
+
+    whats_new_configured: bool   # gateway.yaml sets `whats_new` itself (values, `{}` or null)
+    shipped_missing: bool        # no `shipped.yaml` beside the resolved gateway.yaml
+
+
 def load_gateway_config(config_path: str | Path) -> GatewayConfig:
     """Load gateway.yaml, optionally merging a Stringline estate and the `shipped.yaml` next to it."""
+    return load_gateway_config_with_meta(config_path)[0]
+
+
+def load_gateway_config_with_meta(config_path: str | Path) -> tuple[GatewayConfig, ConfigLoadFacts]:
+    """`load_gateway_config`, plus facts about the same read of the files, so a caller never reads them twice."""
     from refdesk.shipped import load_shipped
     from refdesk.stringline_loader import PolicyParseError, load_stringline_estate
 
@@ -1277,7 +1290,10 @@ def load_gateway_config(config_path: str | Path) -> GatewayConfig:
     triage = _load_triage(raw.get("triage"))
     demand = _load_demand(raw)
     whats_new = _load_whats_new(raw)
-    shipped = load_shipped(base_dir / "shipped.yaml", missing_ok=True)
+    try:
+        shipped, shipped_missing = load_shipped(base_dir / "shipped.yaml"), False
+    except FileNotFoundError:  # absent (or a dangling link): valid, What's New stays empty
+        shipped, shipped_missing = (), True
 
     if project_map:
         # Before any access check: every table, metric source, policy and shipped entry names its mapped project.
@@ -1291,6 +1307,7 @@ def load_gateway_config(config_path: str | Path) -> GatewayConfig:
         policies = [mapper.policy(rule) for rule in policies]
         shipped = map_shipped_entries(shipped, project_map)
 
+    facts = ConfigLoadFacts(whats_new_configured="whats_new" in raw, shipped_missing=shipped_missing)
     return GatewayConfig(
         server_name=srv_cfg.get("name", f"BigQuery {data_project} - governed"),
         billing_project=billing_project,
@@ -1321,4 +1338,4 @@ def load_gateway_config(config_path: str | Path) -> GatewayConfig:
         whats_new=whats_new,
         shipped=shipped,
         project_map=project_map,
-    )
+    ), facts

@@ -360,6 +360,31 @@ def test_list_tables_shows_one_announcement_per_change(estate, frozen):
     ]
 
 
+def test_one_table_named_two_ways_or_a_column_in_another_case_is_one_announcement(estate, frozen):
+    """BigQuery compares column names case-insensitively, and an entry may name a table by its short or fq name."""
+    fq = {t.short_name: t.fq_name for t in estate().tables}
+    fq_orders, fq_events = fq[ORDERS], fq[EVENTS]
+    assert fq_orders == f"acme-analytics.{ORDERS}"
+    cfg = estate(
+        _entry(1, days_ago=3, change_type="add_table", tables=[ORDERS]),
+        _entry(2, days_ago=2, change_type="add_table", tables=[fq_orders]),                   # repeats 1
+        _entry(3, days_ago=1, change_type="expose_existing_column", tables=[EVENTS], column="discount_code"),
+        _entry(4, days_ago=0, change_type="expose_existing_column", tables=[fq_events.upper()], column="Discount_Code"),
+    )
+    shown = _whats_new(cfg, groups=ANALYTICS)
+    assert [(e["shipped"], e["change_type"], e["tables"]) for e in shown] == [
+        ("2026-12-17", "expose_existing_column", [fq_events.upper()]),
+        ("2026-12-15", "add_table", [fq_orders]),
+    ]
+
+    # The default key compares names as written: only the server knows the tables they resolve to.
+    entries = cfg.shipped
+    assert len(visible_entries(entries, today=TODAY, cfg=WhatsNewConfig(), is_visible=lambda entry: True)) == 4
+    picked = visible_entries(entries, today=TODAY, cfg=WhatsNewConfig(), is_visible=lambda entry: True,
+                             table_key=shipped_module.entry_table_key(cfg))
+    assert [e.id for e in picked] == [_id(4), _id(2)]
+
+
 def test_max_entries_defaults_to_ten():
     assert WhatsNewConfig() == WhatsNewConfig(max_age_days=14, max_entries=10)
     assert load_gateway_config(ROOT / "examples" / "standalone" / "gateway.yaml").whats_new.max_entries == 10
@@ -657,16 +682,54 @@ def test_shipped_add_refuses_a_change_type_for_a_tier_a_spec(estate, tmp_path, c
         spec = _spec_file(tmp_path, cfg, "column", "curated_mart.orders_daily.discount_code", probe=probe)
     else:
         spec = _spec_file(tmp_path, cfg, "metric", "checkout_rate", related_tables=[SESSIONS])
-    assert json.loads(spec.read_text())["change_type"] == tier_a
+    assert (json.loads(spec.read_text())["change_type"], json.loads(spec.read_text())["risk_tier"]) == (tier_a, "tier_a_safe")
     gateway = str(estate.root / "gateway.yaml")
     (estate.root / "shipped.yaml").unlink()
     for kind in shipped_module.REVIEWED_CHANGE_TYPES:
         assert _shipped_add("--config", gateway, "--spec", str(spec), "--change-type", kind) == 2
-        assert f"--change-type is only for human-reviewed specs; this spec is {tier_a}." in capsys.readouterr().err
+        assert (f"--change-type is only for tier_b_human specs; this spec is tier_a_safe and records its verified "
+                f"change type ({tier_a}).") in capsys.readouterr().err
     assert not (estate.root / "shipped.yaml").exists()
     # Without the flag the Tier A entry still records its own change type, which spec-check --stage post verifies.
     assert _shipped_add("--config", gateway, "--spec", str(spec)) == 0
     assert [e.change_type for e in load_shipped(estate.root / "shipped.yaml")] == [tier_a]
+
+
+def test_shipped_add_change_type_follows_the_risk_tier_not_the_change_type(estate, tmp_path, capsys):
+    """A human-reviewed spec can still propose a named column change (Tier A disabled for it here); a person may record
+    what actually shipped as a tables-only entry."""
+    from refdesk import spec as spec_mod
+
+    cfg = estate()
+    reviewed = replace(cfg, demand=replace(cfg.demand, tier_a_change_types=("add_canonical_metric",)))
+    probe = spec_mod.ColumnProbe(probed=True, columns=(
+        spec_mod.ProbedColumn("acme-analytics", "curated_mart", "orders_daily", "discount_code", "STRING", ()),
+    ))
+    spec = _spec_file(tmp_path, reviewed, "column", "curated_mart.orders_daily.discount_code", probe=probe)
+    doc = json.loads(spec.read_text())
+    assert (doc["risk_tier"], doc["change_type"], doc["target"]["column"]) == (
+        "tier_b_human", "expose_existing_column", "discount_code",
+    )
+    gateway = str(estate.root / "gateway.yaml")
+    (estate.root / "shipped.yaml").unlink()
+    assert _shipped_add("--config", gateway, "--spec", str(spec), "--change-type", "add_table",
+                        "--shipped", "2026-12-16") == 0
+    printed = json.loads(capsys.readouterr().out)
+    assert (printed["change_type"], printed["tables"]) == ("add_table", [ORDERS])  # the spec's own target table
+    assert "column" not in printed and "metric" not in printed
+    assert _shipped_add("--config", gateway, "--spec", str(spec), "--change-type", "change_definition",
+                        "--table", SESSIONS) == 2  # same cluster id: one entry per spec
+    assert "entry ids must be unique" in capsys.readouterr().err
+    (estate.root / "shipped.yaml").unlink()
+    assert _shipped_add("--config", gateway, "--spec", str(spec), "--change-type", "change_definition",
+                        "--table", SESSIONS) == 0
+    [entry] = load_shipped(estate.root / "shipped.yaml")
+    assert (entry.change_type, entry.tables, entry.column) == ("change_definition", (SESSIONS,), "")
+    # Without the flag a tier B spec still records its own change, as before.
+    (estate.root / "shipped.yaml").unlink()
+    assert _shipped_add("--config", gateway, "--spec", str(spec)) == 0
+    [entry] = load_shipped(estate.root / "shipped.yaml")
+    assert (entry.change_type, entry.column) == ("expose_existing_column", "discount_code")
 
 
 @pytest.mark.parametrize("kind", ["expose_existing_column", "add_canonical_metric", "drop_table"])
@@ -733,6 +796,50 @@ def test_inspect_looks_for_shipped_yaml_where_the_gateway_loads_it(tmp_path, cap
     assert load_gateway_config(tmp_path / "link" / "gateway.yaml").shipped == ()
     payload, err = _inspect(tmp_path / "link" / "gateway.yaml", capsys)
     assert payload["warnings"] == [MISSING_SHIPPED] and err == f"Warning: {MISSING_SHIPPED}\n"
+
+
+def test_the_warning_names_the_config_file_inspect_was_given(tmp_path, capsys):
+    gateway = _gateway(tmp_path / "estate", whats_new=True, shipped=False)
+    prod = gateway.rename(gateway.with_name("prod.yaml"))
+    payload, err = _inspect(prod, capsys)
+    expected = MISSING_SHIPPED.replace("in gateway.yaml", "in prod.yaml")
+    assert payload["warnings"] == [expected] and err == f"Warning: {expected}\n"
+
+
+@pytest.mark.parametrize(("whats_new", "shipped", "facts"), [
+    ("{max_entries: 5}", "file", (True, False)),
+    ("{}", None, (True, True)),
+    ("null", "dangling", (True, True)),
+    (None, None, (False, True)),
+])
+def test_the_loader_reports_what_inspect_warns_about_from_the_same_read(tmp_path, whats_new, shipped, facts):
+    from refdesk.config import ConfigLoadFacts, load_gateway_config_with_meta
+
+    gateway = _gateway(tmp_path / "estate", whats_new=False, shipped=shipped == "file")
+    if whats_new is not None:
+        gateway.write_text(gateway.read_text(encoding="utf-8") + f"whats_new: {whats_new}\n", encoding="utf-8")
+    if shipped == "dangling":
+        (gateway.parent / "shipped.yaml").symlink_to(tmp_path / "nowhere.yaml")
+    cfg, found = load_gateway_config_with_meta(gateway)
+    assert found == ConfigLoadFacts(*facts)
+    assert cfg == load_gateway_config(gateway)
+    assert bool(cfg.shipped) is (shipped == "file")
+
+
+def test_inspect_warns_from_the_load_it_reports_never_a_second_read(tmp_path, capsys, monkeypatch):
+    """The warning comes from the one load the rest of the output describes: inspect reads neither file again."""
+    from refdesk import cli
+    from refdesk.config import ConfigLoadFacts
+
+    gateway = _gateway(tmp_path / "estate", whats_new=True, shipped=True)
+    cfg = load_gateway_config(gateway)
+    for facts, warned in ((ConfigLoadFacts(True, True), True), (ConfigLoadFacts(True, False), False),
+                          (ConfigLoadFacts(False, True), False)):
+        monkeypatch.setattr(cli, "load_gateway_config_with_meta", lambda _path, facts=facts: (cfg, facts))
+        gone = tmp_path / "gone" / "gateway.yaml"  # never opened
+        payload, err = _inspect(gone, capsys)
+        assert payload["warnings"] == ([MISSING_SHIPPED] if warned else [])
+        assert payload["data_project"] == cfg.data_project
 
 
 def test_the_bundled_example_inspects_without_warnings(capsys):

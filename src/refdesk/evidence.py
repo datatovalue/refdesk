@@ -64,20 +64,30 @@ def like_patterns(tokens: list[str]) -> bigquery.ArrayQueryParameter:
     )
 
 
-def query_rows(
+def start_query(
     bq_client: bigquery.Client,
     config: GatewayConfig,
     sql: str,
     parameters: list[bigquery.ScalarQueryParameter | bigquery.ArrayQueryParameter],
-) -> list[dict[str, Any]]:
+) -> Any:
+    """Submit `sql` as a byte-capped query job (30 s timeouts). An error raised here came at job submission, before
+    BigQuery read anything; `query_rows` then waits for the rows."""
     job_config = bigquery.QueryJobConfig(
         use_legacy_sql=False,
         maximum_bytes_billed=int(config.triage.max_bytes_billed_gib * 2**30),
         query_parameters=parameters,
         job_timeout_ms=30_000,
     )
-    job = bq_client.query(sql, job_config=job_config, timeout=30)
-    return [dict(row.items()) for row in job.result(timeout=30)]
+    return bq_client.query(sql, job_config=job_config, timeout=30)
+
+
+def query_rows(
+    bq_client: bigquery.Client,
+    config: GatewayConfig,
+    sql: str,
+    parameters: list[bigquery.ScalarQueryParameter | bigquery.ArrayQueryParameter],
+) -> list[dict[str, Any]]:
+    return [dict(row.items()) for row in start_query(bq_client, config, sql, parameters).result(timeout=30)]
 
 
 def _feedback_rows(

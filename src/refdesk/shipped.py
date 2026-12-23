@@ -243,10 +243,30 @@ def render_entry_summary(entry: ShippedEntry) -> str:
     )
 
 
-def _announcement_key(entry: ShippedEntry) -> str:
-    """What an entry tells a caller: its sentence over its tables in a canonical order and case, so two entries that
-    announce the same change on the same tables, listed in any order, count once."""
-    return render_entry_summary(replace(entry, tables=tuple(sorted({name.lower() for name in entry.tables}))))
+def _announcement_key(entry: ShippedEntry, table_key: Callable[[str], str]) -> str:
+    """What an entry tells a caller: its sentence over its tables (each as `table_key` names it, in sorted order) and
+    its column in lower case, as BigQuery compares column names, so two entries announcing the same change on the
+    same tables count once however each names them."""
+    tables = tuple(sorted({table_key(name) for name in entry.tables}))
+    return render_entry_summary(replace(entry, tables=tables, column=entry.column.lower()))
+
+
+def _entry_table(config: GatewayConfig, name: str) -> TableSpec | None:
+    """The one declared table an entry's `name` (fq or short) resolves to, case aside; None when none or several."""
+    key = name.lower()
+    matches = [t for t in config.tables if key in (t.fq_name.lower(), t.short_name.lower())]
+    return matches[0] if len(matches) == 1 else None
+
+
+def entry_table_key(config: GatewayConfig) -> Callable[[str], str]:
+    """A `visible_entries` table key: the declared table's fq name for a name that resolves (so `dataset.table` and
+    `project.dataset.table` are one table), else the name itself; lower case either way."""
+
+    def key(name: str) -> str:
+        table = _entry_table(config, name)
+        return (table.fq_name if table else name).lower()
+
+    return key
 
 
 def entry_visible(
@@ -260,11 +280,10 @@ def entry_visible(
     """Require every table to resolve uniquely and every named table, column and metric to be visible."""
     specs: list[TableSpec] = []
     for name in entry.tables:
-        key = name.lower()
-        matches = [t for t in config.tables if key in (t.fq_name.lower(), t.short_name.lower())]
-        if len(matches) != 1 or matches[0].fq_name.lower() not in visible_fq:
+        table = _entry_table(config, name)
+        if table is None or table.fq_name.lower() not in visible_fq:
             return False
-        specs.append(matches[0])
+        specs.append(table)
     if not specs:
         return False
     if entry.column:
@@ -285,10 +304,12 @@ def visible_entries(
     today: dt.date,
     cfg: WhatsNewConfig,
     is_visible: Callable[[ShippedEntry], bool],
+    table_key: Callable[[str], str] = str.lower,
 ) -> list[ShippedEntry]:
     """Entries shipped within `cfg.max_age_days` of `today` (none from the future) that `is_visible` accepts,
     newest first (a later file position wins a tie), at most `cfg.max_entries`. An entry announcing what a newer
-    shown entry already announces (`_announcement_key`) is left out before the cap, so it takes no slot."""
+    shown entry already announces (`_announcement_key` under `table_key`, e.g. `entry_table_key`) is left out before
+    the cap, so it takes no slot."""
     fresh = [
         (entry.shipped, position, entry)
         for position, entry in enumerate(entries)
@@ -299,7 +320,7 @@ def visible_entries(
     for _, _, entry in sorted(fresh, key=lambda item: item[:2], reverse=True):
         if len(out) >= cfg.max_entries:
             break
-        key = _announcement_key(entry)
+        key = _announcement_key(entry, table_key)
         # Only a shown entry suppresses its duplicates: one hidden from this caller never hides a visible one.
         if key not in shown and is_visible(entry):
             out.append(entry)
