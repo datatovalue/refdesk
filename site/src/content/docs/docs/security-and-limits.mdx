@@ -328,6 +328,14 @@ Proves the [deny-only views](#deny-only-curated-flat-views) above hold for the i
 
 An integer-range partitioned view (no range follows from the contract), an undeclared or ambiguous `--view`, no view at all, a `--forbid-table` that is not a fully qualified name and a BigQuery client it cannot build are `INDETERMINATE` findings too. Errors appear as their type and BigQuery reason code, never their message. An empty `--groups` is a usage error. Exit `0` only when every check passed, `2` on any `FAIL`, `1` otherwise.
 
+Then, for each dataset in `bigquery.authorized_view_upstream_datasets`, it checks whether the same identity can read the metadata `run_query` and `run_metric` need for `data_as_of_utc`: `tables.get` on each base table found behind a view in that dataset, or `datasets.get` when this run found none there. Both are read-only metadata calls that bill nothing, and none is made when no upstream dataset is configured. A denial does not break isolation, so it is a warning, never a check, and the exit code stays as above. Without `roles/bigquery.metadataViewer` there, `data_as_of_utc` is null for those views:
+
+```text
+Warning: Cannot read metadata on upstream acme-analytics.staging (403); run_query and run_metric will omit data_as_of_utc for authorized views. Grant roles/bigquery.metadataViewer on acme-analytics.staging (no row-read permission) to enable freshness timestamps.
+```
+
+The text report prints each warning before its last line; `--json` puts them in `warnings` (always a list) and also prints them to stderr, as `refdesk inspect` does. Another error (a missing dataset, a quota or transport failure) warns that access could not be checked, with its type and reason code only. `refdesk inspect` stays offline and never makes this check.
+
 Over HTTP, `scripts/smoke_test.py --forbid-table <project.dataset.table>` (repeatable) checks that the live gateway answers the same `SELECT 1` with its own refusal of the table, outside the approved datasets or denied by policy, and no rows. Any other refusal, such as a missing partition filter, fails the check, as does a timeout or BigQuery error. It cannot tell a table that does not exist in an inaccessible dataset from a real one, so the base tables `verify-isolation` discovers behind each view are the primary proof.
 
 ## Demand-to-change invariants
