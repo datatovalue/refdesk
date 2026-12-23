@@ -10,14 +10,14 @@ import os
 import tempfile
 import threading
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
 import jsonschema
 import yaml
 
-from refdesk.config import GatewayConfig, MetricSpec, TableSpec, WhatsNewConfig, load_schema
+from refdesk.config import TIER_A_CHANGE_TYPES, GatewayConfig, MetricSpec, TableSpec, WhatsNewConfig, load_schema
 from refdesk.policy import PolicyEngine
 
 SHIPPED_VERSION = 1
@@ -26,9 +26,15 @@ _WINDOWS_WRITE_LOCK = threading.Lock()
 _SUMMARY = {
     "expose_existing_column": "Column {column} is now available on {tables}.",
     "add_canonical_metric": "The canonical metric {metric} is now available for {tables}.",
+    "add_table": "A new table is available: {tables}.",
+    "change_definition": (
+        "The definition of {tables} changed on {shipped}. Read its description before you compare with older figures."
+    ),
     "materialize_recurring_query": "A new pre-computed table is available: {tables}.",
     "other": "A requested data change shipped for {tables}.",
 }
+# Change types a person picks for a human-reviewed spec (`shipped-add --change-type`); entries of these name tables only.
+REVIEWED_CHANGE_TYPES = tuple(kind for kind in _SUMMARY if kind not in TIER_A_CHANGE_TYPES)
 
 
 @dataclass(frozen=True)
@@ -231,8 +237,16 @@ def add_entry(
 
 
 def render_entry_summary(entry: ShippedEntry) -> str:
-    """The display sentence for an entry, from a fixed template over its validated identifiers."""
-    return _SUMMARY[entry.change_type].format(column=entry.column, metric=entry.metric, tables=", ".join(entry.tables))
+    """The display sentence for an entry, from a fixed template over its validated identifiers and date."""
+    return _SUMMARY[entry.change_type].format(
+        column=entry.column, metric=entry.metric, tables=", ".join(entry.tables), shipped=entry.shipped.isoformat(),
+    )
+
+
+def _announcement_key(entry: ShippedEntry) -> str:
+    """What an entry tells a caller: its sentence over its tables in a canonical order and case, so two entries that
+    announce the same change on the same tables, listed in any order, count once."""
+    return render_entry_summary(replace(entry, tables=tuple(sorted({name.lower() for name in entry.tables}))))
 
 
 def entry_visible(
@@ -273,16 +287,21 @@ def visible_entries(
     is_visible: Callable[[ShippedEntry], bool],
 ) -> list[ShippedEntry]:
     """Entries shipped within `cfg.max_age_days` of `today` (none from the future) that `is_visible` accepts,
-    newest first (a later file position wins a tie), at most `cfg.max_entries`."""
+    newest first (a later file position wins a tie), at most `cfg.max_entries`. An entry announcing what a newer
+    shown entry already announces (`_announcement_key`) is left out before the cap, so it takes no slot."""
     fresh = [
         (entry.shipped, position, entry)
         for position, entry in enumerate(entries)
         if 0 <= (today - entry.shipped).days <= cfg.max_age_days
     ]
     out: list[ShippedEntry] = []
+    shown: set[str] = set()
     for _, _, entry in sorted(fresh, key=lambda item: item[:2], reverse=True):
         if len(out) >= cfg.max_entries:
             break
-        if is_visible(entry):
+        key = _announcement_key(entry)
+        # Only a shown entry suppresses its duplicates: one hidden from this caller never hides a visible one.
+        if key not in shown and is_visible(entry):
             out.append(entry)
+            shown.add(key)
     return out

@@ -67,7 +67,7 @@ Built by `refdesk spec` and by `draft_cluster_spec(cluster_key=...)`. A spec hol
 `shipped.yaml` next to `gateway.yaml`, written by `refdesk shipped-add`. It feeds `whats_new` in `list_tables` and `refdesk notify-shipped`.
 
 - **Root:** `refdesk_shipped_version` (`1`) and `entries` (at most 500).
-- **Entry, required:** `id` (the spec's `cluster_key`), `shipped` (date), `change_type` (`expose_existing_column` | `add_canonical_metric` | `materialize_recurring_query` | `other`), `tables` (1–10 `DATASET.TABLE` or `PROJECT.DATASET.TABLE`).
-- **Entry, optional:** `column` (required for `expose_existing_column`), `metric` (required for `add_canonical_metric`), `issue`, `feedback_ids`.
+- **Entry, required:** `id` (the spec's `cluster_key`), `shipped` (date), `change_type` (`expose_existing_column` | `add_canonical_metric` | `add_table` | `change_definition` | `materialize_recurring_query` | `other`), `tables` (1–10 `DATASET.TABLE` or `PROJECT.DATASET.TABLE`).
+- **Entry, optional:** `column` (required for `expose_existing_column`), `metric` (required for `add_canonical_metric`), `issue`, `feedback_ids`. `add_table`, `change_definition`, `materialize_recurring_query` and `other` name tables only: no `column`, no `metric`.
 
-Display text never comes from the file: Refdesk renders each entry from a fixed template.
+Display text never comes from the file: Refdesk renders each entry from a fixed template over its identifiers (and, for `change_definition`, its date), and `whats_new` shows an announcement that an older entry repeats only once ([Record what shipped](/docs/demand-and-factory/#record-what-shipped)).

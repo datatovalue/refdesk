@@ -10,10 +10,11 @@ import sys
 from dataclasses import replace
 from pathlib import Path
 
+import yaml
 from google.cloud import bigquery
 
 from refdesk import __version__
-from refdesk.config import load_gateway_config
+from refdesk.config import TIER_A_CHANGE_TYPES, load_gateway_config
 from refdesk import spec as spec_mod
 from refdesk.evidence import (
     _PROJECT_ID,
@@ -38,6 +39,7 @@ from refdesk.query_guard import (
     sql_fingerprint,
 )
 from refdesk.semantic import SemanticEngine
+from refdesk.shipped import REVIEWED_CHANGE_TYPES as SHIPPED_REVIEWED_CHANGE_TYPES
 from refdesk.triage import FeedbackInput, TelemetryEvidence
 
 
@@ -77,6 +79,15 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         for t in cfg.physical_tables().values()
         if t.project.lower() != cfg.data_project.lower()
     ]
+    # The loader reads shipped.yaml beside the resolved gateway.yaml, and an absent file is valid: say so only when
+    # gateway.yaml sets `whats_new` itself, so a minimal config stays quiet.
+    config_path = Path(args.config).resolve()
+    raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    if isinstance(raw, dict) and "whats_new" in raw and not (config_path.parent / "shipped.yaml").exists():
+        warnings.append(
+            "`whats_new` is configured in gateway.yaml, but `shipped.yaml` was not found next to it; "
+            "`list_tables.whats_new` will be empty."
+        )
     payload = {
         "server_name": cfg.server_name,
         "org": cfg.org,
@@ -410,12 +421,16 @@ def cmd_shipped_add(args: argparse.Namespace) -> int:
         return 2
     target = spec["target"]
     change_type = spec["change_type"]
+    if change_type in TIER_A_CHANGE_TYPES and args.change_type:
+        # A Tier A entry must say exactly what spec-check --stage post verified: its own change type.
+        print(f"--change-type is only for human-reviewed specs; this spec is {change_type}.", file=sys.stderr)
+        return 2
     if change_type == "expose_existing_column":
         tables = [target["table"]]
     elif change_type == "add_canonical_metric":
         tables = list(target["related_tables"])
     else:
-        change_type = change_type if change_type == "materialize_recurring_query" else "other"
+        change_type = args.change_type or (change_type if change_type == "materialize_recurring_query" else "other")
         tables = list(args.table or ())
     if args.table and tables != list(args.table):
         print("--table is only for specs without a target table (materialize or human-reviewed changes).", file=sys.stderr)
@@ -623,6 +638,11 @@ def main(argv: list[str] | None = None) -> None:
     p_sa.add_argument("--issue", type=_positive_int)
     p_sa.add_argument("--shipped", metavar="YYYY-MM-DD", help="Ship date (default: today, UTC)")
     p_sa.add_argument("--table", action="append", help="DATASET.TABLE, only for specs without a target table")
+    p_sa.add_argument(
+        "--change-type", choices=SHIPPED_REVIEWED_CHANGE_TYPES,
+        help="What a human-reviewed spec shipped as (default: materialize_recurring_query for a materialize spec, "
+             "else other); refused for Tier A specs",
+    )
     p_sa.set_defaults(func=cmd_shipped_add)
 
     p_ns = sub.add_parser("notify-shipped", help="Announce shipped.yaml entries added between two commits")

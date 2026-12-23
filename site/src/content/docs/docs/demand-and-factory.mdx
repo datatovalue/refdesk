@@ -21,8 +21,8 @@ demand:
   # tier_a_change_types: [expose_existing_column, add_canonical_metric]  (default)
 
 whats_new:
-  max_age_days: 14
-  max_entries: 5
+  max_age_days: 14   # default 14, at most 365
+  max_entries: 5     # default 10, at most 50
 ```
 
 `mcp_telemetry.v_demand_clusters` needs Terraform Stage 3 (`create_ri_views = true`).
@@ -68,6 +68,7 @@ Exit `0` passes, `2` refuses, `1` means the check could not evaluate. Both stage
 
 ```bash
 refdesk shipped-add --config gateway.yaml --spec spec.json --issue 42
+refdesk shipped-add --config gateway.yaml --spec spec.json --table curated_mart.refunds_daily --change-type add_table
 ```
 
 This appends one `shipped.v1` entry to `shipped.yaml` next to `gateway.yaml`:
@@ -84,7 +85,20 @@ entries:
   issue: 42
 ```
 
-`list_tables` then returns a `whats_new` list to callers who can see every table an entry names: entries from the last `max_age_days`, at most `max_entries`. The text comes from a fixed template, never from the file. Without `shipped.yaml`, `list_tables` is unchanged.
+A Tier A spec records its own change type (`expose_existing_column` or `add_canonical_metric`), which `spec-check --stage post` verifies, so `--change-type` is refused for it. A human-reviewed spec (`change_type: none` or `materialize_recurring_query`) names its tables with `--table` and is recorded as `other` (or `materialize_recurring_query`) unless `--change-type` picks what shipped: `add_table`, `change_definition`, `materialize_recurring_query` or `other`. These entries name tables only.
+
+`list_tables` then returns a `whats_new` list to callers who can see every table an entry names: entries from the last `max_age_days` (default `14`), newest first, at most `max_entries` (default `10`). The text comes from a fixed template, never from the file:
+
+| `change_type` | `summary` |
+|---|---|
+| `expose_existing_column` | Column `<column>` is now available on `<tables>`. |
+| `add_canonical_metric` | The canonical metric `<metric>` is now available for `<tables>`. |
+| `add_table` | A new table is available: `<tables>`. |
+| `change_definition` | The definition of `<tables>` changed on `<shipped>`. Read its description before you compare with older figures. |
+| `materialize_recurring_query` | A new pre-computed table is available: `<tables>`. |
+| `other` | A requested data change shipped for `<tables>`. |
+
+Two entries that announce the same thing (the same sentence over the same tables, in any order or case) show once, as the newest, and the repeat takes no slot under `max_entries`. A `change_definition` names its date, so each definition change shows. Without `shipped.yaml`, `list_tables` is unchanged; when `gateway.yaml` sets `whats_new` but no `shipped.yaml` sits next to it, `refdesk inspect` warns that `list_tables.whats_new` will be empty.
 
 ## Tell requesters
 

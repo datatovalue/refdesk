@@ -421,7 +421,7 @@ MAX_WHATS_NEW_ENTRIES = 50
 @dataclass(frozen=True)
 class WhatsNewConfig:
     max_age_days: int = 14
-    max_entries: int = 5
+    max_entries: int = 10
 
     def __post_init__(self) -> None:
         if not _is_int(self.max_age_days) or not 1 <= self.max_age_days <= 365:
