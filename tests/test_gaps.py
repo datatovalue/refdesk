@@ -346,6 +346,22 @@ def test_a_metric_entity_must_be_one_visible_metric(estate):
     assert [g["id"] for g in _known(duplicated, PRIVACY)] == ["share-gap"]
 
 
+def test_a_dotted_metric_name_that_reads_as_a_column_reference_is_still_checked(estate):
+    """A standalone metric may be named like `dataset.table.column`. When a gap's entity is that name, it passes the
+    qualified-column check on a visible table (the column is not declared there) and must still pass the metric's."""
+    entity = "curated_mart.orders_daily.event_discount_share"
+    cfg = estate(_gap("share-gap", entity=entity))
+    restricted = MetricSpec(
+        metric_id="metric:staging/event_discount_share", name=entity, display_name="Discount share", description="",
+        sql_expression="COUNT(discount_code)", source_tables=("acme-analytics.staging.customer_events",),
+    )
+    assert _known(cfg)  # no such metric: the usual gap, shown on its visible table
+    cfg = replace(cfg, metrics=(*cfg.metrics, restricted))
+    assert not _known(cfg)  # marketing cannot query the metric's source table
+    assert [g["entity"] for g in _known(cfg, PRIVACY)] == [entity]
+    assert "known_gaps" not in _report(cfg, missing_entity=entity)
+
+
 def test_list_tables_shows_active_gaps_in_file_order_capped_after_filtering(estate):
     hidden = [_gap(f"hidden-{i}", tables=[EVENTS]) for i in range(5)]
     shown = [_gap(f"gap-{i:02d}") for i in range(MAX_SHOWN_GAPS + 3)]
@@ -515,27 +531,33 @@ def _spellings(ref: str, count: int) -> list[str]:
     return [ref] + [ref[:i] + ref[i].upper() + ref[i + 1:] for i in letters[:count - 1]]
 
 
-def test_twenty_large_gaps_never_push_list_tables_or_report_feedback_past_64_kib(estate):
-    """A schema-valid gaps.yaml at its limits (20 shown gaps, 10 table refs of 180 characters each) would double past
-    64 KiB as structured and text content. The gaps are trimmed: list_tables still lists tables on every page, and a
-    recorded report still returns its feedback_id."""
+def _large_gaps_config(estate):
+    """20 shown gaps at the schema's limits (10 table refs of 180 characters, 160-character entity and remaining) on
+    orders_daily renamed to a 180-character name (its contract and permits stay the same), rendered as shown."""
     assert len(LONG_FQ) == 180
     entity = "gift_wrap_flag_" + "z" * 145
     gaps = [_gap(f"gap-{i:02d}-" + "g" * 56, status="partly_shipped", tables=_spellings(LONG_FQ, 10), entity=entity,
                  issue=i + 1, remaining="R" * 160) for i in range(MAX_SHOWN_GAPS)]
     cfg = estate(*gaps)
     orders = cfg.find_table(ORDERS)
-    cfg = replace(  # orders_daily under a 180-character name; its contract and permits stay the same
+    cfg = replace(
         cfg, tables=tuple(replace(t, dataset=LONG_DATASET, table=LONG_TABLE) if t is orders else t for t in cfg.tables),
         allowed_datasets=(*cfg.allowed_datasets, ("acme-analytics", LONG_DATASET)),
     )
     rendered = [render_gap(entry, cfg.demand.issue_repo) for entry in cfg.gaps]
-    assert 2 * len(json.dumps(rendered)) > MAX_RESULT_BYTES
+    assert 2 * len(json.dumps(rendered)) > MAX_RESULT_BYTES  # in both result copies, more than a result may hold
+    return cfg, rendered, entity
+
+
+def test_twenty_large_gaps_never_push_list_tables_or_report_feedback_past_64_kib(estate):
+    """The gaps are trimmed: list_tables still lists tables on every page, and a recorded report still returns its
+    feedback_id."""
+    cfg, rendered, entity = _large_gaps_config(estate)
     with _wire(_gateway(cfg)) as wire:
         pages = _pages(wire, "list_tables", {}, "tables")
-        shown = pages[0]["known_gaps"]
-        assert 0 < len(shown) < MAX_SHOWN_GAPS and shown == rendered[:len(shown)]
-        assert all(page["tables"] and page["known_gaps"] == shown for page in pages)
+        for page in pages:
+            assert page["tables"] and 0 < len(page["known_gaps"]) < MAX_SHOWN_GAPS
+            assert page["known_gaps"] == rendered[:len(page["known_gaps"])]
         assert f"{LONG_DATASET}.{LONG_TABLE}" in {table["table"] for page in pages for table in page["tables"]}
         reply = _success(_call(wire, "report_feedback", {
             "kind": "data_gap", "summary": "Need gift wrap flags on daily orders.", "missing_entity": entity,
@@ -546,11 +568,32 @@ def test_twenty_large_gaps_never_push_list_tables_or_report_feedback_past_64_kib
         assert reply["known_gaps"] == rendered[:len(reply["known_gaps"])]
 
 
+def test_a_large_table_still_fits_on_its_page_beside_known_gaps(estate):
+    """A table at its listing limits (400-character description and instructions in supplementary characters, about
+    19 KB in both result copies) lists fine without gaps. With 20 large gaps its page shows a shorter run of them
+    than the other page, every page fits, and the cursor between pages that show different runs stays valid."""
+    cfg, rendered, _ = _large_gaps_config(estate)
+    sessions = cfg.find_table(SESSIONS)
+    large = replace(sessions, description="\U0001F600" * 400, instructions="\U0001F4C8" * 400)
+    cfg = replace(cfg, tables=tuple(large if t is sessions else t for t in cfg.tables))
+    with _wire(_gateway(replace(cfg, gaps=()))) as wire:
+        alone = _pages(wire, "list_tables", {}, "tables")
+    assert SESSIONS in {table["table"] for page in alone for table in page["tables"]}
+    with _wire(_gateway(cfg)) as wire:
+        pages = _pages(wire, "list_tables", {}, "tables")
+    page_of = {table["table"]: index for index, page in enumerate(pages) for table in page["tables"]}
+    large_page, other_page = pages[page_of[SESSIONS]], pages[page_of[f"{LONG_DATASET}.{LONG_TABLE}"]]
+    assert large_page is not other_page
+    for page in pages:
+        assert page["known_gaps"] == rendered[:len(page["known_gaps"])]
+    assert 0 < len(large_page["known_gaps"]) < len(other_page["known_gaps"])
+
+
 def test_gaps_that_cannot_fit_are_left_out_whole():
     gap = {"id": "gift-wrap", "status": "open", "tables": [ORDERS]}
     assert _fitting_gaps({"note": "n" * 100}, [gap, gap], stamp_reserve=0) == [gap, gap]
     assert _fitting_gaps({"note": "n" * 40_000}, [gap], stamp_reserve=0) == []
-    assert _fitting_gaps({}, [gap], stamp_reserve=0, reserve=MAX_RESULT_BYTES) == []
+    assert _fitting_gaps({}, [gap], stamp_reserve=MAX_RESULT_BYTES) == []
 
 
 @pytest.mark.parametrize("shipped", [True, False])

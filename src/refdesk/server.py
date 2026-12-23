@@ -404,23 +404,42 @@ def _with_cursor(result: dict[str, Any], next_cursor: str | None) -> dict[str, A
     return result
 
 
-# Room a list_tables page keeps beside its header for one table entry (description and instructions are cut at 400
-# characters each; a typical entry is well under 2 KiB), so `known_gaps` never leaves a page without a table.
-_TABLE_ENTRY_RESERVE = 8 * 1024
-
-
 def _fitting_gaps(
-    measured: dict[str, Any], gaps: list[dict[str, Any]], *, stamp_reserve: int, reserve: int = 0,
-    extra: dict[str, Any] | None = None,
+    measured: dict[str, Any], gaps: list[dict[str, Any]], *, stamp_reserve: int, extra: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """The longest leading run of `gaps` for which `measured` with that run as `known_gaps` (and `extra` beside it),
-    plus `reserve`, stays within MAX_RESULT_BYTES as a tool result; empty when not even one gap fits. Gaps are
-    optional context, so a schema-valid gaps.yaml can trim them but never make a result too large."""
+    """The longest leading run of `gaps` for which `measured` with that run as `known_gaps` (and `extra` beside it)
+    stays within MAX_RESULT_BYTES as a tool result; empty when not even one gap fits. Gaps are optional context, so a
+    schema-valid gaps.yaml can trim them but never make a result too large."""
     for count in range(len(gaps), 0, -1):
         candidate = {**measured, "known_gaps": gaps[:count], **(extra or {})}
-        if estimate_tool_result_bytes(candidate, stamp_reserve=stamp_reserve) + reserve <= MAX_RESULT_BYTES:
+        if estimate_tool_result_bytes(candidate, stamp_reserve=stamp_reserve) <= MAX_RESULT_BYTES:
             return gaps[:count]
     return []
+
+
+def _catalog_page_builder(
+    listing: dict[str, Any], *, stamp_reserve: int,
+) -> Callable[[list[dict[str, Any]], str | None], dict[str, Any]]:
+    """`page`'s builder for `list_tables`. Each page shows the longest leading run of the listing's `known_gaps` that
+    fits beside that page's first table and the longest cursor, so a large table still fits on its page; the rest of
+    the page fills as usual. The listing revision covers the full gap list, so a cursor stays valid when pages show
+    different runs."""
+    gaps = listing.get("known_gaps") or []
+    base = {name: value for name, value in listing.items() if name != "known_gaps"}
+    fitted: dict[int | None, list[dict[str, Any]]] = {}  # by the identity of the page's first table
+
+    def build(tables: list[dict[str, Any]], next_cursor: str | None) -> dict[str, Any]:
+        first = id(tables[0]) if tables else None
+        if first not in fitted:
+            fitted[first] = _fitting_gaps(
+                {**base, "tables": tables[:1], "next_cursor": "x" * CURSOR_MAX_CHARS}, gaps, stamp_reserve=stamp_reserve,
+            )
+        result = {**base, "tables": tables}
+        if fitted[first]:
+            result["known_gaps"] = fitted[first]
+        return _with_cursor(result, next_cursor)
+
+    return build
 
 
 class _LazyEntries(Sequence):
@@ -948,11 +967,7 @@ class GatewayRuntime:
             listing["whats_new"] = whats_new
         if not builders:
             listing["hint"] = self._empty_catalog_hint(discovery_failed)
-        # Every page repeats this header, so the gaps fit beside the longest cursor and one table on any page.
-        known_gaps = _fitting_gaps(
-            {**listing, "next_cursor": "x" * CURSOR_MAX_CHARS}, self._known_gaps(groups),
-            stamp_reserve=self.stamp_reserve, reserve=_TABLE_ENTRY_RESERVE,
-        )
+        known_gaps = self._known_gaps(groups)  # every visible gap; each list_tables page shows the run that fits
         if known_gaps:
             listing["known_gaps"] = known_gaps
         return listing, _LazyEntries(builders)
@@ -2098,7 +2113,7 @@ def create_mcp_server(config: GatewayConfig, bq_client: Any | None = None, *, cu
             header = {name: value for name, value in listing.items() if name != "tables"}
             return (  # keyed by the exact name: `curated.Orders` and `curated.orders` are two tables
                 entries, entries.keys, listing_revision([visible, header]),
-                lambda tables, next_cursor: _with_cursor({**listing, "tables": tables}, next_cursor),
+                _catalog_page_builder(listing, stamp_reserve=reserve),
             )
 
         return listing_page("list_tables", cursor, {}, discover)

@@ -178,19 +178,16 @@ def test_missing_secret_env_or_channel(estate, monkeypatch):
 
 
 def _requester_rows():
+    """Rows as `fetch_requester_emails` reads them: `cluster_key` is the key v_feedback_requesters resolves."""
     return [
-        {"feedback_id": FB_OK, "requester_email": "asker@example.com",
-         "missing_entity": "acme-analytics.curated_mart.web_sessions_daily.checkout_completes", "stuck_metric": None},
-        {"feedback_id": FB_OK, "requester_email": "ASKER@example.com",
-         "missing_entity": "curated_mart.web_sessions_daily.checkout_completes", "stuck_metric": ""},
+        {"feedback_id": FB_OK, "requester_email": "asker@example.com", "cluster_key": KEY},
+        {"feedback_id": FB_OK, "requester_email": "ASKER@example.com", "cluster_key": KEY},
         # forged: listed on the entry, but the feedback itself belongs to another cluster
         {"feedback_id": FB_FORGED, "requester_email": "victim@example.com",
-         "missing_entity": "staging.customer_events.customer_email", "stuck_metric": None},
+         "cluster_key": S.cluster_key("column:staging.customer_events.customer_email")},
         # not listed on the entry at all
-        {"feedback_id": FB_UNLISTED, "requester_email": "other@example.com",
-         "missing_entity": "curated_mart.web_sessions_daily.checkout_completes", "stuck_metric": None},
-        {"feedback_id": FB_BAD_EMAIL, "requester_email": "not an address",
-         "missing_entity": "curated_mart.web_sessions_daily.checkout_completes", "stuck_metric": None},
+        {"feedback_id": FB_UNLISTED, "requester_email": "other@example.com", "cluster_key": KEY},
+        {"feedback_id": FB_BAD_EMAIL, "requester_email": "not an address", "cluster_key": KEY},
     ]
 
 
@@ -216,9 +213,8 @@ def test_dm_requesters_drops_forged_feedback_ids(estate, monkeypatch):
 
 
 def test_requesters_read_through_the_view_match_the_bare_column_cluster(tmp_path):
-    """The live read path: the v_feedback_requesters view, the explicit SELECT in fetch_requester_emails, and the
-    notifier's re-derived key all carry related_tables. An entry still keyed on the pre-0.2.1 entity cluster fails
-    closed and is counted."""
+    """The live read path: v_feedback_requesters keys the report with its related table, as v_demand_clusters does, and
+    the notifier checks that key. An entry still keyed on the pre-0.2.1 entity cluster fails closed and is counted."""
     import dataclasses
     import datetime as dt
 
@@ -241,8 +237,8 @@ def test_requesters_read_through_the_view_match_the_bare_column_cluster(tmp_path
             sink.insert_event(wh._con, wh.project, "mcp_feedback", timestamp=now - dt.timedelta(days=3),
                               insert_id="live-requester", payload=record)
         rows = evidence.fetch_requester_emails(wh, config, [fixture["id"]])
-        assert [(r["feedback_id"], r["missing_entity"], list(r["related_tables"])) for r in rows] == [
-            (fixture["id"], "discount_code", ["curated_mart.orders_daily"])]
+        assert rows == [{"feedback_id": fixture["id"], "requester_email": "asker@example.com",
+                         "cluster_key": "dc_434e31678e645ee0"}]
         for entry_id, recipients, dropped in (
             ("dc_434e31678e645ee0", ["asker@example.com"], 0),
             (S.cluster_key("entity:discount_code"), [], 1),
@@ -298,7 +294,7 @@ def test_a_failed_lookup_stops_the_dms_and_exits_nonzero(estate, monkeypatch, ca
     real = notify.notify_shipped
     monkeypatch.setattr(notify, "notify_shipped", lambda *a, **k: real(*a, **{**k, "http": http}))
     rows = _requester_rows()[:1] + [{"feedback_id": FB_FORGED, "requester_email": "victim@example.com",
-                                     "missing_entity": "staging.customer_events.discount_code", "stuck_metric": None}]
+                                     "cluster_key": OTHER}]
     monkeypatch.setattr(cli.bigquery, "Client", lambda **kwargs: FakeBigQuery(rows[:1], rows[1:]))
     with pytest.raises(SystemExit) as exc:
         cli.main(["notify-shipped", "--config", str(estate.gateway), "--base", estate.base, "--dm-requesters",

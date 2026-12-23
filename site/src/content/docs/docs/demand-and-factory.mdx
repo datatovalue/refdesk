@@ -95,7 +95,7 @@ refdesk notify-shipped --config gateway.yaml --base HEAD~1 --head HEAD --dry-run
 refdesk notify-shipped --config gateway.yaml --base "$BASE" --head "$HEAD" --slack-webhook-env SLACK_WEBHOOK_URL
 ```
 
-New entries are ids present at the head commit and absent at the base, both read from git. The command refuses more than `--max-posts` (default 10) entries, and an all-zero base unless `--allow-initial` is set. `--dm-requesters --slack-token-env SLACK_BOT_TOKEN` also messages each entry's requesters from `mcp_feedback.v_feedback_requesters`, which needs [requester email](/docs/authentication/#requester-email). It re-derives each row's cluster key before using an address, keying a follow-up by its root report as `v_demand_clusters` does (the root must be listed on the entry too), and prints counts, never addresses.
+New entries are ids present at the head commit and absent at the base, both read from git. The command refuses more than `--max-posts` (default 10) entries, and an all-zero base unless `--allow-initial` is set. `--dm-requesters --slack-token-env SLACK_BOT_TOKEN` also messages each entry's requesters from `mcp_feedback.v_feedback_requesters`, which needs [requester email](/docs/authentication/#requester-email). It uses an address only when its report is listed on the entry and the view's `cluster_key` for that report is the entry's id; the view keys a follow-up by its root report as `v_demand_clusters` does, whether or not the entry lists the root. It prints counts, never addresses.
 
 `examples/notify-shipped/` runs this as a least-privilege GitHub Actions workflow on pushes to `main`, with an optional DM job; its README lists the hardening.
 

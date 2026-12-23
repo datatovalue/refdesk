@@ -124,8 +124,9 @@ def gap_visible(
 ) -> bool:
     """Every table resolves to exactly one declared table in `visible_fq` (fully qualified, lowercased). A qualified
     entity (`dataset.table.column`) must name one of those tables, and its column, when declared there, must be
-    readable by `groups`. Any other entity that names a declared column of the gap's tables, or a declared metric,
-    must be visible as well; an entity that names nothing declared yet (the usual gap) adds no condition."""
+    readable by `groups`. Any other entity that names a declared column of the gap's tables must be readable as well,
+    and an entity that is a declared metric's exact name, qualified or not, must name one visible metric. An entity
+    that names nothing declared yet (the usual gap) adds no condition."""
     specs: list[TableSpec] = []
     for name in entry.tables:
         table = _unique_table(config, name)
@@ -134,25 +135,27 @@ def gap_visible(
         specs.append(table)
     if not specs:
         return False
-    qualified = qualified_column(entry.entity) if entry.entity else None
+    if not entry.entity:
+        return True
+    qualified = qualified_column(entry.entity)
     if qualified:
         table = _unique_table(config, qualified[0])
         if table is None or table not in specs or not policy.can_access_table(groups, table).allowed:
             return False  # a qualifier outside the gap's own tables, unresolved or hidden, hides the gap
         column = table.column_map().get(qualified[1].lower())
-        return column is None or policy.can_access_column(groups, table, column).allowed
-    if entry.entity.count(".") >= 2:
+        if column is not None and not policy.can_access_column(groups, table, column).allowed:
+            return False
+    elif entry.entity.count(".") >= 2:
         return False  # three or more dots but not a column reference: nothing to check it against
-    if entry.entity:
+    else:
         column_name = entry.entity.rsplit(".", 1)[-1].lower()
         for table in specs:
             column = table.column_map().get(column_name)
             if column is not None and not policy.can_access_column(groups, table, column).allowed:
                 return False
-        metrics = [m for m in config.metrics if m.name.lower() == entry.entity.lower()]
-        if metrics and (len(metrics) != 1 or not is_metric_visible(metrics[0])):
-            return False
-    return True
+    # Checked after any column too: a standalone metric may carry a dotted name that reads as a column reference.
+    metrics = [m for m in config.metrics if m.name.lower() == entry.entity.lower()]
+    return not metrics or (len(metrics) == 1 and is_metric_visible(metrics[0]))
 
 
 def active_gaps(entries: Iterable[GapEntry], is_visible: Callable[[GapEntry], bool]) -> list[GapEntry]:

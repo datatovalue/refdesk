@@ -783,22 +783,15 @@ run "create_reverse_intelligence_views" {
     condition = (
       one(google_bigquery_table.v_feedback_requesters).dataset_id == "mcp_feedback" &&
       one(google_bigquery_table.v_feedback_requesters).table_id == "v_feedback_requesters" &&
-      startswith(
+      endswith(
         replace(trimspace(output.reverse_intelligence_views_sql.v_feedback_requesters), "/\\s+/", " "),
-        "SELECT feedback_id, requester_email, LOWER(TRIM(IFNULL(missing_entity, ''))) AS missing_entity, LOWER(TRIM(IFNULL(stuck_metric, ''))) AS stuck_metric, related_tables, follows_up, timestamp FROM "
+        "SELECT feedback_id, requester_email, entity AS missing_entity, LOWER(TRIM(IFNULL(stuck_metric, ''))) AS stuck_metric, related_tables, follows_up, timestamp, CONCAT('dc_', SUBSTR(TO_HEX(SHA256(natural_key)), 1, 16)) AS cluster_key FROM fb"
       ) &&
       strcontains(output.reverse_intelligence_views_sql.v_feedback_requesters, "${var.billing_project_id}.mcp_feedback.v_feedback") &&
       strcontains(output.reverse_intelligence_views_sql.v_feedback_requesters, "WHERE timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 180 DAY)") &&
-      strcontains(
-        replace(output.reverse_intelligence_views_sql.v_feedback_requesters, "/\\s+/", " "),
-        "AND ( requester_email IS NOT NULL "
-      ) &&
-      strcontains(
-        replace(output.reverse_intelligence_views_sql.v_feedback_requesters, "/\\s+/", " "),
-        "OR feedback_id IN ( SELECT follows_up FROM `${var.billing_project_id}.mcp_feedback.v_feedback` WHERE timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 180 DAY) AND follows_up IS NOT NULL ) )"
-      )
+      strcontains(output.reverse_intelligence_views_sql.v_feedback_requesters, "WHERE r.requester_email IS NOT NULL")
     )
-    error_message = "The requester view must expose only lookup fields for recent feedback with an email address, or that a later report follows up."
+    error_message = "The requester view must expose only lookup fields and the resolved cluster_key of recent feedback with an email address."
   }
 
   assert {

@@ -687,16 +687,16 @@ def fetch_feedback_related_tables(
 def fetch_requester_emails(
     bq_client: bigquery.Client, config: GatewayConfig, feedback_ids: list[str],
 ) -> list[dict[str, Any]]:
-    """`feedback_id, requester_email, missing_entity, stuck_metric, related_tables, follows_up` from the
-    least-privilege, 180-day `v_feedback_requesters` view. Callers must re-derive each row's cluster before using its
-    address."""
+    """`feedback_id, requester_email, cluster_key` from the least-privilege, 180-day `v_feedback_requesters` view. It
+    returns only reports with an email, each keyed as `v_demand_clusters` keys it (a follow-up by its root report,
+    found among all stored reports, not only these ids). Callers must check `cluster_key` before using an address."""
     ids = list(dict.fromkeys(feedback_ids))
     if len(ids) > 50 or not all(isinstance(fid, str) and spec_mod.FEEDBACK_ID.fullmatch(fid) for fid in ids):
         raise ValueError("feedback_ids must be at most 50 ids matching fb_<16 hex>.")
     if not ids:
         return []
     sql = f"""
-        SELECT feedback_id, requester_email, missing_entity, stuck_metric, related_tables, follows_up
+        SELECT feedback_id, requester_email, cluster_key
         FROM `{config.billing_project}.mcp_feedback.v_feedback_requesters`
         WHERE feedback_id IN UNNEST(@feedback_ids)
         ORDER BY feedback_id

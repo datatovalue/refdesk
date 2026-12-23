@@ -356,57 +356,105 @@ def test_a_metric_spec_reads_the_related_tables_of_a_root_older_than_28_days(wh)
     assert wh.faults == []
 
 
+def _requesters(wh) -> dict[str, str]:
+    """Every v_feedback_requesters row of these tests: its cluster_key by feedback_id."""
+    rows = wh.query("SELECT feedback_id, cluster_key FROM `acme-analytics-mcp.mcp_feedback.v_feedback_requesters` "
+                    "WHERE feedback_id LIKE 'fb_00000000000f%'").result()
+    return {r["feedback_id"]: r["cluster_key"] for r in rows}
+
+
+def _shipped(entry_id: str, column: str, feedback_ids) -> ShippedEntry:
+    return ShippedEntry(id=entry_id, shipped=NOW.date(), change_type="expose_existing_column",
+                        tables=("curated_mart.orders_daily",), column=column, feedback_ids=tuple(feedback_ids))
+
+
 def test_an_opted_in_follow_up_without_its_own_entity_is_told_when_its_root_ships(wh):
-    """The root report left no address; the follow-up did, and names nothing itself. The requesters view returns the
-    root as well, as a report another one follows up, and the notifier keys the follow-up by it."""
+    """The root report left no address; the follow-up did, and names nothing itself. v_feedback_requesters keys the
+    follow-up by its root and never returns the root itself."""
     root, follow, stranger = _fid(1), _fid(2), _fid(3)
     _report(wh, root, entity=ENTITY, hours=10 * 24)
     _report(wh, follow, follows_up=root, requester_email="asker@example.com", hours=2)
     _report(wh, stranger, requester_email="stranger@example.com", hours=1)  # unrelated, never listed
     row = _clusters(wh)[COL]
     assert row["feedback_ids"] == [root, follow]
+    assert _requesters(wh) == {follow: row["cluster_key"], stranger: S.cluster_key(f"feedback:{stranger}")}
     config = dataclasses.replace(ACME_CONFIG, billing_project=wh.project)
     rows = evidence.fetch_requester_emails(wh, config, list(row["feedback_ids"]))
-    assert [(r["feedback_id"], r["requester_email"], r["follows_up"]) for r in rows] == [
-        (root, None, None), (follow, "asker@example.com", root)]
-    entry = ShippedEntry(id=row["cluster_key"], shipped=NOW.date(), change_type="expose_existing_column",
-                         tables=("curated_mart.orders_daily",), column="gift_wrap_flag",
-                         feedback_ids=tuple(row["feedback_ids"]))
+    assert rows == [{"feedback_id": follow, "requester_email": "asker@example.com", "cluster_key": row["cluster_key"]}]
     counts: Counter = Counter()
-    assert notify.requester_recipients(entry, rows, counts) == ["asker@example.com"]
+    assert notify.requester_recipients(_shipped(row["cluster_key"], "gift_wrap_flag", row["feedback_ids"]), rows,
+                                       counts) == ["asker@example.com"]
     assert counts == Counter(requester_rows=1)
-    # The root must be listed on the entry too: without it the follow-up is keyed by the id alone, and dropped.
-    unlisted = dataclasses.replace(entry, feedback_ids=(follow,))
-    counts = Counter()
-    assert notify.requester_recipients(unlisted, rows, counts) == []
-    assert counts == Counter(requester_rows=1, dropped_cluster_mismatch=1)
+    # The warehouse resolved the root, so an entry that lists only the follow-up reaches its requester too.
+    only_follow = _shipped(row["cluster_key"], "gift_wrap_flag", [follow])
+    rows = evidence.fetch_requester_emails(wh, config, [follow])
+    assert notify.requester_recipients(only_follow, rows, Counter()) == ["asker@example.com"]
     assert wh.faults == []
 
 
-def test_requester_chains_resolve_as_v_demand_clusters_does():
-    def row(n, email, up=None, entity=""):
-        return {"feedback_id": _fid(n), "requester_email": email, "missing_entity": entity, "stuck_metric": "",
-                "related_tables": None, "follows_up": _fid(up) if up else None}
+def test_a_follow_up_whose_stored_root_is_in_another_cluster_is_not_told_about_its_own_column(wh):
+    """A shipped entry for column A that lists only a follow-up naming A, whose stored root names column B: demand
+    counts the follow-up under B, so its requester hears about B, never about A."""
+    other = "curated_mart.orders_daily.gift_card_code"
+    root, follow = _fid(1), _fid(2)
+    _report(wh, root, entity=other, hours=30 * 24)   # column B, older than 28 days, no address
+    _report(wh, follow, follows_up=root, entity=ENTITY, requester_email="asker@example.com", hours=2)  # names A
+    clusters = _clusters(wh)
+    key_b = S.cluster_key(f"column:{other}")
+    assert COL not in clusters and clusters[f"column:{other}"]["feedback_ids"] == [root, follow]
+    config = dataclasses.replace(ACME_CONFIG, billing_project=wh.project)
+    rows = evidence.fetch_requester_emails(wh, config, [follow])
+    assert rows == [{"feedback_id": follow, "requester_email": "asker@example.com", "cluster_key": key_b}]
+    counts: Counter = Counter()
+    assert notify.requester_recipients(_shipped(S.cluster_key(COL), "gift_wrap_flag", [follow]), rows, counts) == []
+    assert counts == Counter(requester_rows=1, dropped_cluster_mismatch=1)
+    assert notify.requester_recipients(_shipped(key_b, "gift_card_code", [follow]), rows, Counter()) == [
+        "asker@example.com"]
+    assert wh.faults == []
 
-    rows = [
-        row(1, None, entity=ENTITY),                 # the root, without an address
-        row(2, "b@example.com", up=1),
-        row(3, "c@example.com", up=2),
-        row(4, "d@example.com", up=3),               # three hops to the root
-        row(5, "e@example.com", up=4),               # four: cut at report 2, keyed `feedback:` report 2
-        row(6, "l@example.com", up=7),               # a loop counts as unlinked
-        row(7, "m@example.com", up=6),
-        row(8, "x@example.com", up=9),               # a root not listed, and no key of its own
-        row(10, "y@example.com", up=11, entity=ENTITY),  # a root not listed: keeps its own column key
-        {**row(12, "forged@example.com", entity=ENTITY), "follows_up": "FB_NOT_AN_ID"},  # not listed at all
-    ]
-    entry = ShippedEntry(id=S.cluster_key(COL), shipped=NOW.date(), change_type="expose_existing_column",
-                         tables=("curated_mart.orders_daily",), column="gift_wrap_flag",
-                         feedback_ids=tuple(_fid(n) for n in (1, 2, 3, 4, 5, 6, 7, 8, 10)))
+
+def test_a_chain_without_an_address_is_never_returned(wh):
+    """No report on the chain left an address: v_feedback_requesters returns none of them, so the entities, metrics
+    and tables of reports nobody can be told about stay out of it."""
+    _report(wh, _fid(1), entity=ENTITY, hours=50)
+    _report(wh, _fid(2), follows_up=_fid(1), metric="Gift wrap rate", hours=5)
+    _report(wh, _fid(3), follows_up=_fid(2), related_tables=["curated_mart.orders_daily"], hours=1)
+    assert _clusters(wh)[COL]["feedback_ids"] == [_fid(1), _fid(2), _fid(3)]
+    assert _requesters(wh) == {}
+    assert wh.faults == []
+
+
+def test_requester_keys_match_v_demand_clusters(wh):
+    """Every chain shape: v_feedback_requesters gives each report with an address the key v_demand_clusters gives it,
+    and the notifier keeps exactly the requesters of the shipped cluster."""
+    _report(wh, _fid(1), entity=ENTITY, hours=100)                                          # the root, no address
+    _report(wh, _fid(2), follows_up=_fid(1), requester_email="b@example.com", hours=80)
+    _report(wh, _fid(3), follows_up=_fid(2), requester_email="c@example.com", hours=60)
+    _report(wh, _fid(4), follows_up=_fid(3), requester_email="d@example.com", hours=40)     # three hops to the root
+    _report(wh, _fid(5), follows_up=_fid(4), requester_email="e@example.com", hours=20)     # four: cut at report 2
+    _report(wh, _fid(6), follows_up=_fid(7), requester_email="l@example.com", hours=10)     # a loop: unlinked
+    _report(wh, _fid(7), follows_up=_fid(6), requester_email="m@example.com", hours=9)
+    _report(wh, _fid(8), follows_up=_fid(9), requester_email="x@example.com", hours=8)      # root never logged
+    _report(wh, _fid(10), follows_up=_fid(11), entity=ENTITY, requester_email="y@example.com", hours=7)  # own key
+    _report(wh, _fid(12), follows_up="FB_NOT_AN_ID", metric="Gift wrap rate", requester_email="z@example.com", hours=6)
+    keys = _requesters(wh)
+    assert keys == {
+        _fid(2): S.cluster_key(COL), _fid(3): S.cluster_key(COL), _fid(4): S.cluster_key(COL),
+        _fid(5): S.cluster_key(f"feedback:{_fid(2)}"),
+        _fid(6): S.cluster_key(f"feedback:{_fid(6)}"), _fid(7): S.cluster_key(f"feedback:{_fid(7)}"),
+        _fid(8): S.cluster_key(f"feedback:{_fid(9)}"), _fid(10): S.cluster_key(COL),
+        _fid(12): S.cluster_key("metric:gift_wrap_rate"),
+    }
+    listed = {(row["cluster_key"], fid) for row in _clusters(wh).values() for fid in row["feedback_ids"]}
+    assert {(key, fid) for fid, key in keys.items()} <= listed
+    config = dataclasses.replace(ACME_CONFIG, billing_project=wh.project)
+    entry = _shipped(S.cluster_key(COL), "gift_wrap_flag", [_fid(n) for n in (2, 3, 4, 5, 6, 7, 8, 10, 12)])
+    rows = evidence.fetch_requester_emails(wh, config, list(entry.feedback_ids))
     counts: Counter = Counter()
     assert notify.requester_recipients(entry, rows, counts) == [
         "b@example.com", "c@example.com", "d@example.com", "y@example.com"]
     assert counts == Counter(requester_rows=9, dropped_cluster_mismatch=5)
+    assert wh.faults == []
 
 
 # --- Views from an older release ---------------------------------------------------------------------------------
