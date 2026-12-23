@@ -150,6 +150,23 @@ def load_shipped(path: str | Path, *, missing_ok: bool = False) -> tuple[Shipped
         if missing_ok:
             return ()
         raise
+    return _parse_shipped_bytes(data, path)
+
+
+def load_shipped_with_status(path: str | Path) -> tuple[tuple[ShippedEntry, ...], bool]:
+    """`(entries, missing)` for the shipped file at `path`: `((), True)` only when opening the file itself finds
+    nothing (absent, or a dangling link). Every later failure raises, a missing `shipped.v1` schema included, so an
+    existing ledger is never read as an absent one."""
+    path = Path(path)
+    try:
+        with path.open("rb") as handle:
+            data = handle.read(MAX_FILE_BYTES + 1)
+    except FileNotFoundError:
+        return (), True
+    return _parse_shipped_bytes(data, path), False
+
+
+def _parse_shipped_bytes(data: bytes, path: Path) -> tuple[ShippedEntry, ...]:
     if len(data) > MAX_FILE_BYTES:
         raise ValueError(f"{path.name}: larger than {MAX_FILE_BYTES} bytes.")
     try:

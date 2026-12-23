@@ -1140,7 +1140,7 @@ def load_gateway_config(config_path: str | Path) -> GatewayConfig:
 
 def load_gateway_config_with_meta(config_path: str | Path) -> tuple[GatewayConfig, ConfigLoadFacts]:
     """`load_gateway_config`, plus facts about the same read of the files, so a caller never reads them twice."""
-    from refdesk.shipped import load_shipped
+    from refdesk.shipped import load_shipped_with_status
     from refdesk.stringline_loader import PolicyParseError, load_stringline_estate
 
     path = Path(config_path).resolve()
@@ -1290,10 +1290,9 @@ def load_gateway_config_with_meta(config_path: str | Path) -> tuple[GatewayConfi
     triage = _load_triage(raw.get("triage"))
     demand = _load_demand(raw)
     whats_new = _load_whats_new(raw)
-    try:
-        shipped, shipped_missing = load_shipped(base_dir / "shipped.yaml"), False
-    except FileNotFoundError:  # absent (or a dangling link): valid, What's New stays empty
-        shipped, shipped_missing = (), True
+    # Absent (or a dangling link) is valid and leaves What's New empty; a ledger that exists but cannot be validated
+    # (a missing `shipped.v1` schema included) fails the load.
+    shipped, shipped_missing = load_shipped_with_status(base_dir / "shipped.yaml")
 
     if project_map:
         # Before any access check: every table, metric source, policy and shipped entry names its mapped project.

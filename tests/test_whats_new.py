@@ -826,6 +826,29 @@ def test_the_loader_reports_what_inspect_warns_about_from_the_same_read(tmp_path
     assert bool(cfg.shipped) is (shipped == "file")
 
 
+def test_a_missing_shipped_schema_fails_an_existing_ledger_never_reads_as_absent(tmp_path, monkeypatch):
+    """Only opening shipped.yaml may find nothing: a package installed without `shipped.v1` must not silently drop a
+    ledger that exists."""
+    from refdesk.config import load_gateway_config_with_meta
+    from refdesk.shipped import load_shipped_with_status
+
+    def no_schema(name):
+        raise FileNotFoundError(f"refdesk schema `{name}.schema.json` is missing from the installed package.")
+
+    monkeypatch.setattr(shipped_module, "load_schema", no_schema)
+    present = _gateway(tmp_path / "present", whats_new=True, shipped=True)
+    for load in (load_gateway_config, load_gateway_config_with_meta):
+        with pytest.raises(FileNotFoundError, match="shipped.v1"):
+            load(present)
+    with pytest.raises(FileNotFoundError, match="shipped.v1"):
+        load_shipped_with_status(present.parent / "shipped.yaml")
+
+    absent = _gateway(tmp_path / "absent", whats_new=True, shipped=False)
+    assert load_shipped_with_status(absent.parent / "shipped.yaml") == ((), True)
+    cfg, facts = load_gateway_config_with_meta(absent)
+    assert cfg.shipped == () and facts.shipped_missing is True
+
+
 def test_inspect_warns_from_the_load_it_reports_never_a_second_read(tmp_path, capsys, monkeypatch):
     """The warning comes from the one load the rest of the output describes: inspect reads neither file again."""
     from refdesk import cli

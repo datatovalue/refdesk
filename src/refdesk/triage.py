@@ -297,9 +297,14 @@ def _error_tag(exc: BaseException) -> str:
     return f"{type(exc).__name__} ({tag})" if tag else type(exc).__name__
 
 
-class _JobRefused(Exception):
-    """BigQuery refused (403, access denied) to create a probe's query job, so it read nothing: the caller may not
-    run jobs in the billing project at all."""
+class _SubmitRefused(Exception):
+    """BigQuery refused (403) to create a probe's query job, so it read nothing. `cause` tells a permission refusal
+    (the caller may not run jobs in the billing project) from a project-wide quota or billing limit; either way every
+    later job in that project would be refused too."""
+
+    def __init__(self, cause: BaseException):
+        super().__init__(type(cause).__name__)
+        self.cause = cause
 
 
 @dataclass
@@ -307,18 +312,20 @@ class _Fallback:
     """What the per-dataset fallback did with each allowed dataset."""
     probed: list[str] = field(default_factory=list)
     refused: list[str] = field(default_factory=list)        # 403 while reading the dataset's metadata
-    job_refused: list[str] = field(default_factory=list)    # 403 at job submission
+    job_refused: list[str] = field(default_factory=list)    # 403 (access denied) at job submission
+    limited: list[str] = field(default_factory=list)        # 403 (quota or billing) at job submission
     failed: list[str] = field(default_factory=list)
     stop_reason: str = ""                                   # why the remaining datasets were not probed
 
     def considered(self) -> int:
-        return len(self.probed) + len(self.refused) + len(self.job_refused) + len(self.failed)
+        return len(self.probed) + len(self.refused) + len(self.job_refused) + len(self.limited) + len(self.failed)
 
 
 def _dataset_probe_note(config: GatewayConfig, region_view: str, region_job_refused: bool, done: _Fallback,
                         unprobed: int) -> str:
     """Why a probe that fell back to the allowed datasets is incomplete, naming each dataset it could not read. A
-    403 at job submission and a 403 on the metadata itself call for different grants, so each is named as observed."""
+    403 at job submission and a 403 on the metadata itself call for different grants, so each is named only when
+    observed; a quota or billing refusal calls for none."""
     billing, data = _code(config.billing_project), _code(config.data_project)
     if region_job_refused:
         note = (
@@ -341,16 +348,22 @@ def _dataset_probe_note(config: GatewayConfig, region_view: str, region_job_refu
         note += (
             f" Refused at job submission (403, needs {_JOB_USER} on {billing}): {', '.join(map(_code, done.job_refused))}."
         )
+    if done.limited:
+        note += f" Refused at job submission by a quota or billing limit: {', '.join(done.limited)}."
     if done.failed:
         note += f" Could not be read: {', '.join(done.failed)}."
     if unprobed:
         note += f" {unprobed} more allowed dataset(s) were not probed{done.stop_reason}."
     if not done.probed:
-        if region_job_refused or done.job_refused:
+        metadata_refused = not region_job_refused or bool(done.refused)  # a metadata read was refused
+        job_refused = region_job_refused or bool(done.job_refused)       # a job was refused before any read
+        if metadata_refused and job_refused:
             note += (
-                f" No column metadata was read: the caller needs {_JOB_USER} on {billing} to run the probe, and "
-                f"{_METADATA_VIEWER} on {data} or its datasets to read column metadata."
+                f" No column metadata was read: check bigquery.jobs.create ({_JOB_USER}) on {billing}, and "
+                f"{_METADATA_VIEWER} on {data} or its datasets."
             )
+        elif job_refused:
+            note += f" No column metadata was read: check bigquery.jobs.create ({_JOB_USER}) on {billing}."
         else:
             note += f" No column metadata was read: grant {_METADATA_VIEWER} on {data} or its datasets."
     return note
@@ -367,7 +380,8 @@ def probe_bigquery_columns_live(
     The region-wide view comes first. When BigQuery refuses it (403, access denied), each allowed dataset's own view is
     probed instead, in order, until more than 50 matches are in. A refused or failed read is never raised: it becomes
     the note, so a ticket is still built and never claims the warehouse lacks a column it could not check. A transport
-    or auth failure, or a refused job submission, ends the fallback: every later dataset would wait on it too."""
+    or auth failure, or a job submission refused for permission, quota or billing, ends the fallback: every later
+    dataset would meet it too."""
     from google.api_core.exceptions import Forbidden, GoogleAPIError
     from google.auth.exceptions import GoogleAuthError
 
@@ -383,20 +397,20 @@ def probe_bigquery_columns_live(
     def read(view: str, limit: int) -> list[dict[str, Any]]:
         try:
             job = start_query(bq_client, config, _COLUMNS_SELECT.format(view=view, limit=limit), [patterns])
-        except Forbidden as exc:
-            if _is_access_denied(exc):
-                raise _JobRefused() from exc
-            raise
+        except Forbidden as exc:  # every 403 at submission keeps its phase, whatever its reason
+            raise _SubmitRefused(exc) from exc
         return [dict(row.items()) for row in job.result(timeout=30)]
 
     region_view = f"{config.data_project}.region-{config.location.lower()}.INFORMATION_SCHEMA.COLUMNS"
     note = ""
     try:
         rows = read(region_view, _PROBE_MATCHES + 1)
-    except (Forbidden, _JobRefused) as exc:
-        if isinstance(exc, Forbidden) and not _is_access_denied(exc):
+    except (Forbidden, _SubmitRefused) as exc:
+        region_job_refused = isinstance(exc, _SubmitRefused)
+        cause = exc.cause if isinstance(exc, _SubmitRefused) else exc
+        if not _is_access_denied(cause):
             # A quota or billing 403 refuses the per-dataset views just the same.
-            return [], False, f"The warehouse metadata probe was refused ({_error_tag(exc)}): no column metadata was read."
+            return [], False, f"The warehouse metadata probe was refused ({_error_tag(cause)}): no column metadata was read."
         rows, done = [], _Fallback()
         datasets = list(config.allowed_datasets)
         for project, dataset in datasets:
@@ -409,9 +423,13 @@ def probe_bigquery_columns_live(
                 continue
             try:
                 rows.extend(read(f"{name}.INFORMATION_SCHEMA.COLUMNS", _PROBE_MATCHES + 1 - len(rows)))
-            except _JobRefused:
-                done.job_refused.append(name)
-                done.stop_reason = " after BigQuery refused to start a query job"
+            except _SubmitRefused as refusal:
+                if _is_access_denied(refusal.cause):
+                    done.job_refused.append(name)
+                    done.stop_reason = " after BigQuery refused to start a query job"
+                else:  # project-wide: every later job would hit the same limit, and no grant lifts it
+                    done.limited.append(f"{_code(name)} ({_error_tag(refusal.cause)})")
+                    done.stop_reason = " after a quota or billing refusal at job submission"
                 break
             except Forbidden as dataset_exc:
                 if _is_access_denied(dataset_exc):
@@ -428,8 +446,7 @@ def probe_bigquery_columns_live(
                 continue
             done.probed.append(name)
         rows.sort(key=lambda row: tuple(str(row[k]) for k in ("table_schema", "table_name", "column_name", "table_catalog")))
-        note = _dataset_probe_note(config, region_view, isinstance(exc, _JobRefused), done,
-                                   len(datasets) - done.considered())
+        note = _dataset_probe_note(config, region_view, region_job_refused, done, len(datasets) - done.considered())
     except errors as exc:
         return [], False, f"The warehouse metadata probe failed ({_error_tag(exc)}): no column metadata was read."
     matches: list[ColumnLocation] = []

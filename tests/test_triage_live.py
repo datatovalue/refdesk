@@ -891,14 +891,23 @@ def test_a_refused_job_submission_names_the_job_user_role_not_metadata_viewer():
     bq = PhasedBigQuery(AtSubmit(refusal), AtSubmit(refusal), AtSubmit(refusal), AtSubmit(refusal))
     matches, truncated, note = probe_bigquery_columns_live(bq, THREE_DATASETS, ["cache_hit_count"])
     assert (matches, truncated, len(bq.calls)) == ([], False, 2)  # region and the first dataset only
-    assert note.startswith(
+    # Every refusal came at submission, before any metadata read: metadataViewer is never suggested.
+    assert note == (
         f"The region-wide metadata probe (`{REGION_VIEW}`) was refused (403) when its query job was submitted: the "
-        "caller may lack roles/bigquery.jobUser (bigquery.jobs.create) on `billing-project`."
+        "caller may lack roles/bigquery.jobUser (bigquery.jobs.create) on `billing-project`. "
+        "Refused at job submission (403, needs roles/bigquery.jobUser on `billing-project`): `data-project.curated`. "
+        "2 more allowed dataset(s) were not probed after BigQuery refused to start a query job. "
+        "No column metadata was read: check bigquery.jobs.create (roles/bigquery.jobUser) on `billing-project`."
     )
-    assert "Refused at job submission (403, needs roles/bigquery.jobUser on `billing-project`): `data-project.curated`." in note
-    assert "2 more allowed dataset(s) were not probed after BigQuery refused to start a query job." in note
-    assert "No column metadata was read: the caller needs roles/bigquery.jobUser on `billing-project`" in note
-    assert "may lack roles/bigquery.metadataViewer" not in note and LEAKY_IDENTITY not in note
+
+    # Metadata refused for the region, then the first dataset's job refused: both grants were observed missing.
+    bq = PhasedBigQuery(_refused(), AtSubmit(refusal), [COLUMN], [COLUMN])
+    matches, _, note = probe_bigquery_columns_live(bq, THREE_DATASETS, ["cache_hit_count"])
+    assert (matches, len(bq.calls)) == ([], 2)
+    assert note.endswith(
+        "No column metadata was read: check bigquery.jobs.create (roles/bigquery.jobUser) on `billing-project`, and "
+        "roles/bigquery.metadataViewer on `data-project` or its datasets."
+    )
 
     # Metadata refused for the region, then a dataset's job refused at submission: each named as observed.
     bq = PhasedBigQuery(_refused(), [COLUMN], AtSubmit(refusal), [COLUMN])
@@ -913,6 +922,39 @@ def test_a_refused_job_submission_names_the_job_user_role_not_metadata_viewer():
     bq = PhasedBigQuery(AtSubmit(quota))
     _, _, note = probe_bigquery_columns_live(bq, THREE_DATASETS, ["cache_hit_count"])
     assert note == "The warehouse metadata probe was refused (Forbidden (quotaExceeded)): no column metadata was read."
+
+
+@pytest.mark.parametrize(("limit", "tag"), [
+    pytest.param(Forbidden("Exceeded rate limits", errors=[{"reason": "quotaExceeded"}]), "Forbidden (quotaExceeded)",
+                 id="quota"),
+    pytest.param(Forbidden(f"Billing has not been enabled for project billing-project. User: {LEAKY_IDENTITY}"),
+                 "Forbidden", id="billing"),
+])
+def test_a_quota_or_billing_refusal_at_dataset_submission_ends_the_fallback(limit, tag):
+    """A quota or billing limit refuses every later job in the billing project too, and no IAM grant lifts it."""
+    bq = PhasedBigQuery(_refused(), [COLUMN], AtSubmit(limit), [COLUMN])
+    matches, truncated, note = probe_bigquery_columns_live(bq, THREE_DATASETS, ["cache_hit_count"])
+    assert _views(bq) == [REGION_VIEW, "data-project.curated.INFORMATION_SCHEMA.COLUMNS",
+                          "data-project.staging_area.INFORMATION_SCHEMA.COLUMNS"]  # never the third dataset
+    assert [m.dataset for m in matches] == ["curated"] and not truncated
+    assert note == (
+        f"The region-wide metadata probe (`{REGION_VIEW}`) was refused (403): the caller may lack "
+        "roles/bigquery.metadataViewer on `data-project`. Only the allowed datasets were probed "
+        "(`data-project.curated`); columns in other datasets, such as upstream staging or raw sources, were not checked. "
+        f"Refused at job submission by a quota or billing limit: `data-project.staging_area` ({tag}). "
+        "1 more allowed dataset(s) were not probed after a quota or billing refusal at job submission."
+    )
+
+    # With nothing probed, the closing advice names only the grant whose refusal was observed: the region's metadata.
+    bq = PhasedBigQuery(_refused(), AtSubmit(limit), [COLUMN], [COLUMN])
+    _, _, note = probe_bigquery_columns_live(bq, THREE_DATASETS, ["cache_hit_count"])
+    assert len(bq.calls) == 2
+    assert note.endswith(
+        f"Refused at job submission by a quota or billing limit: `data-project.curated` ({tag}). 2 more allowed "
+        "dataset(s) were not probed after a quota or billing refusal at job submission. No column metadata was read: "
+        "grant roles/bigquery.metadataViewer on `data-project` or its datasets."
+    )
+    assert "jobUser" not in note and LEAKY_IDENTITY not in note
 
 
 @pytest.mark.parametrize(("reasons", "tag"), [
