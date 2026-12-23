@@ -1015,6 +1015,75 @@ def test_an_oversized_filter_echo_is_refused_over_mcp_without_a_job(version):
             assert refdesk.server.RUN_METRIC_FILTERS_TOO_LARGE in result["content"][0]["text"]
 
 
+class _NoGroups(FakeBQClient):
+    """BigQuery's answer when no group matches: no rows, but the query's result columns all the same."""
+
+    def __init__(self, columns: list[str]):
+        super().__init__(rows=[], referenced_tables=[ORDERS_REF])
+        self._columns = columns
+
+    def query(self, sql, job_config=None):
+        job = super().query(sql, job_config)
+        if not hasattr(job, "result"):  # the dry run
+            return job
+        inner = job.result
+
+        def result(timeout=None, max_results=None):
+            answer = inner(timeout=timeout, max_results=max_results)
+            answer.schema = [SimpleNamespace(name=name) for name in self._columns]
+            return answer
+
+        job.result = result
+        return job
+
+
+def test_an_empty_grouped_result_just_under_the_cap_is_served(events):
+    """Three 250-character group names and a filter echo whose zero-match answer (no groups, the no-match note) fits
+    with 110 bytes to spare: the size check before the job must not count a group the answer does not have."""
+    names = [letter * 250 for letter in "abc"]
+    cfg = _acme_with_dimensions()
+    cfg = dataclasses.replace(cfg, tables=tuple(
+        dataclasses.replace(t, columns=(*t.columns, *(dim(name) for name in names))) if t.fq_name == ORDERS else t
+        for t in cfg.tables
+    ))
+    filters = [
+        {"column": column, "values": [f"{column[:2]}{i:03d}" + "v" * 479 for i in range(30)]}
+        for column in ("channel", "country")
+    ]
+    bq = _NoGroups([*names, "metric_value"])
+    rt = GatewayRuntime(cfg, bq_client=bq)
+    result = as_groups(MARKETING, rt.run_metric, "net_revenue", *NOV, group_by=names, filters=filters)
+    assert len(bq.job_configs) == 1
+    assert (result["rows"], result["total_rows"], result["note"]) == ([], 0, NO_MATCH)
+    assert result["columns"] == [*names, "metric_value"] and result["filters"] == filters
+    size = refdesk.mcp_common.estimate_tool_result_bytes(result, stamp_reserve=rt.stamp_reserve)
+    assert refdesk.server.MAX_RESULT_BYTES - 200 < size <= refdesk.server.MAX_RESULT_BYTES  # near the boundary
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+@pytest.mark.parametrize("with_filters", [True, False])
+def test_caveats_too_large_on_their_own_are_refused_before_any_job(grouped, with_filters, events):
+    """No answer can fit when the metric's caveats alone exceed the cap, whatever the filters add: refused before the
+    dry run, with advice for the data team rather than the caller's filters."""
+    cfg = _acme_with_dimensions()
+    cfg = dataclasses.replace(cfg, metrics=tuple(
+        dataclasses.replace(m, caveats="Restated monthly. " * 4_000) if m.name == "net_revenue" else m
+        for m in cfg.metrics
+    ))
+    bq = FakeBQClient(rows=[{"metric_value": 1, "_refdesk_matched_rows": 1}], referenced_tables=[ORDERS_REF])
+    rt = GatewayRuntime(cfg, bq_client=bq)
+    extra = {
+        **({"group_by": ["channel"]} if grouped else {}),
+        **({"filters": _long_filters()} if with_filters else {}),
+    }
+    message = refusal(rt.run_metric, "net_revenue", *NOV, groups=MARKETING, **extra)
+    assert bq.executed_sql == []  # no dry run, no job
+    assert message == "Metric query rejected: " + refdesk.server.RUN_METRIC_FIELDS_TOO_LARGE
+    assert "filter" not in message
+    (rejected,) = [e for e in events if e.get("policy_rule") == "run_metric.request"]
+    assert rejected["reason"] == "Refused run_metric request (metric_too_large)."
+
+
 @pytest.mark.parametrize("version", VERSIONS)
 def test_a_grouped_result_too_large_for_any_group_gets_run_metric_advice(version):
     rows = [{"channel": "a", "x" * 70_000: 1, "metric_value": 1}]

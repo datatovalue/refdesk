@@ -100,7 +100,6 @@ from refdesk.query_guard import (
     MAX_METRIC_STRING_VALUE_CHARS,
     MAX_TABLE_REF_CHARS,
     METRIC_MATCHED_ROWS_COLUMN,
-    METRIC_DATE_BUCKET_COLUMN,
     METRIC_VALUE_COLUMN,
     AstFacts,
     DryRunFacts,
@@ -162,10 +161,15 @@ RUN_METRIC_GROUPED_OVERSIZE_HINT = (
     "Pass fewer or shorter filter values or fewer group_by dimensions; if that does not help, the metric's caveats or "
     "labels are too long: ask the data team."
 )
-# A run_metric request whose own echo cannot fit the result, refused before any BigQuery job.
+# A run_metric request no answer can fit, refused before any BigQuery job: its filter echo is what overflows...
 RUN_METRIC_FILTERS_TOO_LARGE = (
     "The filters are too large to return within the 64 KiB response limit, which also holds their echo and the "
     "metric's fields; pass fewer or shorter filter values."
+)
+# ...or the metric's own fields overflow without any echo.
+RUN_METRIC_FIELDS_TOO_LARGE = (
+    "This metric's caveats, labels or other fields exceed the 64 KiB response limit on their own, so run_metric cannot "
+    "return any result for it; ask the data team to shorten them."
 )
 # A filtered run_metric call no row matched: most often a value spelled in another letter case than the data.
 METRIC_NO_MATCH_NOTE = "No rows matched the filter(s) and date range; check filter values and letter case."
@@ -1991,12 +1995,12 @@ class GatewayRuntime:
                 **({"date_grain": request.date_grain} if request.date_grain else {}),
                 **({"group_by": list(request.group_by)} if request.group_by else {}),
             }
-            # The result echoes the filters. When the smallest answer this request can get (an empty value, or one
-            # group of empty values), echo included, cannot fit the result budget, no answer can: refuse before the job.
-            if echoed and self._smallest_metric_result(head, request) <= MAX_RESULT_BYTES < (
-                self._smallest_metric_result({**head, "filters": echoed}, request)
-            ):
-                raise MetricRequestError(RUN_METRIC_FILTERS_TOO_LARGE, "too_large")
+            # The result echoes the filters. When a lower bound on every answer this request can get, echo included,
+            # cannot fit the result budget, no answer can: refuse before the job, naming what overflows.
+            if self._smallest_metric_result({**head, "filters": echoed} if echoed else head, request) > MAX_RESULT_BYTES:
+                if echoed and self._smallest_metric_result(head, request) <= MAX_RESULT_BYTES:
+                    raise MetricRequestError(RUN_METRIC_FILTERS_TOO_LARGE, "too_large")
+                raise MetricRequestError(RUN_METRIC_FIELDS_TOO_LARGE, "metric_too_large")
         except ValueError as exc:
             log({
                 "event": "query_rejected", "question_category": "kpi_lookup", "error_class": "other",
@@ -2076,22 +2080,19 @@ class GatewayRuntime:
         )
 
     def _smallest_metric_result(self, head: dict[str, Any], request: MetricRequest) -> int:
-        """The wire size of the smallest successful run_metric result with these metric fields: a null value, or one
-        group of empty values. Every real result of the request holds at least these bytes."""
-        job = {"job_id": "", "bytes_scanned": 0, "bytes_billed": 0, "cache_hit": False, "served_from": "bigquery"}
+        """A lower bound on the wire size of every successful run_metric result with these metric fields.
+
+        Each field a result always carries gets its shortest possible encoding (`0`, `true`, `null`, `""`, `[]`), and
+        every optional one (note, hint, freshness fields) is left out. A grouped result can have no groups at all, so
+        its bound holds no row and no column."""
+        job = {"job_id": "", "bytes_scanned": 0, "bytes_billed": 0, "cache_hit": True, "served_from": "bigquery"}
         if not request.grouped:
-            return estimate_tool_result_bytes(
-                {**head, "value": None, "matched_rows": 0, **job}, stamp_reserve=self.stamp_reserve,
-            )
-        row = {
-            **({METRIC_DATE_BUCKET_COLUMN: "0000-00-00"} if request.date_grain else {}),
-            **dict.fromkeys(request.group_by, ""), METRIC_VALUE_COLUMN: None,
-        }
-        return estimate_tool_result_bytes(
-            {**head, "columns": list(row), "rows": [row], "total_rows": 1, "truncated": False,
-             "truncated_reason": None, **job},
-            stamp_reserve=self.stamp_reserve,
-        )
+            least = {**head, "value": 0, "matched_rows": 0, **job}
+        else:
+            least = {
+                **head, "columns": [], "rows": [], "total_rows": 0, "truncated": True, "truncated_reason": None, **job,
+            }
+        return estimate_tool_result_bytes(least, stamp_reserve=self.stamp_reserve)
 
     def report_feedback(
         self,
