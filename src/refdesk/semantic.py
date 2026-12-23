@@ -31,10 +31,10 @@ from sqlglot import exp
 from sqlglot.errors import SqlglotError
 from sqlglot.optimizer.scope import Scope, traverse_scope, walk_in_scope
 
-from refdesk.config import ConceptSpec, GatewayConfig, MetricSpec, TableSpec, dataset_key
+from refdesk.config import ColumnSpec, ConceptSpec, GatewayConfig, MetricSpec, TableSpec, dataset_key
 from refdesk.mcp_common import GATEWAY_TOOLSETS
 from refdesk.policy import PolicyEngine
-from refdesk.query_guard import ExecutableMetric, _using_sides, check_executable_metrics
+from refdesk.query_guard import ExecutableMetric, _using_sides, check_executable_metrics, metric_dimensions
 
 ActorGroups = tuple[str, ...] | list[str]
 
@@ -588,13 +588,26 @@ class SemanticEngine:
         return [m for m in self.config.metrics if self.is_metric_visible(m, groups)]
 
     # -- lookup ---------------------------------------------------------
+    def metric_dimensions(self, compiled: ExecutableMetric, actor_groups: ActorGroups | None) -> tuple[ColumnSpec, ...]:
+        """The dimensions these groups may filter and group `compiled` by: its table's eligible dimensions
+        (`query_guard.metric_dimensions`) each readable by them (`PolicyEngine.can_access_column`); with no groups,
+        those no rule denies to every caller."""
+        table = compiled.table
+        if actor_groups is None:
+            return tuple(c for c in metric_dimensions(table) if self.policy_engine.unconditional_denial(table, c) is None)
+        groups = tuple(actor_groups)
+        return tuple(c for c in metric_dimensions(table) if self.policy_engine.can_access_column(groups, table, c).allowed)
+
     def _runnable_fields(self, metric: MetricSpec, actor_groups: ActorGroups | None) -> dict:
         compiled = self.runnable_metric(metric, actor_groups)
-        return {} if compiled is None else {"executable": True, "date_field": compiled.date_field}
+        if compiled is None:
+            return {}
+        dimensions = [c.name for c in self.metric_dimensions(compiled, actor_groups)]
+        return {"executable": True, "date_field": compiled.date_field, "dimensions": dimensions}
 
     def list_metrics(self, actor_groups: ActorGroups | None = None, *, mark_runnable: bool = False) -> list[dict]:
         """The metrics these groups may see; with `mark_runnable`, each one `run_metric` would run for them carries
-        `executable: true` and its `date_field`."""
+        `executable: true`, its `date_field` and the `dimensions` they may filter and group it by."""
         return [
             {
                 "metric_id": m.metric_id,
@@ -867,6 +880,21 @@ class SemanticEngine:
             out.append(
                 f"| `{m.metric_id}` | {display} | {m_synonyms} | {', '.join(m.source_tables)} | `{sql_one_line}` |"
             )
+        if "run_metric" in self.configured_tools:
+            dimension_notes = [
+                f"- `{m.name}`: " + ", ".join(f"`{name}`" for name in names)
+                for m in metrics
+                if (compiled := self.runnable_metric(m, groups)) is not None
+                and (names := [c.name for c in self.metric_dimensions(compiled, groups) if not unlisted(c.name)])
+            ]
+            if dimension_notes:
+                out.extend([
+                    "",
+                    "`run_metric` can filter (`filters`) and group (`group_by`) these executable metrics by the dimensions "
+                    "listed, and bucket them by `date_grain` (day, week starting Monday, or month):",
+                    "",
+                    *dimension_notes,
+                ])
 
         out.extend(["", "## Approved Tables", "", "| Table | Type | Partition | Instructions |", "|---|---|---|---|"])
         for t in tables:

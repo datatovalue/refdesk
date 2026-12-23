@@ -451,13 +451,28 @@ def test_partition_filter_accepted(cfg, where):
         "SELECT path FROM request_activity_daily WHERE observation_date >= DATE_ADD(CURRENT_DATE(), INTERVAL CAST(RAND()*10 AS INT64) DAY)",
         "SELECT path FROM request_activity_daily WHERE observation_date >= DATE_ADD(DATE '2026-11-01', INTERVAL LENGTH(GENERATE_UUID()) DAY)",
         "SELECT path FROM request_activity_daily WHERE observation_date = ERROR('x')",
-        "SELECT path FROM request_activity_daily WHERE observation_date >= @start_date",
         # A PIVOT/UNPIVOT output that shares the partition column's name does not bound the partition.
         f"SELECT path FROM request_activity_daily UNPIVOT(observation_date FOR f IN (path, status)) WHERE {RECENT}",
     ],
 )
 def test_partition_filter_missing(cfg, sql):
     assert rejected(cfg, sql).error_class == "missing_partition_filter"
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT path FROM request_activity_daily WHERE observation_date >= @start_date",
+    "SELECT path FROM request_activity_daily WHERE observation_date >= @ start_date",
+    "SELECT path FROM request_activity_daily WHERE path IN UNNEST(@paths) AND observation_date >= '2026-11-01'",
+    "SELECT path FROM request_activity_daily WHERE observation_date >= ?",
+])
+def test_run_query_refuses_query_parameters(cfg, sql):
+    # A run_query call cannot bind a parameter; only run_metric's compiled queries carry any (`allow_parameters`).
+    error = rejected(cfg, sql)
+    assert error.error_class == "unsupported_construct" and "Query parameters" in str(error)
+    if "?" not in sql:
+        with pytest.raises(QueryRejected, match="Query parameters"):
+            check_sql_text(sql)
+    analyze_sql_ast(sql, cfg.data_project, cfg.default_dataset, allow_parameters=True)  # the compiled metric path
 
 
 # --- Partition span (`limits.max_partition_span_days`) ------------------------------------------

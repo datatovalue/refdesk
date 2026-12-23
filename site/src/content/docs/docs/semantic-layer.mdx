@@ -20,7 +20,7 @@ Refdesk reads five layers directly, with no build step:
 
 | Stringline path | Standard | How Refdesk uses it |
 |---|---|---|
-| `contracts/**/*.odcs.yaml` | ODCS v3.2 | Table descriptions, queryable column allowlists, `personalData` flags, `partitionField`, `requirePartitionFilter`, `context.instructions` and freshness SLAs. |
+| `contracts/**/*.odcs.yaml` | ODCS v3.2 | Table descriptions, queryable column allowlists, `personalData` flags, `partitionField`, `requirePartitionFilter`, `context.instructions`, freshness SLAs, and `semanticType: dimension` columns (with their `enum` values) that `run_metric` can filter and group by. |
 | `semantic/**/*.ossie.yaml` | Apache Ossie | Metric SQL (`canonical_sql`), synonyms, caveats, source tables, linked concepts and the `run_metric` opt-in (`executable`, `date_field`). |
 | `context/**/*.md` | OKF v0.3 Markdown | Business definitions, `# Rules for agents` and `# Not to be confused with` warnings. |
 | `policies/*.cedar` | Cedar | Dataset `permit` / `forbid` rules and column `personalData` `forbid` rules. |
@@ -43,6 +43,7 @@ tables:
       - {name: order_date, type: DATE, personal_data: "none", description: "UTC order date"}
       - {name: orders, type: INT64, personal_data: "none", description: "Non-cancelled order count"}
       - {name: sessions, type: INT64, personal_data: "none", description: "Site sessions"}
+      - {name: channel, type: STRING, personal_data: "none", semantic_type: dimension, enum: [web, app], description: "Order channel"}
       - {name: customer_email, type: STRING, personal_data: "direct", description: "Restricted PII"}
 
 metrics:
@@ -102,7 +103,7 @@ metrics:
 
 In an Ossie file, put the same two keys in the metric's `nonportable_extensions[].data` (`executable` as a Boolean or the string `"true"` / `"false"`). `run_metric` is registered only when at least one metric is executable.
 
-Refdesk compiles one query from the operator's text and the parsed dates, never from caller text: `` SELECT <sql> AS metric_value FROM `project`.`dataset`.`table` AS `__refdesk_src` WHERE `__refdesk_src`.`date_field` >= DATE 'start' AND `__refdesk_src`.`date_field` <= DATE 'end' ``, with every column of `<sql>` qualified with the source alias too, so a column named like its table (`daily` in `daily`) is always read as the column. When the table has a column called `__refdesk_src` (letter case aside), the alias becomes `__refdesk_src_1`, `__refdesk_src_2` and so on. It then passes all [four query gates](/docs/security-and-limits/#the-four-query-gates), the byte caps, the result cache and singleflight exactly as a `run_query` call would, including the authorized-view rule of the dry-run gate.
+Refdesk compiles one query from the operator's text and the parsed dates, never from caller text: `` SELECT <sql> AS metric_value, COUNT(*) AS _refdesk_matched_rows FROM `project`.`dataset`.`table` AS `__refdesk_src` WHERE `__refdesk_src`.`date_field` >= DATE 'start' AND `__refdesk_src`.`date_field` <= DATE 'end' ``, with every column of `<sql>` qualified with the source alias too, so a column named like its table (`daily` in `daily`) is always read as the column. When the table has a column called `__refdesk_src` (letter case aside), the alias becomes `__refdesk_src_1`, `__refdesk_src_2` and so on. [Filters and groups](#dimensions-filters-group_by-and-date_grain) add to the same query. It then passes all [four query gates](/docs/security-and-limits/#the-four-query-gates), the byte caps, the result cache and singleflight exactly as a `run_query` call would, including the authorized-view rule of the dry-run gate.
 
 The configuration fails to load unless every executable metric:
 
@@ -113,13 +114,45 @@ The configuration fails to load unless every executable metric:
 
 `refdesk serve`, `spec-check` and `export-skill` refuse such a configuration. The commands that never run a metric (`inspect`, `triage`, `synth-ticket`, `demand`, `spec` and `notify-shipped`) still load it, so one broken metric never stops triage. `refdesk inspect` lists every invalid executable metric under `invalid_executable_metrics` (`id`, `name`, `reason`) and warns on stderr, and still exits 0; `notify-shipped` never announces one.
 
+### Dimensions: `filters`, `group_by` and `date_grain`
+
+Mark the categorical columns of an executable metric's table as dimensions, and `run_metric` can filter and split the metric by them. In a contract, set the ODCS 3.2 property `semanticType: dimension`, optionally with the values it may hold:
+
+```yaml
+- name: channel
+  physicalType: STRING
+  semanticType: dimension
+  enum: [{value: web}, {value: app}]
+  customProperties: [{property: personalData, value: none}]
+```
+
+In standalone YAML, the column keys are `semantic_type: dimension` (or `column`, the default, or `measure`) and `enum: [web, app]` (strings, whole numbers or booleans; an unquoted date is read as its `YYYY-MM-DD` text). Refdesk reads `enum` on dimensions only.
+
+A dimension is eligible when it is a `STRING`, `INT64`, `BOOL` or `DATE` column labelled `personal_data: none`, with no `expected_policy_tag`, and every `enum` value has the column's type. Any other dimension is left out of `run_metric` and never fails the load: `refdesk inspect` lists it under `excluded_metric_dimensions` (`table`, `column`, `reason`), and warns on stderr when an executable metric reads its table. From the Stringline release that defines metric SQL, `stringline check` warns about the same columns (`SL-SEM-005`).
+
+A caller may use the eligible dimensions its groups may read; `list_metrics`, `get_metric` and `export-skill` list them as `dimensions` on each metric `run_metric` would run for that caller. `run_metric` takes, besides the dates:
+
+- `filters`: up to 10 objects, each `{"column": "<dimension>", "value": <value>}` or `{"column": "<dimension>", "values": [<value>, ...]}` (any of up to 50 values), with no other keys and each dimension at most once. Every filter must match.
+- `group_by`: up to 3 distinct dimensions.
+- `date_grain`: `day`, `week` or `month`, bucketing on `date_field`. Weeks start on Monday (ISO 8601 weeks), not on BigQuery's default Sunday.
+- `max_rows`: with `group_by` or `date_grain`, the most rows to return, from 1 to `limits.max_rows` (default `limits.default_rows`).
+
+Values are typed strictly: a `STRING` value is text of at most 512 characters, an `INT64` value a whole number in range (`true` is never `1`), a `BOOL` value `true` or `false`, and a `DATE` value `YYYY-MM-DD` text. When the dimension declares `enum` values, the value must be one of them exactly, letter case and type included, and the refusal lists them. Matching is exact, so `"WEB"` never matches `web`.
+
+The metric is resolved first: a hidden or unknown metric gets the same answer as without filters, whatever they say. A name outside the caller's dimensions, whether it is missing, not a dimension, not eligible or a column the caller may not read, is refused with a message that lists only the dimensions the caller may use, sorted (or `none`). The refusal's telemetry event (`policy_rule: "run_metric.request"`) holds the message only when `telemetry.log_refused_sql` is on, since it can quote a filter value.
+
+Values never reach the SQL text. Each filter becomes `` `__refdesk_src`.`column` = @p0 `` or `` `__refdesk_src`.`column` IN UNNEST(@p1) ``, bound as a typed BigQuery query parameter in the dry run and the job alike; the result cache keys on the parameters with their types, so `"1"`, `1` and `true` never share an answer. With `group_by` or `date_grain` the query becomes `` SELECT DATE_TRUNC(`__refdesk_src`.`date_field`, WEEK(MONDAY)) AS `date_bucket`, `__refdesk_src`.`channel` AS `channel`, <sql> AS metric_value ... GROUP BY ... ORDER BY ... ASC ``. `date_grain` cannot be combined with a `group_by` dimension called `date_bucket`, and no dimension called `metric_value` can be grouped.
+
 At call time:
 
 - `metric_id` is a metric's exact `name` or `metric_id` (case aside). Synonyms and fuzzy matches are for `get_metric`.
 - `start_date` and `end_date` are `YYYY-MM-DD` calendar dates, both included, with `start_date <= end_date`, spanning at most `limits.max_partition_span_days` days when that is set (on every table, partition-filtered or not). Dates are checked before the metric is looked up.
 - A metric the caller may not run gets one answer, identical whether it does not exist, sits on a table the caller's groups may not query, reads a restricted column, bounds a restricted `date_field`, or reads a dataset outside the approved ones through a view (Layer 4); the answer does not repeat the name asked for, and telemetry keeps the real reason. A visible metric that is not executable gets a message saying it is discovery-only.
-- The result holds `metric_id`, `display_name`, `value` (`NUMERIC` and `BIGNUMERIC` as exact decimal strings; for a period with no rows the value is whatever the whole formula returns, for example `SUM(x)` returns null, `COUNT(*)` returns `0` and `COALESCE(SUM(x), 0)` returns `0`), `start_date`, `end_date`, `date_field`, `source_table`, `caveats`, and the same provenance as `run_query`: `job_id`, `bytes_scanned`, `bytes_billed`, `cache_hit`, `served_from`, `data_as_of_utc`, `freshness_sla`, `stale` and `cached_at_utc`.
-- When `run_metric` is visible on the connection, `list_metrics` and `get_metric` add `executable: true` and `date_field` to each metric it would run for the caller.
+- Every result holds `metric_id`, `display_name`, `start_date`, `end_date`, `date_field`, `source_table`, `caveats`, the `filters` as checked (when given), and the same provenance as `run_query`: `job_id`, `bytes_scanned`, `bytes_billed`, `cache_hit`, `served_from`, `data_as_of_utc`, `freshness_sla`, `stale` and `cached_at_utc`.
+- Without `group_by` or `date_grain` it adds `value` (`NUMERIC` and `BIGNUMERIC` as exact decimal strings; for a period with no rows the value is whatever the whole formula returns, for example `SUM(x)` returns null, `COUNT(*)` returns `0` and `COALESCE(SUM(x), 0)` returns `0`) and `matched_rows`, the number of rows it aggregates.
+- With either, it adds `rows` (one per group: `date_bucket`, each `group_by` dimension and `metric_value`, ordered by them), `columns`, `total_rows`, `truncated` and `truncated_reason` (`row_cap` past `max_rows`, `response_size_cap` past 64 KiB, each with a `hint`), plus `date_grain` and `group_by` as given.
+- When filters were given and no row matched, a `note` says so: "No rows matched the filter(s) and date range; check filter values and letter case."
+- When `run_metric` is visible on the connection, `list_metrics` and `get_metric` add `executable: true`, `date_field` and `dimensions` to each metric it would run for the caller.
 - Telemetry events carry `tool: "run_metric"` and the metric in `metric_query` and `matched_metrics`.
 
 ### Metrics-only servers

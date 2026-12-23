@@ -1,0 +1,832 @@
+"""run_metric dimensions (0.4): `semantic_type`/`semanticType` and `enum` loading, dimension eligibility, `filters`,
+`group_by`, `date_grain` and `max_rows`, typed query parameters, and what each caller is told about dimensions.
+
+Golden values are computed independently from the seeded eval warehouse's raw rows, never read back from the code under
+test. Every new name is looked up inside the test, so each test fails on its own on a gateway without these features.
+"""
+from __future__ import annotations
+
+import dataclasses
+import datetime as dt
+import json
+import logging
+import re
+from collections import defaultdict
+from contextlib import contextmanager
+from decimal import Decimal
+from pathlib import Path
+from types import SimpleNamespace
+
+import jsonschema
+import pytest
+import yaml
+from mcp.server.mcpserver.exceptions import ToolError
+from starlette.testclient import TestClient
+from test_mcp_scoping import ORDERS_REF, VERSIONS, Wire
+from test_server_and_triage import FakeBQClient
+
+import refdesk.server
+from evals.warehouse.catalog import materialize_estate
+from evals.warehouse.client import LocalBigQueryClient
+from refdesk import cli, query_guard, telemetry
+from refdesk.auth import current_actor_groups
+from refdesk.config import ColumnSpec, GatewayConfig, PolicyRule, TableSpec, load_gateway_config
+from refdesk.server import GatewayRuntime, build_asgi_app
+
+ROOT = Path(__file__).resolve().parents[1]
+UTC = dt.timezone.utc
+NOW = dt.datetime(2026, 12, 15, 5, 30, tzinfo=UTC)
+MARKETING, FINANCE = ("group:default/marketing",), ("group:default/finance",)
+NOV = ("2026-11-01", "2026-11-30")
+ORDERS = "acme-analytics.curated_mart.orders_daily"
+ACME = load_gateway_config(ROOT / "examples" / "acme-commerce" / "gateway.yaml")
+STANDALONE_YAML = (ROOT / "examples" / "standalone" / "gateway.yaml").read_text(encoding="utf-8")
+NO_MATCH = "No rows matched the filter(s) and date range; check filter values and letter case."
+TEL_SCHEMA = json.loads((ROOT / "schemas" / "telemetry.v1.schema.json").read_text(encoding="utf-8"))
+KEYS = {"alpha": "test-key-metric-dimensions-alpha-0123"}
+KEYS_JSON = json.dumps({"alpha": {"key": KEYS["alpha"], "groups": list(MARKETING)}})
+
+
+# --- Fixtures and helpers -----------------------------------------------------------------------------------------
+
+@pytest.fixture(scope="module")
+def estate(tmp_path_factory):
+    return load_gateway_config(materialize_estate(tmp_path_factory.mktemp("materialised") / "estate", NOW))
+
+
+@pytest.fixture(scope="module")
+def warehouse():
+    client = LocalBigQueryClient(now_utc=NOW)
+    yield client
+    client.close()
+
+
+class Recording:
+    """The warehouse, recording every SQL text and job config sent to it (dry runs included)."""
+
+    def __init__(self, inner):
+        self.inner, self.sent = inner, []
+
+    def query(self, sql, job_config=None):
+        self.sent.append((sql, job_config))
+        return self.inner.query(sql, job_config=job_config)
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+
+@pytest.fixture
+def wh(warehouse, monkeypatch):
+    class Frozen(dt.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW.astimezone(tz) if tz else NOW.replace(tzinfo=None)
+
+    monkeypatch.setattr(refdesk.server, "datetime", Frozen)
+    warehouse.clear_query_cache()
+    yield Recording(warehouse)
+    warehouse.clear_query_cache()
+
+
+@pytest.fixture
+def events():
+    captured: list[dict] = []
+
+    class _Capture(logging.Handler):
+        def emit(self, record):
+            message = record.getMessage()
+            if message.startswith("{"):
+                captured.append(json.loads(message))
+
+    logger = logging.getLogger(telemetry.LOGGER_NAME)
+    handler, old_level = _Capture(level=logging.INFO), logger.level
+    logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
+    yield captured
+    logger.removeHandler(handler)
+    logger.setLevel(old_level)
+
+
+def columns_changed(cfg: GatewayConfig, fq_name: str, **changes: dict) -> GatewayConfig:
+    """`cfg` with columns of table `fq_name` changed: `channel={"semantic_type": "dimension"}`."""
+    def table(t: TableSpec) -> TableSpec:
+        if t.fq_name != fq_name:
+            return t
+        return dataclasses.replace(t, columns=tuple(
+            dataclasses.replace(c, **changes[c.name]) if c.name in changes else c for c in t.columns
+        ))
+    return dataclasses.replace(cfg, tables=tuple(table(t) for t in cfg.tables))
+
+
+DIM = {"semantic_type": "dimension"}
+
+
+def with_dimensions(cfg: GatewayConfig, *policies: PolicyRule, **changes: dict) -> GatewayConfig:
+    """`cfg` with net_revenue executable on order_date, orders_daily's channel and country dimensions (plus `changes`),
+    telemetry on and the extra `policies`."""
+    cfg = columns_changed(cfg, ORDERS, **{"channel": DIM, "country": DIM, **changes})
+    metrics = tuple(
+        dataclasses.replace(m, executable=True, date_field="order_date") if m.name == "net_revenue" else m
+        for m in cfg.metrics
+    )
+    return dataclasses.replace(
+        cfg, metrics=metrics, policies=(*cfg.policies, *policies),
+        telemetry=dataclasses.replace(cfg.telemetry, enabled=True),
+    )
+
+
+def forbid(groups: tuple[str, ...], *columns: str) -> PolicyRule:
+    return PolicyRule(
+        rule_id="test.orders_columns_hidden", effect="forbid", resource_kind="column",
+        resource_id="dataset:commerce/orders_daily", principal_groups=groups, column_names=columns,
+    )
+
+
+def as_groups(groups, fn, *args, **kwargs):
+    token = current_actor_groups.set(groups)
+    try:
+        return fn(*args, **kwargs)
+    finally:
+        current_actor_groups.reset(token)
+
+
+def refusal(fn, *args, groups=FINANCE, **kwargs) -> str:
+    with pytest.raises(ToolError) as caught:
+        as_groups(groups, fn, *args, **kwargs)
+    return str(caught.value)
+
+
+def valid_telemetry(events: list[dict]) -> None:
+    validator = jsonschema.Draft202012Validator(TEL_SCHEMA)
+    for event in events:
+        validator.validate({"logger": telemetry.LOGGER_NAME, "severity": "INFO", **event})
+
+
+def order_rows(client, start: str, end: str) -> list[dict]:
+    sql = (
+        f"SELECT order_date, channel, country, net_revenue_eur FROM `{ORDERS}` "
+        f"WHERE order_date BETWEEN DATE '{start}' AND DATE '{end}'"
+    )
+    return [dict(row) for row in client.query(sql).result()]
+
+
+def total(rows) -> Decimal:
+    return sum((Decimal(r["net_revenue_eur"]) for r in rows), Decimal(0))
+
+
+def orders_table(cfg: GatewayConfig) -> TableSpec:
+    (table,) = [t for t in cfg.tables if t.fq_name == ORDERS]
+    return table
+
+
+def dim(name: str, data_type: str = "STRING", **fields) -> ColumnSpec:
+    return ColumnSpec(name=name, data_type=data_type, personal_data="none", semantic_type="dimension", **fields)
+
+
+def compiled_stub(name: str = "net_revenue"):
+    """What `metric_request` reads of an ExecutableMetric: the metric's name, for its messages."""
+    return SimpleNamespace(metric=SimpleNamespace(name=name))
+
+
+# --- Loading ------------------------------------------------------------------------------------------------------
+
+def test_column_semantic_type_and_enum_are_validated_and_normalised():
+    plain = ColumnSpec(name="c", data_type="STRING")
+    assert (plain.semantic_type, plain.enum_values) == ("column", ())
+    assert ColumnSpec(name="c", semantic_type=None).semantic_type == "column"
+    assert ColumnSpec(name="c", semantic_type=" Dimension ").semantic_type == "dimension"
+    assert ColumnSpec(name="c", semantic_type="MEASURE").semantic_type == "measure"
+    assert ColumnSpec(name="c", enum_values=["web", 1, True, None, 1.5]).enum_values == ("web", 1, True, None, 1.5)
+    for bad in ("metric", "", 1, ["dimension"]):
+        with pytest.raises(ValueError, match="semantic_type"):
+            ColumnSpec(name="c", semantic_type=bad)
+    for bad in ("web", [["web"]], [{"value": "web"}], {"web": 1}):
+        with pytest.raises(ValueError, match="enum"):
+            ColumnSpec(name="c", enum_values=bad)
+
+
+def _standalone(tmp_path, column_line: str) -> Path:
+    text = STANDALONE_YAML.replace(
+        '      - {name: buyer_email_hash,', column_line + '\n      - {name: buyer_email_hash,',
+    )
+    path = tmp_path / "gateway.yaml"
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def test_standalone_yaml_declares_dimensions_and_strict_enums(tmp_path):
+    cfg = load_gateway_config(_standalone(
+        tmp_path,
+        '      - {name: channel, type: STRING, personal_data: "none", semantic_type: Dimension, enum: [web, app]}\n'
+        '      - {name: is_first_order, type: BOOL, personal_data: "none", semantic_type: dimension, enum: [true]}\n'
+        '      - {name: promo_day, type: DATE, personal_data: "none", semantic_type: dimension, enum: [2026-11-27]}',
+    ))
+    columns = {c.name: c for c in cfg.tables[0].columns}
+    assert (columns["channel"].semantic_type, columns["channel"].enum_values) == ("dimension", ("web", "app"))
+    assert columns["is_first_order"].enum_values == (True,)
+    assert columns["promo_day"].enum_values == ("2026-11-27",)  # an unquoted YAML date is its ISO text
+    assert columns["orders"].semantic_type == "column"
+    for bad_enum in ("[]", "[1.5]", "[null]", "[[web]]", "{web: 1}", "web"):
+        with pytest.raises(ValueError, match=r"tables\[1\]\.columns\[5\]\.enum"):
+            load_gateway_config(_standalone(
+                tmp_path,
+                f'      - {{name: channel, type: STRING, personal_data: "none", semantic_type: dimension, enum: {bad_enum}}}',
+            ))
+    with pytest.raises(ValueError, match="semantic_type"):
+        load_gateway_config(_standalone(
+            tmp_path, '      - {name: channel, type: STRING, personal_data: "none", semantic_type: metric}',
+        ))
+
+
+def _odcs_estate(tmp_path, edit) -> Path:
+    """The materialised eval estate with `edit(properties)` applied to orders_daily's contract properties (by name)."""
+    gateway_yaml = materialize_estate(tmp_path / "estate", NOW)
+    (contract,) = (tmp_path / "estate").rglob("orders_daily.odcs.yaml")
+    doc = yaml.safe_load(contract.read_text(encoding="utf-8"))
+    edit({p["name"]: p for p in doc["schema"][0]["properties"]})
+    contract.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+    return gateway_yaml
+
+
+def test_odcs_semantic_type_and_enum_load_on_dimensions_only(tmp_path):
+    def edit(props):
+        props["channel"].update(semanticType="dimension", enum=[{"value": "email", "label": "E-mail"}, {"value": "paid_search"}])
+        props["country"]["semanticType"] = "Dimension"
+        props["orders"].update(semanticType="measure", enum="not read on a measure")
+        props["order_date"].update(semanticType="dimension", enum=[{"value": dt.date(2026, 11, 27)}])
+
+    orders = orders_table(load_gateway_config(_odcs_estate(tmp_path, edit)))
+    columns = {c.name: c for c in orders.columns}
+    assert (columns["channel"].semantic_type, columns["channel"].enum_values) == ("dimension", ("email", "paid_search"))
+    assert (columns["country"].semantic_type, columns["country"].enum_values) == ("dimension", ())
+    assert (columns["orders"].semantic_type, columns["orders"].enum_values) == ("measure", ())
+    assert columns["order_date"].enum_values == ("2026-11-27",)
+    assert columns["net_revenue_eur"].semantic_type == "column"
+
+
+def test_an_ineligible_odcs_dimension_loads_but_a_malformed_one_does_not(tmp_path):
+    def edit(props):
+        props["channel"].update(semanticType="dimension", enum=[{"value": 1.5}])  # loads, never eligible
+        props["net_revenue_eur"]["semanticType"] = "dimension"                   # NUMERIC: loads, never eligible
+
+    orders = orders_table(load_gateway_config(_odcs_estate(tmp_path / "a", edit)))
+    assert [c.name for c in query_guard.metric_dimensions(orders)] == []
+    columns = {c.name: c for c in orders.columns}
+    assert query_guard.metric_dimension_problem(columns["channel"]) == "its enum value 1.5 is not a STRING value"
+
+    for name, bad in (("enum", "email"), ("enum", [{"label": "no value"}]), ("enum", []), ("semanticType", "metric")):
+        def malformed(props, name=name, bad=bad):
+            props["channel"].update({"semanticType": "dimension", name: bad})
+            if name == "semanticType":
+                props["channel"]["semanticType"] = bad
+        with pytest.raises(ValueError, match="channel"):
+            load_gateway_config(_odcs_estate(tmp_path / f"{name}-{len(str(bad))}", malformed))
+
+
+# --- Eligibility --------------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("data_type, fields, problem", [
+    ("STRING", {}, None),
+    ("STRING(16)", {}, None),
+    ("INT64", {}, None),
+    ("integer", {}, None),
+    ("BOOL", {}, None),
+    ("DATE", {"enum_values": ("2026-11-27",)}, None),
+    ("INT64", {"enum_values": (1, 2)}, None),
+    ("FLOAT64", {}, "its type FLOAT64 is not STRING, INT64, BOOL or DATE"),
+    ("NUMERIC", {}, "its type NUMERIC is not STRING, INT64, BOOL or DATE"),
+    ("TIMESTAMP", {}, "its type TIMESTAMP is not STRING, INT64, BOOL or DATE"),
+    ("ARRAY<STRING>", {}, "its type ARRAY<STRING> is not STRING, INT64, BOOL or DATE"),
+    ("STRING", {"personal_data": "indirect"}, "it is labelled personal_data indirect, not none"),
+    ("STRING", {"personal_data": ""}, "it is labelled personal_data (unlabelled), not none"),
+    ("STRING", {"expected_policy_tag": "projects/acme-analytics/locations/eu/taxonomies/1/policyTags/2"},
+     "it carries a BigQuery policy tag"),
+    ("INT64", {"enum_values": (1, True)}, "its enum value true is not a INT64 value"),
+    ("STRING", {"enum_values": ("web", None)}, "its enum value null is not a STRING value"),
+    ("DATE", {"enum_values": ("27-11-2026",)}, 'its enum value "27-11-2026" is not a DATE value'),
+])
+def test_dimension_eligibility(data_type, fields, problem):
+    column = ColumnSpec(**{"name": "a", "data_type": data_type, "personal_data": "none", "semantic_type": "dimension", **fields})
+    assert query_guard.metric_dimension_problem(column) == problem
+    table = TableSpec(
+        dataset_id="dataset:d/t", project="p", dataset="d", table="t",
+        columns=(column, ColumnSpec(name="b", data_type="STRING", personal_data="none", semantic_type="measure")),
+    )
+    assert [c.name for c in query_guard.metric_dimensions(table)] == ([] if problem else ["a"])
+
+
+def test_inspect_reports_excluded_dimensions_and_warns_only_where_a_metric_reads_them(tmp_path, capsys):
+    def edit(props):
+        props["channel"]["semanticType"] = "dimension"
+        props["net_revenue_eur"]["semanticType"] = "dimension"
+        props["country"].update(semanticType="dimension", customProperties=[{"property": "personalData", "value": "indirect"}])
+
+    gateway_yaml = _odcs_estate(tmp_path, edit)
+    (sessions,) = (tmp_path / "estate").rglob("web_sessions_daily.odcs.yaml")
+    doc = yaml.safe_load(sessions.read_text(encoding="utf-8"))
+    doc["schema"][0]["properties"][-1].update(semanticType="dimension", enum=[{"value": None}])  # never matchable
+    sessions.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+    sessions_column = doc["schema"][0]["properties"][-1]["name"]
+    (semantic_file,) = (tmp_path / "estate").rglob("commerce.ossie.yaml")
+    sem = yaml.safe_load(semantic_file.read_text(encoding="utf-8"))
+    net = next(m for m in sem["metrics"] if m["name"] == "net_revenue")
+    net["nonportable_extensions"][0]["data"].update(executable=True, date_field="order_date")
+    semantic_file.write_text(yaml.safe_dump(sem, sort_keys=False), encoding="utf-8")
+
+    with pytest.raises(SystemExit) as exited:
+        cli.main(["inspect", "--config", str(gateway_yaml)])
+    assert exited.value.code == 0
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    excluded = {(d["table"], d["column"]): d["reason"] for d in payload["excluded_metric_dimensions"]}
+    sessions_table = "acme-analytics.curated_mart.web_sessions_daily"
+    assert excluded[(ORDERS, "net_revenue_eur")] == "its type NUMERIC is not STRING, INT64, BOOL or DATE"
+    assert excluded[(ORDERS, "country")] == "it is labelled personal_data indirect, not none"
+    assert (sessions_table, sessions_column) in excluded and (ORDERS, "channel") not in excluded
+    # Warned where net_revenue (executable) reads the table; web_sessions_daily has no executable metric.
+    warned = [w for w in payload["warnings"] if "left out of run_metric" in w]
+    assert sorted(warned) == sorted([
+        f"Dimension `country` of `{ORDERS}` is left out of run_metric's filters and group_by: "
+        "it is labelled personal_data indirect, not none.",
+        f"Dimension `net_revenue_eur` of `{ORDERS}` is left out of run_metric's filters and group_by: "
+        "its type NUMERIC is not STRING, INT64, BOOL or DATE.",
+    ])
+    assert all(w in captured.err for w in warned)
+
+
+# --- The request --------------------------------------------------------------------------------------------------
+
+def dims() -> tuple[ColumnSpec, ...]:
+    return (
+        dim("channel", enum_values=("web", "app")), dim("country"), dim("store_id", "INT64"), dim("is_member", "BOOL"),
+        dim("promo_day", "DATE"), dim("tier", "INT64", enum_values=(1, 2)), dim("flag", "BOOL", enum_values=(True,)),
+    )
+
+
+def request(**kwargs):
+    return query_guard.metric_request(compiled_stub(), dims(), **kwargs)
+
+
+def test_a_request_normalises_names_and_keeps_value_and_values_apart():
+    checked = request(
+        filters=[{"column": "CHANNEL", "value": "web"}, {"column": "store_id", "values": [7, 9]}],
+        group_by=["Country"], date_grain="week",
+    )
+    assert [(f.column, f.data_type, f.values, f.many) for f in checked.filters] == [
+        ("channel", "STRING", ("web",), False), ("store_id", "INT64", (7, 9), True),
+    ]
+    assert [f.echo() for f in checked.filters] == [
+        {"column": "channel", "value": "web"}, {"column": "store_id", "values": [7, 9]},
+    ]
+    assert (checked.group_by, checked.date_grain, checked.grouped) == (("country",), "week", True)
+    assert request().grouped is False and request(date_grain="day").grouped is True
+
+
+@pytest.mark.parametrize("kwargs, message", [
+    ({"date_grain": "year"}, "`date_grain` must be day, week (weeks start on Monday) or month."),
+    ({"date_grain": "WEEK"}, "`date_grain` must be"),
+    ({"filters": {"column": "country", "value": "NL"}}, "`filters` must be a list of at most 10 filters."),
+    ({"filters": [{"column": "country", "value": "NL"}] * 11}, "`filters` must be a list of at most 10 filters."),
+    ({"group_by": ["country", "channel", "store_id", "is_member"]}, "at most 3 dimension names"),
+    ({"group_by": "country"}, "at most 3 dimension names"),
+    ({"group_by": [""]}, "at most 3 dimension names"),
+    ({"group_by": [1]}, "at most 3 dimension names"),
+    ({"group_by": ["country", "COUNTRY"]}, "`group_by` names a dimension more than once."),
+    ({"filters": [{"column": "country", "value": "NL", "op": "="}]}, "with no other keys"),
+    ({"filters": [{"column": "country", "value": "NL", "values": ["NL"]}]}, "with no other keys"),
+    ({"filters": [{"column": "country"}]}, "with no other keys"),
+    ({"filters": [{"column": 1, "value": "NL"}]}, "with no other keys"),
+    ({"filters": ["country"]}, "with no other keys"),
+    ({"filters": [{"column": "country", "values": []}]}, "`values` must be a list of 1 to 50 values."),
+    ({"filters": [{"column": "country", "values": ["NL"] * 51}]}, "`values` must be a list of 1 to 50 values."),
+    ({"filters": [{"column": "country", "values": "NL"}]}, "`values` must be a list of 1 to 50 values."),
+    ({"filters": [{"column": "country", "value": "NL"}, {"column": "Country", "value": "BE"}]},
+     "`filters` names a dimension more than once; use `values` for several values."),
+])
+def test_malformed_requests_are_refused(kwargs, message):
+    with pytest.raises(ValueError, match=re.escape(message)):
+        request(**kwargs)
+
+
+@pytest.mark.parametrize("filters", [
+    [{"column": "channel", "value": 1}], [{"column": "channel", "value": True}],
+    [{"column": "country", "value": "x" * 513}], [{"column": "country", "values": ["NL", 3]}],
+    [{"column": "store_id", "value": True}], [{"column": "store_id", "value": "7"}], [{"column": "store_id", "value": 7.0}],
+    [{"column": "store_id", "value": 2**63}], [{"column": "store_id", "value": -(2**63) - 1}],
+    [{"column": "is_member", "value": 1}], [{"column": "is_member", "value": "true"}],
+    [{"column": "promo_day", "value": "2026-02-30"}], [{"column": "promo_day", "value": "2026-1-01"}],
+    [{"column": "promo_day", "value": 20260101}], [{"column": "promo_day", "value": "2026-11-27T00:00:00"}],
+    [{"column": "promo_day", "value": "２０２６-11-27"}],
+])
+def test_values_must_have_the_dimensions_type_exactly(filters):
+    with pytest.raises(ValueError, match=r"^A filter value for `\w+` must be "):
+        request(filters=filters)
+
+
+def test_values_at_the_edges_of_each_type_are_accepted():
+    request(filters=[
+        {"column": "country", "value": "x" * 512}, {"column": "store_id", "values": [-(2**63), 2**63 - 1, 0]},
+        {"column": "is_member", "value": False}, {"column": "promo_day", "value": "2024-02-29"},
+    ])
+
+
+def test_enum_values_match_exactly_and_the_refusal_lists_them():
+    with pytest.raises(ValueError) as caught:
+        request(filters=[{"column": "channel", "value": "WEB"}])
+    assert str(caught.value) == 'A filter value for `channel` must be one of: "web", "app" (got "WEB").'
+    with pytest.raises(ValueError, match=r'must be one of: 1, 2 \(got 3\)'):
+        request(filters=[{"column": "tier", "values": [1, 3]}])
+    with pytest.raises(ValueError, match=r"must be a whole number within INT64 \(got true\)"):
+        request(filters=[{"column": "tier", "value": True}])  # True is never 1
+    with pytest.raises(ValueError, match=r"must be one of: true \(got false\)"):
+        request(filters=[{"column": "flag", "value": False}])
+    assert request(filters=[{"column": "tier", "value": 2}, {"column": "flag", "value": True}]).filters
+
+
+def test_names_outside_the_callers_dimensions_get_one_answer_listing_only_those():
+    expected = (
+        "`{}` is not a dimension you can filter or group `net_revenue` by. Its dimensions you can use: `channel`, "
+        "`country`, `flag`, `is_member`, `promo_day`, `store_id`, `tier`."
+    )
+    for name in ("orders", "email", "no_such_column"):
+        with pytest.raises(ValueError) as caught:
+            request(group_by=[name])
+        assert str(caught.value) == expected.format(name)
+        with pytest.raises(ValueError) as caught:
+            request(filters=[{"column": name, "value": "x"}])
+        assert str(caught.value) == expected.format(name)
+    with pytest.raises(ValueError, match=r"Its dimensions you can use: none\.$"):
+        query_guard.metric_request(compiled_stub(), (), group_by=["country"])
+
+
+def test_dimensions_named_like_the_result_columns():
+    dims = (dim("date_bucket"), dim("metric_value"), dim("_refdesk_matched_rows", "INT64"))
+    ok = query_guard.metric_request(compiled_stub(), dims, group_by=["date_bucket"], filters=[
+        {"column": "metric_value", "value": "x"}, {"column": "_refdesk_matched_rows", "value": 1},
+    ])
+    assert ok.group_by == ("date_bucket",)
+    with pytest.raises(ValueError, match="`date_bucket` names the date bucket column"):
+        query_guard.metric_request(compiled_stub(), dims, group_by=["date_bucket"], date_grain="month")
+    with pytest.raises(ValueError, match="`metric_value` names the result column"):
+        query_guard.metric_request(compiled_stub(), dims, group_by=["metric_value"])
+
+
+# --- The compiled query -------------------------------------------------------------------------------------------
+
+def test_the_compiled_query_binds_values_as_typed_parameters(estate):
+    cfg = with_dimensions(estate, promo_day={})
+    compiled = query_guard.check_executable_metrics(cfg)["metric:commerce/net_revenue"]
+    dims = query_guard.metric_dimensions(compiled.table)
+    req = query_guard.metric_request(
+        compiled, dims, filters=[{"column": "channel", "value": "email"}, {"column": "country", "values": ["NL", "BE"]}],
+    )
+    sql, params = compiled.query(dt.date(2026, 11, 1), dt.date(2026, 11, 30), req)
+    src = "`__refdesk_src`"
+    where = (
+        f"FROM `acme-analytics`.`curated_mart`.`orders_daily` AS {src} WHERE {src}.`order_date` >= DATE '2026-11-01' "
+        f"AND {src}.`order_date` <= DATE '2026-11-30' AND {src}.`channel` = @p0 AND {src}.`country` IN UNNEST(@p1)"
+    )
+    assert sql == f"SELECT SUM({src}.`net_revenue_eur`) AS metric_value, COUNT(*) AS _refdesk_matched_rows {where}"
+    assert [(p.name, p.data_type, p.values, p.array) for p in params] == [
+        ("p0", "STRING", ("email",), False), ("p1", "STRING", ("NL", "BE"), True),
+    ]
+    assert "email" not in sql and "NL" not in sql  # caller values never reach the SQL text
+
+    grouped = query_guard.metric_request(compiled, dims, group_by=["country", "channel"], date_grain="week")
+    sql, params = compiled.query(dt.date(2026, 11, 1), dt.date(2026, 11, 30), grouped)
+    bucket = f"DATE_TRUNC({src}.`order_date`, WEEK(MONDAY))"
+    keys = [bucket, f"{src}.`country`", f"{src}.`channel`"]
+    assert params == () and sql == (
+        f"SELECT {bucket} AS `date_bucket`, {src}.`country` AS `country`, {src}.`channel` AS `channel`, "
+        f"SUM({src}.`net_revenue_eur`) AS metric_value FROM `acme-analytics`.`curated_mart`.`orders_daily` AS {src} "
+        f"WHERE {src}.`order_date` >= DATE '2026-11-01' AND {src}.`order_date` <= DATE '2026-11-30' "
+        f"GROUP BY {', '.join(keys)} ORDER BY {', '.join(k + ' ASC' for k in keys)}"
+    )
+    for grain, part in (("day", "DAY"), ("month", "MONTH")):
+        req = query_guard.metric_request(compiled, dims, date_grain=grain)
+        assert f"DATE_TRUNC({src}.`order_date`, {part}) AS `date_bucket`" in compiled.query(
+            dt.date(2026, 11, 1), dt.date(2026, 11, 30), req,
+        )[0]
+
+
+def test_the_compiled_query_passes_layers_1_and_2_with_every_column_it_reads(estate):
+    cfg = with_dimensions(estate)
+    compiled = query_guard.check_executable_metrics(cfg)["metric:commerce/net_revenue"]
+    req = query_guard.metric_request(
+        compiled, query_guard.metric_dimensions(compiled.table),
+        filters=[{"column": "channel", "values": ["email"]}], group_by=["country"], date_grain="month",
+    )
+    sql, _ = compiled.query(dt.date(2026, 11, 1), dt.date(2026, 11, 30), req)
+    query_guard.check_sql_text(sql, allow_parameters=True)
+    facts = query_guard.analyze_sql_ast(sql, "acme-analytics", "curated_mart", allow_parameters=True)
+    ((key, read),) = facts.table_columns.items()
+    assert key == ("acme-analytics", "curated_mart", "orders_daily")
+    assert {c.lower() for c in read} == {"order_date", "channel", "country", "net_revenue_eur"}
+    with pytest.raises(query_guard.QueryRejected, match="Query parameters"):
+        query_guard.check_sql_text(sql)
+    with pytest.raises(query_guard.QueryRejected, match="Query parameters"):
+        query_guard.analyze_sql_ast(sql, "acme-analytics", "curated_mart")
+
+
+def test_parameter_cache_material_tells_types_apart():
+    P = query_guard.MetricParameter
+    keys = {
+        json.dumps(P("p0", kind, (value,), False).cache_material())
+        for kind, value in (("STRING", "1"), ("INT64", 1), ("BOOL", True), ("STRING", "true"))
+    }
+    assert len(keys) == 4
+    assert P("p0", "DATE", ("2026-11-27",), True).typed_values() == [dt.date(2026, 11, 27)]
+    rt = GatewayRuntime(ACME, bq_client=FakeBQClient())
+    sql = "SELECT 1"
+    by_params = {
+        rt._result_cache_key(FINANCE, sql, 1, params)
+        for params in ((), (P("p0", "STRING", ("1",), False),), (P("p0", "INT64", (1,), False),),
+                       (P("p0", "INT64", (1,), True),), (P("p0", "BOOL", (True,), False),))
+    }
+    assert len(by_params) == 5
+
+
+# --- Running it: golden values from the warehouse ----------------------------------------------------------------
+
+def test_a_filtered_scalar_metric_matches_the_raw_rows(estate, wh):
+    rt = GatewayRuntime(with_dimensions(estate), bq_client=wh)
+    rows = order_rows(wh.inner, *NOV)
+    assert {r["channel"] for r in rows} >= {"email", "organic", "paid_search"}
+
+    plain = as_groups(FINANCE, rt.run_metric, "net_revenue", *NOV)
+    assert (Decimal(plain["value"]), plain["matched_rows"]) == (total(rows), len(rows))
+    assert "filters" not in plain and "note" not in plain and "rows" not in plain
+
+    one = as_groups(FINANCE, rt.run_metric, "net_revenue", *NOV, filters=[{"column": "channel", "value": "paid_search"}])
+    picked = [r for r in rows if r["channel"] == "paid_search"]
+    assert (Decimal(one["value"]), one["matched_rows"]) == (total(picked), len(picked))
+    assert one["filters"] == [{"column": "channel", "value": "paid_search"}]
+
+    many = as_groups(FINANCE, rt.run_metric, "net_revenue", *NOV, filters=[
+        {"column": "channel", "values": ["email", "organic"]}, {"column": "country", "value": "NL"},
+    ])
+    picked = [r for r in rows if r["channel"] in ("email", "organic") and r["country"] == "NL"]
+    assert picked and (Decimal(many["value"]), many["matched_rows"]) == (total(picked), len(picked))
+    assert many["filters"] == [{"column": "channel", "values": ["email", "organic"]}, {"column": "country", "value": "NL"}]
+    for result in (plain, one, many):
+        refdesk.server.RunMetricOutput.model_validate(result)
+
+
+def test_a_filter_that_matches_nothing_says_so(estate, wh):
+    rt = GatewayRuntime(with_dimensions(estate), bq_client=wh)
+    wrong_case = as_groups(FINANCE, rt.run_metric, "net_revenue", *NOV, filters=[{"column": "channel", "value": "EMAIL"}])
+    assert (wrong_case["value"], wrong_case["matched_rows"], wrong_case["note"]) == (None, 0, NO_MATCH)
+    grouped = as_groups(
+        FINANCE, rt.run_metric, "net_revenue", *NOV, filters=[{"column": "channel", "value": "EMAIL"}], group_by=["country"],
+    )
+    assert (grouped["rows"], grouped["total_rows"], grouped["truncated"], grouped["note"]) == ([], 0, False, NO_MATCH)
+    # No filters, no rows: the period is empty, not a mistyped value.
+    empty = as_groups(FINANCE, rt.run_metric, "net_revenue", "2020-01-01", "2020-01-31")
+    assert (empty["value"], empty["matched_rows"]) == (None, 0) and "note" not in empty
+    for result in (wrong_case, grouped, empty):
+        refdesk.server.RunMetricOutput.model_validate(result)
+
+
+def test_group_by_matches_the_raw_rows_in_order(estate, wh):
+    rt = GatewayRuntime(with_dimensions(estate), bq_client=wh)
+    rows = order_rows(wh.inner, *NOV)
+    expected: dict[str, Decimal] = defaultdict(Decimal)
+    for r in rows:
+        expected[r["channel"]] += Decimal(r["net_revenue_eur"])
+
+    result = as_groups(FINANCE, rt.run_metric, "net_revenue", *NOV, group_by=["CHANNEL"])
+    assert result["columns"] == ["channel", "metric_value"] and result["group_by"] == ["channel"]
+    assert [(r["channel"], Decimal(r["metric_value"])) for r in result["rows"]] == sorted(expected.items())
+    assert (result["total_rows"], result["truncated"], result["truncated_reason"]) == (len(expected), False, None)
+    assert "value" not in result and "matched_rows" not in result and "date_grain" not in result
+    refdesk.server.RunMetricOutput.model_validate(result)
+
+
+def test_weeks_start_on_monday_and_months_on_the_first(estate, wh):
+    rt = GatewayRuntime(with_dimensions(estate), bq_client=wh)
+    rows = order_rows(wh.inner, *NOV)
+    weekly: dict[str, Decimal] = defaultdict(Decimal)
+    for r in rows:
+        day = r["order_date"]
+        weekly[(day - dt.timedelta(days=day.weekday())).isoformat()] += Decimal(r["net_revenue_eur"])
+    result = as_groups(FINANCE, rt.run_metric, "net_revenue", *NOV, date_grain="week")
+    assert [(r["date_bucket"], Decimal(r["metric_value"])) for r in result["rows"]] == sorted(weekly.items())
+    assert result["rows"][0]["date_bucket"] == "2026-10-26"  # 1 November 2026 is a Sunday: its week began on Monday
+    assert all(dt.date.fromisoformat(r["date_bucket"]).weekday() == 0 for r in result["rows"])
+    assert (result["date_grain"], result["columns"]) == ("week", ["date_bucket", "metric_value"])
+
+    span = ("2026-10-15", "2026-11-30")
+    rows = [r for r in order_rows(wh.inner, *span) if r["channel"] == "email"]
+    monthly: dict[tuple[str, str], Decimal] = defaultdict(Decimal)
+    for r in rows:
+        monthly[(r["order_date"].replace(day=1).isoformat(), r["country"])] += Decimal(r["net_revenue_eur"])
+    result = as_groups(
+        FINANCE, rt.run_metric, "net_revenue", *span, date_grain="month", group_by=["country"], max_rows=1000,
+        filters=[{"column": "channel", "value": "email"}],
+    )
+    assert {r["date_bucket"] for r in result["rows"]} == {"2026-10-01", "2026-11-01"}
+    assert [((r["date_bucket"], r["country"]), Decimal(r["metric_value"])) for r in result["rows"]] == sorted(
+        monthly.items()
+    )
+    assert result["columns"] == ["date_bucket", "country", "metric_value"]
+    refdesk.server.RunMetricOutput.model_validate(result)
+
+
+def test_max_rows_caps_the_groups_and_says_how_many_there_are(estate, wh):
+    rt = GatewayRuntime(with_dimensions(estate), bq_client=wh)
+    days = sorted({r["order_date"].isoformat() for r in order_rows(wh.inner, *NOV)})
+    result = as_groups(FINANCE, rt.run_metric, "net_revenue", *NOV, date_grain="day", max_rows=5)
+    assert [r["date_bucket"] for r in result["rows"]] == days[:5]
+    assert (result["total_rows"], result["truncated"], result["truncated_reason"]) == (len(days), True, "row_cap")
+    assert result["hint"].startswith(f"Only 5 of {len(days)} groups returned.")
+    refdesk.server.RunMetricOutput.model_validate(result)
+    for bad in (0, -1, 1001, True, "5"):
+        message = refusal(rt.run_metric, "net_revenue", *NOV, date_grain="day", max_rows=bad)
+        assert message == "Metric query rejected: `max_rows` must be a whole number from 1 to 1000."
+
+
+def test_different_filter_values_never_share_a_cached_result(estate, wh):
+    rt = GatewayRuntime(with_dimensions(estate), bq_client=wh)
+    rows = order_rows(wh.inner, *NOV)
+    first = as_groups(FINANCE, rt.run_metric, "net_revenue", *NOV, filters=[{"column": "channel", "value": "email"}])
+    second = as_groups(FINANCE, rt.run_metric, "net_revenue", *NOV, filters=[{"column": "channel", "value": "organic"}])
+    assert Decimal(first["value"]) == total(r for r in rows if r["channel"] == "email")
+    assert Decimal(second["value"]) == total(r for r in rows if r["channel"] == "organic")
+    assert first["value"] != second["value"] and second["served_from"] != "refdesk_cache"
+    again = as_groups(FINANCE, rt.run_metric, "net_revenue", *NOV, filters=[{"column": "channel", "value": "email"}])
+    assert (again["value"], again["served_from"]) == (first["value"], "refdesk_cache")
+
+
+def test_parameters_are_bound_in_the_dry_run_and_the_job(estate, wh):
+    rt = GatewayRuntime(with_dimensions(estate), bq_client=wh)
+    as_groups(FINANCE, rt.run_metric, "net_revenue", *NOV, filters=[
+        {"column": "channel", "value": "email"}, {"column": "country", "values": ["NL", "BE"]},
+    ])
+    metric_jobs = [(sql, config) for sql, config in wh.sent if "@p0" in sql]
+    assert [bool(config.dry_run) for _, config in metric_jobs] == [True, False]
+    for _, config in metric_jobs:
+        scalar, array = config.query_parameters
+        assert (scalar.name, scalar.type_, scalar.value) == ("p0", "STRING", "email")
+        assert (array.name, array.array_type, list(array.values)) == ("p1", "STRING", ["NL", "BE"])
+
+
+# --- Closed world -------------------------------------------------------------------------------------------------
+
+def test_a_hidden_metric_reads_like_an_unknown_one_whatever_the_filters(estate, wh, events):
+    cfg = with_dimensions(estate)
+    cfg = dataclasses.replace(cfg, metrics=tuple(
+        dataclasses.replace(m, executable=True, date_field="ticket_date") if m.name == "csat" else m for m in cfg.metrics
+    ))
+    rt = GatewayRuntime(cfg, bq_client=wh)
+    unknown = refusal(rt.run_metric, "no_such_metric", *NOV, groups=MARKETING)
+    for kwargs in (
+        {}, {"filters": [{"column": "nope", "value": 1}]}, {"group_by": ["a", "b", "c", "d"]}, {"date_grain": "year"},
+        {"max_rows": 0}, {"filters": [{"column": "channel", "value": "email", "extra": 1}]},
+    ):
+        assert refusal(rt.run_metric, "csat", *NOV, groups=MARKETING, **kwargs) == unknown, kwargs
+    assert wh.sent == []
+    assert not [e for e in events if e.get("policy_rule") == "run_metric.request"]
+
+
+def test_a_dimension_the_caller_may_not_read_is_never_offered_or_named(estate, wh, events):
+    rt = GatewayRuntime(with_dimensions(estate, forbid(FINANCE, "country")), bq_client=wh)
+    message = refusal(rt.run_metric, "net_revenue", *NOV, group_by=["country"])
+    assert message == (
+        "Metric query rejected: `country` is not a dimension you can filter or group `net_revenue` by. "
+        "Its dimensions you can use: `channel`."
+    )
+    assert refusal(rt.run_metric, "net_revenue", *NOV, filters=[{"column": "orders", "value": 1}]) == message.replace(
+        "`country` is", "`orders` is",
+    )
+    assert wh.sent == []
+    (rejected, _) = [e for e in events if e.get("policy_rule") == "run_metric.request"]
+    assert (rejected["event"], rejected["tool"], rejected["metric_query"]) == (
+        "query_rejected", "run_metric", "metric:commerce/net_revenue",
+    )
+    assert rejected["matched_metrics"] == ["metric:commerce/net_revenue"]
+    assert "country" not in rejected["reason"] and "orders" not in json.dumps(rejected)
+    valid_telemetry(events)
+    # Another group still has both, and with every dimension denied the list is empty.
+    assert as_groups(MARKETING, rt.list_metrics)[0]["metric_id"]
+    none = GatewayRuntime(with_dimensions(estate, forbid(FINANCE, "country", "channel")), bq_client=wh)
+    assert refusal(none.run_metric, "net_revenue", *NOV, group_by=["channel"]).endswith(
+        "Its dimensions you can use: none."
+    )
+
+
+def test_a_refusal_quotes_values_in_telemetry_only_where_refused_sql_may_be(estate, wh, events):
+    cfg = with_dimensions(estate)
+    secret = "zz-value-only-in-the-request"
+    refusal(GatewayRuntime(cfg, bq_client=wh).run_metric, "net_revenue", *NOV, filters=[{"column": "country", "value": 7}])
+    loud = dataclasses.replace(cfg, telemetry=dataclasses.replace(cfg.telemetry, log_refused_sql=True))
+    refusal(GatewayRuntime(loud, bq_client=wh).run_metric, "net_revenue", *NOV, filters=[{"column": secret, "value": 1}])
+    quiet, logged = [e for e in events if e.get("policy_rule") == "run_metric.request"]
+    assert quiet["reason"] == "Refused run_metric filters, group_by, date_grain or max_rows."
+    assert secret in logged["reason"]
+    valid_telemetry(events)
+
+
+def test_run_query_refuses_a_query_parameter(estate, wh):
+    rt = GatewayRuntime(with_dimensions(estate), bq_client=wh)
+    message = refusal(
+        rt.run_query, f"SELECT SUM(net_revenue_eur) FROM `{ORDERS}` WHERE order_date >= DATE '2026-11-01' "
+        "AND order_date <= DATE '2026-11-30' AND channel = @channel",
+    )
+    assert "Query parameters (`@name`, `?`) are not allowed" in message
+    assert wh.sent == []
+    with pytest.raises(ValueError, match="Only a compiled metric query"):
+        as_groups(FINANCE, rt._run_sql, "SELECT 1", 1, "other", parameters=(
+            query_guard.MetricParameter("p0", "STRING", ("x",), False),
+        ))
+
+
+# --- What callers are told ----------------------------------------------------------------------------------------
+
+def test_list_get_and_the_skill_show_each_caller_its_own_dimensions(estate, wh):
+    rt = GatewayRuntime(with_dimensions(estate, forbid(MARKETING, "country")), bq_client=wh)
+    listed = {m["name"]: m for m in as_groups(FINANCE, rt.list_metrics)}
+    assert listed["net_revenue"]["dimensions"] == ["channel", "country"]
+    assert all("dimensions" not in m for name, m in listed.items() if name != "net_revenue")
+    assert as_groups(FINANCE, rt.get_metric, "net_revenue")["dimensions"] == ["channel", "country"]
+    marketing = {m["name"]: m for m in as_groups(MARKETING, rt.list_metrics)}
+    assert marketing["net_revenue"]["dimensions"] == ["channel"]
+    assert as_groups(MARKETING, rt.get_metric, "net_revenue")["dimensions"] == ["channel"]
+
+    finance_skill = rt.semantic.export_claude_skill(FINANCE)
+    marketing_skill = rt.semantic.export_claude_skill(MARKETING)
+    assert "- `net_revenue`: `channel`, `country`" in finance_skill
+    assert "- `net_revenue`: `channel`, `country`" in rt.semantic.export_claude_skill()  # no rule denies it to all
+    assert "- `net_revenue`: `channel`\n" in marketing_skill and "`country`" not in marketing_skill.split(
+        "## Approved Tables"
+    )[0].split("bucket them by")[1]
+
+
+# --- Over MCP -----------------------------------------------------------------------------------------------------
+
+@contextmanager
+def http_gateway(config: GatewayConfig, bq: FakeBQClient):
+    app, rt = build_asgi_app(config, bq_client=bq, keys_json=KEYS_JSON)
+    with TestClient(app) as client:
+        yield SimpleNamespace(client=client, rt=rt, bq=bq)
+
+
+class KeyedWire(Wire):
+    def __init__(self, client, version):
+        super().__init__(client, version, headers={"Authorization": f"Bearer {KEYS['alpha']}"})
+
+
+def _acme_with_dimensions() -> GatewayConfig:
+    return with_dimensions(ACME)
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_both_result_shapes_validate_against_the_published_output_schema(version):
+    bq = FakeBQClient(rows=[{"metric_value": Decimal("12.50"), "_refdesk_matched_rows": 3}], referenced_tables=[ORDERS_REF])
+    with http_gateway(_acme_with_dimensions(), bq) as gw:
+        wire = KeyedWire(gw.client, version)
+        (tool,) = [t for t in wire.result("tools/list")["tools"] if t["name"] == "run_metric"]
+        output_schema, props = tool["outputSchema"], tool["inputSchema"]["properties"]
+        assert props["filters"]["maxItems"] == 10 and props["filters"]["items"]["additionalProperties"] is False
+        assert props["group_by"]["maxItems"] == 3
+        assert props["date_grain"]["enum"] == ["", "day", "week", "month"]
+        assert (props["max_rows"]["minimum"], props["max_rows"]["maximum"]) == (1, ACME.limits.max_rows)
+
+        args = {"metric_id": "net_revenue", "start_date": NOV[0], "end_date": NOV[1]}
+        scalar = wire.call("run_metric", {**args, "filters": [{"column": "channel", "value": "email"}]})
+        structured = scalar.message["result"]["structuredContent"]
+        jsonschema.validate(structured, output_schema)
+        assert (structured["value"], structured["matched_rows"]) == ("12.50", 3)
+        assert structured["filters"] == [{"column": "channel", "value": "email"}]
+        (exec_config,) = bq.job_configs
+        assert [(p.name, p.type_, p.value) for p in exec_config.query_parameters] == [("p0", "STRING", "email")]
+
+        bq._rows = [{"date_bucket": dt.date(2026, 10, 26), "channel": "email", "metric_value": Decimal("1.5")},
+                    {"date_bucket": dt.date(2026, 11, 2), "channel": "email", "metric_value": Decimal("2")}]
+        grouped = wire.call("run_metric", {**args, "group_by": ["channel"], "date_grain": "week", "max_rows": 1})
+        structured = grouped.message["result"]["structuredContent"]
+        jsonschema.validate(structured, output_schema)
+        assert structured["rows"] == [{"date_bucket": "2026-10-26", "channel": "email", "metric_value": "1.5"}]
+        assert (structured["total_rows"], structured["truncated_reason"], structured["date_grain"]) == (2, "row_cap", "week")
+
+        listed = wire.call("list_metrics", {}).message["result"]["structuredContent"]
+        assert next(m for m in listed["metrics"] if m["name"] == "net_revenue")["dimensions"] == ["channel", "country"]
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_malformed_arguments_are_refused_before_anything_runs(version):
+    bq = FakeBQClient(rows=[{"metric_value": 1, "_refdesk_matched_rows": 1}], referenced_tables=[ORDERS_REF])
+    with http_gateway(_acme_with_dimensions(), bq) as gw:
+        wire = KeyedWire(gw.client, version)
+        args = {"metric_id": "net_revenue", "start_date": NOV[0], "end_date": NOV[1]}
+        for bad in (
+            {"filters": [{"column": "channel", "value": "email", "op": "!="}]},
+            {"filters": [{"column": "channel", "value": 1.5}]},
+            {"filters": [{"column": "channel", "values": []}]},
+            {"group_by": ["channel", "country", "orders", "x"]},
+            {"date_grain": "year"},
+            {"max_rows": 0},
+            {"filters": [{"column": "channel", "value": "EMAIL"}]} | {"group_by": "channel"},
+        ):
+            reply = wire.call("run_metric", {**args, **bad})
+            assert "error" in reply.message or reply.message["result"].get("isError"), bad
+        assert bq.executed_sql == []

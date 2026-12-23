@@ -229,7 +229,7 @@ def test_the_compiled_query_is_the_operators_text_with_typed_date_literals(estat
     # Every column is qualified with the source alias, so none can resolve to the table itself (`daily`.`daily`).
     assert compiled.sql(dt.date(2026, 11, 1), dt.date(2026, 11, 30)) == (
         "SELECT SAFE_DIVIDE(SUM(`__refdesk_src`.`csat_avg` * `__refdesk_src`.`csat_responses`), "
-        "SUM(`__refdesk_src`.`csat_responses`)) AS metric_value "
+        "SUM(`__refdesk_src`.`csat_responses`)) AS metric_value, COUNT(*) AS _refdesk_matched_rows "
         "FROM `acme-analytics`.`curated_mart`.`support_tickets_daily` AS `__refdesk_src` "
         "WHERE `__refdesk_src`.`ticket_date` >= DATE '2026-11-01' AND `__refdesk_src`.`ticket_date` <= DATE '2026-11-30'"
     )
@@ -527,12 +527,12 @@ def test_ninety_days_both_ends_included_is_the_limit(estate, wh):
 def test_maximum_bytes_billed_caps_every_metric_job(estate):
     cfg = executable(estate, csat="ticket_date")
     support = SimpleNamespace(project="acme-analytics", dataset_id="curated_mart", table_id="support_tickets_daily")
-    bq = FakeBQClient(rows=[{"metric_value": 4.2}], referenced_tables=[support])
+    bq = FakeBQClient(rows=[{"metric_value": 4.2, "_refdesk_matched_rows": 1}], referenced_tables=[support])
     result = as_groups(FINANCE, GatewayRuntime(cfg, bq_client=bq).run_metric, "csat", *NOV)
     assert result["value"] == 4.2
     (job_config,) = bq.job_configs
     assert job_config.maximum_bytes_billed == cfg.limits.max_bytes_billed
-    big = FakeBQClient(rows=[{"metric_value": 4.2}], referenced_tables=[support], bytes_processed=cfg.limits.dry_run_cap + 1)
+    big = FakeBQClient(rows=[{"metric_value": 4.2, "_refdesk_matched_rows": 1}], referenced_tables=[support], bytes_processed=cfg.limits.dry_run_cap + 1)
     assert "Query rejected" in refusal(GatewayRuntime(cfg, bq_client=big).run_metric, "csat", *NOV, groups=FINANCE)
     assert big.job_configs == []  # refused at the dry run
 
@@ -540,10 +540,10 @@ def test_maximum_bytes_billed_caps_every_metric_job(estate):
 def test_numeric_values_stay_exact_decimal_strings(estate):
     cfg = executable(estate, net_revenue="order_date")
     orders = SimpleNamespace(project="acme-analytics", dataset_id="curated_mart", table_id="orders_daily")
-    bq = FakeBQClient(rows=[{"metric_value": Decimal("12345678901234567890.123456789")}], referenced_tables=[orders])
+    bq = FakeBQClient(rows=[{"metric_value": Decimal("12345678901234567890.123456789"), "_refdesk_matched_rows": 1}], referenced_tables=[orders])
     result = as_groups(MARKETING, GatewayRuntime(cfg, bq_client=bq).run_metric, "net_revenue", *NOV)
     assert result["value"] == "12345678901234567890.123456789"
-    empty = FakeBQClient(rows=[{"metric_value": None}], referenced_tables=[orders])
+    empty = FakeBQClient(rows=[{"metric_value": None, "_refdesk_matched_rows": 1}], referenced_tables=[orders])
     assert as_groups(MARKETING, GatewayRuntime(cfg, bq_client=empty).run_metric, "net_revenue", *NOV)["value"] is None
     # The formula, not run_metric, decides what an empty period gives: COUNT gives 0, so null is not promised.
     described = refdesk.server.RunMetricOutput.model_fields["value"].description
@@ -557,7 +557,7 @@ def test_a_value_too_large_to_return_is_an_error_fresh_or_cached_never_a_null(es
     a genuine SQL NULL stays a successful null."""
     cfg = executable(estate, net_revenue="order_date")
     orders = SimpleNamespace(project="acme-analytics", dataset_id="curated_mart", table_id="orders_daily")
-    bq = FakeBQClient(rows=[{"metric_value": "9" * 70_000}], referenced_tables=[orders])
+    bq = FakeBQClient(rows=[{"metric_value": "9" * 70_000, "_refdesk_matched_rows": 1}], referenced_tables=[orders])
     rt = GatewayRuntime(cfg, bq_client=bq)
     fresh = refusal(rt.run_metric, "net_revenue", *NOV)
     cached = refusal(rt.run_metric, "net_revenue", *NOV)
@@ -573,7 +573,7 @@ def test_a_value_too_large_to_return_is_an_error_fresh_or_cached_never_a_null(es
         "Internal query execution error."
     )
 
-    null = FakeBQClient(rows=[{"metric_value": None}], referenced_tables=[orders])
+    null = FakeBQClient(rows=[{"metric_value": None, "_refdesk_matched_rows": 1}], referenced_tables=[orders])
     rt = GatewayRuntime(cfg, bq_client=null)
     assert as_groups(MARKETING, rt.run_metric, "net_revenue", *NOV)["value"] is None
     cached_null = as_groups(MARKETING, rt.run_metric, "net_revenue", *NOV)
@@ -611,7 +611,7 @@ def _metrics_only() -> GatewayConfig:
 @pytest.mark.parametrize("version", VERSIONS)
 def test_a_metrics_only_server_never_offers_run_query(version):
     bq = FakeBQClient(
-        rows=[{"metric_value": Decimal("1234.50")}], referenced_tables=[ORDERS_REF],
+        rows=[{"metric_value": Decimal("1234.50"), "_refdesk_matched_rows": 1}], referenced_tables=[ORDERS_REF],
         table_types={"acme-analytics.curated_mart.web_sessions_daily": "VIEW"},
     )
     with http_gateway(_metrics_only(), bq) as gw:
@@ -641,7 +641,7 @@ def test_a_metrics_only_server_never_offers_run_query(version):
         assert (structured["value"], structured["date_field"]) == ("1234.50", "order_date")
         executed = [sql for dry, sql in bq.executed_sql if not dry]
         assert executed == [
-            "SELECT SUM(`__refdesk_src`.`net_revenue_eur`) AS metric_value "
+            "SELECT SUM(`__refdesk_src`.`net_revenue_eur`) AS metric_value, COUNT(*) AS _refdesk_matched_rows "
             "FROM `acme-analytics`.`curated_mart`.`orders_daily` AS `__refdesk_src` "
             "WHERE `__refdesk_src`.`order_date` >= DATE '2026-11-01' AND `__refdesk_src`.`order_date` <= DATE '2026-11-30'"
         ]
@@ -654,7 +654,7 @@ def test_a_metrics_only_server_never_offers_run_query(version):
 
 @pytest.mark.parametrize("version", VERSIONS)
 def test_the_metric_query_toolset_alone(version):
-    bq = FakeBQClient(rows=[{"metric_value": 7}], referenced_tables=[ORDERS_REF])
+    bq = FakeBQClient(rows=[{"metric_value": 7, "_refdesk_matched_rows": 1}], referenced_tables=[ORDERS_REF])
     with http_gateway(_metrics_only(), bq) as gw:
         wire = KeyedWire(gw.client, version, key="alpha", query="?toolsets=metric_query")
         assert wire.tool_names() == ["run_metric"]
@@ -757,7 +757,7 @@ def _throttled(per_minute: int) -> GatewayConfig:
 
 
 def test_run_query_and_run_metric_share_one_budget_per_caller(events):
-    rt = GatewayRuntime(_throttled(2), bq_client=FakeBQClient(rows=[{"metric_value": 1}], referenced_tables=[ORDERS_REF]))
+    rt = GatewayRuntime(_throttled(2), bq_client=FakeBQClient(rows=[{"metric_value": 1, "_refdesk_matched_rows": 1}], referenced_tables=[ORDERS_REF]))
     token = telemetry.current_client.set("alpha")
     try:
         as_groups(MARKETING, rt.run_metric, "net_revenue", *NOV)
@@ -783,7 +783,7 @@ def test_run_query_and_run_metric_share_one_budget_per_caller(events):
 def test_a_throttled_caller_never_poisons_the_identical_query_it_would_have_joined():
     """alpha leads a slow query; beta joins it; alpha's second call is throttled while the job runs. beta must still
     get the leader's result, and the throttled call must start no job."""
-    bq = FakeBQClient(rows=[{"metric_value": Decimal("9.5")}], referenced_tables=[ORDERS_REF], result_delay=1.5)
+    bq = FakeBQClient(rows=[{"metric_value": Decimal("9.5"), "_refdesk_matched_rows": 1}], referenced_tables=[ORDERS_REF], result_delay=1.5)
     rt = GatewayRuntime(_throttled(1), bq_client=bq)
 
     def call(client: str):

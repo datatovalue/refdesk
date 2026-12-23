@@ -255,7 +255,7 @@ def test_one_estate_inspects_queries_runs_metrics_and_verifies_isolation_in_the_
     assert len(bq.executed_sql) == sent  # refused before any BigQuery call
 
     # run_metric compiles against acme-dev.
-    bq = FakeBQClient(rows=[{"metric_value": 42}], referenced_tables=_refs(DEV_VIEW, DEV_BASE))
+    bq = FakeBQClient(rows=[{"metric_value": 42, "_refdesk_matched_rows": 1}], referenced_tables=_refs(DEV_VIEW, DEV_BASE))
     result = as_groups(ANALYTICS, GatewayRuntime(cfg, bq_client=bq).run_metric, "total_orders", *NOV)
     assert result["value"] == 42
     assert all("FROM `acme-dev`.`serving`.`v_orders_daily`" in sql for _, sql in bq.executed_sql)

@@ -245,7 +245,7 @@ def test_strict_profile_never_reuses_a_result_and_bypasses_the_bigquery_cache(tm
     assert len(_executions(bq)) == 2 and all(c.use_query_cache is False for c in _executions(bq))
     assert not rt._inflight
 
-    metric_bq = SchemaFake(rows=[{"metric_value": Decimal("0.25")}], output=(("metric_value", "FLOAT64", "NULLABLE"),),
+    metric_bq = SchemaFake(rows=[{"metric_value": Decimal("0.25"), "_refdesk_matched_rows": 1}], output=(("metric_value", "FLOAT64", "NULLABLE"), ("_refdesk_matched_rows", "INT64", "NULLABLE")),
                            live=dict(LIVE, sessions="INT64"))  # conversion_rate reads `sessions`: flat here
     metric_rt = GatewayRuntime(strict_config(tmp_path), bq_client=metric_bq)
     for _ in range(2):
@@ -675,7 +675,8 @@ def test_the_live_probe_reads_metadata_only_for_a_column_it_found():
 # --- Positional constructor compatibility -----------------------------------------------------------------------------
 
 def test_new_fields_are_trailing_with_defaults_so_positional_construction_keeps_working(tmp_path):
-    assert dataclasses.fields(ColumnSpec)[-1].name == "expected_policy_tag"
+    # 0.4 added semantic_type and enum_values after it
+    assert [f.name for f in dataclasses.fields(ColumnSpec)][-3:] == ["expected_policy_tag", "semantic_type", "enum_values"]
     assert ColumnSpec("c", "STRING", "d", "none", "").expected_policy_tag == ""
     assert dataclasses.fields(S.ProbedColumn)[-1].name == "policy_tags"
     assert S.ProbedColumn("p", "d", "t", "c", "INT64").policy_tags is None  # unknown, never clear, by default

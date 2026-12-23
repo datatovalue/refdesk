@@ -47,10 +47,12 @@ import datetime
 import decimal
 import functools
 import hashlib
+import json
 import re
 import zoneinfo
 from collections.abc import Container
 from dataclasses import dataclass, field
+from typing import Any
 
 import sqlglot
 from sqlglot import exp
@@ -59,7 +61,9 @@ from sqlglot.optimizer.scope import Scope, traverse_scope, walk_in_scope
 from sqlglot.tokens import Token, TokenType
 
 from refdesk._metric_sql import metric_columns
-from refdesk.config import GatewayConfig, MetricSpec, TableSpec, dataset_key, is_flat_scalar_type, physical_key
+from refdesk.config import (
+    ColumnSpec, GatewayConfig, MetricSpec, TableSpec, canonical_type, dataset_key, is_flat_scalar_type, physical_key,
+)
 from refdesk.policy import PolicyEngine
 from refdesk.telemetry import tool_visible
 
@@ -82,6 +86,9 @@ _BLOCKED_FUNCTIONS = re.compile(
 )
 # A BigQuery system variable (`@@project_id`, `@@session_id`, `@@script.job_id`): the job's environment, not data.
 _SYSTEM_VARIABLE = re.compile(r"@\s*@")
+# A named query parameter (`@start_date`). Only run_metric's compiled queries carry any, with values the gateway
+# binds; a run_query call has no way to bind one, so it is refused here rather than by BigQuery.
+_QUERY_PARAMETER = re.compile(r"@\s*[A-Za-z_]")
 _IDENT_CHAR = re.compile(r"[A-Za-z0-9_]")
 _EOL = re.compile(r"[\r\n]")
 _UNSAFE_CHAR = re.compile(r"[^\t\n\r\x20-\x7e]")
@@ -338,8 +345,16 @@ def _system_variable_error() -> QueryRejected:
     )
 
 
-def check_sql_text(sql: str, max_chars: int = 100_000) -> str:
-    """Layer 1 text/lexer check. Returns `code_view` for downstream fingerprinting."""
+def _query_parameter_error() -> QueryRejected:
+    return QueryRejected(
+        "Query parameters (`@name`, `?`) are not allowed: write the values into the query.",
+        error_class="unsupported_construct",
+    )
+
+
+def check_sql_text(sql: str, max_chars: int = 100_000, *, allow_parameters: bool = False) -> str:
+    """Layer 1 text/lexer check. Returns `code_view` for downstream fingerprinting. `allow_parameters`: run_metric's
+    compiled query, whose `@p0`, `@p1`, ... the gateway binds."""
     if not (sql or "").strip():
         raise QueryRejected("SQL cannot be empty.", error_class="non_select")
     code = code_view(sql, max_chars=max_chars)
@@ -353,6 +368,8 @@ def check_sql_text(sql: str, max_chars: int = 100_000) -> str:
         raise _blocked_function_error((blocked.group(1) or blocked.group(2)).upper())
     if _SYSTEM_VARIABLE.search(code):
         raise _system_variable_error()
+    if not allow_parameters and _QUERY_PARAMETER.search(code):
+        raise _query_parameter_error()
     return code
 
 
@@ -389,11 +406,14 @@ def _bare_current_user_as_column(tree: exp.Expr) -> None:
             node.replace(exp.column(exp.to_identifier("current_user", quoted=True)))
 
 
-def _reject_blocked_calls(tree: exp.Expr) -> None:
-    """Independent AST check for the Layer 1 function families and system variables, plus table-valued functions."""
+def _reject_blocked_calls(tree: exp.Expr, allow_parameters: bool = False) -> None:
+    """Independent AST check for the Layer 1 function families, system variables and (unless `allow_parameters`)
+    query parameters, plus table-valued functions."""
     for node in tree.walk():
         if isinstance(node, exp.Parameter) and isinstance(node.this, exp.Parameter):  # `@@name`
             raise _system_variable_error()
+        if isinstance(node, (exp.Parameter, exp.Placeholder)) and not allow_parameters:  # `@name`, `?`
+            raise _query_parameter_error()
         if isinstance(node, exp.Dot) and isinstance(node.expression, exp.Func):
             for part in _dotted_names(node.this):
                 if part.upper() in _NAMESPACED_FUNCTION_FAMILIES:
@@ -937,8 +957,11 @@ class _Analyzer:
         )
 
 
-def analyze_sql_ast(sql: str, default_project: str, default_dataset: str) -> AstFacts:
-    """Layer 2: scope-aware extraction of real tables, per-table columns, whole-row reads and partition predicates."""
+def analyze_sql_ast(
+    sql: str, default_project: str, default_dataset: str, *, allow_parameters: bool = False,
+) -> AstFacts:
+    """Layer 2: scope-aware extraction of real tables, per-table columns, whole-row reads and partition predicates.
+    `allow_parameters`: run_metric's compiled query, whose `@p0`, `@p1`, ... the gateway binds."""
     try:
         statements = sqlglot.parse(sql, read="bigquery")
     except Exception as exc:
@@ -957,7 +980,7 @@ def analyze_sql_ast(sql: str, default_project: str, default_dataset: str) -> Ast
         )
 
     _bare_current_user_as_column(tree)
-    _reject_blocked_calls(tree)
+    _reject_blocked_calls(tree, allow_parameters)
     try:
         scopes = traverse_scope(tree)
         if not scopes:
@@ -1778,6 +1801,67 @@ def _metric_source_alias(table: TableSpec) -> str:
     return alias
 
 
+# run_metric's scalar query also counts the rows it aggregated, so an empty filter match reads as one.
+METRIC_MATCHED_ROWS_COLUMN = "_refdesk_matched_rows"
+METRIC_DATE_BUCKET_COLUMN = "date_bucket"
+# `date_grain` -> the DATE_TRUNC part: weeks start on Monday (ISO 8601 weeks), never BigQuery's default Sunday.
+METRIC_DATE_GRAINS = {"day": "DAY", "week": "WEEK(MONDAY)", "month": "MONTH"}
+# The types a dimension may have (agreed with Stringline): categorical flat scalars a typed parameter can hold.
+METRIC_DIMENSION_TYPES = ("STRING", "INT64", "BOOL", "DATE")
+MAX_METRIC_FILTERS = 10
+MAX_METRIC_FILTER_VALUES = 50
+MAX_METRIC_GROUP_BY = 3
+MAX_METRIC_STRING_VALUE_CHARS = 512
+_ISO_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", re.ASCII)
+
+
+@dataclass(frozen=True)
+class MetricFilter:
+    """One checked run_metric filter: a caller-allowed dimension (its contract spelling and canonical type) and the
+    values, each checked against that type and the dimension's enum. `many`: given as `values` (`IN`), else `value`."""
+
+    column: str
+    data_type: str
+    values: tuple[str | int | bool, ...]
+    many: bool
+
+    def echo(self) -> dict[str, Any]:
+        return {"column": self.column, **({"values": list(self.values)} if self.many else {"value": self.values[0]})}
+
+
+@dataclass(frozen=True)
+class MetricRequest:
+    """What a run_metric call adds to the metric's own query: filters, groups (contract spellings) and a date grain."""
+
+    filters: tuple[MetricFilter, ...] = ()
+    group_by: tuple[str, ...] = ()
+    date_grain: str | None = None
+
+    @property
+    def grouped(self) -> bool:
+        return bool(self.group_by) or self.date_grain is not None
+
+
+@dataclass(frozen=True)
+class MetricParameter:
+    """One BigQuery query parameter of a compiled metric query: `= @name` with one value, or `IN UNNEST(@name)`."""
+
+    name: str
+    data_type: str
+    values: tuple[str | int | bool, ...]
+    array: bool
+
+    def typed_values(self) -> list[str | int | bool | datetime.date]:
+        """The values as BigQuery's client sends them: DATE values as dates."""
+        if self.data_type == "DATE":
+            return [datetime.date.fromisoformat(value) for value in self.values]
+        return list(self.values)
+
+    def cache_material(self) -> list[Any]:
+        """Name, type, shape and each value tagged with its Python type, so `1`, `"1"` and `true` never collide."""
+        return [self.name, self.data_type, self.array, [[type(value).__name__, value] for value in self.values]]
+
+
 @dataclass(frozen=True)
 class ExecutableMetric:
     """A metric `run_metric` may run: its aggregate over its one contracted source table, bounded on `date_field`."""
@@ -1798,12 +1882,23 @@ class ExecutableMetric:
         return exp.column(name, table=self.source_alias, quoted=True).sql(dialect="bigquery")
 
     def sql(self, start: datetime.date, end: datetime.date) -> str:
-        """The one query `run_metric` runs for start..end, both days included. Dates are emitted as typed DATE literals
-        from date objects and every identifier is the operator's own, quoted; no caller text reaches the SQL. The table
-        is read through `source_alias`, and every column is qualified with it."""
+        """The scalar query `run_metric` runs for start..end with no filters (`query`)."""
+        return self.query(start, end)[0]
+
+    def query(
+        self, start: datetime.date, end: datetime.date, request: MetricRequest | None = None,
+    ) -> tuple[str, tuple[MetricParameter, ...]]:
+        """The one query `run_metric` runs for start..end, both days included, and its query parameters.
+
+        Dates are emitted as typed DATE literals from date objects and every identifier is the operator's own, quoted;
+        caller values reach BigQuery only as typed query parameters (`= @p0`, `IN UNNEST(@p1)`), never as SQL text.
+        The table is read through `source_alias`, and every column is qualified with it. Without `group_by` or
+        `date_grain` the query returns one row, the value and the number of rows it aggregated; with them, one row per
+        group, ordered by the groups."""
         for day in (start, end):
             if type(day) is not datetime.date:
                 raise TypeError(f"run_metric dates must be datetime.date (got {type(day).__name__})")
+        request = request or MetricRequest()
         table = exp.Table(
             this=exp.to_identifier(self.table.table, quoted=True),
             db=exp.to_identifier(self.table.dataset, quoted=True),
@@ -1811,9 +1906,27 @@ class ExecutableMetric:
             alias=exp.TableAlias(this=exp.to_identifier(self.source_alias, quoted=True)),
         ).sql(dialect="bigquery")
         field = self.column_sql(self.date_field)
+        where = [f"{field} >= DATE '{start.isoformat()}'", f"{field} <= DATE '{end.isoformat()}'"]
+        parameters: list[MetricParameter] = []
+        for number, item in enumerate(request.filters):
+            parameter = MetricParameter(f"p{number}", item.data_type, item.values, item.many)
+            operator = f"IN UNNEST(@{parameter.name})" if item.many else f"= @{parameter.name}"
+            where.append(f"{self.column_sql(item.column)} {operator}")
+            parameters.append(parameter)
+        source = f"FROM {table} WHERE {' AND '.join(where)}"
+        if not request.grouped:
+            return (
+                f"SELECT {self.expression_sql} AS {METRIC_VALUE_COLUMN}, COUNT(*) AS {METRIC_MATCHED_ROWS_COLUMN} {source}",
+                tuple(parameters),
+            )
+        keys = [(self.column_sql(column), column) for column in request.group_by]
+        if request.date_grain is not None:
+            keys.insert(0, (f"DATE_TRUNC({field}, {METRIC_DATE_GRAINS[request.date_grain]})", METRIC_DATE_BUCKET_COLUMN))
+        selected = ", ".join(f"{key} AS {exp.to_identifier(name, quoted=True).sql(dialect='bigquery')}" for key, name in keys)
         return (
-            f"SELECT {self.expression_sql} AS {METRIC_VALUE_COLUMN} FROM {table} "
-            f"WHERE {field} >= DATE '{start.isoformat()}' AND {field} <= DATE '{end.isoformat()}'"
+            f"SELECT {selected}, {self.expression_sql} AS {METRIC_VALUE_COLUMN} {source} "
+            f"GROUP BY {', '.join(key for key, _ in keys)} ORDER BY {', '.join(f'{key} ASC' for key, _ in keys)}",
+            tuple(parameters),
         )
 
 
@@ -1930,6 +2043,137 @@ def check_executable_metrics(config: GatewayConfig) -> dict[str, ExecutableMetri
     if invalid:
         raise ValueError(invalid[0][1])
     return valid
+
+
+def metric_dimension_problem(column: ColumnSpec) -> str | None:
+    """Why `column`, declared `semantic_type: dimension`, is not one run_metric may filter or group by (None: it is).
+
+    An eligible dimension is a STRING, INT64, BOOL or DATE column labelled `personal_data: none`, with no BigQuery
+    policy tag, whose enum (if any) holds only values of that type. Any other dimension is left out, never a load
+    failure; `refdesk inspect` reports it."""
+    kind = canonical_type(column.data_type)
+    if kind not in METRIC_DIMENSION_TYPES:
+        return f"its type {column.data_type or '(none)'} is not STRING, INT64, BOOL or DATE"
+    if column.personal_data.strip().lower() != "none":
+        return f"it is labelled personal_data {column.personal_data.strip() or '(unlabelled)'}, not none"
+    if column.expected_policy_tag:
+        return "it carries a BigQuery policy tag"
+    for value in column.enum_values:
+        if metric_value_problem(kind, value) is not None:
+            return f"its enum value {_shown(value)} is not a {kind} value"
+    return None
+
+
+def metric_dimensions(table: TableSpec) -> tuple[ColumnSpec, ...]:
+    """The eligible dimensions of `table` (`metric_dimension_problem`), in contract order, before any caller policy."""
+    return tuple(
+        column for column in table.columns
+        if column.semantic_type == "dimension" and metric_dimension_problem(column) is None
+    )
+
+
+def metric_value_problem(kind: str, value: Any) -> str | None:
+    """What a filter value on a `kind` dimension must be, when `value` is not one (None: it is)."""
+    if kind == "STRING":
+        ok = isinstance(value, str) and len(value) <= MAX_METRIC_STRING_VALUE_CHARS
+        return None if ok else f"text of at most {MAX_METRIC_STRING_VALUE_CHARS} characters"
+    if kind == "INT64":
+        return None if type(value) is int and -(2**63) <= value < 2**63 else "a whole number within INT64"
+    if kind == "BOOL":
+        return None if type(value) is bool else "true or false"
+    if kind == "DATE":
+        if isinstance(value, str) and _ISO_DATE.fullmatch(value):
+            try:
+                datetime.date.fromisoformat(value)
+                return None
+            except ValueError:
+                pass
+        return "a calendar date written YYYY-MM-DD"
+    return "a value of a supported dimension type"  # unreachable: eligible dimensions have one of the four types
+
+
+def _shown(value: Any) -> str:
+    """`value` as JSON, so the text `"1"`, the number `1` and `true` read differently in a message."""
+    return json.dumps(value)[:80]
+
+
+def metric_request(
+    compiled: ExecutableMetric,
+    dimensions: tuple[ColumnSpec, ...] | list[ColumnSpec],
+    filters: Any = None,
+    group_by: Any = None,
+    date_grain: Any = None,
+) -> MetricRequest:
+    """`filters`, `group_by` and `date_grain` of one run_metric call, checked; ValueError with the caller's answer.
+
+    `dimensions` are the dimensions this caller may use (eligible, and readable by its groups): a name outside them
+    is refused with a message listing only those, the same whether the column is missing, not a dimension, not
+    eligible or denied to the caller. Each value must have the dimension's type exactly (`true` is never `1`) and be
+    one of its enum values when it declares some."""
+    allowed = {column.name.lower(): column for column in dimensions}
+
+    def unknown(name: Any) -> ValueError:
+        shown = ", ".join(f"`{column.name}`" for column in sorted(dimensions, key=lambda c: c.name.lower())) or "none"
+        return ValueError(
+            f"`{str(name)[:64]}` is not a dimension you can filter or group `{compiled.metric.name}` by. "
+            f"Its dimensions you can use: {shown}."
+        )
+
+    if date_grain is not None and date_grain not in METRIC_DATE_GRAINS:
+        raise ValueError("`date_grain` must be day, week (weeks start on Monday) or month.")
+    if filters is None:
+        filters = []
+    if not isinstance(filters, list) or len(filters) > MAX_METRIC_FILTERS:
+        raise ValueError(f"`filters` must be a list of at most {MAX_METRIC_FILTERS} filters.")
+    if group_by is None:
+        group_by = []
+    if not isinstance(group_by, list) or len(group_by) > MAX_METRIC_GROUP_BY or any(
+        not isinstance(name, str) or not name for name in group_by
+    ):
+        raise ValueError(f"`group_by` must be a list of at most {MAX_METRIC_GROUP_BY} dimension names.")
+    if len({name.lower() for name in group_by}) != len(group_by):
+        raise ValueError("`group_by` names a dimension more than once.")
+    for item in filters:
+        keys = set(item) if isinstance(item, dict) else set()
+        if keys not in ({"column", "value"}, {"column", "values"}) or not isinstance(item["column"], str):
+            raise ValueError(
+                'Each filter must be {"column": "<dimension>", "value": <value>} or '
+                '{"column": "<dimension>", "values": [<value>, ...]}, with no other keys.'
+            )
+        if "values" in item and (
+            not isinstance(item["values"], list) or not 1 <= len(item["values"]) <= MAX_METRIC_FILTER_VALUES
+        ):
+            raise ValueError(f"A filter's `values` must be a list of 1 to {MAX_METRIC_FILTER_VALUES} values.")
+    if len({item["column"].lower() for item in filters}) != len(filters):
+        raise ValueError("`filters` names a dimension more than once; use `values` for several values.")
+    for name in [item["column"] for item in filters] + group_by:
+        if name.lower() not in allowed:
+            raise unknown(name)
+    if date_grain is not None and METRIC_DATE_BUCKET_COLUMN in {name.lower() for name in group_by}:
+        raise ValueError(
+            f"`{METRIC_DATE_BUCKET_COLUMN}` names the date bucket column, so it cannot also be a `group_by` dimension "
+            "with `date_grain`."
+        )
+    if METRIC_VALUE_COLUMN in {name.lower() for name in group_by}:
+        raise ValueError(f"`{METRIC_VALUE_COLUMN}` names the result column, so it cannot be a `group_by` dimension.")
+
+    checked: list[MetricFilter] = []
+    for item in filters:
+        column = allowed[item["column"].lower()]
+        kind = canonical_type(column.data_type) or ""
+        values = tuple(item["values"]) if "values" in item else (item["value"],)
+        for value in values:
+            if (expected := metric_value_problem(kind, value)) is not None:
+                raise ValueError(f"A filter value for `{column.name}` must be {expected} (got {_shown(value)}).")
+            if column.enum_values and not any(
+                type(value) is type(choice) and value == choice for choice in column.enum_values
+            ):
+                choices = ", ".join(_shown(choice) for choice in column.enum_values)
+                raise ValueError(f"A filter value for `{column.name}` must be one of: {choices} (got {_shown(value)}).")
+        checked.append(MetricFilter(column.name, kind, values, "values" in item))
+    return MetricRequest(
+        filters=tuple(checked), group_by=tuple(allowed[name.lower()].name for name in group_by), date_grain=date_grain,
+    )
 
 
 def check_table_name(name: str) -> str:

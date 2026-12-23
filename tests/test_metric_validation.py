@@ -113,7 +113,7 @@ def test_a_column_named_like_its_table_is_read_as_the_column(tmp_path, columns, 
         facts, cfg, PolicyEngine(cfg), ANALYTICS, now_utc=dt.datetime(2026, 12, 15, tzinfo=dt.timezone.utc),
     )
 
-    result, bq = run_metric(cfg, [{"metric_value": 42}], metric["name"], *NOV)
+    result, bq = run_metric(cfg, [{"metric_value": 42, "_refdesk_matched_rows": 1}], metric["name"], *NOV)
     assert result["value"] == 42
     assert [text for dry, text in bq.executed_sql if not dry] == [sql]
 

@@ -10,6 +10,7 @@ Supports two equally first-class modes:
 from __future__ import annotations
 
 import dataclasses
+import datetime
 import difflib
 import hashlib
 import importlib.resources
@@ -36,6 +37,8 @@ POLICY_TAG_NAME = re.compile(
 # A column's personal-data label (`none`, `indirect`, `direct`, ...): ASCII letters, digits, `_` and `-`, so a
 # zero-width or look-alike character never makes `none` read as some other label.
 PERSONAL_DATA_LABEL = re.compile(r"[A-Za-z0-9_-]{1,32}", re.ASCII)
+# A column's role (ODCS 3.2.0 `semanticType`, standalone `semantic_type`).
+SEMANTIC_TYPES = ("column", "measure", "dimension")
 
 
 @dataclass(frozen=True)
@@ -51,8 +54,28 @@ class ColumnSpec:
     # 0.3: the policy tag the warehouse owner attached to this physical column; set, the gateway never serves the
     # column to anyone and `refdesk verify-tags` checks the tag is there. Refdesk never creates or changes taxonomies.
     expected_policy_tag: str = ""
+    # 0.4: `column` (the default), `measure` or `dimension` (ODCS `semanticType`, standalone `semantic_type`), in any
+    # letter case. run_metric may filter and group an executable metric by its table's eligible dimensions
+    # (`metric_dimension_problem`).
+    semantic_type: str = "column"
+    # 0.4: the values a dimension may hold (standalone `enum`: strings, whole numbers or booleans; an ODCS dimension's
+    # `enum[].value`, any scalar). run_metric refuses a filter value that is not one of them, type included (`true` is
+    # never `1`); a dimension with a value no filter can match (a decimal, null) is not eligible.
+    enum_values: tuple[str | int | float | bool | None, ...] = ()
 
     def __post_init__(self) -> None:
+        semantic = "column" if self.semantic_type is None else self.semantic_type
+        if not isinstance(semantic, str) or semantic.strip().lower() not in SEMANTIC_TYPES:
+            raise ValueError(
+                f"Column `{self.name}`: `semantic_type` must be column, measure or dimension (got {self.semantic_type!r})."
+            )
+        object.__setattr__(self, "semantic_type", semantic.strip().lower())
+        values = self.enum_values
+        if not isinstance(values, (list, tuple)) or any(
+            type(value) not in (str, int, float, bool, type(None)) for value in values
+        ):
+            raise ValueError(f"Column `{self.name}`: `enum` must be a list of scalar values (got {values!r:.120}).")
+        object.__setattr__(self, "enum_values", tuple(values))
         if not isinstance(self.personal_data, str) or (
             self.personal_data.strip() and not PERSONAL_DATA_LABEL.fullmatch(self.personal_data.strip())
         ):
@@ -786,6 +809,18 @@ def personal_data_label(value: Any, where: str) -> str:
     return value.strip()
 
 
+def column_enum(value: Any, where: str) -> tuple[str | int | bool, ...]:
+    """A standalone column's `enum`: omitted or null is none; otherwise a non-empty list of strings, whole numbers or
+    booleans (never a decimal, null, list or mapping), or the load fails."""
+    if value is None:
+        return ()
+    if isinstance(value, list):  # an unquoted YAML date is a DATE dimension's value, as its `YYYY-MM-DD` text
+        value = [item.isoformat() if type(item) is datetime.date else item for item in value]
+    if not isinstance(value, list) or not value or any(type(item) not in (str, int, bool) for item in value):
+        raise ValueError(f"{where} must be a non-empty list of strings, whole numbers or booleans (got {value!r:.120}).")
+    return tuple(value)
+
+
 _SCHEMA_NAME = re.compile(r"[a-z][a-z0-9_]{0,31}\.v[1-9][0-9]{0,2}")
 
 
@@ -834,7 +869,9 @@ _TABLE_KEYS = frozenset({
     "id", "project", "dataset", "table", "physical_type", "description", "instructions", "owner", "freshness",
     "partition_field", "require_partition_filter", "columns",
 })
-_COLUMN_KEYS = frozenset({"name", "type", "description", "personal_data", "classification", "expected_policy_tag"})
+_COLUMN_KEYS = frozenset({
+    "name", "type", "description", "personal_data", "classification", "expected_policy_tag", "semantic_type", "enum",
+})
 _METRIC_KEYS = frozenset({
     "id", "name", "display_name", "description", "sql", "datatype", "source_tables", "synonyms", "concept", "owner",
     "caveats", "executable", "date_field",
@@ -891,6 +928,8 @@ def _load_standalone_tables(raw_tables: list[dict[str, Any]], default_project: s
                 classification=c.get("classification", ""),
                 # Uncoerced, so ColumnSpec rejects a number or a list; an empty YAML value means "none".
                 expected_policy_tag="" if c.get("expected_policy_tag") is None else c["expected_policy_tag"],
+                semantic_type=c.get("semantic_type"),  # null or omitted is `column`; ColumnSpec refuses other values
+                enum_values=column_enum(c.get("enum"), f"`tables[{idx}].columns[{cidx}].enum`"),
             )
             for cidx, c in enumerate(raw_columns, start=1)
         )

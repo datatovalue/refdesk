@@ -452,6 +452,14 @@ def test_every_tool_is_titled_annotated_described_and_closed(surface):
                 assert {"maxLength", "pattern", "enum"} & set(spec), (name, prop)
             elif kind == "integer":
                 assert "minimum" in spec and "maximum" in spec, (name, prop)
+            elif kind == "array" and spec["items"].get("type") == "object":
+                # run_metric's filters: closed objects whose every string is bounded and every array capped.
+                items = spec["items"]
+                assert "maxItems" in spec and items["additionalProperties"] is False and items["required"], (name, prop)
+                for sub in items["properties"].values():
+                    node = sub["items"] if sub.get("type") == "array" else sub
+                    assert sub.get("type") != "array" or "maxItems" in sub, (name, prop)
+                    assert "string" not in node["type"] or "maxLength" in node, (name, prop)
             elif kind == "array":
                 assert "maxItems" in spec and spec["items"].get("type") == "string", (name, prop)
             else:
@@ -740,8 +748,8 @@ def test_clipping_fits_every_serializer_and_cuts_on_character_boundaries():
 
 
 def _strict_type(annotation: Any) -> bool:
-    """str, int, bool, a Literal of strings or a list of strings, optionally Annotated: the types strict mode keeps
-    exact on the wire."""
+    """str, int, bool, a Literal of strings, a list of strings or a list of JSON objects (run_metric's `filters`, which
+    the tool checks itself), optionally Annotated: the types strict mode keeps exact on the wire."""
     while get_origin(annotation) is Annotated:
         annotation = get_args(annotation)[0]
     if annotation in (str, int, bool):
@@ -749,7 +757,10 @@ def _strict_type(annotation: Any) -> bool:
     if get_origin(annotation) is Literal:
         return bool(get_args(annotation)) and all(type(value) is str for value in get_args(annotation))
     if get_origin(annotation) is list:
-        return _strict_type(get_args(annotation)[0]) and get_args(annotation)[0] not in (int, bool)
+        item = get_args(annotation)[0]
+        if get_origin(item) is dict:
+            return get_args(item) == (str, Any)
+        return _strict_type(item) and item not in (int, bool)
     return False
 
 
