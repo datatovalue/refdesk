@@ -20,6 +20,7 @@ from types import SimpleNamespace
 import jsonschema
 import pytest
 import yaml
+from google.cloud import bigquery
 from mcp.server.mcpserver.exceptions import ToolError
 from starlette.testclient import TestClient
 from test_mcp_scoping import ORDERS_REF, VERSIONS, Wire
@@ -518,7 +519,14 @@ def test_the_compiled_query_binds_values_as_typed_parameters(estate):
         f"FROM `acme-analytics`.`curated_mart`.`orders_daily` AS {src} WHERE {src}.`order_date` >= DATE '2026-11-01' "
         f"AND {src}.`order_date` <= DATE '2026-11-30' AND {src}.`channel` = @p0 AND {src}.`country` IN UNNEST(@p1)"
     )
-    assert sql == f"SELECT SUM({src}.`net_revenue_eur`) AS metric_value, COUNT(*) AS _refdesk_matched_rows {where}"
+    # The two-value filter also reports which of its values matched a row: a bit per value, from the same rows.
+    mask = (
+        f"COALESCE(BIT_OR(CASE WHEN {src}.`country` = @p1[OFFSET(0)] THEN 1 WHEN {src}.`country` = @p1[OFFSET(1)] "
+        "THEN 2 ELSE 0 END), 0) AS `_refdesk_fmask_1`"
+    )
+    assert sql == (
+        f"SELECT SUM({src}.`net_revenue_eur`) AS metric_value, COUNT(*) AS _refdesk_matched_rows, {mask} {where}"
+    )
     assert [(p.name, p.data_type, p.values, p.array) for p in params] == [
         ("p0", "STRING", ("email",), False), ("p1", "STRING", ("NL", "BE"), True),
     ]
@@ -1155,3 +1163,255 @@ def test_run_query_serves_a_quoted_alias_holding_an_at_sign():
         "WHERE order_date >= DATE '2026-11-01' AND order_date <= DATE '2026-11-30'"
     )
     assert as_groups(MARKETING, rt.run_query, sql)["rows"] == [{"channel@source": "email"}]
+
+
+# --- Values a multi-value filter matched no row with (`unmatched_filter_values`) ----------------------------------
+
+UNMATCHED_LEAD = (
+    "Some filter values matched no rows in the date range with the other filters, so the result covers only the "
+    "other values; check spelling and letter case"
+)
+UNMATCHED_UNLISTED = (
+    UNMATCHED_LEAD + ". Which values they are does not fit in this result; pass fewer filter values to see them."
+)
+
+
+def with_orders_columns(cfg: GatewayConfig, *columns: ColumnSpec) -> GatewayConfig:
+    """`cfg` with `columns` added to orders_daily's contract."""
+    return dataclasses.replace(cfg, tables=tuple(
+        dataclasses.replace(t, columns=(*t.columns, *columns)) if t.fq_name == ORDERS else t for t in cfg.tables
+    ))
+
+
+def no_mask_leaks(result: dict) -> None:
+    """No match bitmask column, value or name reaches the caller."""
+    assert "_refdesk_fmask" not in json.dumps(result)
+
+
+def test_a_multi_value_filter_names_the_values_no_row_matched(estate, wh):
+    rt = GatewayRuntime(with_dimensions(estate), bq_client=wh)
+    rows = order_rows(wh.inner, *NOV)
+    email = [r for r in rows if r["channel"] == "email"]
+
+    def run(*filters):
+        result = as_groups(FINANCE, rt.run_metric, "net_revenue", *NOV, filters=list(filters))
+        refdesk.server.RunMetricOutput.model_validate(result)
+        no_mask_leaks(result)
+        return result
+
+    typo = run({"column": "channel", "values": ["email", "TYPO"]})
+    assert typo["unmatched_filter_values"] == {"channel": ["TYPO"]}
+    assert typo["note"] == UNMATCHED_LEAD + ': channel: "TYPO".'
+    assert (Decimal(typo["value"]), typo["matched_rows"]) == (total(email), len(email))  # the email rows only
+
+    both = run({"column": "channel", "values": ["email", "organic"]})
+    assert "unmatched_filter_values" not in both and "note" not in both
+
+    neither = run({"column": "channel", "values": ["TYPO1", "TYPO2"]})
+    assert (neither["value"], neither["matched_rows"], neither["note"]) == (None, 0, NO_MATCH)
+    assert "unmatched_filter_values" not in neither
+
+    repeated = run({"column": "channel", "values": ["email", "TYPO", "email", "TYPO"]})
+    assert repeated["unmatched_filter_values"] == {"channel": ["TYPO"]}  # each value once, in the caller's order
+    assert repeated["filters"] == [{"column": "channel", "values": ["email", "TYPO", "email", "TYPO"]}]
+
+    # Every multi-value filter is checked, each with the others applied.
+    two = run({"column": "channel", "values": ["XX", "email", "YY"]}, {"column": "country", "values": ["NL", "QQ", "BE"]})
+    assert two["unmatched_filter_values"] == {"channel": ["XX", "YY"], "country": ["QQ"]}
+    assert two["note"] == UNMATCHED_LEAD + ': channel: "XX", "YY"; country: "QQ".'
+    picked = [r for r in email if r["country"] in ("NL", "BE")]
+    assert (Decimal(two["value"]), two["matched_rows"]) == (total(picked), len(picked))
+
+    # A single value, or one value given twice, is the no-match note's case, not this one.
+    single = run({"column": "channel", "values": ["email", "email"]}, {"column": "country", "value": "NL"})
+    assert "unmatched_filter_values" not in single and "note" not in single
+
+
+def test_unmatched_values_of_int64_and_date_dimensions(estate, wh):
+    rt = GatewayRuntime(with_dimensions(estate, orders=DIM, order_date=DIM), bq_client=wh)
+    sql = (
+        f"SELECT order_date, orders, net_revenue_eur FROM `{ORDERS}` "
+        f"WHERE order_date BETWEEN DATE '{NOV[0]}' AND DATE '{NOV[1]}'"
+    )
+    raw = [dict(row) for row in wh.inner.query(sql).result()]
+    present = min(r["orders"] for r in raw)
+    counts = as_groups(FINANCE, rt.run_metric, "net_revenue", *NOV, filters=[
+        {"column": "orders", "values": [-1, present, 10**9]},
+    ])
+    assert counts["unmatched_filter_values"] == {"orders": [-1, 10**9]}
+    assert counts["note"] == UNMATCHED_LEAD + ": orders: -1, 1000000000."
+    picked = [r for r in raw if r["orders"] == present]
+    assert (Decimal(counts["value"]), counts["matched_rows"]) == (total(picked), len(picked))
+
+    days = as_groups(FINANCE, rt.run_metric, "net_revenue", *NOV, filters=[
+        {"column": "order_date", "values": ["2026-11-03", "2026-10-15"]},
+    ])
+    assert days["unmatched_filter_values"] == {"order_date": ["2026-10-15"]}  # in the table, outside the date range
+    picked = [r for r in raw if r["order_date"] == dt.date(2026, 11, 3)]
+    assert (Decimal(days["value"]), days["matched_rows"]) == (total(picked), len(picked))
+    for result in (counts, days):
+        refdesk.server.RunMetricOutput.model_validate(result)
+        no_mask_leaks(result)
+
+
+def test_unmatched_values_of_a_bool_dimension_are_typed_parameters():
+    cfg = with_orders_columns(_acme_with_dimensions(), dim("is_promo", "BOOL"))
+    bq = FakeBQClient(rows=[{"metric_value": 3, "_refdesk_matched_rows": 2, "_refdesk_fmask_0": 1}],
+                      referenced_tables=[ORDERS_REF])
+    rt = GatewayRuntime(cfg, bq_client=bq)
+    result = as_groups(MARKETING, rt.run_metric, "net_revenue", *NOV,
+                       filters=[{"column": "is_promo", "values": [True, False]}])
+    assert result["unmatched_filter_values"] == {"is_promo": [False]}
+    assert result["note"] == UNMATCHED_LEAD + ": is_promo: false."
+    ((_, executed),) = [(dry, sql) for dry, sql in bq.executed_sql if not dry]
+    assert "`__refdesk_src`.`is_promo` = @p0[OFFSET(0)] THEN 1 WHEN `__refdesk_src`.`is_promo` = @p0[OFFSET(1)] THEN 2" in executed
+    (param,) = bq.job_configs[0].query_parameters
+    assert (param.name, param.array_type, param.values) == ("p0", "BOOL", [True, False])
+    no_mask_leaks(result)
+
+
+def test_grouped_results_name_unmatched_values_only_when_every_group_is_returned(estate, wh, events):
+    rt = GatewayRuntime(with_dimensions(estate), bq_client=wh)
+    rows = order_rows(wh.inner, *NOV)
+    filters = [{"column": "channel", "values": ["email", "TYPO"]}]
+    for group_by, expected_groups in ((["channel"], ["email"]), (["country"], sorted({r["country"] for r in rows}))):
+        for served_from in ("bigquery", "refdesk_cache"):
+            result = as_groups(FINANCE, rt.run_metric, "net_revenue", *NOV, filters=filters, group_by=group_by)
+            assert result["served_from"] == served_from
+            assert result["columns"] == [*group_by, "metric_value"]
+            assert [r[group_by[0]] for r in result["rows"]] == expected_groups and result["truncated"] is False
+            assert result["unmatched_filter_values"] == {"channel": ["TYPO"]}
+            assert result["note"] == UNMATCHED_LEAD + ': channel: "TYPO".'
+            refdesk.server.RunMetricOutput.model_validate(result)
+            no_mask_leaks(result)
+
+    weekly = as_groups(FINANCE, rt.run_metric, "net_revenue", *NOV, filters=filters, date_grain="week")
+    assert weekly["unmatched_filter_values"] == {"channel": ["TYPO"]} and weekly["columns"] == ["date_bucket", "metric_value"]
+
+    # Cut by max_rows: TYPO could be in a group that was not returned, so nothing is claimed.
+    cut = as_groups(FINANCE, rt.run_metric, "net_revenue", *NOV, filters=filters, group_by=["country"], max_rows=2)
+    assert (len(cut["rows"]), cut["truncated"], cut["truncated_reason"]) == (2, True, "row_cap")
+    assert "unmatched_filter_values" not in cut and "note" not in cut and cut["hint"].startswith("Only 2 of 6 groups")
+    no_mask_leaks(cut)
+
+    logged = [e for e in events if e["event"] == "query" and e.get("tool") == "run_metric"]
+    assert [(e["rows_returned"], e["truncated"]) for e in logged[-2:]] == [(len(weekly["rows"]), False), (2, True)]
+    valid_telemetry(events)
+
+
+class DryRunSchemas(Recording):
+    """The warehouse, its dry runs reporting the result schema as BigQuery's do (the local engine's report none): the
+    schema the engine types for the same query and parameters when it runs them."""
+
+    def query(self, sql, job_config=None):
+        job = super().query(sql, job_config=job_config)
+        if getattr(job_config, "dry_run", False):
+            parameters = list(job_config.query_parameters or ())
+            ran = self.inner.query(sql, job_config=bigquery.QueryJobConfig(query_parameters=parameters))
+            job.schema = list(ran.result().schema)
+        return job
+
+
+def test_the_bitmask_columns_are_flat_and_strict_flat_schema_serves_them(estate, wh):
+    cfg = with_dimensions(estate)
+    cfg = dataclasses.replace(cfg, strict_flat_schema=True, limits=dataclasses.replace(cfg.limits, result_cache_s=0))
+    wh = DryRunSchemas(wh.inner)
+    rt = GatewayRuntime(cfg, bq_client=wh)
+    filters = [{"column": "channel", "values": ["email", "TYPO"]}]
+    scalar = as_groups(FINANCE, rt.run_metric, "net_revenue", *NOV, filters=filters)
+    grouped = as_groups(FINANCE, rt.run_metric, "net_revenue", *NOV, filters=filters, group_by=["country"])
+    for result in (scalar, grouped):
+        assert result["unmatched_filter_values"] == {"channel": ["TYPO"]} and result["served_from"] == "bigquery"
+        no_mask_leaks(result)
+    executed = [sql for sql, config in wh.sent if not getattr(config, "dry_run", False)]
+    assert len(executed) == 2 and all("BIT_OR(CASE WHEN" in sql for sql in executed)
+
+
+def test_the_bitmask_never_takes_a_group_by_dimensions_name():
+    clash = "_refdesk_fmask_0"
+    cfg = with_orders_columns(_acme_with_dimensions(), dim(clash))
+    rows = [{clash: "x", "metric_value": 1, "_refdesk_fmask1_0": 1}]
+    bq = FakeBQClient(rows=rows, referenced_tables=[ORDERS_REF])
+    rt = GatewayRuntime(cfg, bq_client=bq)
+    result = as_groups(MARKETING, rt.run_metric, "net_revenue", *NOV,
+                       filters=[{"column": "channel", "values": ["email", "TYPO"]}], group_by=[clash])
+    ((_, executed),) = [(dry, sql) for dry, sql in bq.executed_sql if not dry]
+    assert "AS `_refdesk_fmask1_0`" in executed and f"AS `{clash}`," in executed
+    assert result["columns"] == [clash, "metric_value"] and result["rows"] == [{clash: "x", "metric_value": 1}]
+    assert result["unmatched_filter_values"] == {"channel": ["TYPO"]}
+
+
+def test_each_distinct_value_gets_one_bit_up_to_the_fiftieth():
+    compiled = SimpleNamespace(column_sql=lambda name: f"`s`.`{name}`")
+    item = query_guard.MetricFilter("channel", "STRING", ("a", "b", "a", "c"), True)
+    (mask,) = query_guard.ExecutableMetric.filter_masks(compiled, query_guard.MetricRequest(filters=(
+        query_guard.MetricFilter("country", "STRING", ("NL",), False),
+        item,
+        query_guard.MetricFilter("tier", "INT64", (1, 1), True),
+    )))
+    assert (mask.column, mask.name, mask.parameter, mask.values, mask.offsets) == (
+        "channel", "_refdesk_fmask_1", "p1", ("a", "b", "c"), (0, 1, 3),
+    )
+    assert mask.unmatched(0b101) == ["b"] and mask.unmatched(0) == ["a", "b", "c"]
+    many = query_guard.MetricFilter("channel", "STRING", tuple(f"v{i}" for i in range(50)), True)
+    (wide,) = query_guard.ExecutableMetric.filter_masks(compiled, query_guard.MetricRequest(filters=(many,)))
+    sql = query_guard.ExecutableMetric._mask_sql(compiled, wide)
+    assert f"= @p0[OFFSET(49)] THEN {2**49} ELSE 0 END" in sql and 2**49 < 2**63 - 1 and str(2**50) not in sql
+
+
+def _unmatched_gateway(rows: list[dict]):
+    return http_gateway(_acme_with_dimensions(), FakeBQClient(rows=rows, referenced_tables=[ORDERS_REF]))
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_unmatched_values_validate_against_the_published_output_schema(version):
+    with _unmatched_gateway([{"metric_value": 4, "_refdesk_matched_rows": 2, "_refdesk_fmask_0": 2}]) as gw:
+        wire = KeyedWire(gw.client, version)
+        (tool,) = [t for t in wire.result("tools/list")["tools"] if t["name"] == "run_metric"]
+        published = tool["outputSchema"]["properties"]["unmatched_filter_values"]
+        assert "additionalProperties" in json.dumps(published)
+        args = {"metric_id": "net_revenue", "start_date": NOV[0], "end_date": NOV[1],
+                "filters": [{"column": "channel", "values": ["TYPO", "email"]}]}
+        result = wire.call("run_metric", args).message["result"]
+        for shown in (result["structuredContent"], json.loads(result["content"][0]["text"])):
+            jsonschema.validate(shown, tool["outputSchema"])
+            assert shown["unmatched_filter_values"] == {"channel": ["TYPO"]}
+            no_mask_leaks(shown)
+        gw.bq._rows = [{"channel": "email", "metric_value": 4, "_refdesk_fmask_0": 2}]
+        result = wire.call("run_metric", {**args, "group_by": ["channel"]}).message["result"]
+        for shown in (result["structuredContent"], json.loads(result["content"][0]["text"])):
+            jsonschema.validate(shown, tool["outputSchema"])
+            assert shown["unmatched_filter_values"] == {"channel": ["TYPO"]} and shown["columns"] == ["channel", "metric_value"]
+            no_mask_leaks(shown)
+
+
+def _many_values(width: int) -> list[dict]:
+    return [{"column": "channel", "values": [f"{i:02d}" + "v" * (width - 2) for i in range(50)]}]
+
+
+def test_a_long_unmatched_list_never_breaks_the_64_kib_cap():
+    size = refdesk.mcp_common.estimate_tool_result_bytes
+    cap = refdesk.server.MAX_RESULT_BYTES
+    row = {"metric_value": 1, "_refdesk_matched_rows": 1, "_refdesk_fmask_0": 1}  # only the first value matched
+    rt = GatewayRuntime(_acme_with_dimensions(), bq_client=FakeBQClient(rows=[row], referenced_tables=[ORDERS_REF]))
+
+    short = as_groups(MARKETING, rt.run_metric, "net_revenue", *NOV, filters=_many_values(40))
+    assert short["unmatched_filter_values"] == {"channel": _many_values(40)[0]["values"][1:]}
+    assert short["note"].startswith(UNMATCHED_LEAD + ': channel: "01') and short["note"].endswith(" and 24 more.")
+    assert size(short, stamp_reserve=rt.stamp_reserve) <= cap
+
+    long = as_groups(MARKETING, rt.run_metric, "net_revenue", *NOV, filters=_many_values(400))
+    assert "unmatched_filter_values" not in long and long["note"] == UNMATCHED_UNLISTED
+    assert size(long, stamp_reserve=rt.stamp_reserve) <= cap
+
+    # Grouped: when the listed values do not fit (300-character values), or fit only by cutting groups (25 groups
+    # of 100-character values keep 19), the note alone is added and every group stays.
+    for width, count in ((300, 10), (100, 25)):
+        groups = [{"country": f"{i:02d}" + "c" * 900, "metric_value": i, "_refdesk_fmask_0": 1} for i in range(count)]
+        rt = GatewayRuntime(_acme_with_dimensions(), bq_client=FakeBQClient(rows=groups, referenced_tables=[ORDERS_REF]))
+        grouped = as_groups(
+            MARKETING, rt.run_metric, "net_revenue", *NOV, filters=_many_values(width), group_by=["country"],
+        )
+        assert (len(grouped["rows"]), grouped["truncated"]) == (count, False)
+        assert "unmatched_filter_values" not in grouped and grouped["note"] == UNMATCHED_UNLISTED
+        assert size(grouped, stamp_reserve=rt.stamp_reserve) <= cap

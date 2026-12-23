@@ -62,7 +62,14 @@ from sqlglot.tokens import Token, TokenType
 
 from refdesk._metric_sql import metric_columns
 from refdesk.config import (
-    ColumnSpec, GatewayConfig, MetricSpec, TableSpec, canonical_type, dataset_key, is_flat_scalar_type, physical_key,
+    ColumnSpec,
+    GatewayConfig,
+    MetricSpec,
+    TableSpec,
+    canonical_type,
+    dataset_key,
+    is_flat_scalar_type,
+    physical_key,
 )
 from refdesk.policy import PolicyEngine
 from refdesk.telemetry import tool_visible
@@ -1807,6 +1814,9 @@ def _metric_source_alias(table: TableSpec) -> str:
 
 # run_metric's scalar query also counts the rows it aggregated, so an empty filter match reads as one.
 METRIC_MATCHED_ROWS_COLUMN = "_refdesk_matched_rows"
+# Each multi-value filter's match bitmask column (`MetricFilterMask`): `_refdesk_fmask_0`, `_refdesk_fmask_1`, ...,
+# numbered by filter, or `_refdesk_fmask1_0`, ... when a group_by dimension already has one of those names.
+METRIC_FILTER_MASK_PREFIX = "_refdesk_fmask"
 METRIC_DATE_BUCKET_COLUMN = "date_bucket"
 # `date_grain` -> the DATE_TRUNC part: weeks start on Monday (ISO 8601 weeks), never BigQuery's default Sunday.
 METRIC_DATE_GRAINS = {"day": "DAY", "week": "WEEK(MONDAY)", "month": "MONTH"}
@@ -1846,6 +1856,23 @@ class MetricRequest:
     @property
     def grouped(self) -> bool:
         return bool(self.group_by) or self.date_grain is not None
+
+
+@dataclass(frozen=True)
+class MetricFilterMask:
+    """Which values of one multi-value filter matched any aggregated row, read in the same query: the INT64 column
+    `name` has bit k set when a row held `values[k]`. `values` are the filter's distinct values in the caller's order,
+    and `offsets` each one's first position in the query parameter `parameter`."""
+
+    column: str
+    name: str
+    parameter: str
+    values: tuple[str | int | bool, ...]
+    offsets: tuple[int, ...]
+
+    def unmatched(self, mask: int) -> list[str | int | bool]:
+        """The values whose bit `mask` lacks, in the caller's order."""
+        return [value for bit, value in enumerate(self.values) if not mask >> bit & 1]
 
 
 @dataclass(frozen=True)
@@ -1891,6 +1918,40 @@ class ExecutableMetric:
         """The scalar query `run_metric` runs for start..end with no filters (`query`)."""
         return self.query(start, end)[0]
 
+    def filter_masks(self, request: MetricRequest) -> tuple[MetricFilterMask, ...]:
+        """One match bitmask for each filter of `request` with at least two distinct values (`MetricFilterMask`), named
+        so that no group_by dimension shares the name, letter case aside."""
+        taken = {name.lower() for name in request.group_by}
+        candidates = [
+            (number, item, list(dict.fromkeys((type(value), value) for value in item.values)))
+            for number, item in enumerate(request.filters)
+        ]
+        candidates = [(number, item, distinct) for number, item, distinct in candidates if len(distinct) >= 2]
+        prefix, attempt = f"{METRIC_FILTER_MASK_PREFIX}_", 0
+        while any(f"{prefix}{number}".lower() in taken for number, _, _ in candidates):
+            attempt += 1
+            prefix = f"{METRIC_FILTER_MASK_PREFIX}{attempt}_"
+        return tuple(
+            MetricFilterMask(
+                column=item.column, name=f"{prefix}{number}", parameter=f"p{number}",
+                values=tuple(value for _, value in distinct),
+                offsets=tuple(
+                    next(i for i, value in enumerate(item.values) if (type(value), value) == key) for key in distinct
+                ),
+            )
+            for number, item, distinct in candidates
+        )
+
+    def _mask_sql(self, mask: MetricFilterMask) -> str:
+        """`mask` as a projection: each row's bit for the value it holds, OR-ed over the rows aggregated (0 for none)."""
+        column = self.column_sql(mask.column)
+        cases = " ".join(
+            f"WHEN {column} = @{mask.parameter}[OFFSET({offset})] THEN {1 << bit}"
+            for bit, offset in enumerate(mask.offsets)
+        )
+        name = exp.to_identifier(mask.name, quoted=True).sql(dialect="bigquery")
+        return f"COALESCE(BIT_OR(CASE {cases} ELSE 0 END), 0) AS {name}"
+
     def query(
         self, start: datetime.date, end: datetime.date, request: MetricRequest | None = None,
     ) -> tuple[str, tuple[MetricParameter, ...]]:
@@ -1900,7 +1961,8 @@ class ExecutableMetric:
         caller values reach BigQuery only as typed query parameters (`= @p0`, `IN UNNEST(@p1)`), never as SQL text.
         The table is read through `source_alias`, and every column is qualified with it. Without `group_by` or
         `date_grain` the query returns one row, the value and the number of rows it aggregated; with them, one row per
-        group, ordered by the groups."""
+        group, ordered by the groups. Each filter with two or more distinct values adds its match bitmask
+        (`filter_masks`), computed from the rows already read: no column or byte more."""
         for day in (start, end):
             if type(day) is not datetime.date:
                 raise TypeError(f"run_metric dates must be datetime.date (got {type(day).__name__})")
@@ -1920,9 +1982,11 @@ class ExecutableMetric:
             where.append(f"{self.column_sql(item.column)} {operator}")
             parameters.append(parameter)
         source = f"FROM {table} WHERE {' AND '.join(where)}"
+        masks = "".join(f", {self._mask_sql(mask)}" for mask in self.filter_masks(request))
         if not request.grouped:
             return (
-                f"SELECT {self.expression_sql} AS {METRIC_VALUE_COLUMN}, COUNT(*) AS {METRIC_MATCHED_ROWS_COLUMN} {source}",
+                f"SELECT {self.expression_sql} AS {METRIC_VALUE_COLUMN}, COUNT(*) AS {METRIC_MATCHED_ROWS_COLUMN}{masks} "
+                f"{source}",
                 tuple(parameters),
             )
         keys = [(self.column_sql(column), column) for column in request.group_by]
@@ -1930,7 +1994,7 @@ class ExecutableMetric:
             keys.insert(0, (f"DATE_TRUNC({field}, {METRIC_DATE_GRAINS[request.date_grain]})", METRIC_DATE_BUCKET_COLUMN))
         selected = ", ".join(f"{key} AS {exp.to_identifier(name, quoted=True).sql(dialect='bigquery')}" for key, name in keys)
         return (
-            f"SELECT {selected}, {self.expression_sql} AS {METRIC_VALUE_COLUMN} {source} "
+            f"SELECT {selected}, {self.expression_sql} AS {METRIC_VALUE_COLUMN}{masks} {source} "
             f"GROUP BY {', '.join(key for key, _ in keys)} ORDER BY {', '.join(f'{key} ASC' for key, _ in keys)}",
             tuple(parameters),
         )

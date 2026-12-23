@@ -94,6 +94,7 @@ from refdesk.mcp_common import (
 )
 from refdesk.policy import PolicyDecision, PolicyEngine
 from refdesk.query_guard import (
+    MAX_LISTED_CHOICES,
     MAX_METRIC_FILTER_VALUES,
     MAX_METRIC_FILTERS,
     MAX_METRIC_GROUP_BY,
@@ -104,6 +105,7 @@ from refdesk.query_guard import (
     AstFacts,
     DryRunFacts,
     ExecutableMetric,
+    MetricFilterMask,
     MetricParameter,
     MetricRequest,
     MetricRequestError,
@@ -173,6 +175,15 @@ RUN_METRIC_FIELDS_TOO_LARGE = (
 )
 # A filtered run_metric call no row matched: most often a value spelled in another letter case than the data.
 METRIC_NO_MATCH_NOTE = "No rows matched the filter(s) and date range; check filter values and letter case."
+# Rows matched, but some values of a multi-value filter matched none of them: the result covers only the others.
+_METRIC_UNMATCHED_LEAD = (
+    "Some filter values matched no rows in the date range with the other filters, so the result covers only the "
+    "other values; check spelling and letter case"
+)
+# ...when `unmatched_filter_values` and a note listing them do not fit the result whole.
+METRIC_UNMATCHED_UNLISTED_NOTE = (
+    f"{_METRIC_UNMATCHED_LEAD}. Which values they are does not fit in this result; pass fewer filter values to see them."
+)
 # The published shape of one run_metric filter. GatewayRuntime.run_metric checks it again (`metric_request`), types
 # exactly: a JSON number is never a string, and `true` never 1.
 _FILTER_VALUE_SCHEMA: dict[str, Any] = {
@@ -462,6 +473,36 @@ def _metric_value(value: Any) -> Any:
     return value
 
 
+def _unmatched_filter_values(masks: tuple[MetricFilterMask, ...], rows: list[dict[str, Any]]) -> dict[str, list[Any]]:
+    """Each multi-value filter's values that no row of `rows` held, by dimension, read from the rows' match bitmasks
+    (`MetricFilterMask`). Empty when every value matched, and when a row lacks its bitmask: never a false alarm."""
+    found: dict[str, list[Any]] = {}
+    for mask in masks:
+        bits = 0
+        for row in rows:
+            if type(row.get(mask.name)) is not int:
+                return {}
+            bits |= row[mask.name]
+        if missing := mask.unmatched(bits):
+            found[mask.column] = missing
+    return found
+
+
+def _unmatched_fields(unmatched: dict[str, list[Any]]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """What a result adds for `unmatched`, richest first: the values with a note naming at most MAX_LISTED_CHOICES of
+    them, or that note's lead alone. A result takes the first that fits the result budget."""
+    parts, shown = [], 0
+    for column, values in unmatched.items():
+        if shown == MAX_LISTED_CHOICES:
+            break
+        named = values[:MAX_LISTED_CHOICES - shown]
+        parts.append(f"{column}: " + ", ".join(json.dumps(value)[:80] for value in named))
+        shown += len(named)
+    more = sum(len(values) for values in unmatched.values()) - shown
+    note = f"{_METRIC_UNMATCHED_LEAD}: {'; '.join(parts)}{f' and {more} more' if more else ''}."
+    return {"unmatched_filter_values": unmatched, "note": note}, {"note": METRIC_UNMATCHED_UNLISTED_NOTE}
+
+
 def _with_cursor(result: dict[str, Any], next_cursor: str | None) -> dict[str, Any]:
     if next_cursor:
         result["next_cursor"] = next_cursor
@@ -620,6 +661,13 @@ class RunMetricOutput(_Output):
     date_grain: Literal["day", "week", "month"] | None = None
     group_by: list[str] | None = None
     filters: list[dict[str, Any]] | None = None
+    unmatched_filter_values: dict[str, list[bool | int | str]] | None = Field(
+        default=None,
+        description=(
+            "When rows matched but some values of a multi-value filter matched none of them: those values, by "
+            "dimension; the result covers only the other values. Only in a result holding every group."
+        ),
+    )
     note: str | None = None
     hint: str | None = None
     job_id: str
@@ -2015,6 +2063,8 @@ class GatewayRuntime:
             })
             raise ToolError(f"Metric query rejected: {exc}") from exc
         sql, parameters = compiled.query(start, end, request)
+        masks = compiled.filter_masks(request)
+        mask_names = {mask.name for mask in masks}
         head = {**head, **({"filters": echoed} if echoed else {})}
 
         def job_fields(response: dict[str, Any]) -> dict[str, Any]:
@@ -2040,23 +2090,35 @@ class GatewayRuntime:
             ):
                 raise RuntimeError("A metric query must return exactly one metric_value row with its row count.")
             matched = rows[0][METRIC_MATCHED_ROWS_COLUMN]
-            return {
-                **head, "value": _metric_value(rows[0][METRIC_VALUE_COLUMN]), "matched_rows": matched,
-                **({"note": METRIC_NO_MATCH_NOTE} if matched == 0 and echoed else {}),
-                **job_fields(response),
-            }
+
+            def result(extra: dict[str, Any]) -> dict[str, Any]:
+                return {
+                    **head, "value": _metric_value(rows[0][METRIC_VALUE_COLUMN]), "matched_rows": matched, **extra,
+                    **job_fields(response),
+                }
+
+            if matched == 0:
+                return result({"note": METRIC_NO_MATCH_NOTE} if echoed else {})
+            # Rows matched: name each multi-value filter's values that none of them held, as fully as fits.
+            for extra in _unmatched_fields(unmatched) if (unmatched := _unmatched_filter_values(masks, rows)) else ():
+                if estimate_tool_result_bytes(result(extra), stamp_reserve=self.stamp_reserve) <= MAX_RESULT_BYTES:
+                    return result(extra)
+            return result({})
 
         def grouped(response: dict[str, Any]) -> dict[str, Any]:
-            # Each group's value as the scalar shape writes it: NaN and infinities as text, never JSON null.
+            # Each group's value as the scalar shape writes it: NaN and infinities as text, never JSON null. The match
+            # bitmasks are read here and never returned.
             rows = [
-                {**row, METRIC_VALUE_COLUMN: _metric_value(row[METRIC_VALUE_COLUMN])} if METRIC_VALUE_COLUMN in row
-                else row
+                {
+                    key: _metric_value(value) if key == METRIC_VALUE_COLUMN else value
+                    for key, value in row.items() if key not in mask_names
+                }
                 for row in response["rows"]
             ]
             total = response["total_rows"]
             out = {
-                **head, "columns": response["columns"], "rows": rows, "total_rows": total,
-                "truncated": response["truncated"], "truncated_reason": response["truncated_reason"],
+                **head, "columns": [name for name in response["columns"] if name not in mask_names], "rows": rows,
+                "total_rows": total, "truncated": response["truncated"], "truncated_reason": response["truncated_reason"],
                 **job_fields(response),
             }
             if total == 0 and echoed:
@@ -2066,8 +2128,29 @@ class GatewayRuntime:
                     f"Only {len(rows)} of {total} groups returned. {_METRIC_ROWS_ADVICE} Never total or average the "
                     "groups returned: they are not all the groups."
                 )
-            # Fitted again to this envelope, which differs from run_query's.
-            return _fit_query_rows(out, self.stamp_reserve, _METRIC_ROWS_ADVICE, RUN_METRIC_GROUPED_OVERSIZE_HINT)
+
+            def fitted(extra: dict[str, Any]) -> dict[str, Any]:
+                # Fitted again to this envelope, which differs from run_query's.
+                return _fit_query_rows(
+                    {**out, **extra}, self.stamp_reserve, _METRIC_ROWS_ADVICE, RUN_METRIC_GROUPED_OVERSIZE_HINT,
+                )
+
+            # Only every group tells which values matched no row: a value missing from a cut result may be in a group
+            # that was cut. The values are kept only in a result that still holds every group; the note alone may
+            # cost a group, since it is true of all of them.
+            if rows and not response["truncated"] and (unmatched := _unmatched_filter_values(masks, response["rows"])):
+                listed, lead = _unmatched_fields(unmatched)
+                try:
+                    result = fitted(listed)
+                    if not result["truncated"]:
+                        return result
+                except ResponseTooLarge:
+                    pass
+                try:
+                    return fitted(lead)
+                except ResponseTooLarge:
+                    pass
+            return fitted({})
 
         if not request.grouped:
             return self._run_sql(
