@@ -1268,8 +1268,9 @@ def test_truncation_hints_name_the_cap_that_cut_the_result():
     kept = len(size_capped["rows"])
     assert size_capped["truncated_reason"] == "response_size_cap" and 0 < kept < 300
     assert size_capped["hint"] == (
-        f"Result truncated at the 64 KiB response limit after {kept} of 300 rows. "
-        "Select fewer or narrower columns, or aggregate in SQL. Dashboards must display a partial-data warning."
+        f"Result truncated at the 64 KiB response limit after {kept} of 300 rows. The limit counts every row twice "
+        '(text and structuredContent). Pass format "columns" to fit more rows, select fewer or narrower columns, or '
+        "aggregate in SQL. Dashboards must display a partial-data warning."
     )
     _assert_longest_fitting_prefix(size_capped, wide)
 
@@ -1353,8 +1354,8 @@ def test_run_query_description_instructions_and_view_note_point_agents_at_data_a
     description = {t.name: t for t in mcp._tool_manager.list_tools()}["run_query"].description
     assert description == (
         "Run one read-only BigQuery SELECT on approved tables. Filter on the partition column. Compute totals and rates "
-        "in SQL, never from returned rows; row-level SELECTs of permitted columns are allowed. State source, timezone, "
-        "freshness and caveats."
+        'in SQL, never from returned rows; row-level SELECTs are allowed (wide rows: format "columns"). State source, '
+        "timezone, freshness, caveats."
     )
     assert len(description) < 250 and "\n" not in description
     # Totals come from SQL, but a request for raw rows is not refused: no blanket "aggregate in SQL" anywhere.
