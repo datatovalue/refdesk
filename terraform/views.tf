@@ -1,5 +1,6 @@
 # Enable managed views after both sinks have exported their first event.
 # Extract optional fields from the serialized payload so new sink columns require no view changes.
+# `refdesk views --print` serves the same SQL from src/refdesk/_views/*.sql; tests/test_views.py keeps them identical.
 
 locals {
   ri_views_sql = {

@@ -133,6 +133,16 @@ terraform apply -var-file=terraform.tfvars \
 
 `v_feedback_requesters` holds requester emails only when [requester email](/docs/authentication/#requester-email) is on.
 
+To create the views without Terraform, or to review their SQL first, print the same statements and run them in BigQuery:
+
+```bash
+refdesk views --config gateway.yaml --print > views.sql
+# Without a gateway.yaml, or for some views only (printed in dependency order)
+refdesk views --billing-project acme-analytics-mcp --print --view v_feedback --view v_feedback_inbox
+```
+
+The output is one `CREATE OR REPLACE VIEW` statement per view. `--telemetry-dataset` and `--feedback-dataset` (defaults `mcp_telemetry` and `mcp_feedback`) name other sink datasets. The SQL ships in the package and matches `terraform/views.tf` byte for byte.
+
 ## Per-user OAuth
 
 Setting `oauth_issuer` turns on [OAuth](/docs/authentication/#oauth-21--oidc-jwt). Terraform then creates the `refdesk-actor-hash-salt` secret (`actor_hash_salt_secret_id`) and gives the reader access to it; add a random version before the gateway starts:
@@ -188,6 +198,10 @@ oauth_require_group_map = true
 - The host of an explicit `oauth_resource` joins the Cloud Run host in `REFDESK_ALLOWED_HOSTS`. Point that domain at the service with a [Cloud Run domain mapping](https://cloud.google.com/run/docs/mapping-custom-domains) or a load balancer. A resource copied from `oauth_audience` never widens the list, because behind the Worker that host is the Worker's, so a direct IdP whose audience is the public URL still sets `oauth_resource` to it, as the Okta recipe does. Without it, requests to that host get `421` before discovery or sign-in.
 - `oauth_scopes` must not list `offline_access`, which a protected resource should not advertise.
 - The plan fails if `oauth_require_group_map` is set without `oauth_group_map`, or `oauth_subject_claim = "oid"` without `oauth_required_scopes`.
+
+## Upgrading to 0.4
+
+Refresh the views when you upgrade: `v_feedback` and `v_feedback_inbox` project the new [`follows_up`](/docs/feedback-and-triage/#follow-ups) column, and `v_demand_clusters` counts a follow-up and its root report as one request. Re-apply Stage 3, or run the output of `refdesk views --print`. Until then the feedback inbox (`refdesk triage`, `list_feedback_inbox`) stops with a message that names the missing `follows_up` column, and demand keeps working on the old view but counts each follow-up as its own request. [`gaps.yaml`](/docs/feedback-and-triage/#known-gaps-gapsyaml) is optional; without it nothing changes.
 
 ## Upgrading to 0.3.3
 

@@ -1,9 +1,9 @@
 ---
 title: Open Schemas
-description: Field reference for Refdesk's JSON Schema 2020-12 contracts (telemetry.v1, feedback.v1, ticket.v1, spec.v1, shipped.v1).
+description: Field reference for Refdesk's JSON Schema 2020-12 contracts (telemetry.v1, feedback.v1, ticket.v1, spec.v1, shipped.v1, gaps.v1).
 ---
 
-Refdesk publishes five warehouse-agnostic **JSON Schema 2020-12** contracts in `schemas/`, served at `https://refdesk.dev/schemas/`. The test suite validates every emitted telemetry event, feedback CloudEvent, ticket, spec and shipped log against them.
+Refdesk publishes six warehouse-agnostic **JSON Schema 2020-12** contracts in `schemas/`, served at `https://refdesk.dev/schemas/`. The test suite validates every emitted telemetry event, feedback CloudEvent, ticket, spec, shipped log and gaps file against them.
 
 | Schema | Canonical `$id` | Root |
 |---|---|---|
@@ -12,6 +12,7 @@ Refdesk publishes five warehouse-agnostic **JSON Schema 2020-12** contracts in `
 | **Ticket v1** | [`https://refdesk.dev/schemas/ticket.v1.schema.json`](/schemas/ticket.v1.schema.json) | Engineering ticket (`refdesk synth-ticket --format json`) |
 | **Spec v1** | [`https://refdesk.dev/schemas/spec.v1.schema.json`](/schemas/spec.v1.schema.json) | Demand cluster spec (`refdesk spec`, the machine block of a spec issue) |
 | **Shipped v1** | [`https://refdesk.dev/schemas/shipped.v1.schema.json`](/schemas/shipped.v1.schema.json) | `shipped.yaml` next to `gateway.yaml` |
+| **Gaps v1** | [`https://refdesk.dev/schemas/gaps.v1.schema.json`](/schemas/gaps.v1.schema.json) | `gaps.yaml` next to `gateway.yaml` |
 
 ## 1. `telemetry.v1.schema.json`
 
@@ -35,6 +36,7 @@ The CloudEvents 1.0 payload `report_feedback` builds. The log record flattens th
   - `trace_id`, `rid`, `actor_id`, `actor_groups`
   - `missing_entity` (≤ 160), `stuck_metric` (≤ 160), `expected_vs_actual` (≤ 300), `suggested_grain` (≤ 120)
   - `related_tables` (up to 10), `related_job_id`
+  - `follows_up` (`^fb_[0-9a-f]{12,32}$`): the earlier report this one adds to; absent when not given
   - `requester_email` (≤ 254), only with [requester email](/docs/authentication/#requester-email) on
 
 ## 3. `ticket.v1.schema.json`
@@ -71,3 +73,11 @@ Built by `refdesk spec` and by `draft_cluster_spec(cluster_key=...)`. A spec hol
 - **Entry, optional:** `column` (required for `expose_existing_column`), `metric` (required for `add_canonical_metric`), `issue`, `feedback_ids`.
 
 Display text never comes from the file: Refdesk renders each entry from a fixed template.
+
+## 6. `gaps.v1.schema.json`
+
+`gaps.yaml` next to `gateway.yaml`, written by hand and reviewed in Git. It feeds `known_gaps` in `list_tables` and `report_feedback`; see [Known gaps](/docs/feedback-and-triage/#known-gaps-gapsyaml).
+
+- **Root:** `refdesk_gaps_version` (`1`) and `entries` (at most 200).
+- **Entry, required:** `id` (`^[a-z0-9][a-z0-9_-]{1,63}$`, unique in the file), `status` (`open` | `in_progress` | `partly_shipped` | `shipped`), `tables` (1–10 unique `DATASET.TABLE` or `PROJECT.DATASET.TABLE`).
+- **Entry, optional:** `entity` (the missing column or metric, `^[A-Za-z0-9_.-]{1,160}$`), `issue` (a positive issue number), `remaining` (only when `status` is `partly_shipped`: 1–160 printable ASCII characters without `<`, `>`, backticks, `@` or `://`).
