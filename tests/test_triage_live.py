@@ -560,7 +560,8 @@ def test_healthy_traffic_on_the_related_table_is_not_demand(acme):
     assert evidence == TelemetryEvidence(unique_actors=0, related_events_30d=0, failed_query_count=0)
     ticket = synthesize_ticket(config=acme, feedback=DISCOUNT_FEEDBACK, telemetry=evidence, warehouse_matches=[])
     assert ticket.priority == "P3"  # 20 readers of orders_daily made it P1 before
-    assert (ticket.demand_evidence["unique_actors"], ticket.demand_evidence["related_events_30d"]) == (0, 0)
+    # No friction event, but the report itself has one affected actor: the reporter.
+    assert (ticket.demand_evidence["unique_actors"], ticket.demand_evidence["related_events_30d"]) == (1, 0)
 
     # A lookup that found nothing is friction; the job the feedback names counts even when it succeeded.
     misses = [
@@ -1086,6 +1087,187 @@ def test_markdown_sanitizes_feedback_in_heading_details_and_snippets():
     assert "**Goal:** @\u200bHERE &lt;script&gt;" in body
     assert "\n> ``\u200b``" in body
     assert sum(line.startswith("```") for line in body.splitlines()) == 4
+
+
+WORDS_GAP = FeedbackInput(
+    feedback_id="fb_0123456789abcdef", kind="data_gap", urgency="normal",
+    summary="We need daily discount usage per channel for the promo review. It is not in the catalog today.",
+    goal="Compare promo uplift by channel", suggested_grain="day x channel",
+    related_tables=("curated_mart.orders_daily", "staging.customer_events"),
+)
+NO_TELEMETRY = TelemetryEvidence(unique_actors=0, related_events_30d=0)
+TICKET_SCHEMA = json.loads((ROOT / "schemas/ticket.v1.schema.json").read_text())
+
+
+@pytest.mark.parametrize(("probe", "root_cause"), [
+    ({"probe_executed": False}, "unknown"),                    # offline: no live probe
+    ({"probe_executed": True}, "missing_source_data"),         # a complete probe with no match
+    ({"probe_note": "The warehouse metadata probe failed (ServiceUnavailable): no column metadata was read."},
+     "unknown"),
+])
+def test_a_data_gap_in_words_becomes_an_actionable_ticket(acme, probe, root_cause):
+    ticket = synthesize_ticket(config=acme, feedback=WORDS_GAP, telemetry=NO_TELEMETRY, warehouse_matches=[], **probe)
+    jsonschema.validate(ticket.to_dict(), TICKET_SCHEMA)
+    assert ticket.root_cause == root_cause
+    assert ticket.title == "Data gap (user report): `We need daily discount usage per channel for the promo review`"
+    assert ticket.demand_evidence["related_tables"] == ["curated_mart.orders_daily", "staging.customer_events"]
+    assert ticket.demand_evidence["unique_actors"] == 1  # the reporter, with no telemetry at all
+    [change] = ticket.proposed_changes
+    assert change["file"] == "contracts/commerce/orders_daily.odcs.yaml"
+    snippet = change["snippet"]
+    sections = [line for line in snippet.splitlines() if line and not line.startswith(" ")]
+    assert sections == ["What is missing", "Where it could come from", "Done when"]
+    for line in (
+        "  Report (user text): We need daily discount usage per channel for the promo review. It is not in the catalog today.",
+        "  Goal (user text): Compare promo uplift by channel",
+        "  Suggested grain (user text): day x channel",
+        "  Tables the report names (user text): curated_mart.orders_daily, staging.customer_events",
+        "  1. curated_mart.orders_daily (or a new curated table or view) carries the data at the requested grain.",
+        "  2. contracts/commerce/orders_daily.odcs.yaml lists each new column with a reviewed personalData label "
+        "(customProperties).",
+        "  3. A query through the Refdesk gateway returns it to the requester's groups.",
+    ):
+        assert line in snippet.splitlines()
+    if note := probe.get("probe_note"):
+        assert f"  {note}" in snippet.splitlines()
+    assert ticket.acceptance_sql.startswith("-- No column was named or found for this report")
+    assert "SELECT" not in ticket.acceptance_sql
+    rendered = json.dumps(ticket.to_dict()) + ticket.to_markdown()
+    assert "requested_field" not in rendered
+
+    body = ticket.to_markdown()
+    assert body.splitlines()[0] == (
+        "# [P2] Data gap (user report): `We need daily discount usage per channel for the promo review`"
+    )
+    for line in ("- **Unique actors affected:** 1", "- **Goal:** Compare promo uplift by channel",
+                 "- **Suggested grain:** day x channel",
+                 "- **Related tables:** `curated_mart.orders_daily`, `staging.customer_events`"):
+        assert line in body.splitlines()
+    assert "### `contracts/commerce/orders_daily.odcs.yaml` — Close the reported data gap" in body
+    assert "\nDone when\n" in body
+
+
+def test_a_data_gap_in_words_keeps_its_spec_identifiers_only(acme):
+    from refdesk.evidence import synthesize_spec
+    from refdesk.spec import dumps_spec, render_issue
+
+    build = synthesize_spec(None, acme, feedback=WORDS_GAP, live_bq=False)
+    published = dumps_spec(build.spec) + render_issue(build.spec)
+    for text in ("discount usage", "promo", "day x channel", "catalog today"):
+        assert text not in published
+
+
+def test_a_data_gap_naming_a_metric_but_no_column_keeps_its_named_title(acme):
+    feedback = replace(WORDS_GAP, stuck_metric="promo_uplift", related_tables=())
+    ticket = synthesize_ticket(config=acme, feedback=feedback, telemetry=NO_TELEMETRY, warehouse_matches=[],
+                               probe_executed=False)
+    assert ticket.title == "Verify warehouse availability of `promo_uplift`"
+    [change] = ticket.proposed_changes
+    assert change["file"] == "contracts/<domain>/<table>.odcs.yaml"  # never a guessed table
+    assert "  The report names no table: check the upstream staging and raw datasets" in change["snippet"]
+    assert "  1. A curated table or view (or a new curated table or view)" in change["snippet"]
+    assert "related_tables" not in ticket.demand_evidence
+
+
+@pytest.mark.parametrize(("kind", "probe", "title", "check"), [
+    ("frustration", {"probe_executed": False}, "Frustration (user report): `The dashboard numbers never load`",
+     "Check the relevant datasets"),
+    ("wrong_number", {"probe_executed": True}, "Wrong number (user report): `The dashboard numbers never load`",
+     "Capture `requested_field` upstream"),
+])
+def test_other_kinds_without_an_entity_take_their_title_from_the_report(acme, kind, probe, title, check):
+    feedback = FeedbackInput("fb_00000000000000aa", kind, "low", "The dashboard numbers never load!! Help.")
+    ticket = synthesize_ticket(config=acme, feedback=feedback, telemetry=NO_TELEMETRY, warehouse_matches=[], **probe)
+    assert ticket.title == title
+    assert check in ticket.proposed_changes[0]["action"]
+    assert "requested_field" not in ticket.acceptance_sql  # never `SELECT requested_field`
+    assert ticket.demand_evidence["unique_actors"] == 1
+
+
+@pytest.mark.parametrize(("summary", "sentence"), [
+    ("Need daily discount usage per channel. Also more.", "Need daily discount usage per channel"),
+    ("Need it e.g. by channel, please! Thanks", "Need it e.g. by channel, please"),
+    ("curated_mart.orders_daily lacks a channel?", "curated_mart.orders_daily lacks a channel"),
+    ("first line\nsecond line.", "first line"),
+    ("`code` \x1b[31mred\x1b[0m \u202etext\u202c...", "code red text"),
+    ("Need " + "very " * 30 + "much.", "Need " + "very " * 18 + "very…"),
+    ("x" * 150, "x" * 100 + "…"),
+])
+def test_a_report_title_is_the_first_sentence_on_one_bounded_line(summary, sentence):
+    from refdesk.triage import _first_sentence
+
+    assert _first_sentence(summary) == sentence
+    assert len(_first_sentence(summary)) <= 101
+
+
+def test_a_summary_without_words_keeps_the_placeholder_title(acme):
+    feedback = replace(WORDS_GAP, summary="... !!!")
+    ticket = synthesize_ticket(config=acme, feedback=feedback, telemetry=NO_TELEMETRY, warehouse_matches=[],
+                               probe_executed=False)
+    assert ticket.title == "Verify warehouse availability of `requested_field`"
+
+
+INJECTION = (
+    "Need [click](https://evil.example) <img src=x onerror=alert(1)> @octocat &#64;acme per channel.\n"
+    "````js\nfetch('https://evil.example')\n````\n<!-- hidden --> \u202eevil\u202c"
+)
+
+
+def test_a_data_gap_in_words_neutralizes_links_markup_fences_and_mentions(acme):
+    feedback = replace(
+        WORDS_GAP, summary=INJECTION, goal="<script>@here</script> ```` goal",
+        suggested_grain="day ```` [x](https://evil.example)",
+        related_tables=("curated_mart.orders_daily", "x` [y](https://evil.example) `@octocat"),
+    )
+    ticket = synthesize_ticket(config=acme, feedback=feedback, telemetry=NO_TELEMETRY, warehouse_matches=[],
+                               probe_executed=False)
+    body = ticket.to_markdown()
+    rendered = _rendered_markdown_text(body)
+    # Nothing outside code renders as HTML, a mention or a new fence; the title and related tables carry no live link.
+    assert re.search(r"(?<![A-Za-z0-9])@[A-Za-z0-9]", rendered) is None, rendered
+    assert "<img" not in rendered and "<script" not in rendered and "<!--" not in rendered and "&#64;" not in rendered
+    assert "\u202e" not in body and "\x1b" not in body
+    assert sum(line.startswith("```") for line in body.splitlines()) == 4  # the template's fence and the SQL's
+    heading = body.splitlines()[0]
+    assert heading.startswith("# [P2] Data gap (user report): `Need [click](https://evil.example) &lt;img")
+    assert "evil.example" not in _rendered_markdown_text(heading)
+    related = next(line for line in body.splitlines() if line.startswith("- **Related tables:**"))
+    assert related == "- **Related tables:** `curated_mart.orders_daily`, `x [y](https://evil.example) @\u200boctocat`"
+    assert "evil.example" not in _rendered_markdown_text(related)
+    # The template is one fenced block: the report sits on one line inside it, fences in it broken.
+    start = body.index("What is missing")
+    fence = body.rindex("\n```\n", 0, start)
+    assert body.index("\n```\n", start) > body.index("Done when") > start > fence
+    template = body[start:body.index("\n```\n", start)]
+    assert "```" not in template and "\n> " not in template
+    assert template.splitlines()[1].startswith("  Report (user text): Need [click](https://evil.example) <img src=x")
+    assert "the Refdesk gateway" in template
+    # Goal and grain lines are escaped as before.
+    assert "- **Goal:** &lt;script&gt;@\u200bhere&lt;/script&gt;" in body
+    assert "```" not in "\n".join(line for line in body.splitlines() if line.startswith("- **"))
+
+    # A triple-backtick fence in any field opens no block either: still exactly the two expected fences.
+    triple = replace(feedback, summary=INJECTION.replace("````", "```"), goal="```", suggested_grain="```")
+    body = synthesize_ticket(config=acme, feedback=triple, telemetry=NO_TELEMETRY, warehouse_matches=[],
+                             probe_executed=False).to_markdown()
+    assert sum(line.startswith("```") for line in body.splitlines()) == 4
+
+
+def test_synth_ticket_cli_renders_a_data_gap_reported_in_words(monkeypatch, capsys, tmp_path, acme):
+    monkeypatch.setattr("refdesk.cli.load_gateway_config", lambda _: acme)
+    feedback = tmp_path / "feedback.json"
+    feedback.write_text(json.dumps({
+        "kind": "data_gap", "summary": WORDS_GAP.summary, "goal": WORDS_GAP.goal,
+        "suggested_grain": WORDS_GAP.suggested_grain, "related_tables": list(WORDS_GAP.related_tables),
+        "telemetry": {"unique_actors": 0, "related_events_30d": 0},
+    }))
+    _run("synth-ticket", "--config", "unused", "--feedback-json", str(feedback))
+    body = capsys.readouterr().out
+    assert body.startswith("# [P2] Data gap (user report): `We need daily discount usage per channel for the promo review`")
+    assert "- **Unique actors affected:** 1" in body
+    assert "- **Related tables:** `curated_mart.orders_daily`, `staging.customer_events`" in body
+    assert "What is missing" in body and "Where it could come from" in body and "Done when" in body
+    assert "requested_field" not in body
 
 
 def test_gap_summary_binds_window_limit_and_respects_byte_cap():

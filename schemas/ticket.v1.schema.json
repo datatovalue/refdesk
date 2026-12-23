@@ -44,7 +44,13 @@
         "sql_fingerprints": { "type": "array", "items": { "type": "string" } },
         "related_job_ids": { "type": "array", "items": { "type": "string" } },
         "summary_quotes": { "type": "array", "items": { "type": "string" } },
-        "suggested_grain": { "type": "string" }
+        "suggested_grain": { "type": "string" },
+        "related_tables": {
+          "description": "The tables the feedback names (user text, at most 10).",
+          "type": "array",
+          "maxItems": 10,
+          "items": { "type": "string" }
+        }
       }
     },
     "warehouse_reality": {

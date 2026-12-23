@@ -155,6 +155,8 @@ class SynthesizedTicket:
         for key, label in (("impact", "Impact"), ("goal", "Goal"), ("suggested_grain", "Suggested grain")):
             if value := self.demand_evidence.get(key):
                 lines.append(f"- **{label}:** {_markdown_line(value)}")
+        if related := self.demand_evidence.get("related_tables"):
+            lines.append(f"- **Related tables:** {', '.join(_inline_code(name) for name in related)}")
         for quote in self.demand_evidence.get("summary_quotes", []):
             lines.append("")
             lines.extend(f"> {line}" for line in sanitize_untrusted_text(quote).split("\n"))
@@ -497,6 +499,74 @@ def _where(*conditions: str) -> str:
     return f"WHERE {' AND '.join(present)}\n" if present else ""
 
 
+_TITLE_SENTENCE_CHARS = 100
+_MAX_RELATED_TABLES = 10   # what report_feedback accepts
+_PLACEHOLDER_CAUSES = ("unknown", "missing_source_data")
+_TRAILING_PUNCTUATION = " .!?;:,-"
+_NO_COLUMN_ACCEPTANCE = (
+    "-- No column was named or found for this report, so there is nothing to query yet.\n"
+    "-- Once the curated table or view carries the data, query it through the Refdesk gateway at the\n"
+    "-- requested grain and expect a non-empty result."
+)
+
+
+def _plain_line(text: str, limit: int) -> str:
+    """Untrusted `text` on one line without control, bidi or tag characters, at most `limit` characters. Markdown
+    escaping is left to rendering, so it is never applied twice."""
+    line = " ".join(sanitize_control_and_bidi(text).split())
+    return line if len(line) <= limit else line[:limit - 1].rstrip() + "…"
+
+
+def _first_sentence(summary: str) -> str:
+    """The first sentence of an untrusted summary for a title: one line, without backticks or trailing punctuation,
+    at most 100 characters (cut at a word). A full stop starts a new sentence only before a capital, digit or
+    other non-lowercase character, so `e.g. by channel` stays whole."""
+    text = sanitize_control_and_bidi(summary).replace("`", "").strip()
+    first = " ".join(re.split(r"(?<=[.!?])\s+(?=[^a-z\s])|\n", text, maxsplit=1)[0].split())
+    first = first.rstrip(_TRAILING_PUNCTUATION)
+    if len(first) > _TITLE_SENTENCE_CHARS:
+        head = first[:_TITLE_SENTENCE_CHARS + 1]
+        cut = head.rsplit(" ", 1)[0] if " " in head else first[:_TITLE_SENTENCE_CHARS]
+        first = cut.rstrip(_TRAILING_PUNCTUATION) + "…"
+    return first
+
+
+def _kind_label(kind: str) -> str:
+    """`data_gap` as `Data gap`; anything outside `[a-z_]` dropped."""
+    return re.sub(r"[^a-z_]", "", kind.lower()).replace("_", " ").strip().capitalize() or "Feedback"
+
+
+def _data_gap_change(feedback: FeedbackInput, target: TableSpec | None, tokens: list[str], probe_note: str) -> dict[str, str]:
+    """The proposed change for a data gap reported in words, with no column named or found: what is missing, where
+    it could come from and when it is done. User text stays labelled as such, on single bounded lines."""
+    missing = [f"  Report (user text): {_plain_line(feedback.summary, 500)}"]
+    if feedback.goal.strip():
+        missing.append(f"  Goal (user text): {_plain_line(feedback.goal, 300)}")
+    if feedback.suggested_grain.strip():
+        missing.append(f"  Suggested grain (user text): {_plain_line(feedback.suggested_grain, 120)}")
+    related = [_plain_line(name, 256) for name in feedback.related_tables[:_MAX_RELATED_TABLES] if name.strip()]
+    sources = [
+        f"  Tables the report names (user text): {', '.join(related)}" if related else
+        "  The report names no table: check the upstream staging and raw datasets for a source of this data."
+    ]
+    if probe_note:
+        sources.append(f"  {probe_note}")
+    elif tokens:
+        sources.append(f"  Column names searched in INFORMATION_SCHEMA.COLUMNS without a match: {', '.join(tokens)}.")
+    table = target.short_name if target else "A curated table or view"
+    contract = target.contract_file if target and target.contract_file else "its ODCS contract"
+    done = [
+        f"  1. {table} (or a new curated table or view) carries the data at the requested grain.",
+        f"  2. {contract} lists each new column with a reviewed personalData label (customProperties).",
+        "  3. A query through the Refdesk gateway returns it to the requester's groups.",
+    ]
+    return {
+        "file": target.contract_file if target and target.contract_file else "contracts/<domain>/<table>.odcs.yaml",
+        "action": "Close the reported data gap: what is missing, where it could come from, done when",
+        "snippet": "\n".join(["What is missing", *missing, "", "Where it could come from", *sources, "", "Done when", *done]),
+    }
+
+
 def _compute_priority(fb: FeedbackInput, tel: TelemetryEvidence) -> str:
     if fb.urgency == "high" or fb.impact == "blocked" or tel.unique_actors >= 3 or tel.related_events_30d >= 10:
         return "P1"
@@ -527,7 +597,8 @@ def synthesize_ticket(
 
     table_lookup = config.table_lookup()
     requested_tables = [name.strip().strip("`").lower() for name in feedback.related_tables]
-    target_spec = next((table_lookup[rt] for rt in requested_tables if rt in table_lookup), None)
+    requested_spec = next((table_lookup[rt] for rt in requested_tables if rt in table_lookup), None)
+    target_spec = requested_spec
     if target_spec is None and config.tables:
         target_spec = config.tables[0]
 
@@ -611,6 +682,12 @@ def synthesize_ticket(
     semantic_file = (config.metrics[0].semantic_file if config.metrics and config.metrics[0].semantic_file else "semantic/<domain>.ossie.yaml")
     target_table_fq = target_spec.fq_name if target_spec else f"{config.data_project}.{config.default_dataset}.<table>"
     target_table_short = target_spec.short_name if target_spec else f"{config.default_dataset}.<table>"
+    # A report naming no column, metric or warehouse match is described by its own words, marked as user text, never
+    # by a placeholder field name or by a summary word the probe merely searched for.
+    unmatched = root_cause in _PLACEHOLDER_CAUSES and not warehouse_matches
+    named = feedback.missing_entity.strip() or feedback.stuck_metric.strip()
+    user_sentence = _first_sentence(feedback.summary) if unmatched and not named else ""
+    data_gap_in_words = unmatched and feedback.kind == "data_gap" and not feedback.missing_entity.strip()
 
     if root_cause == "unexposed_existing_column" and uncontracted_on_target:
         src, target = uncontracted_on_target[0]
@@ -792,6 +869,14 @@ def synthesize_ticket(
             f"LIMIT 10"
         )
 
+    elif data_gap_in_words:
+        title = (
+            f"Investigate ingestion for missing source field {_code(entity_label)}" if root_cause == "missing_source_data"
+            else f"Verify warehouse availability of {_code(entity_label)}"
+        )
+        proposed.append(_data_gap_change(feedback, requested_spec, tokens, probe_note))
+        acceptance_sql = _NO_COLUMN_ACCEPTANCE
+
     elif root_cause == "unknown":
         title = f"Verify warehouse availability of {_code(entity_label)}"
         proposed.append({
@@ -816,7 +901,7 @@ def synthesize_ticket(
             }
         )
         # A single plain name is quoted, so a reserved word (`group`) parses; a dotted or free-text label is left
-        # for the engineer to turn into a column reference.
+        # for the engineer to turn into a column reference. With no name at all, nothing can be selected yet.
         field_sql = _ident(entity_label) if _PLAIN_IDENTIFIER.fullmatch(entity_label) else entity_label
         acceptance_sql = (
             f"{_partition_note(target_spec, config)}"
@@ -824,12 +909,16 @@ def synthesize_ticket(
             f"FROM `{target_table_fq}`\n"
             f"{_where(_partition_filter(target_spec, config), f'{field_sql} IS NOT NULL')}"
             f"LIMIT 10"
-        )
+        ) if named or tokens else _NO_COLUMN_ACCEPTANCE
+
+    if user_sentence:
+        title = f"{_kind_label(feedback.kind)} (user report): {_code(user_sentence)}"
 
     digest = hashlib.sha256(f"{feedback.feedback_id}:{root_cause}:{entity_label}".encode("utf-8")).hexdigest()[:8]
     ticket_id = f"TKT-{digest.upper()}"
 
     job_ids = list(dict.fromkeys(([feedback.related_job_id] if feedback.related_job_id else []) + list(telemetry.related_job_ids)))
+    related_tables = [name[:256] for name in feedback.related_tables[:_MAX_RELATED_TABLES] if name.strip()]
 
     return SynthesizedTicket(
         ticket_id=ticket_id,
@@ -839,7 +928,9 @@ def synthesize_ticket(
         priority=priority,
         owner=owner,
         demand_evidence={
-            "unique_actors": telemetry.unique_actors,
+            # Telemetry may hold no event of the reporter's (a static key, or one outside the window), yet the report
+            # itself is one affected actor.
+            "unique_actors": max(telemetry.unique_actors, 1),
             "related_events_30d": telemetry.related_events_30d,
             "failed_query_count": telemetry.failed_query_count,
             "error_classes": list(telemetry.error_classes),
@@ -849,6 +940,7 @@ def synthesize_ticket(
             **({"impact": feedback.impact} if feedback.impact else {}),
             **({"goal": feedback.goal} if feedback.goal else {}),
             **({"suggested_grain": feedback.suggested_grain} if feedback.suggested_grain else {}),
+            **({"related_tables": related_tables} if related_tables else {}),
             **({"actor_provenance": actor_provenance} if actor_provenance else {}),
         },
         warehouse_reality={
