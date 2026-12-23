@@ -1943,17 +1943,19 @@ class ExecutableMetric:
         )
 
     def _mask_sql(self, mask: MetricFilterMask) -> str:
-        """`mask` as a projection: each row's bit for the value it holds, OR-ed over the rows aggregated (0 for none)."""
-        column = self.column_sql(mask.column)
+        """`mask` as a projection: each row's bit for the value it holds, OR-ed over the rows aggregated (0 for none).
+        A simple CASE names the column once, so ten 50-value filters on long column names stay far below
+        `max_sql_chars`. It stops at the first equal value, so on a case-insensitive collated column two spellings of
+        one value set only the first bit (accepted: such columns are rare, and the metric value is unaffected)."""
         cases = " ".join(
-            f"WHEN {column} = @{mask.parameter}[OFFSET({offset})] THEN {1 << bit}"
-            for bit, offset in enumerate(mask.offsets)
+            f"WHEN @{mask.parameter}[OFFSET({offset})] THEN {1 << bit}" for bit, offset in enumerate(mask.offsets)
         )
         name = exp.to_identifier(mask.name, quoted=True).sql(dialect="bigquery")
-        return f"COALESCE(BIT_OR(CASE {cases} ELSE 0 END), 0) AS {name}"
+        return f"COALESCE(BIT_OR(CASE {self.column_sql(mask.column)} {cases} ELSE 0 END), 0) AS {name}"
 
     def query(
-        self, start: datetime.date, end: datetime.date, request: MetricRequest | None = None,
+        self, start: datetime.date, end: datetime.date, request: MetricRequest | None = None, *,
+        include_masks: bool = True,
     ) -> tuple[str, tuple[MetricParameter, ...]]:
         """The one query `run_metric` runs for start..end, both days included, and its query parameters.
 
@@ -1962,7 +1964,8 @@ class ExecutableMetric:
         The table is read through `source_alias`, and every column is qualified with it. Without `group_by` or
         `date_grain` the query returns one row, the value and the number of rows it aggregated; with them, one row per
         group, ordered by the groups. Each filter with two or more distinct values adds its match bitmask
-        (`filter_masks`), computed from the rows already read: no column or byte more."""
+        (`filter_masks`), computed from the rows already read: no column or byte more. `include_masks=False` leaves
+        them out (the same query otherwise)."""
         for day in (start, end):
             if type(day) is not datetime.date:
                 raise TypeError(f"run_metric dates must be datetime.date (got {type(day).__name__})")
@@ -1982,7 +1985,7 @@ class ExecutableMetric:
             where.append(f"{self.column_sql(item.column)} {operator}")
             parameters.append(parameter)
         source = f"FROM {table} WHERE {' AND '.join(where)}"
-        masks = "".join(f", {self._mask_sql(mask)}" for mask in self.filter_masks(request))
+        masks = "".join(f", {self._mask_sql(mask)}" for mask in self.filter_masks(request)) if include_masks else ""
         if not request.grouped:
             return (
                 f"SELECT {self.expression_sql} AS {METRIC_VALUE_COLUMN}, COUNT(*) AS {METRIC_MATCHED_ROWS_COLUMN}{masks} "

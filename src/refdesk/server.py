@@ -318,6 +318,9 @@ class _CacheEntry:
     expires_at: float                   # `time.monotonic()` deadline for L3 hits
     data_as_of: datetime | None         # oldest base-table refresh, for each caller's own `stale`
     freshness_sla_seconds: int | None   # strictest contracted SLA, for each caller's own `stale`
+    # run_metric: each filter match bitmask OR-ed over every fetched row, by column name (`_fold_masks`). Never part
+    # of `payload`, so it costs no row and is never returned.
+    masks: dict[str, int] | None = None
 
     @property
     def size(self) -> int:
@@ -473,19 +476,42 @@ def _metric_value(value: Any) -> Any:
     return value
 
 
-def _unmatched_filter_values(masks: tuple[MetricFilterMask, ...], rows: list[dict[str, Any]]) -> dict[str, list[Any]]:
-    """Each multi-value filter's values that no row of `rows` held, by dimension, read from the rows' match bitmasks
-    (`MetricFilterMask`). Empty when every value matched, and when a row lacks its bitmask: never a false alarm."""
-    found: dict[str, list[Any]] = {}
+def _fold_masks(masks: tuple[MetricFilterMask, ...], rows: list[dict[str, Any]]) -> dict[str, int] | None:
+    """Each filter match bitmask (`MetricFilterMask`) OR-ed over `rows`, by column name. None when a row lacks one or
+    holds anything but an int (a bool included): no claim is better than a false one."""
+    folded: dict[str, int] = {}
     for mask in masks:
         bits = 0
         for row in rows:
             if type(row.get(mask.name)) is not int:
-                return {}
+                return None
             bits |= row[mask.name]
-        if missing := mask.unmatched(bits):
-            found[mask.column] = missing
-    return found
+        folded[mask.name] = bits
+    return folded
+
+
+def _unmatched_filter_values(masks: tuple[MetricFilterMask, ...], folded: dict[str, int] | None) -> dict[str, list[Any]]:
+    """Each multi-value filter's values that no fetched row held, by dimension, from the folded bitmasks
+    (`_fold_masks`). Empty when every value matched, and when there are no folded bitmasks to read."""
+    if folded is None or any(type(folded.get(mask.name)) is not int for mask in masks):
+        return {}
+    return {mask.column: missing for mask in masks if (missing := mask.unmatched(folded[mask.name]))}
+
+
+# Escaped in a note although JSON allows them raw: control characters, line separators and bidi controls, which could
+# hide or reorder the text around them. JSON itself escapes U+0000-U+001F, `"` and `\`.
+_NOTE_ESCAPED = re.compile("[\x7f-\x9f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]")
+MAX_NOTE_VALUE_CHARS = 60
+
+
+def _note_value(value: Any) -> str:
+    """A filter value as a note names it: JSON with non-ASCII text left readable (`"Zürich"`), a long string cut on a
+    character with an ellipsis, and control and bidi characters escaped."""
+    if not isinstance(value, str):
+        return json.dumps(value)
+    if len(value) > MAX_NOTE_VALUE_CHARS:
+        value = value[:MAX_NOTE_VALUE_CHARS] + "\u2026"
+    return _NOTE_ESCAPED.sub(lambda found: f"\\u{ord(found.group()):04x}", json.dumps(value, ensure_ascii=False))
 
 
 def _unmatched_fields(unmatched: dict[str, list[Any]]) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -496,7 +522,7 @@ def _unmatched_fields(unmatched: dict[str, list[Any]]) -> tuple[dict[str, Any], 
         if shown == MAX_LISTED_CHOICES:
             break
         named = values[:MAX_LISTED_CHOICES - shown]
-        parts.append(f"{column}: " + ", ".join(json.dumps(value)[:80] for value in named))
+        parts.append(f"{column}: " + ", ".join(_note_value(value) for value in named))
         shown += len(named)
     more = sum(len(values) for values in unmatched.values()) - shown
     note = f"{_METRIC_UNMATCHED_LEAD}: {'; '.join(parts)}{f' and {more} more' if more else ''}."
@@ -1493,9 +1519,11 @@ class GatewayRuntime:
         question_category: str,
         *,
         metric: ExecutableMetric | None = None,
-        shape: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        shape: Callable[[dict[str, Any], dict[str, int] | None], dict[str, Any]] | None = None,
         parameters: tuple[MetricParameter, ...] = (),
         oversize_hint: str = RUN_QUERY_OVERSIZE_HINT,
+        masks: tuple[MetricFilterMask, ...] = (),
+        fingerprint_sql: str | None = None,
     ) -> dict[str, Any]:
         """The guarded executor behind run_query and run_metric (see `run_query`).
 
@@ -1505,6 +1533,12 @@ class GatewayRuntime:
         before the size check and the log, which records the rows of that final result. Only such a query may hold
         query parameters (Layers 1 and 2 refuse them in run_query); `parameters` binds them, in the dry run and the job
         alike, and is part of the result cache key. `oversize_hint` ends the answer when not even zero rows fit.
+
+        `masks` are the compiled query's filter match bitmask columns. They are OR-ed over every fetched row and
+        removed from the rows and columns before any fit, so they never cost a row; the folded bits ride on the shared
+        entry, for fresh, cached and singleflight callers alike, and reach `shape` as its second argument (None when
+        max_rows cut the rows or a bitmask is missing). Telemetry fingerprints `fingerprint_sql` instead of `sql` when
+        given: the query without its bitmasks, so the length of a filter's list never splits one recurring query.
         """
         if parameters and metric is None:
             raise ValueError("Only a compiled metric query takes query parameters.")
@@ -1525,7 +1559,7 @@ class GatewayRuntime:
         )
         now_utc = datetime.now(timezone.utc)  # one instant for pinning, partition spans and `stale`
         log_fp = self.config.telemetry.log_sql_fingerprint
-        fp = sql_fingerprint(sql) if log_fp else ""
+        fp = sql_fingerprint(fingerprint_sql or sql) if log_fp else ""
         # Off (the default): failure events carry no SQL text at all, neither the query nor a parser or BigQuery
         # message quoting it, since a refused query often holds the very literal (an email) that refused it.
         log_sql = self.config.telemetry.log_refused_sql
@@ -1576,11 +1610,11 @@ class GatewayRuntime:
                 response["stale"] = (now_utc - entry.data_as_of).total_seconds() > entry.freshness_sla_seconds
             return response
 
-        def shaped(response: dict[str, Any]) -> dict[str, Any]:
+        def shaped(response: dict[str, Any], entry: _CacheEntry) -> dict[str, Any]:
             """This caller's result: the fitted response, or its `shape`, which must fit the result budget whole."""
             if shape is None:
                 return response
-            result = shape(response)
+            result = shape(response, entry.masks)
             if estimate_tool_result_bytes(result, stamp_reserve=self.stamp_reserve) > MAX_RESULT_BYTES:
                 raise ResponseTooLarge(oversize_hint)
             return result
@@ -1593,7 +1627,7 @@ class GatewayRuntime:
             response = _fit_query_rows(
                 personalize(response, entry, pinned_map), self.stamp_reserve, oversize_hint=oversize_hint,
             )
-            result = shaped(response)
+            result = shaped(response, entry)
             log_query(response, result, ast_facts, int((time.monotonic() - started) * 1000))
             return result
 
@@ -1664,10 +1698,17 @@ class GatewayRuntime:
             truncated_reason = "row_cap" if total_rows > len(rows) else None
             bq_cache_hit = bool(getattr(job, "cache_hit", False))
             freshness, data_as_of, sla_seconds = self._freshness(dry_facts, ast_facts, tool)
+            columns = [f.name for f in result.schema]
+            folded = None
+            if masks:  # read and removed before any fit: a bitmask never costs a row, and is never returned
+                folded = _fold_masks(masks, rows) if truncated_reason is None else None
+                hidden = {mask.name for mask in masks}
+                rows = [{key: value for key, value in row.items() if key not in hidden} for row in rows]
+                columns = [name for name in columns if name not in hidden]
 
             shared: dict[str, Any] = {
                 "job_id": job.job_id,
-                "columns": [f.name for f in result.schema],
+                "columns": columns,
                 "rows": rows,
                 "total_rows": total_rows,
                 "truncated": truncated_reason is not None,
@@ -1698,6 +1739,7 @@ class GatewayRuntime:
                 expires_at=t0 + self.config.limits.result_cache_s,
                 data_as_of=data_as_of,
                 freshness_sla_seconds=sla_seconds,
+                masks=folded,
             )
             job_stats = {"dry_run_bytes": dry_facts.bytes_processed, "slot_ms": int(getattr(job, "slot_millis", 0) or 0)}
 
@@ -1705,7 +1747,7 @@ class GatewayRuntime:
                 response = personalize(dict(shared), entry, pinned_map)
                 response["served_from"] = "bigquery_cache" if bq_cache_hit else "bigquery"
                 response = _fit_query_rows(response, self.stamp_reserve, oversize_hint=oversize_hint)
-                result = shaped(response)
+                result = shaped(response, entry)
                 log_query(response, result, ast_facts, query_ms, **job_stats)
                 return result
 
@@ -1735,7 +1777,8 @@ class GatewayRuntime:
             # Deterministic dates: CURRENT_DATE calls become the DATE literals they return at `now_utc`.
             pinned_sql, pinned_map = pin_current_date(sql, now_utc=now_utc)
             if log_fp:
-                fp = sql_fingerprint(pinned_sql)  # literals are stripped, so pinned days cluster together
+                # Literals are stripped, so pinned days cluster together.
+                fp = sql_fingerprint(fingerprint_sql or pinned_sql)
 
             # Layer 2: AST table & column extraction
             ast_facts = analyze_sql_ast(
@@ -2064,7 +2107,11 @@ class GatewayRuntime:
             raise ToolError(f"Metric query rejected: {exc}") from exc
         sql, parameters = compiled.query(start, end, request)
         masks = compiled.filter_masks(request)
-        mask_names = {mask.name for mask in masks}
+        # Telemetry fingerprints the query without its bitmasks, whose length follows the filters' lists. Bitmasks
+        # that would take the query past the operator's `max_sql_chars` are left out: no claim beats no answer.
+        plain = compiled.query(start, end, request, include_masks=False)[0] if masks else sql
+        if len(sql) > self.config.limits.max_sql_chars:
+            sql, masks = plain, ()
         head = {**head, **({"filters": echoed} if echoed else {})}
 
         def job_fields(response: dict[str, Any]) -> dict[str, Any]:
@@ -2078,7 +2125,7 @@ class GatewayRuntime:
                 if key in response
             }
 
-        def scalar(response: dict[str, Any]) -> dict[str, Any]:
+        def scalar(response: dict[str, Any], folded: dict[str, int] | None) -> dict[str, Any]:
             # An aggregate without GROUP BY returns exactly one row. A row cut for size, or any other shape, is an
             # error, fresh or cached: a missing row must never read as a null metric.
             if response["truncated_reason"] == "response_size_cap":
@@ -2100,25 +2147,22 @@ class GatewayRuntime:
             if matched == 0:
                 return result({"note": METRIC_NO_MATCH_NOTE} if echoed else {})
             # Rows matched: name each multi-value filter's values that none of them held, as fully as fits.
-            for extra in _unmatched_fields(unmatched) if (unmatched := _unmatched_filter_values(masks, rows)) else ():
+            for extra in _unmatched_fields(unmatched) if (unmatched := _unmatched_filter_values(masks, folded)) else ():
                 if estimate_tool_result_bytes(result(extra), stamp_reserve=self.stamp_reserve) <= MAX_RESULT_BYTES:
                     return result(extra)
             return result({})
 
-        def grouped(response: dict[str, Any]) -> dict[str, Any]:
-            # Each group's value as the scalar shape writes it: NaN and infinities as text, never JSON null. The match
-            # bitmasks are read here and never returned.
+        def grouped(response: dict[str, Any], folded: dict[str, int] | None) -> dict[str, Any]:
+            # Each group's value as the scalar shape writes it: NaN and infinities as text, never JSON null.
             rows = [
-                {
-                    key: _metric_value(value) if key == METRIC_VALUE_COLUMN else value
-                    for key, value in row.items() if key not in mask_names
-                }
+                {**row, METRIC_VALUE_COLUMN: _metric_value(row[METRIC_VALUE_COLUMN])} if METRIC_VALUE_COLUMN in row
+                else row
                 for row in response["rows"]
             ]
             total = response["total_rows"]
             out = {
-                **head, "columns": [name for name in response["columns"] if name not in mask_names], "rows": rows,
-                "total_rows": total, "truncated": response["truncated"], "truncated_reason": response["truncated_reason"],
+                **head, "columns": response["columns"], "rows": rows, "total_rows": total,
+                "truncated": response["truncated"], "truncated_reason": response["truncated_reason"],
                 **job_fields(response),
             }
             if total == 0 and echoed:
@@ -2138,7 +2182,7 @@ class GatewayRuntime:
             # Only every group tells which values matched no row: a value missing from a cut result may be in a group
             # that was cut. The values are kept only in a result that still holds every group; the note alone may
             # cost a group, since it is true of all of them.
-            if rows and not response["truncated"] and (unmatched := _unmatched_filter_values(masks, response["rows"])):
+            if rows and not response["truncated"] and (unmatched := _unmatched_filter_values(masks, folded)):
                 listed, lead = _unmatched_fields(unmatched)
                 try:
                     result = fitted(listed)
@@ -2155,11 +2199,11 @@ class GatewayRuntime:
         if not request.grouped:
             return self._run_sql(
                 sql, 1, "kpi_lookup", metric=compiled, shape=scalar, parameters=parameters,
-                oversize_hint=RUN_METRIC_OVERSIZE_HINT,
+                oversize_hint=RUN_METRIC_OVERSIZE_HINT, masks=masks, fingerprint_sql=plain,
             )
         return self._run_sql(
             sql, max_rows, "kpi_lookup", metric=compiled, shape=grouped, parameters=parameters,
-            oversize_hint=RUN_METRIC_GROUPED_OVERSIZE_HINT,
+            oversize_hint=RUN_METRIC_GROUPED_OVERSIZE_HINT, masks=masks, fingerprint_sql=plain,
         )
 
     def _smallest_metric_result(self, head: dict[str, Any], request: MetricRequest) -> int:

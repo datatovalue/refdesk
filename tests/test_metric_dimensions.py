@@ -521,8 +521,8 @@ def test_the_compiled_query_binds_values_as_typed_parameters(estate):
     )
     # The two-value filter also reports which of its values matched a row: a bit per value, from the same rows.
     mask = (
-        f"COALESCE(BIT_OR(CASE WHEN {src}.`country` = @p1[OFFSET(0)] THEN 1 WHEN {src}.`country` = @p1[OFFSET(1)] "
-        "THEN 2 ELSE 0 END), 0) AS `_refdesk_fmask_1`"
+        f"COALESCE(BIT_OR(CASE {src}.`country` WHEN @p1[OFFSET(0)] THEN 1 WHEN @p1[OFFSET(1)] THEN 2 ELSE 0 END), 0) "
+        "AS `_refdesk_fmask_1`"
     )
     assert sql == (
         f"SELECT SUM({src}.`net_revenue_eur`) AS metric_value, COUNT(*) AS _refdesk_matched_rows, {mask} {where}"
@@ -1264,7 +1264,7 @@ def test_unmatched_values_of_a_bool_dimension_are_typed_parameters():
     assert result["unmatched_filter_values"] == {"is_promo": [False]}
     assert result["note"] == UNMATCHED_LEAD + ": is_promo: false."
     ((_, executed),) = [(dry, sql) for dry, sql in bq.executed_sql if not dry]
-    assert "`__refdesk_src`.`is_promo` = @p0[OFFSET(0)] THEN 1 WHEN `__refdesk_src`.`is_promo` = @p0[OFFSET(1)] THEN 2" in executed
+    assert "CASE `__refdesk_src`.`is_promo` WHEN @p0[OFFSET(0)] THEN 1 WHEN @p0[OFFSET(1)] THEN 2 ELSE 0 END" in executed
     (param,) = bq.job_configs[0].query_parameters
     assert (param.name, param.array_type, param.values) == ("p0", "BOOL", [True, False])
     no_mask_leaks(result)
@@ -1324,7 +1324,8 @@ def test_the_bitmask_columns_are_flat_and_strict_flat_schema_serves_them(estate,
         assert result["unmatched_filter_values"] == {"channel": ["TYPO"]} and result["served_from"] == "bigquery"
         no_mask_leaks(result)
     executed = [sql for sql, config in wh.sent if not getattr(config, "dry_run", False)]
-    assert len(executed) == 2 and all("BIT_OR(CASE WHEN" in sql for sql in executed)
+    simple_case = "BIT_OR(CASE `__refdesk_src`.`channel` WHEN @p0[OFFSET(0)] THEN 1 WHEN @p0[OFFSET(1)] THEN 2 ELSE 0 END)"
+    assert len(executed) == 2 and all(simple_case in sql for sql in executed)
 
 
 def test_the_bitmask_never_takes_a_group_by_dimensions_name():
@@ -1356,7 +1357,8 @@ def test_each_distinct_value_gets_one_bit_up_to_the_fiftieth():
     many = query_guard.MetricFilter("channel", "STRING", tuple(f"v{i}" for i in range(50)), True)
     (wide,) = query_guard.ExecutableMetric.filter_masks(compiled, query_guard.MetricRequest(filters=(many,)))
     sql = query_guard.ExecutableMetric._mask_sql(compiled, wide)
-    assert f"= @p0[OFFSET(49)] THEN {2**49} ELSE 0 END" in sql and 2**49 < 2**63 - 1 and str(2**50) not in sql
+    assert sql.startswith("COALESCE(BIT_OR(CASE `s`.`channel` WHEN @p0[OFFSET(0)] THEN 1 WHEN @p0[OFFSET(1)] THEN 2 ")
+    assert f" WHEN @p0[OFFSET(49)] THEN {2**49} ELSE 0 END" in sql and 2**49 < 2**63 - 1 and str(2**50) not in sql
 
 
 def _unmatched_gateway(rows: list[dict]):
@@ -1415,3 +1417,143 @@ def test_a_long_unmatched_list_never_breaks_the_64_kib_cap():
         assert (len(grouped["rows"]), grouped["truncated"]) == (count, False)
         assert "unmatched_filter_values" not in grouped and grouped["note"] == UNMATCHED_UNLISTED
         assert size(grouped, stamp_reserve=rt.stamp_reserve) <= cap
+
+
+def _fresh_and_cached(rows: list[dict], cfg: GatewayConfig | None = None, **kwargs) -> tuple[dict, dict]:
+    """A run_metric call made twice: once from BigQuery, once from the shared cache, both inside the 64 KiB cap."""
+    bq = FakeBQClient(rows=rows, referenced_tables=[ORDERS_REF])
+    rt = GatewayRuntime(cfg or _acme_with_dimensions(), bq_client=bq)
+    fresh = as_groups(MARKETING, rt.run_metric, "net_revenue", **kwargs)
+    cached = as_groups(MARKETING, rt.run_metric, "net_revenue", **kwargs)
+    assert (fresh["served_from"], cached["served_from"]) == ("bigquery", "refdesk_cache")
+    assert len([sql for dry, sql in bq.executed_sql if not dry]) == 1
+    for result in (fresh, cached):
+        no_mask_leaks(result)
+        assert refdesk.mcp_common.estimate_tool_result_bytes(result, stamp_reserve=rt.stamp_reserve) <= (
+            refdesk.server.MAX_RESULT_BYTES
+        )
+    return fresh, cached
+
+
+def _day_channel_rows() -> list[dict]:
+    """90 days x 4 channels, filtered on two countries that both matched: 360 groups that fit 64 KiB only without
+    the bitmask column."""
+    first = dt.date(2026, 5, 1)
+    return [
+        {"date_bucket": first + dt.timedelta(days=day), "channel": channel, "metric_value": Decimal("1234.56"),
+         "_refdesk_fmask_0": bits}
+        for day in range(90) for channel, bits in (("email", 3), ("organic", 3), ("paid_search", 1), ("social", 2))
+    ]
+
+
+def _country_rows(bits: int) -> list[dict]:
+    """650 short country groups, filtered on two channels: they fit 64 KiB only without the bitmask column."""
+    return [{"country": f"C{i:03d}", "metric_value": 12345, "_refdesk_fmask_0": bits} for i in range(650)]
+
+
+@pytest.mark.parametrize("rows, request_args", [
+    (_day_channel_rows(), {"start_date": "2026-05-01", "end_date": "2026-07-29", "date_grain": "day",
+                           "group_by": ["channel"], "filters": [{"column": "country", "values": ["NL", "BE"]}]}),
+    (_country_rows(3), {"start_date": NOV[0], "end_date": NOV[1], "group_by": ["country"],
+                        "filters": [{"column": "channel", "values": ["email", "organic"]}]}),
+], ids=["360-day-channel-groups", "650-country-groups"])
+def test_the_hidden_bitmask_never_costs_a_group_that_fits(rows, request_args):
+    fresh, cached = _fresh_and_cached(rows, max_rows=1000, **request_args)
+    expected = [{key: value for key, value in row.items() if key != "_refdesk_fmask_0"} for row in rows]
+    for result in (fresh, cached):
+        assert (len(result["rows"]), result["total_rows"], result["truncated"]) == (len(rows), len(rows), False)
+        assert [{**row, "date_bucket": dt.date.fromisoformat(row["date_bucket"])} if "date_bucket" in row else row
+                for row in result["rows"]] == [
+            {**row, "metric_value": str(row["metric_value"])} if isinstance(row["metric_value"], Decimal) else row
+            for row in expected
+        ]
+        assert "unmatched_filter_values" not in result and "note" not in result
+    assert fresh["rows"] == cached["rows"]
+
+
+def test_a_many_group_partial_match_reports_its_unmatched_values_fresh_and_cached():
+    fresh, cached = _fresh_and_cached(
+        _country_rows(1), start_date=NOV[0], end_date=NOV[1], group_by=["country"], max_rows=1000,
+        filters=[{"column": "channel", "values": ["email", "TYPO"]}],
+    )
+    for result in (fresh, cached):
+        assert (len(result["rows"]), result["truncated"]) == (650, False)
+        assert result["unmatched_filter_values"] == {"channel": ["TYPO"]}
+        assert result["note"] == UNMATCHED_LEAD + ': channel: "TYPO".'
+    scalar = [{"metric_value": 4, "_refdesk_matched_rows": 2, "_refdesk_fmask_0": 1}]
+    for result in _fresh_and_cached(scalar, start_date=NOV[0], end_date=NOV[1],
+                                    filters=[{"column": "channel", "values": ["email", "TYPO"]}]):
+        assert result["unmatched_filter_values"] == {"channel": ["TYPO"]} and result["value"] == 4
+
+
+def _long_dimensions() -> list[str]:
+    """Ten dimension names at the published 160-character limit of a filter's `column`."""
+    return [f"d{i}_" + "x" * (refdesk.semantic.MAX_LOOKUP_QUERY_CHARS - 3) for i in range(10)]
+
+
+def test_the_largest_published_filter_shape_compiles_well_under_the_sql_limit():
+    names = _long_dimensions()
+    cfg = with_orders_columns(_acme_with_dimensions(), *(dim(name) for name in names))
+    row = {"metric_value": 4, "_refdesk_matched_rows": 2, **{f"_refdesk_fmask_{i}": 2**50 - 1 for i in range(10)}}
+    bq = FakeBQClient(rows=[row], referenced_tables=[ORDERS_REF])
+    rt = GatewayRuntime(cfg, bq_client=bq)
+    filters = [{"column": name, "values": [f"v{j:02d}" for j in range(50)]} for name in names]
+    result = as_groups(MARKETING, rt.run_metric, "net_revenue", *NOV, filters=filters)
+    assert result["value"] == 4 and "unmatched_filter_values" not in result
+    ((_, executed),) = [(dry, sql) for dry, sql in bq.executed_sql if not dry]
+    # Each bitmask names its column once: 10 filters x 50 values stay a fraction of the default 100,000 characters.
+    assert executed.count("BIT_OR(CASE ") == 10 and cfg.limits.max_sql_chars == 100_000
+    assert len(executed) < 25_000
+    query_guard.check_sql_text(executed, max_chars=cfg.limits.max_sql_chars, allow_parameters=True)
+
+
+@pytest.mark.parametrize("group_by, rows", [
+    ([], [{"metric_value": 4, "_refdesk_matched_rows": 2}]),
+    (["country"], [{"country": "NL", "metric_value": 4}]),
+], ids=["scalar", "grouped"])
+def test_bitmasks_that_would_pass_the_operators_sql_limit_are_left_out(group_by, rows):
+    filters = [{"column": "channel", "values": ["email", "TYPO"]}]
+    compiled = query_guard.check_executable_metrics(_acme_with_dimensions())["metric:commerce/net_revenue"]
+    dims = query_guard.metric_dimensions(compiled.table)
+    days = (dt.date.fromisoformat(NOV[0]), dt.date.fromisoformat(NOV[1]))
+    masked, _ = compiled.query(*days, query_guard.metric_request(compiled, dims, filters=filters, group_by=group_by))
+    plain, _ = compiled.query(*days, query_guard.metric_request(compiled, dims, group_by=group_by, filters=[
+        {"column": "channel", "values": ["email"]},  # one value: the same query without a bitmask
+    ]))
+    assert "_refdesk_fmask" in masked and "_refdesk_fmask" not in plain
+    cfg = _acme_with_dimensions()
+    cap = (len(plain) + len(masked)) // 2  # the query fits; its bitmask would not
+    cfg = dataclasses.replace(cfg, limits=dataclasses.replace(cfg.limits, max_sql_chars=cap))
+    bq = FakeBQClient(rows=rows, referenced_tables=[ORDERS_REF])
+    result = as_groups(MARKETING, GatewayRuntime(cfg, bq_client=bq).run_metric, "net_revenue", *NOV,
+                       filters=filters, group_by=group_by)
+    assert "unmatched_filter_values" not in result and "note" not in result
+    assert result["value"] == 4 if not group_by else result["rows"] == [{"country": "NL", "metric_value": 4}]
+    ((_, executed),) = [(dry, sql) for dry, sql in bq.executed_sql if not dry]
+    assert "_refdesk_fmask" not in executed and len(executed) <= cap
+
+
+def test_one_filter_column_keeps_one_fingerprint_whatever_its_list_length(events):
+    bq = FakeBQClient(rows=[{"metric_value": 4, "_refdesk_matched_rows": 2}], referenced_tables=[ORDERS_REF])
+    rt = GatewayRuntime(_acme_with_dimensions(), bq_client=bq)
+    for values in (["email"], ["email", "organic"], ["email", "organic", "TYPO"]):
+        as_groups(MARKETING, rt.run_metric, "net_revenue", *NOV, filters=[{"column": "channel", "values": values}])
+    as_groups(MARKETING, rt.run_metric, "net_revenue", *NOV, filters=[{"column": "country", "values": ["NL", "BE"]}])
+    executed = [sql for dry, sql in bq.executed_sql if not dry]
+    assert len(set(executed)) == 4  # the bitmasks differ, so the query texts do
+    channel_1, channel_2, channel_3, country = [e["sql_fingerprint"] for e in events if e.get("event") == "query"]
+    assert channel_1 == channel_2 == channel_3 != country
+    valid_telemetry(events)
+
+
+def test_the_note_shows_non_ascii_values_legibly_and_escapes_control_characters():
+    long = "Ünïcödé-" * 12  # 96 characters
+    values = ["email", "Zürich", long, "a\u202eb\x85c\x07"]
+    row = {"metric_value": 4, "_refdesk_matched_rows": 2, "_refdesk_fmask_0": 1}
+    rt = GatewayRuntime(_acme_with_dimensions(), bq_client=FakeBQClient(rows=[row], referenced_tables=[ORDERS_REF]))
+    result = as_groups(MARKETING, rt.run_metric, "net_revenue", *NOV, filters=[{"column": "channel", "values": values}])
+    assert result["unmatched_filter_values"] == {"channel": values[1:]}
+    assert result["note"] == (
+        UNMATCHED_LEAD + ': channel: "Zürich", "' + long[:60] + '\u2026", "a\\u202eb\\u0085c\\u0007".'
+    )
+    assert "\u202e" not in result["note"] and "\x85" not in result["note"]
