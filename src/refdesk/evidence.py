@@ -558,10 +558,12 @@ def synthesize_with_metadata(
 ) -> SynthesizedTicket:
     tokens = extract_search_tokens(feedback)
     probe_executed = probe_client is not None and bool(tokens)
-    matches, truncated = probe_bigquery_columns_live(probe_client, config, tokens) if probe_executed else ([], False)
+    matches, truncated, note = (
+        probe_bigquery_columns_live(probe_client, config, tokens) if probe_executed else ([], False, "")
+    )
     return synthesize_ticket(
         config=config, feedback=feedback, telemetry=telemetry, warehouse_matches=matches,
-        probe_executed=probe_executed, probe_truncated=truncated,
+        probe_executed=probe_executed, probe_truncated=truncated, probe_note=note,
     )
 
 

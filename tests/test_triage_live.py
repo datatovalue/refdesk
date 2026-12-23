@@ -11,8 +11,10 @@ from zipfile import ZipFile
 
 import jsonschema
 import pytest
+import requests
 import sqlglot
-from google.api_core.exceptions import Forbidden, NotFound
+from google.api_core.exceptions import BadRequest, Forbidden, NotFound, ServiceUnavailable
+from google.auth.exceptions import RefreshError
 from google.cloud import bigquery
 from sqlglot import exp
 from sqlglot.executor import execute
@@ -607,7 +609,7 @@ def test_query_rows_passes_the_configured_triage_cap_unchanged():
 def test_column_probe_parameterizes_escaped_like_and_reports_truncation(count):
     bq = FakeBigQuery([COLUMN] * count)
     config = replace(CONFIG, triage=TriageConfig(max_bytes_billed_gib=0.25))
-    matches, truncated = probe_bigquery_columns_live(bq, config, ["cache_hit_count", r"part%\_suffix"])
+    matches, truncated, note = probe_bigquery_columns_live(bq, config, ["cache_hit_count", r"part%\_suffix"])
     sql, params = _parameters(bq.calls[0], cap=2**28)
     assert "`data-project.region-eu.INFORMATION_SCHEMA.COLUMNS`" in sql
     assert "LIMIT 51" in sql
@@ -617,6 +619,7 @@ def test_column_probe_parameterizes_escaped_like_and_reports_truncation(count):
     assert "cache_hit_count" not in sql
     assert len(matches) == 50
     assert truncated is (count > 50)
+    assert note == ""
     assert bq.result_timeouts == [30]
 
 
@@ -663,6 +666,199 @@ def test_incomplete_probe_cannot_claim_absence(executed, truncated, notice):
     assert notice in text
     assert "verified absent" not in text
     assert "No matching columns or tables found" not in text
+
+
+STAGING_AREA = ("data-project", "staging_area")
+FALLBACK_CONFIG = replace(CONFIG, allowed_datasets=((TARGET.project, TARGET.dataset), STAGING_AREA))
+REGION_VIEW = "data-project.region-eu.INFORMATION_SCHEMA.COLUMNS"
+# BigQuery's own refusal text names the caller; the ticket may be published, so it must never carry it.
+LEAKY_IDENTITY = "sentinel-caller-7731@example.com"
+
+
+def _refused(what="Table data-project:region-eu.INFORMATION_SCHEMA.COLUMNS"):
+    return Forbidden(
+        f"Access Denied: {what}: User does not have permission to query {what}, or perhaps it does not exist. "
+        f"User: {LEAKY_IDENTITY}",
+        errors=[{"reason": "accessDenied", "message": f"denied for {LEAKY_IDENTITY}"}],
+    )
+
+
+class SubmitFailsBigQuery(FakeBigQuery):
+    """A client whose `query()` itself raises, as a transport error at job submission does."""
+
+    def __init__(self, error):
+        super().__init__()
+        self.error = error
+
+    def query(self, sql, *, job_config=None, timeout=None):
+        self.calls.append((sql, job_config, timeout))
+        raise self.error
+
+
+def _views(bq):
+    return [re.search(r"FROM `([^`]+)`", sql).group(1) for sql, _, _ in bq.calls]
+
+
+def _limits(bq):
+    return [int(re.search(r"LIMIT (\d+)", sql).group(1)) for sql, _, _ in bq.calls]
+
+
+def test_a_refused_region_probe_falls_back_to_each_allowed_dataset():
+    upstream_row = dict(COLUMN, table_schema="staging_area", table_name="events")
+    bq = FakeBigQuery(_refused(), [COLUMN], [upstream_row])
+    matches, truncated, note = probe_bigquery_columns_live(bq, FALLBACK_CONFIG, ["cache_hit_count"])
+    assert _views(bq) == [REGION_VIEW, "data-project.curated.INFORMATION_SCHEMA.COLUMNS",
+                          "data-project.staging_area.INFORMATION_SCHEMA.COLUMNS"]
+    assert _limits(bq) == [51, 51, 50]  # stops at 51 matches in total
+    for call in bq.calls:  # each per-dataset read is parameterized and byte-capped like the region read
+        sql, params = _parameters(call)
+        assert params["patterns"].values == [r"%cache\_hit\_count%"] and "cache_hit_count" not in sql
+    # Sorted by dataset, table, column whatever order the datasets answered in.
+    assert [(m.dataset, m.table, m.column) for m in matches] == [
+        ("curated", "activity", "cache_hit_count"), ("staging_area", "events", "cache_hit_count"),
+    ]
+    assert not truncated
+    assert f"(`{REGION_VIEW}`) was refused (403)" in note
+    assert "roles/bigquery.metadataViewer on `data-project`" in note
+    assert "Only the allowed datasets were probed (`data-project.curated`, `data-project.staging_area`)" in note
+    assert "were not checked" in note and LEAKY_IDENTITY not in note
+
+    from refdesk.evidence import synthesize_with_metadata
+
+    bq = FakeBigQuery(_refused(), [COLUMN], [upstream_row])
+    ticket = synthesize_with_metadata(FALLBACK_CONFIG, FEEDBACK, TelemetryEvidence(), bq)
+    jsonschema.validate(ticket.to_dict(), json.loads((ROOT / "schemas/ticket.v1.schema.json").read_text()))
+    assert ticket.root_cause == "unexposed_existing_column"  # the fallback's match on the target still counts
+    assert ticket.warehouse_reality["probe_note"] == note
+    assert ticket.warehouse_reality["probe_skipped"] is False
+    body = ticket.to_markdown()
+    assert "roles/bigquery.metadataViewer" in body and "Only the allowed datasets were probed" in body
+    assert "No matching columns found" not in body
+    assert LEAKY_IDENTITY not in body and LEAKY_IDENTITY not in json.dumps(ticket.to_dict())
+
+
+def test_a_fallback_that_finds_nothing_cannot_claim_the_column_is_missing():
+    """Upstream datasets outside `allowed_datasets` were never checked, so zero matches is not absence."""
+    from refdesk.evidence import synthesize_with_metadata
+
+    ticket = synthesize_with_metadata(FALLBACK_CONFIG, FEEDBACK, TelemetryEvidence(), FakeBigQuery(_refused(), [], []))
+    assert ticket.root_cause == "unknown"
+    assert ticket.warehouse_reality["matches"] == []
+    assert "Only the allowed datasets were probed" in ticket.warehouse_reality["probe_note"]
+    assert ticket.acceptance_sql == ""
+    body = ticket.to_markdown()
+    assert "were not checked" in body and "No matching columns found" not in body
+    assert "Only the allowed datasets were probed" in ticket.proposed_changes[0]["snippet"]
+
+
+def test_refused_datasets_still_build_a_ticket_that_names_the_missing_role(monkeypatch, capsys, tmp_path):
+    from refdesk.evidence import synthesize_with_metadata
+
+    bq = FakeBigQuery(_refused(), _refused("Dataset data-project:curated"), NotFound("Not found: Dataset staging_area"))
+    matches, truncated, note = probe_bigquery_columns_live(bq, FALLBACK_CONFIG, ["cache_hit_count"])
+    assert (matches, truncated) == ([], False)
+    assert len(bq.calls) == 3
+    assert "Refused (403, needs roles/bigquery.metadataViewer on the dataset or project): `data-project.curated`." in note
+    assert "Could not be read: `data-project.staging_area` (NotFound)." in note
+    assert "No column metadata was read: grant roles/bigquery.metadataViewer on `data-project`" in note
+    assert "Only the allowed datasets were probed" not in note and LEAKY_IDENTITY not in note
+
+    ticket = synthesize_with_metadata(
+        FALLBACK_CONFIG, FEEDBACK, TelemetryEvidence(),
+        FakeBigQuery(_refused(), _refused("Dataset data-project:curated"), _refused("Dataset data-project:staging_area")),
+    )
+    jsonschema.validate(ticket.to_dict(), json.loads((ROOT / "schemas/ticket.v1.schema.json").read_text()))
+    assert ticket.root_cause == "unknown" and ticket.title
+    assert "`data-project.curated`, `data-project.staging_area`" in ticket.warehouse_reality["probe_note"]
+    assert "roles/bigquery.metadataViewer" in ticket.to_markdown()
+
+
+@pytest.mark.parametrize("at_submit", [False, True])
+@pytest.mark.parametrize("error", [
+    pytest.param(requests.exceptions.ConnectionError("connection reset"), id="requests"),
+    pytest.param(TimeoutError("job.result timed out"), id="timeout"),
+    pytest.param(ServiceUnavailable("backend"), id="503"),
+    pytest.param(BadRequest("Query exceeded limit for bytes billed", errors=[{"reason": "bytesBilledLimitExceeded"}]),
+                 id="byte-cap"),
+    pytest.param(RefreshError("token expired"), id="auth"),
+    pytest.param(Forbidden("Exceeded rate limits", errors=[{"reason": "quotaExceeded"}]), id="quota-403"),
+])
+def test_a_failed_metadata_probe_is_a_note_never_a_traceback(error, at_submit):
+    from refdesk.evidence import synthesize_with_metadata
+
+    bq = SubmitFailsBigQuery(error) if at_submit else FakeBigQuery(error)
+    matches, truncated, note = probe_bigquery_columns_live(bq, FALLBACK_CONFIG, ["cache_hit_count"])
+    assert (matches, truncated) == ([], False)
+    assert len(bq.calls) == 1  # only an access-denied 403 falls back to the per-dataset views
+    assert note.startswith(f"The warehouse metadata probe {'was refused' if isinstance(error, Forbidden) else 'failed'} "
+                           f"({type(error).__name__}")
+    assert note.endswith("no column metadata was read.")
+    assert "roles/bigquery.metadataViewer" not in note  # not a permission problem
+    assert str(error) not in note  # class and reason codes only, never the message
+    for reason in ("bytesBilledLimitExceeded", "quotaExceeded"):
+        assert (reason in note) is (reason in repr(getattr(error, "errors", "")))
+
+    retry = SubmitFailsBigQuery(error) if at_submit else FakeBigQuery(error)
+    ticket = synthesize_with_metadata(FALLBACK_CONFIG, FEEDBACK, TelemetryEvidence(), retry)
+    assert ticket.root_cause == "unknown"
+    assert ticket.warehouse_reality["probe_note"] == note
+    assert note in ticket.to_markdown()
+
+
+def test_the_fallback_stops_at_51_matches_and_counts_unprobed_datasets():
+    config = replace(FALLBACK_CONFIG, allowed_datasets=(
+        (TARGET.project, TARGET.dataset), STAGING_AREA, ("data-project", "third"),
+    ))
+    rows = [dict(COLUMN, table_name=f"t{i:02d}") for i in range(30)]
+    bq = FakeBigQuery(_refused(), rows, rows[:21])
+    matches, truncated, note = probe_bigquery_columns_live(bq, config, ["cache_hit_count"])
+    assert _limits(bq) == [51, 51, 21]
+    assert len(bq.calls) == 3  # the third dataset is never read once 51 matches are in
+    assert (len(matches), truncated) == (50, True)
+    assert "1 more allowed dataset(s) were not probed." in note
+
+    ticket = synthesize_ticket(config=config, feedback=FEEDBACK, telemetry=TelemetryEvidence(), warehouse_matches=matches,
+                               probe_truncated=truncated, probe_note=note)
+    body = ticket.to_markdown()
+    assert "were not probed." in body and "truncated to 50 matches" in body
+
+
+def test_an_invalid_allowed_dataset_is_never_spliced_into_sql():
+    config = replace(FALLBACK_CONFIG, allowed_datasets=(("data-project", "bad` UNION SELECT 1 --"), STAGING_AREA))
+    bq = FakeBigQuery(_refused(), [])
+    _, _, note = probe_bigquery_columns_live(bq, config, ["cache_hit_count"])
+    assert _views(bq) == [REGION_VIEW, "data-project.staging_area.INFORMATION_SCHEMA.COLUMNS"]
+    assert all("UNION" not in sql for sql, _, _ in bq.calls)
+    assert "`data-project.bad UNION SELECT 1 --` (not a valid dataset reference)" in note
+
+
+@pytest.mark.parametrize("source", ["feedback-json", "latest"])
+def test_synth_ticket_live_bq_without_metadata_viewer_exits_zero_with_the_permission_note(
+    source, monkeypatch, capsys, tmp_path,
+):
+    monkeypatch.setattr("refdesk.cli.load_gateway_config", lambda _: FALLBACK_CONFIG)
+    probe = [_refused(), _refused("Dataset data-project:curated"), _refused("Dataset data-project:staging_area")]
+    if source == "latest":
+        args = ["--latest"]
+        bq = FakeBigQuery([ROW], [{"client": "shared", "event": "query", "job_id": FEEDBACK.related_job_id}], [], *probe)
+    else:
+        feedback = tmp_path / "feedback.json"
+        feedback.write_text(json.dumps({k: v for k, v in ROW.items() if v is not None and k != "timestamp"}))
+        args = ["--feedback-json", str(feedback)]
+        bq = FakeBigQuery(*probe)
+    monkeypatch.setattr(bigquery, "Client", lambda **_: bq)
+    _run("synth-ticket", "--config", "unused", *args, "--live-bq", "--format", "json")
+    ticket = json.loads(capsys.readouterr().out)
+    assert ticket["root_cause"] == "unknown"
+    assert "roles/bigquery.metadataViewer" in ticket["warehouse_reality"]["probe_note"]
+    assert LEAKY_IDENTITY not in json.dumps(ticket)
+    assert REGION_VIEW in _views(bq)
+
+    bq.results = iter([*([[ROW], [], []] if source == "latest" else []), *probe[:1], [], []])
+    _run("synth-ticket", "--config", "unused", *args, "--live-bq")
+    body = capsys.readouterr().out
+    assert "roles/bigquery.metadataViewer" in body and "Only the allowed datasets were probed" in body
+    assert "Traceback" not in body
 
 
 def test_dataset_layer_override_and_clean_room_tokens():
@@ -788,7 +984,7 @@ def test_uncontracted_probe_match_requires_privacy_and_grain_review(on_target):
         "classified_data", "forbid", "column", personal_data_ne_none=True,
     ),))
     row = COLUMN if on_target else dict(COLUMN, table_schema="upstream", table_name="source")
-    matches, truncated = probe_bigquery_columns_live(FakeBigQuery([row]), config, ["cache_hit_count"])
+    matches, truncated, _ = probe_bigquery_columns_live(FakeBigQuery([row]), config, ["cache_hit_count"])
     assert not truncated
     assert [match.personal_data for match in matches] == ["unclassified"]
     ticket = _ticket(matches, config=config)
@@ -808,7 +1004,7 @@ def test_an_upstream_contracts_unclassified_label_is_carried_into_the_proposed_c
         columns=() if contract_label is None else (ColumnSpec("cache_hit_count", "INT64", personal_data=contract_label),),
     )
     config = replace(CONFIG, tables=(TARGET, upstream))
-    matches, _ = probe_bigquery_columns_live(
+    matches, _, _ = probe_bigquery_columns_live(
         FakeBigQuery([dict(COLUMN, table_schema="upstream", table_name="source")]), config, ["cache_hit_count"])
     assert [match.personal_data for match in matches] == ["unclassified"]  # shown as before, labelled or not
     ticket = _ticket(matches, config=config)
@@ -823,7 +1019,7 @@ def test_confirmed_privacy_classification_still_restricts_synthesis():
     config = replace(CONFIG, tables=(target,), policies=(PolicyRule(
         "classified_data", "forbid", "column", personal_data_ne_none=True,
     ),))
-    matches, _ = probe_bigquery_columns_live(FakeBigQuery([COLUMN]), config, ["cache_hit_count"])
+    matches, _, _ = probe_bigquery_columns_live(FakeBigQuery([COLUMN]), config, ["cache_hit_count"])
     assert matches[0].personal_data == "pii"
     assert _ticket(matches, config=config).root_cause == "policy_restricted"
 

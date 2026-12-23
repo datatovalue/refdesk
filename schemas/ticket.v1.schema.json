@@ -54,6 +54,10 @@
         "searched_tokens": { "type": "array", "items": { "type": "string" } },
         "probe_truncated": { "type": "boolean" },
         "probe_skipped": { "type": "boolean" },
+        "probe_note": {
+          "description": "Why the metadata probe is incomplete: a refused or failed INFORMATION_SCHEMA read, and which datasets were probed instead.",
+          "type": "string"
+        },
         "matches": {
           "type": "array",
           "items": {

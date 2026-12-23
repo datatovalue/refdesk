@@ -164,9 +164,10 @@ class SynthesizedTicket:
         probe_note = _probe_note(
             not self.warehouse_reality.get("probe_skipped", False),
             self.warehouse_reality.get("probe_truncated", False),
+            self.warehouse_reality.get("probe_note", ""),
         )
         if probe_note:
-            lines.append(f"\n_{probe_note}_")
+            lines.append(f"\n_{_markdown_line(probe_note)}_")
         matches = self.warehouse_reality.get("matches", [])
         if matches:
             lines.extend(
@@ -246,28 +247,114 @@ def extract_search_tokens(fb: FeedbackInput) -> list[str]:
     return list(dict.fromkeys(tokens))[:8]
 
 
+_PROBE_MATCHES = 50
+_PROBE_FALLBACK_DATASETS = 10
+_METADATA_VIEWER = "roles/bigquery.metadataViewer"
+_DATASET_ID = re.compile(r"[A-Za-z0-9_]{1,1024}")
+_COLUMNS_SELECT = """
+        SELECT table_catalog, table_schema, table_name, column_name, data_type
+        FROM `{view}`
+        WHERE EXISTS (SELECT 1 FROM UNNEST(@patterns) AS pat WHERE LOWER(column_name) LIKE pat)
+        ORDER BY table_schema, table_name, column_name
+        LIMIT {limit}
+    """
+
+
+def _error_tag(exc: BaseException) -> str:
+    """`exc`'s class and API reason codes, e.g. `Forbidden (accessDenied)`. Never its message, which can name
+    identities, projects or jobs that do not belong in a ticket."""
+    reasons = [
+        re.sub(r"[^A-Za-z0-9_.-]", "", str(err.get("reason")))[:40]
+        for err in (getattr(exc, "errors", None) or ())[:5]
+        if isinstance(err, dict) and err.get("reason")
+    ]
+    tag = ", ".join(dict.fromkeys(r for r in reasons if r))
+    return f"{type(exc).__name__} ({tag})" if tag else type(exc).__name__
+
+
+def _dataset_probe_note(region_view: str, data_project: str, probed: list[str], refused: list[str],
+                        failed: list[str], unprobed: int) -> str:
+    """Why a probe that fell back to the allowed datasets is incomplete, naming each dataset it could not read."""
+    note = (
+        f"The region-wide metadata probe ({_code(region_view)}) was refused (403): the caller lacks {_METADATA_VIEWER} "
+        f"on {_code(data_project)}."
+    )
+    if probed:
+        note += (
+            f" Only the allowed datasets were probed ({', '.join(map(_code, probed))}); columns in other datasets, "
+            "such as upstream staging or raw sources, were not checked."
+        )
+    if refused:
+        note += f" Refused (403, needs {_METADATA_VIEWER} on the dataset or project): {', '.join(map(_code, refused))}."
+    if failed:
+        note += f" Could not be read: {', '.join(failed)}."
+    if unprobed:
+        note += f" {unprobed} more allowed dataset(s) were not probed."
+    if not probed:
+        note += f" No column metadata was read: grant {_METADATA_VIEWER} on {_code(data_project)} or its datasets."
+    return note
+
+
 def probe_bigquery_columns_live(
     bq_client: Any,
     config: GatewayConfig,
     tokens: list[str],
-) -> tuple[list[ColumnLocation], bool]:
-    """Metadata-only BigQuery probe against region INFORMATION_SCHEMA.COLUMNS (zero table rows read)."""
-    from refdesk.evidence import like_patterns, query_rows
+) -> tuple[list[ColumnLocation], bool, str]:
+    """Metadata-only BigQuery probe of INFORMATION_SCHEMA.COLUMNS (zero table rows read): `(matches, truncated,
+    note)`, where a non-empty `note` says why the probe is incomplete.
 
+    The region-wide view comes first. When BigQuery refuses it for want of project metadata access, each allowed
+    dataset's own view is probed instead. A refused or failed read is never raised: it becomes the note, so a ticket
+    is still built and never claims the warehouse lacks a column it could not check."""
+    from google.api_core.exceptions import Forbidden, GoogleAPIError
+    from google.auth.exceptions import GoogleAuthError
+
+    from refdesk.evidence import _PROJECT_ID, _is_access_denied, like_patterns, query_rows
+
+    # OSError covers transport failures: requests.RequestException and TimeoutError both derive from it.
+    errors = (GoogleAPIError, GoogleAuthError, OSError)
     patterns = like_patterns(tokens)
     if not patterns.values:
-        return [], False
-    region = f"region-{config.location.lower()}"
-    sql = f"""
-        SELECT table_catalog, table_schema, table_name, column_name, data_type
-        FROM `{config.data_project}.{region}.INFORMATION_SCHEMA.COLUMNS`
-        WHERE EXISTS (SELECT 1 FROM UNNEST(@patterns) AS pat WHERE LOWER(column_name) LIKE pat)
-        ORDER BY table_schema, table_name, column_name
-        LIMIT 51
-    """
-    rows = query_rows(bq_client, config, sql, [patterns])
+        return [], False, ""
+    region_view = f"{config.data_project}.region-{config.location.lower()}.INFORMATION_SCHEMA.COLUMNS"
+    note = ""
+    try:
+        rows = query_rows(bq_client, config, _COLUMNS_SELECT.format(view=region_view, limit=_PROBE_MATCHES + 1),
+                          [patterns])
+    except Forbidden as exc:
+        if not _is_access_denied(exc):  # a quota or billing 403 refuses the per-dataset views just the same
+            return [], False, (
+                f"The warehouse metadata probe was refused ({_error_tag(exc)}): no column metadata was read."
+            )
+        rows, probed, refused, failed = [], [], [], []
+        datasets = list(config.allowed_datasets)
+        for project, dataset in datasets[:_PROBE_FALLBACK_DATASETS]:
+            if len(rows) > _PROBE_MATCHES:
+                break  # already truncated: the remaining datasets count as not probed
+            name = f"{project}.{dataset}"
+            if not (_PROJECT_ID.fullmatch(project) and _DATASET_ID.fullmatch(dataset)):
+                failed.append(f"{_code(name[:100])} (not a valid dataset reference)")  # never spliced into SQL
+                continue
+            sql = _COLUMNS_SELECT.format(view=f"{name}.INFORMATION_SCHEMA.COLUMNS", limit=_PROBE_MATCHES + 1 - len(rows))
+            try:
+                rows.extend(query_rows(bq_client, config, sql, [patterns]))
+            except Forbidden as dataset_exc:
+                if _is_access_denied(dataset_exc):
+                    refused.append(name)
+                else:
+                    failed.append(f"{_code(name)} ({_error_tag(dataset_exc)})")
+                continue
+            except errors as dataset_exc:
+                failed.append(f"{_code(name)} ({_error_tag(dataset_exc)})")
+                continue
+            probed.append(name)
+        considered = len(probed) + len(refused) + len(failed)
+        rows.sort(key=lambda row: tuple(str(row[k]) for k in ("table_schema", "table_name", "column_name", "table_catalog")))
+        note = _dataset_probe_note(region_view, config.data_project, probed, refused, failed, len(datasets) - considered)
+    except errors as exc:
+        return [], False, f"The warehouse metadata probe failed ({_error_tag(exc)}): no column metadata was read."
     matches: list[ColumnLocation] = []
-    for row in rows[:50]:
+    for row in rows[:_PROBE_MATCHES]:
         proj = str(row["table_catalog"])
         ds = str(row["table_schema"])
         tbl = str(row["table_name"])
@@ -290,15 +377,17 @@ def probe_bigquery_columns_live(
                 labelled=bool(label),
             )
         )
-    return matches, len(rows) > 50
+    return matches, len(rows) > _PROBE_MATCHES, note
 
 
-def _probe_note(executed: bool, truncated: bool) -> str:
+def _probe_note(executed: bool, truncated: bool, note: str = "") -> str:
+    """Why the metadata probe cannot establish absence: skipped, refused or failed (`note`), or truncated."""
     if not executed:
         return "The warehouse metadata probe was skipped."
     if truncated:
-        return "The warehouse metadata probe was truncated to 50 matches."
-    return ""
+        truncation = f"The warehouse metadata probe was truncated to {_PROBE_MATCHES} matches."
+        return f"{note} {truncation}" if note else truncation
+    return note
 
 
 def _resolve_owner(config: GatewayConfig, related_tables: tuple[str, ...]) -> str:
@@ -425,8 +514,10 @@ def synthesize_ticket(
     probe_executed: bool = True,
     probe_truncated: bool = False,
     actor_provenance: str = "",
+    probe_note: str = "",
 ) -> SynthesizedTicket:
-    """Core deterministic engine tying feedback + telemetry + BQ metadata + Stringline into a ticket."""
+    """Core deterministic engine tying feedback + telemetry + BQ metadata + Stringline into a ticket. A non-empty
+    `probe_note` (from `probe_bigquery_columns_live`) marks the metadata probe as refused or partial."""
     from refdesk.policy import PolicyEngine
 
     tokens = extract_search_tokens(feedback)
@@ -445,7 +536,8 @@ def synthesize_ticket(
     }
     actor_groups = feedback.actor_groups or config.default_groups
     actor_provenance = actor_provenance or telemetry.actor_provenance
-    probe_note = _probe_note(probe_executed, probe_truncated)
+    refusal_note = probe_note.strip()
+    probe_note = _probe_note(probe_executed, probe_truncated, refusal_note)
 
     exposed_to_caller: list[ColumnLocation] = []
     unexposed_elsewhere: list[ColumnLocation] = []
@@ -763,6 +855,7 @@ def synthesize_ticket(
             "searched_tokens": tokens,
             "probe_truncated": probe_truncated,
             "probe_skipped": not probe_executed,
+            **({"probe_note": refusal_note} if refusal_note else {}),
             "matches": [
                 {
                     "project": m.project,
