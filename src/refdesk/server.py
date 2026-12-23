@@ -100,11 +100,14 @@ from refdesk.query_guard import (
     MAX_METRIC_STRING_VALUE_CHARS,
     MAX_TABLE_REF_CHARS,
     METRIC_MATCHED_ROWS_COLUMN,
+    METRIC_DATE_BUCKET_COLUMN,
     METRIC_VALUE_COLUMN,
     AstFacts,
     DryRunFacts,
     ExecutableMetric,
     MetricParameter,
+    MetricRequest,
+    MetricRequestError,
     PolicyFacts,
     QueryRejected,
     analyze_sql_ast,
@@ -150,7 +153,20 @@ IMPACT_LEVELS = Literal["", "blocked", "worked_around", "friction"]
 # than any serverInfo stamp `apply_contract` accepts, since that stamp must leave a 2 KiB error result room for text.
 CONSERVATIVE_STAMP_RESERVE = MAX_ERROR_BYTES
 RUN_QUERY_OVERSIZE_HINT = "Select fewer or narrower columns, or aggregate in SQL."
-RUN_METRIC_OVERSIZE_HINT = "The metric's value, caveats or labels exceed the 64 KiB limit; ask the data team."
+RUN_METRIC_OVERSIZE_HINT = (
+    "The metric's value, caveats, labels or filters exceed the 64 KiB limit; pass fewer or shorter filter values, or "
+    "ask the data team."
+)
+# A grouped run_metric result too large for even one group: the caller's request, or the metric's own text.
+RUN_METRIC_GROUPED_OVERSIZE_HINT = (
+    "Pass fewer or shorter filter values or fewer group_by dimensions; if that does not help, the metric's caveats or "
+    "labels are too long: ask the data team."
+)
+# A run_metric request whose own echo cannot fit the result, refused before any BigQuery job.
+RUN_METRIC_FILTERS_TOO_LARGE = (
+    "The filters are too large to return within the 64 KiB response limit, which also holds their echo and the "
+    "metric's fields; pass fewer or shorter filter values."
+)
 # A filtered run_metric call no row matched: most often a value spelled in another letter case than the data.
 METRIC_NO_MATCH_NOTE = "No rows matched the filter(s) and date range; check filter values and letter case."
 # The published shape of one run_metric filter. GatewayRuntime.run_metric checks it again (`metric_request`), types
@@ -172,6 +188,11 @@ METRIC_FILTER_SCHEMA: dict[str, Any] = {
         },
     },
     "required": ["column"],
+    # Exactly one of `value` and `values`.
+    "oneOf": [
+        {"required": ["column", "value"], "not": {"required": ["values"]}},
+        {"required": ["column", "values"], "not": {"required": ["value"]}},
+    ],
     "additionalProperties": False,
 }
 # Refusals run_metric answers like an unknown metric: access policy (Layer 3) and dataset or view containment (Layer 4).
@@ -376,13 +397,17 @@ def _size_cap_hint(kept: int, total: int, advice: str = _SQL_SIZE_ADVICE) -> str
     )
 
 
-def _fit_query_rows(response: dict[str, Any], stamp_reserve: int, advice: str = _SQL_SIZE_ADVICE) -> dict[str, Any]:
+def _fit_query_rows(
+    response: dict[str, Any], stamp_reserve: int, advice: str = _SQL_SIZE_ADVICE,
+    oversize_hint: str = RUN_QUERY_OVERSIZE_HINT,
+) -> dict[str, Any]:
     """`response` with the longest whole-row prefix whose complete tool result fits MAX_RESULT_BYTES.
 
     Measured against the real envelope: every other field of `response` in both copies, the size-cap hint when rows
     are cut, and `stamp_reserve` for the 2026-07-28 envelope. Each row is measured once, and only rows up to the
     first that does not fit. A result that fits whole is returned unchanged; a cut one is marked `response_size_cap`
-    and gets the hint naming how many rows were kept. Raises ResponseTooLarge when not even zero rows fit.
+    and gets the hint naming how many rows were kept. Raises ResponseTooLarge (with `oversize_hint`) when not even
+    zero rows fit.
     """
     rows, total = response["rows"], response["total_rows"]
 
@@ -420,9 +445,17 @@ def _fit_query_rows(response: dict[str, Any], stamp_reserve: int, advice: str = 
     result = capped(kept)
     if size(result) > MAX_RESULT_BYTES:
         if kept == 0:
-            raise ResponseTooLarge()
+            raise ResponseTooLarge(oversize_hint)
         raise AssertionError("exact row sizing overran the result budget")  # unreachable: sizes are additive
     return result
+
+
+def _metric_value(value: Any) -> Any:
+    """A metric value as run_metric returns it: NaN and infinities as BigQuery's REST API writes them (`"NaN"`,
+    `"Infinity"`, `"-Infinity"`), since JSON has no such numbers and would carry them as null."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(decimal.Decimal(value))
+    return value
 
 
 def _with_cursor(result: dict[str, Any], next_cursor: str | None) -> dict[str, Any]:
@@ -1410,14 +1443,16 @@ class GatewayRuntime:
         metric: ExecutableMetric | None = None,
         shape: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         parameters: tuple[MetricParameter, ...] = (),
+        oversize_hint: str = RUN_QUERY_OVERSIZE_HINT,
     ) -> dict[str, Any]:
         """The guarded executor behind run_query and run_metric (see `run_query`).
 
         With `metric` (run_metric), `sql` is that metric's compiled query: it must still name exactly the metric's
         table (Layer 2), every telemetry event names the tool and metric, an access refusal (`METRIC_ACCESS_REFUSALS`,
         Layer 3 or 4) reads like an unknown metric, and `shape` turns this caller's fitted response into its own result
-        before the size check and the log. Only such a query may hold query parameters (Layers 1 and 2 refuse them in
-        run_query); `parameters` binds them, in the dry run and the job alike, and is part of the result cache key.
+        before the size check and the log, which records the rows of that final result. Only such a query may hold
+        query parameters (Layers 1 and 2 refuse them in run_query); `parameters` binds them, in the dry run and the job
+        alike, and is part of the result cache key. `oversize_hint` ends the answer when not even zero rows fit.
         """
         if parameters and metric is None:
             raise ValueError("Only a compiled metric query takes query parameters.")
@@ -1445,7 +1480,12 @@ class GatewayRuntime:
         job = None
         joined = False  # this request waits on an identical query another request started
 
-        def log_query(response: dict[str, Any], ast_facts: AstFacts, query_ms: int, **job_stats: int) -> None:
+        def log_query(
+            response: dict[str, Any], delivered: dict[str, Any], ast_facts: AstFacts, query_ms: int, **job_stats: int,
+        ) -> None:
+            # The rows the caller received: a `shape` with rows (run_metric's groups) fits them again to its own
+            # envelope, which can drop more of them than `response` did.
+            final = delivered if "rows" in delivered else response
             self._log(
                 lambda: {
                     "event": "query",
@@ -1465,10 +1505,10 @@ class GatewayRuntime:
                     "served_from": response["served_from"],
                     "slot_ms": job_stats.get("slot_ms", 0),
                     "query_duration_ms": query_ms,
-                    "rows_returned": len(response["rows"]),
+                    "rows_returned": len(final["rows"]),
                     "total_rows": response["total_rows"],
-                    "truncated": response["truncated"],
-                    "truncated_reason": response["truncated_reason"],
+                    "truncated": final["truncated"],
+                    "truncated_reason": final["truncated_reason"],
                     "empty_result": response["total_rows"] == 0,  # what BigQuery returned, not what fit in the response
                 }
             )
@@ -1490,7 +1530,7 @@ class GatewayRuntime:
                 return response
             result = shape(response)
             if estimate_tool_result_bytes(result, stamp_reserve=self.stamp_reserve) > MAX_RESULT_BYTES:
-                raise ResponseTooLarge(RUN_METRIC_OVERSIZE_HINT)
+                raise ResponseTooLarge(oversize_hint)
             return result
 
         def serve_shared(entry: _CacheEntry, ast_facts: AstFacts, pinned_map: dict[str, str], started: float) -> dict[str, Any]:
@@ -1498,9 +1538,11 @@ class GatewayRuntime:
             response = json.loads(entry.payload)  # a private copy per caller
             response.update(served_from="refdesk_cache", cache_hit=True, bytes_billed=0, cached_at_utc=entry.cached_at_utc)
             # The shared rows fit beside the shared fields only: fit them to this caller's whole envelope before logging.
-            response = _fit_query_rows(personalize(response, entry, pinned_map), self.stamp_reserve)
+            response = _fit_query_rows(
+                personalize(response, entry, pinned_map), self.stamp_reserve, oversize_hint=oversize_hint,
+            )
             result = shaped(response)
-            log_query(response, ast_facts, int((time.monotonic() - started) * 1000))
+            log_query(response, result, ast_facts, int((time.monotonic() - started) * 1000))
             return result
 
         def run_on_bigquery(
@@ -1596,6 +1638,7 @@ class GatewayRuntime:
             # envelope before it is logged, so the telemetry and the wire hold the same rows.
             shared.update(_fit_query_rows(
                 {key: value for key, value in shared.items() if key not in _CALLER_FIELDS}, self.stamp_reserve,
+                oversize_hint=oversize_hint,
             ))
             entry = _CacheEntry(
                 payload=json.dumps(shared, default=str),
@@ -1609,9 +1652,9 @@ class GatewayRuntime:
             def deliver() -> dict[str, Any]:
                 response = personalize(dict(shared), entry, pinned_map)
                 response["served_from"] = "bigquery_cache" if bq_cache_hit else "bigquery"
-                response = _fit_query_rows(response, self.stamp_reserve)
+                response = _fit_query_rows(response, self.stamp_reserve, oversize_hint=oversize_hint)
                 result = shaped(response)
-                log_query(response, ast_facts, query_ms, **job_stats)
+                log_query(response, result, ast_facts, query_ms, **job_stats)
                 return result
 
             return entry, deliver
@@ -1933,24 +1976,10 @@ class GatewayRuntime:
                 compiled, self.semantic.metric_dimensions(compiled, groups), filters, group_by, date_grain,
             )
             if max_rows is not None and (type(max_rows) is not int or not 1 <= max_rows <= self.config.limits.max_rows):
-                raise ValueError(f"`max_rows` must be a whole number from 1 to {self.config.limits.max_rows}.")
-        except ValueError as exc:
-            log({
-                "event": "query_rejected", "question_category": "kpi_lookup", "error_class": "other",
-                "policy_rule": "run_metric.request", "metric_query": spec.metric_id[:160],
-                "matched_metrics": [spec.metric_id[:160]],
-                # The message can quote a filter value, so it is logged only where refused SQL may be.
-                "reason": (
-                    str(exc) if self.config.telemetry.log_refused_sql
-                    else "Refused run_metric filters, group_by, date_grain or max_rows."
-                )[:500],
-            })
-            raise ToolError(f"Metric query rejected: {exc}") from exc
-        sql, parameters = compiled.query(start, end, request)
-        echoed = [item.echo() for item in request.filters]
-
-        def common(response: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
-            """The fields both shapes share: the metric's own, and the job's (after the result)."""
+                raise MetricRequestError(
+                    f"`max_rows` must be a whole number from 1 to {self.config.limits.max_rows}.", "bad_max_rows",
+                )
+            echoed = [item.echo() for item in request.filters]
             head = {
                 "metric_id": spec.metric_id,
                 "display_name": spec.display_name,
@@ -1961,9 +1990,32 @@ class GatewayRuntime:
                 "caveats": spec.caveats,
                 **({"date_grain": request.date_grain} if request.date_grain else {}),
                 **({"group_by": list(request.group_by)} if request.group_by else {}),
-                **({"filters": echoed} if echoed else {}),
             }
-            job = {
+            # The result echoes the filters. When the smallest answer this request can get (an empty value, or one
+            # group of empty values), echo included, cannot fit the result budget, no answer can: refuse before the job.
+            if echoed and self._smallest_metric_result(head, request) <= MAX_RESULT_BYTES < (
+                self._smallest_metric_result({**head, "filters": echoed}, request)
+            ):
+                raise MetricRequestError(RUN_METRIC_FILTERS_TOO_LARGE, "too_large")
+        except ValueError as exc:
+            log({
+                "event": "query_rejected", "question_category": "kpi_lookup", "error_class": "other",
+                "policy_rule": "run_metric.request", "metric_query": spec.metric_id[:160],
+                "matched_metrics": [spec.metric_id[:160]],
+                # The message can quote a filter value, so it is logged only where refused SQL may be; otherwise only
+                # which check refused it.
+                "reason": (
+                    str(exc) if self.config.telemetry.log_refused_sql
+                    else f"Refused run_metric request ({getattr(exc, 'code', 'bad_request')})."
+                )[:500],
+            })
+            raise ToolError(f"Metric query rejected: {exc}") from exc
+        sql, parameters = compiled.query(start, end, request)
+        head = {**head, **({"filters": echoed} if echoed else {})}
+
+        def job_fields(response: dict[str, Any]) -> dict[str, Any]:
+            """The job's fields, after the result in both shapes."""
+            return {
                 key: response[key]
                 for key in (
                     "job_id", "bytes_scanned", "bytes_billed", "cache_hit", "served_from", "data_as_of_utc",
@@ -1971,7 +2023,6 @@ class GatewayRuntime:
                 )
                 if key in response
             }
-            return head, job
 
         def scalar(response: dict[str, Any]) -> dict[str, Any]:
             # An aggregate without GROUP BY returns exactly one row. A row cut for size, or any other shape, is an
@@ -1984,23 +2035,25 @@ class GatewayRuntime:
                 or type(rows[0].get(METRIC_MATCHED_ROWS_COLUMN)) is not int
             ):
                 raise RuntimeError("A metric query must return exactly one metric_value row with its row count.")
-            value = rows[0][METRIC_VALUE_COLUMN]
-            if isinstance(value, float) and not math.isfinite(value):
-                value = str(decimal.Decimal(value))  # NaN and infinities as BigQuery's REST API writes them
             matched = rows[0][METRIC_MATCHED_ROWS_COLUMN]
-            head, job = common(response)
             return {
-                **head, "value": value, "matched_rows": matched,
+                **head, "value": _metric_value(rows[0][METRIC_VALUE_COLUMN]), "matched_rows": matched,
                 **({"note": METRIC_NO_MATCH_NOTE} if matched == 0 and echoed else {}),
-                **job,
+                **job_fields(response),
             }
 
         def grouped(response: dict[str, Any]) -> dict[str, Any]:
-            head, job = common(response)
-            rows, total = response["rows"], response["total_rows"]
+            # Each group's value as the scalar shape writes it: NaN and infinities as text, never JSON null.
+            rows = [
+                {**row, METRIC_VALUE_COLUMN: _metric_value(row[METRIC_VALUE_COLUMN])} if METRIC_VALUE_COLUMN in row
+                else row
+                for row in response["rows"]
+            ]
+            total = response["total_rows"]
             out = {
                 **head, "columns": response["columns"], "rows": rows, "total_rows": total,
-                "truncated": response["truncated"], "truncated_reason": response["truncated_reason"], **job,
+                "truncated": response["truncated"], "truncated_reason": response["truncated_reason"],
+                **job_fields(response),
             }
             if total == 0 and echoed:
                 out["note"] = METRIC_NO_MATCH_NOTE
@@ -2010,11 +2063,35 @@ class GatewayRuntime:
                     "groups returned: they are not all the groups."
                 )
             # Fitted again to this envelope, which differs from run_query's.
-            return _fit_query_rows(out, self.stamp_reserve, _METRIC_ROWS_ADVICE)
+            return _fit_query_rows(out, self.stamp_reserve, _METRIC_ROWS_ADVICE, RUN_METRIC_GROUPED_OVERSIZE_HINT)
 
         if not request.grouped:
-            return self._run_sql(sql, 1, "kpi_lookup", metric=compiled, shape=scalar, parameters=parameters)
-        return self._run_sql(sql, max_rows, "kpi_lookup", metric=compiled, shape=grouped, parameters=parameters)
+            return self._run_sql(
+                sql, 1, "kpi_lookup", metric=compiled, shape=scalar, parameters=parameters,
+                oversize_hint=RUN_METRIC_OVERSIZE_HINT,
+            )
+        return self._run_sql(
+            sql, max_rows, "kpi_lookup", metric=compiled, shape=grouped, parameters=parameters,
+            oversize_hint=RUN_METRIC_GROUPED_OVERSIZE_HINT,
+        )
+
+    def _smallest_metric_result(self, head: dict[str, Any], request: MetricRequest) -> int:
+        """The wire size of the smallest successful run_metric result with these metric fields: a null value, or one
+        group of empty values. Every real result of the request holds at least these bytes."""
+        job = {"job_id": "", "bytes_scanned": 0, "bytes_billed": 0, "cache_hit": False, "served_from": "bigquery"}
+        if not request.grouped:
+            return estimate_tool_result_bytes(
+                {**head, "value": None, "matched_rows": 0, **job}, stamp_reserve=self.stamp_reserve,
+            )
+        row = {
+            **({METRIC_DATE_BUCKET_COLUMN: "0000-00-00"} if request.date_grain else {}),
+            **dict.fromkeys(request.group_by, ""), METRIC_VALUE_COLUMN: None,
+        }
+        return estimate_tool_result_bytes(
+            {**head, "columns": list(row), "rows": [row], "total_rows": 1, "truncated": False,
+             "truncated_reason": None, **job},
+            stamp_reserve=self.stamp_reserve,
+        )
 
     def report_feedback(
         self,

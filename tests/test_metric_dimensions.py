@@ -445,18 +445,50 @@ def test_enum_values_match_exactly_and_the_refusal_lists_them():
 
 def test_names_outside_the_callers_dimensions_get_one_answer_listing_only_those():
     expected = (
-        "`{}` is not a dimension you can filter or group `net_revenue` by. Its dimensions you can use: `channel`, "
-        "`country`, `flag`, `is_member`, `promo_day`, `store_id`, `tier`."
+        "A name in `filters` or `group_by` is not a dimension you can filter or group `net_revenue` by. Its dimensions "
+        "you can use: `channel`, `country`, `flag`, `is_member`, `promo_day`, `store_id`, `tier`."
     )
     for name in ("orders", "email", "no_such_column"):
         with pytest.raises(ValueError) as caught:
             request(group_by=[name])
-        assert str(caught.value) == expected.format(name)
+        assert str(caught.value) == expected and caught.value.code == "unknown_dimension"  # never repeats the name
         with pytest.raises(ValueError) as caught:
             request(filters=[{"column": name, "value": "x"}])
-        assert str(caught.value) == expected.format(name)
+        assert str(caught.value) == expected
     with pytest.raises(ValueError, match=r"Its dimensions you can use: none\.$"):
         query_guard.metric_request(compiled_stub(), (), group_by=["country"])
+
+
+def test_refusals_list_at_most_25_choices_and_count_the_rest():
+    many = tuple(dim(f"d{i:02d}") for i in range(30))
+    with pytest.raises(ValueError) as caught:
+        query_guard.metric_request(compiled_stub(), many, group_by=["nope"])
+    listed = ", ".join(f"`d{i:02d}`" for i in range(25))
+    assert str(caught.value).endswith(f"Its dimensions you can use: {listed} and 5 more.")
+    wide = (dim("code", enum_values=tuple(f"v{i:02d}" for i in range(40))),)
+    with pytest.raises(ValueError) as caught:
+        query_guard.metric_request(compiled_stub(), wide, filters=[{"column": "code", "value": "zz"}])
+    choices = ", ".join(f'"v{i:02d}"' for i in range(25))
+    assert str(caught.value) == f'A filter value for `code` must be one of: {choices} and 15 more (got "zz").'
+
+
+def test_direct_callers_get_clean_refusals_never_a_type_error():
+    for date_grain in (["day"], {"day": 1}, 7):
+        with pytest.raises(ValueError, match="`date_grain` must be day, week"):
+            request(date_grain=date_grain)
+    with pytest.raises(ValueError, match=r"^A filter value for `country` must be valid Unicode text of at most 512 "):
+        request(filters=[{"column": "country", "value": {"NL"}}])
+    with pytest.raises(ValueError, match=r"^A filter value for `channel` must be valid Unicode text"):
+        request(filters=[{"column": "channel", "values": ["web", frozenset({"app"})]}])
+
+
+@pytest.mark.parametrize("value", ["\ud800", "NL\udfff", "\udc00\ud800"])
+def test_a_lone_surrogate_never_reaches_a_string_parameter(value):
+    with pytest.raises(ValueError) as caught:
+        request(filters=[{"column": "country", "value": value}])
+    assert str(caught.value).startswith("A filter value for `country` must be valid Unicode text of at most 512 ")
+    assert caught.value.code == "bad_value"
+    request(filters=[{"column": "country", "value": "NL \U0001F600 Zoë"}])  # a real astral character is fine
 
 
 def test_dimensions_named_like_the_result_columns():
@@ -689,22 +721,26 @@ def test_a_hidden_metric_reads_like_an_unknown_one_whatever_the_filters(estate, 
 
 
 def test_a_dimension_the_caller_may_not_read_is_never_offered_or_named(estate, wh, events):
-    rt = GatewayRuntime(with_dimensions(estate, forbid(FINANCE, "country")), bq_client=wh)
-    message = refusal(rt.run_metric, "net_revenue", *NOV, group_by=["country"])
+    rt = GatewayRuntime(
+        with_dimensions(estate, forbid(FINANCE, "country"), net_revenue_eur=DIM), bq_client=wh,
+    )
+    message = refusal(rt.run_metric, "net_revenue", *NOV, group_by=["country"])  # denied to finance
     assert message == (
-        "Metric query rejected: `country` is not a dimension you can filter or group `net_revenue` by. "
-        "Its dimensions you can use: `channel`."
+        "Metric query rejected: A name in `filters` or `group_by` is not a dimension you can filter or group "
+        "`net_revenue` by. Its dimensions you can use: `channel`."
     )
-    assert refusal(rt.run_metric, "net_revenue", *NOV, filters=[{"column": "orders", "value": 1}]) == message.replace(
-        "`country` is", "`orders` is",
-    )
+    # Not a dimension, ineligible (NUMERIC), and no column at all: byte-identical answers.
+    assert refusal(rt.run_metric, "net_revenue", *NOV, filters=[{"column": "orders", "value": 1}]) == message
+    assert refusal(rt.run_metric, "net_revenue", *NOV, group_by=["net_revenue_eur"]) == message
+    assert refusal(rt.run_metric, "net_revenue", *NOV, group_by=["no_such_column"]) == message
     assert wh.sent == []
-    (rejected, _) = [e for e in events if e.get("policy_rule") == "run_metric.request"]
+    (rejected, *_) = [e for e in events if e.get("policy_rule") == "run_metric.request"]
+    assert rejected["reason"] == "Refused run_metric request (unknown_dimension)."
     assert (rejected["event"], rejected["tool"], rejected["metric_query"]) == (
         "query_rejected", "run_metric", "metric:commerce/net_revenue",
     )
     assert rejected["matched_metrics"] == ["metric:commerce/net_revenue"]
-    assert "country" not in rejected["reason"] and "orders" not in json.dumps(rejected)
+    assert all("country" not in json.dumps(e) and "orders" not in json.dumps(e) for e in events if "reason" in e)
     valid_telemetry(events)
     # Another group still has both, and with every dimension denied the list is empty.
     assert as_groups(MARKETING, rt.list_metrics)[0]["metric_id"]
@@ -719,9 +755,11 @@ def test_a_refusal_quotes_values_in_telemetry_only_where_refused_sql_may_be(esta
     secret = "zz-value-only-in-the-request"
     refusal(GatewayRuntime(cfg, bq_client=wh).run_metric, "net_revenue", *NOV, filters=[{"column": "country", "value": 7}])
     loud = dataclasses.replace(cfg, telemetry=dataclasses.replace(cfg.telemetry, log_refused_sql=True))
-    refusal(GatewayRuntime(loud, bq_client=wh).run_metric, "net_revenue", *NOV, filters=[{"column": secret, "value": 1}])
+    refusal(GatewayRuntime(loud, bq_client=wh).run_metric, "net_revenue", *NOV, filters=[
+        {"column": "country", "value": secret * 20},  # over 512 characters: the refusal quotes it
+    ])
     quiet, logged = [e for e in events if e.get("policy_rule") == "run_metric.request"]
-    assert quiet["reason"] == "Refused run_metric filters, group_by, date_grain or max_rows."
+    assert quiet["reason"] == "Refused run_metric request (bad_value)."  # which check, never the caller's text
     assert secret in logged["reason"]
     valid_telemetry(events)
 
@@ -830,3 +868,221 @@ def test_malformed_arguments_are_refused_before_anything_runs(version):
             reply = wire.call("run_metric", {**args, **bad})
             assert "error" in reply.message or reply.message["result"].get("isError"), bad
         assert bq.executed_sql == []
+
+
+# --- R1 review fixes ----------------------------------------------------------------------------------------------
+
+def overlaid(cfg: GatewayConfig, **changes: dict) -> GatewayConfig:
+    """`cfg` (from `with_dimensions`) with net_revenue's source named by its contract `id`, and orders_daily declared a
+    second time under another `id`, as a `gateway.yaml` overlay of its ODCS contract is, with `changes` to columns."""
+    (contract,) = [t for t in cfg.tables if t.fq_name == ORDERS]
+    overlay = dataclasses.replace(contract, dataset_id="curated_mart.orders_daily", columns=tuple(
+        dataclasses.replace(c, **changes[c.name]) if c.name in changes else c for c in contract.columns
+    ))
+    metrics = tuple(
+        dataclasses.replace(m, source_tables=(contract.dataset_id,)) if m.name == "net_revenue" else m
+        for m in cfg.metrics
+    )
+    permit = PolicyRule(  # the overlay's own `id` needs its own permit, as in a gateway.yaml
+        rule_id="test.overlay_read", effect="permit", resource_kind="dataset", resource_id=overlay.dataset_id,
+        principal_groups=FINANCE + MARKETING,
+    )
+    return dataclasses.replace(cfg, tables=(*cfg.tables, overlay), metrics=metrics, policies=(*cfg.policies, permit))
+
+
+def _offered_everywhere(rt: GatewayRuntime, groups) -> list[list[str]]:
+    listed = next(m for m in as_groups(groups, rt.list_metrics) if m["name"] == "net_revenue")
+    skill = rt.semantic.export_claude_skill(groups)
+    note = next(line for line in skill.splitlines() if line.startswith("- `net_revenue`: "))
+    return [listed["dimensions"], as_groups(groups, rt.get_metric, "net_revenue")["dimensions"],
+            [name.strip("`") for name in note.removeprefix("- `net_revenue`: ").split(", ")]]
+
+
+def test_an_overlay_that_demotes_a_dimension_takes_it_away_from_run_metric(estate, wh):
+    cfg = overlaid(with_dimensions(estate), channel={"semantic_type": "column"})
+    rt = GatewayRuntime(cfg, bq_client=wh)
+    assert rt.semantic.executable_metrics["metric:commerce/net_revenue"].table.dataset_id == "curated_mart.orders_daily"
+    assert _offered_everywhere(rt, FINANCE) == [["country"]] * 3
+    message = refusal(rt.run_metric, "net_revenue", *NOV, group_by=["channel"])
+    assert message.endswith("Its dimensions you can use: `country`.")
+    assert refusal(rt.run_metric, "net_revenue", *NOV, filters=[{"column": "channel", "value": "email"}]) == message
+    assert wh.sent == []
+    assert as_groups(FINANCE, rt.run_metric, "net_revenue", *NOV, group_by=["country"])["rows"]  # the rest still runs
+
+
+def test_an_overlay_that_policy_tags_a_dimension_hides_it_and_its_enum(estate, wh):
+    tag = "projects/acme-analytics/locations/eu/taxonomies/1/policyTags/2"
+    cfg = overlaid(
+        with_dimensions(estate, channel={**DIM, "enum_values": ("email", "zz-secret-channel")}),
+        channel={"expected_policy_tag": tag},
+    )
+    rt = GatewayRuntime(cfg, bq_client=wh)
+    assert _offered_everywhere(rt, FINANCE) == [["country"]] * 3
+    answers = [
+        refusal(rt.run_metric, "net_revenue", *NOV, group_by=["channel"]),
+        refusal(rt.run_metric, "net_revenue", *NOV, filters=[{"column": "channel", "value": "not-a-listed-value"}]),
+    ]
+    assert answers == [answers[0]] * 2 and answers[0].endswith("Its dimensions you can use: `country`.")
+    assert all("zz-secret-channel" not in text for text in answers)
+    assert "zz-secret-channel" not in rt.semantic.export_claude_skill(FINANCE)
+    assert wh.sent == []
+
+
+def _nonfinite_gateway():
+    rows = [
+        {"channel": "a", "metric_value": float("nan")},
+        {"channel": "b", "metric_value": float("inf")},
+        {"channel": "c", "metric_value": float("-inf")},
+        {"channel": "d", "metric_value": 1.5},
+    ]
+    return http_gateway(_acme_with_dimensions(), FakeBQClient(rows=rows, referenced_tables=[ORDERS_REF]))
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_grouped_nan_and_infinities_stay_text_never_null(version):
+    expected = [["a", "NaN"], ["b", "Infinity"], ["c", "-Infinity"], ["d", 1.5]]
+    with _nonfinite_gateway() as gw:
+        wire = KeyedWire(gw.client, version)
+        args = {"metric_id": "net_revenue", "start_date": NOV[0], "end_date": NOV[1], "group_by": ["channel"]}
+        for served_from in ("bigquery", "refdesk_cache"):  # fresh, then from the shared entry
+            result = wire.call("run_metric", args).message["result"]
+            structured, text = result["structuredContent"], json.loads(result["content"][0]["text"])
+            assert structured["served_from"] == served_from
+            for shown in (structured, text):
+                assert [[r["channel"], r["metric_value"]] for r in shown["rows"]] == expected
+        assert len(gw.bq.job_configs) == 1
+
+
+def _displacing_rows() -> FakeBQClient:
+    """Groups of about 1 KiB each: run_query's envelope keeps more of them than run_metric's with a long filter echo."""
+    rows = [{"channel": f"{i:03d}" + "g" * 1000, "metric_value": i} for i in range(120)]
+    return FakeBQClient(rows=rows, referenced_tables=[ORDERS_REF])
+
+
+def test_telemetry_logs_the_groups_the_caller_received_fresh_and_cached(events):
+    bq = _displacing_rows()
+    rt = GatewayRuntime(_acme_with_dimensions(), bq_client=bq)
+    filters = [{"column": "country", "values": [f"{i:02d}" + "c" * 400 for i in range(25)]}]
+    results = [
+        as_groups(MARKETING, rt.run_metric, "net_revenue", *NOV, group_by=["channel"], filters=filters, max_rows=1000)
+        for _ in range(2)
+    ]
+    assert [r["served_from"] for r in results] == ["bigquery", "refdesk_cache"] and len(bq.job_configs) == 1
+    logged = [e for e in events if e["event"] == "query" and e.get("tool") == "run_metric"]
+    assert len(logged) == 2
+    for result, event in zip(results, logged, strict=True):
+        assert 0 < len(result["rows"]) < 120 and result["truncated_reason"] == "response_size_cap"
+        assert (event["rows_returned"], event["truncated"], event["truncated_reason"]) == (
+            len(result["rows"]), result["truncated"], result["truncated_reason"],
+        )
+        assert event["total_rows"] == 120
+    valid_telemetry(events)
+
+
+def _long_filters(count: int = 50) -> list[dict]:
+    return [
+        {"column": column, "values": [f"{column[:2]}{i:03d}" + "v" * 507 for i in range(count)]}
+        for column in ("channel", "country")
+    ]
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+def test_filters_whose_echo_cannot_fit_are_refused_before_any_job(grouped, events):
+    bq = FakeBQClient(rows=[{"metric_value": 1, "_refdesk_matched_rows": 1}], referenced_tables=[ORDERS_REF])
+    rt = GatewayRuntime(_acme_with_dimensions(), bq_client=bq)
+    extra = {"group_by": ["channel"]} if grouped else {}
+    message = refusal(rt.run_metric, "net_revenue", *NOV, groups=MARKETING, filters=_long_filters(), **extra)
+    assert bq.executed_sql == []  # no dry run, no job
+    assert message.startswith("Metric query rejected: The filters are too large")
+    assert message == "Metric query rejected: " + refdesk.server.RUN_METRIC_FILTERS_TOO_LARGE
+    (rejected,) = [e for e in events if e.get("policy_rule") == "run_metric.request"]
+    assert rejected["reason"] == "Refused run_metric request (too_large)."
+    # A shorter echo still runs.
+    as_groups(MARKETING, rt.run_metric, "net_revenue", *NOV, filters=_long_filters(10), **extra)
+    assert bq.executed_sql
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_an_oversized_filter_echo_is_refused_over_mcp_without_a_job(version):
+    bq = FakeBQClient(rows=[{"metric_value": 1, "_refdesk_matched_rows": 1}], referenced_tables=[ORDERS_REF])
+    with http_gateway(_acme_with_dimensions(), bq) as gw:
+        wire = KeyedWire(gw.client, version)
+        args = {"metric_id": "net_revenue", "start_date": NOV[0], "end_date": NOV[1], "filters": _long_filters()}
+        for extra in ({}, {"group_by": ["channel"]}):
+            result = wire.call("run_metric", {**args, **extra}).message["result"]
+            assert result["isError"] is True and bq.executed_sql == []
+            assert "The filters are too large" in result["content"][0]["text"]
+            assert refdesk.server.RUN_METRIC_FILTERS_TOO_LARGE in result["content"][0]["text"]
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_a_grouped_result_too_large_for_any_group_gets_run_metric_advice(version):
+    rows = [{"channel": "a", "x" * 70_000: 1, "metric_value": 1}]
+    rt = GatewayRuntime(_acme_with_dimensions(), bq_client=FakeBQClient(rows=rows, referenced_tables=[ORDERS_REF]))
+    message = refusal(rt.run_metric, "net_revenue", *NOV, groups=MARKETING, group_by=["channel"])
+    assert "group_by" in message and "SQL" not in message  # run_metric's advice, not run_query's
+    expected = refdesk.mcp_common.oversize_text(refdesk.server.RUN_METRIC_GROUPED_OVERSIZE_HINT)
+    assert message == expected
+    with http_gateway(_acme_with_dimensions(), FakeBQClient(rows=rows, referenced_tables=[ORDERS_REF])) as gw:
+        args = {"metric_id": "net_revenue", "start_date": NOV[0], "end_date": NOV[1], "group_by": ["channel"]}
+        result = KeyedWire(gw.client, version).call("run_metric", args).message["result"]
+        assert result["isError"] is True and result["content"][0]["text"] == expected
+        assert "SQL" not in expected
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_the_published_filter_schema_requires_exactly_one_of_value_and_values(version):
+    bq = FakeBQClient(rows=[{"metric_value": 1, "_refdesk_matched_rows": 1}], referenced_tables=[ORDERS_REF])
+    with http_gateway(_acme_with_dimensions(), bq) as gw:
+        (tool,) = [t for t in KeyedWire(gw.client, version).result("tools/list")["tools"] if t["name"] == "run_metric"]
+    items = jsonschema.Draft202012Validator(tool["inputSchema"]["properties"]["filters"]["items"])
+    assert items.is_valid({"column": "channel", "value": "email"})
+    assert items.is_valid({"column": "channel", "values": ["email", "organic"]})
+    assert not items.is_valid({"column": "channel"})
+    assert not items.is_valid({"column": "channel", "value": "email", "values": ["email"]})
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_denied_ineligible_and_missing_dimensions_get_byte_identical_responses(version):
+    cfg = with_dimensions(ACME, forbid(MARKETING, "country"), net_revenue_eur=DIM)
+    bq = FakeBQClient(rows=[{"metric_value": 1, "_refdesk_matched_rows": 1}], referenced_tables=[ORDERS_REF])
+    with http_gateway(cfg, bq) as gw:
+        wire = KeyedWire(gw.client, version)
+        args = {"metric_id": "net_revenue", "start_date": NOV[0], "end_date": NOV[1]}
+        results = [
+            wire.call("run_metric", {**args, "group_by": [name]}).message["result"]
+            for name in ("country", "net_revenue_eur", "no_such_column")
+        ]
+        assert results[0]["isError"] is True and results == [results[0]] * 3
+        assert all(name not in json.dumps(results[0]) for name in ("country", "net_revenue_eur", "no_such_column"))
+        assert bq.executed_sql == []
+
+
+def test_gate_1_refuses_every_parameter_form_but_not_an_at_sign_in_a_quoted_name():
+    for sql in (
+        "SELECT channel FROM curated_mart.orders_daily WHERE order_date = ?",
+        "SELECT channel FROM curated_mart.orders_daily WHERE order_date = @1",
+        "SELECT channel FROM curated_mart.orders_daily WHERE order_date = @p0",
+        "SELECT channel FROM curated_mart.orders_daily WHERE order_date = @`p0`",
+    ):
+        with pytest.raises(query_guard.QueryRejected, match="Query parameters") as caught:
+            query_guard.check_sql_text(sql)
+        assert caught.value.error_class == "unsupported_construct"
+    with pytest.raises(query_guard.QueryRejected, match="System variables"):
+        query_guard.check_sql_text("SELECT @@project_id")
+    for sql in (
+        "SELECT amount AS `amount@source` FROM curated.orders",
+        "SELECT `what?` FROM curated.orders",
+        "SELECT '@p0 ?' AS x FROM curated.orders -- @p1 ?\n",
+    ):
+        query_guard.check_sql_text(sql)
+
+
+def test_run_query_serves_a_quoted_alias_holding_an_at_sign():
+    bq = FakeBQClient(rows=[{"channel@source": "email"}], referenced_tables=[ORDERS_REF])
+    rt = GatewayRuntime(ACME, bq_client=bq)
+    sql = (
+        "SELECT channel AS `channel@source` FROM `acme-analytics.curated_mart.orders_daily` "
+        "WHERE order_date >= DATE '2026-11-01' AND order_date <= DATE '2026-11-30'"
+    )
+    assert as_groups(MARKETING, rt.run_query, sql)["rows"] == [{"channel@source": "email"}]

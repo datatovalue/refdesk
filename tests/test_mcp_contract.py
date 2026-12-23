@@ -1245,7 +1245,8 @@ def test_run_query_keeps_the_longest_prefix_that_fits_beside_wide_columns(monkey
     original = server_module._fit_query_rows
     monkeypatch.setattr(
         server_module, "_fit_query_rows",
-        lambda response, stamp_reserve: fits.append(len(response["rows"])) or original(response, stamp_reserve),
+        lambda response, stamp_reserve, *args, **kwargs: fits.append(len(response["rows"]))
+        or original(response, stamp_reserve, *args, **kwargs),
     )
     columns = [f"column_with_a_long_name_{i:03d}" for i in range(240)]
     rows = [{column: "v" for column in columns} for _ in range(30)]

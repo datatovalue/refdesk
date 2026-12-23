@@ -86,9 +86,10 @@ _BLOCKED_FUNCTIONS = re.compile(
 )
 # A BigQuery system variable (`@@project_id`, `@@session_id`, `@@script.job_id`): the job's environment, not data.
 _SYSTEM_VARIABLE = re.compile(r"@\s*@")
-# A named query parameter (`@start_date`). Only run_metric's compiled queries carry any, with values the gateway
-# binds; a run_query call has no way to bind one, so it is refused here rather than by BigQuery.
-_QUERY_PARAMETER = re.compile(r"@\s*[A-Za-z_]")
+# A named (`@start_date`, `@`p0``, `@1`) or positional (`?`) query parameter, on the view with strings, comments and
+# quoted names blanked. Only run_metric's compiled queries carry any, with values the gateway binds; a run_query call
+# has no way to bind one, so it is refused here rather than by BigQuery.
+_QUERY_PARAMETER = re.compile(r"@\s*[A-Za-z0-9_]|\?")
 _IDENT_CHAR = re.compile(r"[A-Za-z0-9_]")
 _EOL = re.compile(r"[\r\n]")
 _UNSAFE_CHAR = re.compile(r"[^\t\n\r\x20-\x7e]")
@@ -238,8 +239,9 @@ def _check_chars(segment: str, where: str) -> None:
         )
 
 
-def code_view(sql: str, max_chars: int = 100_000) -> str:
-    """GoogleSQL lexer view: comments -> space, string/bytes literals -> '', backticks unquoted."""
+def code_view(sql: str, max_chars: int = 100_000, *, blank_names: bool = False) -> str:
+    """GoogleSQL lexer view: comments -> space, string/bytes literals -> '', backticks unquoted. `blank_names`: each
+    backtick-quoted name -> `_`, so only what is SQL syntax is left (an `@` inside a quoted alias is no parameter)."""
     if len(sql) > max_chars:
         raise QueryRejected(f"The query is longer than {max_chars:,} characters.", error_class="syntax_error")
 
@@ -272,7 +274,7 @@ def code_view(sql: str, max_chars: int = 100_000) -> str:
             if "\\" in name or "\n" in name or "\r" in name:
                 raise QueryRejected("Backslashes and line breaks are not allowed in backtick-quoted names.", error_class="syntax_error")
             _check_chars(name, "backtick-quoted names")
-            out.append(f" {name} ")
+            out.append(" _ " if blank_names else f" {name} ")
             i = j + 1
             prev_was_literal = False
         elif c in ("'", '"') or (
@@ -366,9 +368,11 @@ def check_sql_text(sql: str, max_chars: int = 100_000, *, allow_parameters: bool
     blocked = _BLOCKED_FUNCTIONS.search(code)
     if blocked:
         raise _blocked_function_error((blocked.group(1) or blocked.group(2)).upper())
-    if _SYSTEM_VARIABLE.search(code):
+    # `@` and `?` are syntax only outside quoted names: `amount@source` in backticks is an alias, not a parameter.
+    syntax = code_view(sql, max_chars=max_chars, blank_names=True)
+    if _SYSTEM_VARIABLE.search(syntax):
         raise _system_variable_error()
-    if not allow_parameters and _QUERY_PARAMETER.search(code):
+    if not allow_parameters and _QUERY_PARAMETER.search(syntax):
         raise _query_parameter_error()
     return code
 
@@ -1812,6 +1816,8 @@ MAX_METRIC_FILTERS = 10
 MAX_METRIC_FILTER_VALUES = 50
 MAX_METRIC_GROUP_BY = 3
 MAX_METRIC_STRING_VALUE_CHARS = 512
+# A refusal lists at most this many dimensions or enum values, then how many more there are.
+MAX_LISTED_CHOICES = 25
 _ISO_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", re.ASCII)
 
 
@@ -1944,7 +1950,10 @@ def executable_metric(metric: MetricSpec, config: GatewayConfig) -> ExecutableMe
             f"run_metric reads exactly one source table (it declares {len(metric.source_tables)}); a multi-table "
             "metric is never joined implicitly."
         )
-    table = config.find_table(metric.source_tables[0])
+    found = config.find_table(metric.source_tables[0])
+    # The effective declaration of that physical table, as Layer 3 enforces it: a `gateway.yaml` overlay with another
+    # `id` supersedes the contract the metric's source names, for its columns, dimensions and policy tags alike.
+    table = config.find_physical(found.project, found.dataset, found.table) if found is not None else None
     if table is None or not table.columns:
         raise fail(f"its source table `{metric.source_tables[0]}` is not a declared table with a column contract.")
     if dataset_key(table.project, table.dataset) not in {dataset_key(p, d) for p, d in config.allowed_datasets}:
@@ -2075,8 +2084,8 @@ def metric_dimensions(table: TableSpec) -> tuple[ColumnSpec, ...]:
 def metric_value_problem(kind: str, value: Any) -> str | None:
     """What a filter value on a `kind` dimension must be, when `value` is not one (None: it is)."""
     if kind == "STRING":
-        ok = isinstance(value, str) and len(value) <= MAX_METRIC_STRING_VALUE_CHARS
-        return None if ok else f"text of at most {MAX_METRIC_STRING_VALUE_CHARS} characters"
+        ok = isinstance(value, str) and len(value) <= MAX_METRIC_STRING_VALUE_CHARS and _is_unicode(value)
+        return None if ok else f"valid Unicode text of at most {MAX_METRIC_STRING_VALUE_CHARS} characters"
     if kind == "INT64":
         return None if type(value) is int and -(2**63) <= value < 2**63 else "a whole number within INT64"
     if kind == "BOOL":
@@ -2092,9 +2101,36 @@ def metric_value_problem(kind: str, value: Any) -> str | None:
     return "a value of a supported dimension type"  # unreachable: eligible dimensions have one of the four types
 
 
+def _is_unicode(text: str) -> bool:
+    """Whether `text` is valid Unicode: a lone UTF-16 surrogate (`"\\ud800"`) can be decoded from JSON but never
+    encoded as UTF-8, so BigQuery could not receive it as a STRING parameter."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def _shown(value: Any) -> str:
-    """`value` as JSON, so the text `"1"`, the number `1` and `true` read differently in a message."""
-    return json.dumps(value)[:80]
+    """`value` as JSON, so the text `"1"`, the number `1` and `true` read differently in a message. Anything JSON
+    cannot write (a Python `set` from a direct caller) is shown as its text."""
+    return json.dumps(value, default=str)[:80]
+
+
+def _listed(items: list[str]) -> str:
+    """`items` joined for a refusal, at most MAX_LISTED_CHOICES of them, then how many more there are."""
+    shown = ", ".join(items[:MAX_LISTED_CHOICES])
+    more = len(items) - MAX_LISTED_CHOICES
+    return f"{shown} and {more} more" if more > 0 else shown
+
+
+class MetricRequestError(ValueError):
+    """A refused run_metric request. `code` says which check refused it without quoting the caller's text, for
+    telemetry: bad_shape, bad_date_grain, unknown_dimension, reserved_name, bad_value or too_large."""
+
+    def __init__(self, message: str, code: str) -> None:
+        super().__init__(message)
+        self.code = code
 
 
 def metric_request(
@@ -2104,58 +2140,63 @@ def metric_request(
     group_by: Any = None,
     date_grain: Any = None,
 ) -> MetricRequest:
-    """`filters`, `group_by` and `date_grain` of one run_metric call, checked; ValueError with the caller's answer.
+    """`filters`, `group_by` and `date_grain` of one run_metric call, checked; MetricRequestError (a ValueError) with
+    the caller's answer.
 
     `dimensions` are the dimensions this caller may use (eligible, and readable by its groups): a name outside them
-    is refused with a message listing only those, the same whether the column is missing, not a dimension, not
-    eligible or denied to the caller. Each value must have the dimension's type exactly (`true` is never `1`) and be
-    one of its enum values when it declares some."""
+    is refused with one message that lists only those and never repeats the name, the same whether the column is
+    missing, not a dimension, not eligible or denied to the caller. Each value must have the dimension's type exactly
+    (`true` is never `1`) and be one of its enum values when it declares some."""
     allowed = {column.name.lower(): column for column in dimensions}
 
-    def unknown(name: Any) -> ValueError:
-        shown = ", ".join(f"`{column.name}`" for column in sorted(dimensions, key=lambda c: c.name.lower())) or "none"
-        return ValueError(
-            f"`{str(name)[:64]}` is not a dimension you can filter or group `{compiled.metric.name}` by. "
-            f"Its dimensions you can use: {shown}."
-        )
+    def refuse(message: str, code: str) -> MetricRequestError:
+        return MetricRequestError(message, code)
 
-    if date_grain is not None and date_grain not in METRIC_DATE_GRAINS:
-        raise ValueError("`date_grain` must be day, week (weeks start on Monday) or month.")
+    if date_grain is not None and (not isinstance(date_grain, str) or date_grain not in METRIC_DATE_GRAINS):
+        raise refuse("`date_grain` must be day, week (weeks start on Monday) or month.", "bad_date_grain")
     if filters is None:
         filters = []
     if not isinstance(filters, list) or len(filters) > MAX_METRIC_FILTERS:
-        raise ValueError(f"`filters` must be a list of at most {MAX_METRIC_FILTERS} filters.")
+        raise refuse(f"`filters` must be a list of at most {MAX_METRIC_FILTERS} filters.", "bad_shape")
     if group_by is None:
         group_by = []
     if not isinstance(group_by, list) or len(group_by) > MAX_METRIC_GROUP_BY or any(
         not isinstance(name, str) or not name for name in group_by
     ):
-        raise ValueError(f"`group_by` must be a list of at most {MAX_METRIC_GROUP_BY} dimension names.")
+        raise refuse(f"`group_by` must be a list of at most {MAX_METRIC_GROUP_BY} dimension names.", "bad_shape")
     if len({name.lower() for name in group_by}) != len(group_by):
-        raise ValueError("`group_by` names a dimension more than once.")
+        raise refuse("`group_by` names a dimension more than once.", "bad_shape")
     for item in filters:
         keys = set(item) if isinstance(item, dict) else set()
         if keys not in ({"column", "value"}, {"column", "values"}) or not isinstance(item["column"], str):
-            raise ValueError(
+            raise refuse(
                 'Each filter must be {"column": "<dimension>", "value": <value>} or '
-                '{"column": "<dimension>", "values": [<value>, ...]}, with no other keys.'
+                '{"column": "<dimension>", "values": [<value>, ...]}, with no other keys.',
+                "bad_shape",
             )
         if "values" in item and (
             not isinstance(item["values"], list) or not 1 <= len(item["values"]) <= MAX_METRIC_FILTER_VALUES
         ):
-            raise ValueError(f"A filter's `values` must be a list of 1 to {MAX_METRIC_FILTER_VALUES} values.")
+            raise refuse(f"A filter's `values` must be a list of 1 to {MAX_METRIC_FILTER_VALUES} values.", "bad_shape")
     if len({item["column"].lower() for item in filters}) != len(filters):
-        raise ValueError("`filters` names a dimension more than once; use `values` for several values.")
-    for name in [item["column"] for item in filters] + group_by:
-        if name.lower() not in allowed:
-            raise unknown(name)
+        raise refuse("`filters` names a dimension more than once; use `values` for several values.", "bad_shape")
+    if any(name.lower() not in allowed for name in [item["column"] for item in filters] + group_by):
+        usable = [f"`{column.name}`" for column in sorted(dimensions, key=lambda c: c.name.lower())]
+        raise refuse(
+            f"A name in `filters` or `group_by` is not a dimension you can filter or group `{compiled.metric.name}` by. "
+            f"Its dimensions you can use: {_listed(usable) or 'none'}.",
+            "unknown_dimension",
+        )
     if date_grain is not None and METRIC_DATE_BUCKET_COLUMN in {name.lower() for name in group_by}:
-        raise ValueError(
+        raise refuse(
             f"`{METRIC_DATE_BUCKET_COLUMN}` names the date bucket column, so it cannot also be a `group_by` dimension "
-            "with `date_grain`."
+            "with `date_grain`.",
+            "reserved_name",
         )
     if METRIC_VALUE_COLUMN in {name.lower() for name in group_by}:
-        raise ValueError(f"`{METRIC_VALUE_COLUMN}` names the result column, so it cannot be a `group_by` dimension.")
+        raise refuse(
+            f"`{METRIC_VALUE_COLUMN}` names the result column, so it cannot be a `group_by` dimension.", "reserved_name",
+        )
 
     checked: list[MetricFilter] = []
     for item in filters:
@@ -2164,12 +2205,14 @@ def metric_request(
         values = tuple(item["values"]) if "values" in item else (item["value"],)
         for value in values:
             if (expected := metric_value_problem(kind, value)) is not None:
-                raise ValueError(f"A filter value for `{column.name}` must be {expected} (got {_shown(value)}).")
+                raise refuse(f"A filter value for `{column.name}` must be {expected} (got {_shown(value)}).", "bad_value")
             if column.enum_values and not any(
                 type(value) is type(choice) and value == choice for choice in column.enum_values
             ):
-                choices = ", ".join(_shown(choice) for choice in column.enum_values)
-                raise ValueError(f"A filter value for `{column.name}` must be one of: {choices} (got {_shown(value)}).")
+                choices = _listed([_shown(choice) for choice in column.enum_values])
+                raise refuse(
+                    f"A filter value for `{column.name}` must be one of: {choices} (got {_shown(value)}).", "bad_value",
+                )
         checked.append(MetricFilter(column.name, kind, values, "values" in item))
     return MetricRequest(
         filters=tuple(checked), group_by=tuple(allowed[name.lower()].name for name in group_by), date_grain=date_grain,
