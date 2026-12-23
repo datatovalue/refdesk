@@ -65,7 +65,8 @@ locals {
         NULLIF(JSON_VALUE(j, '$.actor_id'), '') AS actor_id,
         JSON_VALUE_ARRAY(j, '$.actor_groups') AS actor_groups,
         NULLIF(JSON_VALUE(j, '$.rid'), '') AS rid,
-        NULLIF(JSON_VALUE(j, '$.trace_id'), '') AS trace_id
+        NULLIF(JSON_VALUE(j, '$.trace_id'), '') AS trace_id,
+        NULLIF(JSON_VALUE(j, '$.follows_up'), '') AS follows_up
       FROM (
         SELECT timestamp, TO_JSON_STRING(jsonPayload) AS j
         FROM `${var.billing_project_id}.mcp_feedback.run_googleapis_com_stdout`
@@ -156,7 +157,8 @@ locals {
         summary,
         missing_entity,
         stuck_metric,
-        related_job_id
+        related_job_id,
+        follows_up
       FROM `${var.billing_project_id}.mcp_feedback.v_feedback`
       ORDER BY timestamp DESC
     SQL
@@ -175,9 +177,11 @@ locals {
     SQL
 
     v_demand_clusters = <<-SQL
-      WITH fb AS (
+      -- Reports of the last 180 days, keyed: a follow-up's root report is looked up this far back.
+      WITH fb_all AS (
         SELECT
           timestamp, feedback_id, client, NULLIF(actor_id, '') AS actor_id, kind, urgency, impact, summary,
+          IF(REGEXP_CONTAINS(IFNULL(follows_up, ''), r'^fb_[0-9a-f]{12,32}$'), follows_up, NULL) AS follows_up,
           LOWER(TRIM(IFNULL(missing_entity, ''))) AS entity,
           TRIM(REGEXP_REPLACE(LOWER(IFNULL(stuck_metric, '')), r'[^a-z0-9]+', '_'), '_') AS metric_slug,
           -- `dataset.table` of a report's only related table (plain or in one enclosing backtick pair). Duplicate and
@@ -187,7 +191,7 @@ locals {
             REGEXP_EXTRACT(LOWER(TRIM(related_tables[SAFE_OFFSET(0)])), r'^`(?:[a-z0-9-]+\.)?([a-z0-9_]+\.[a-z0-9_]+)`$')
           ), NULL) AS rel_table
         FROM `${var.billing_project_id}.mcp_feedback.v_feedback`
-        WHERE timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 28 DAY)
+        WHERE timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 180 DAY)
       ),
       fb_keyed AS (
         SELECT *,
@@ -197,28 +201,94 @@ locals {
             IF(rel_table IS NOT NULL AND REGEXP_CONTAINS(entity, r'^[a-z_][a-z0-9_]*$'), CONCAT(rel_table, '.', entity), NULL)
           ) AS col_ref,
           TRIM(REGEXP_REPLACE(entity, r'[^a-z0-9]+', '_'), '_') AS entity_slug
-        FROM fb
+        FROM fb_all
       ),
-      signals AS (
-        SELECT
+      fb_own AS (
+        SELECT *,
           CASE
             WHEN col_ref IS NOT NULL THEN CONCAT('column:', col_ref)
             WHEN metric_slug != ''   THEN CONCAT('metric:', metric_slug)
             WHEN entity_slug != ''   THEN CONCAT('entity:', entity_slug)
             ELSE CONCAT('feedback:', feedback_id)
-          END AS natural_key,
-          'feedback' AS source, timestamp, client, actor_id, feedback_id, kind, urgency, impact, summary
+          END AS own_key
         FROM fb_keyed
+      ),
+      fb_parent AS (
+        SELECT feedback_id, follows_up, own_key
+        FROM fb_own
+        WHERE feedback_id IS NOT NULL
+        QUALIFY ROW_NUMBER() OVER (PARTITION BY feedback_id ORDER BY timestamp DESC, own_key) = 1
+      ),
+      -- A follow-up joins its root report's cluster: up to 3 hops along `follows_up`; a chain that revisits a report
+      -- is a loop, and its reports count as unlinked.
+      fb_linked AS (
+        SELECT r.*,
+          p1.feedback_id AS p1_id, p1.follows_up AS p1_up, p1.own_key AS p1_key,
+          p2.feedback_id AS p2_id, p2.follows_up AS p2_up, p2.own_key AS p2_key,
+          p3.feedback_id AS p3_id, p3.own_key AS p3_key,
+          COALESCE(
+            r.follows_up = r.feedback_id
+            OR p1.follows_up IN (r.feedback_id, r.follows_up)
+            OR p2.follows_up IN (r.feedback_id, r.follows_up, p1.follows_up)
+            OR p3.follows_up IN (r.feedback_id, r.follows_up, p1.follows_up, p2.follows_up),
+            FALSE
+          ) AS cyclic
+        FROM fb_own AS r
+        LEFT JOIN fb_parent AS p1 ON p1.feedback_id = r.follows_up
+        LEFT JOIN fb_parent AS p2 ON p2.feedback_id = p1.follows_up
+        LEFT JOIN fb_parent AS p3 ON p3.feedback_id = p2.follows_up
+        WHERE r.timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 28 DAY)
+      ),
+      fb_rooted AS (
+        SELECT *,
+          -- The root report's id: the last report the chain reaches, or the first id it cannot find.
+          CASE
+            WHEN follows_up IS NULL OR cyclic THEN CAST(NULL AS STRING)
+            WHEN p1_id IS NULL OR p1_up IS NULL THEN follows_up
+            WHEN p2_id IS NULL OR p2_up IS NULL THEN p1_up
+            ELSE p2_up
+          END AS root_feedback_id
+        FROM fb_linked
+      ),
+      fb AS (
+        SELECT *,
+          -- A follow-up takes its root's key, or `feedback:<root id>` when the root is not in the last 180 days.
+          IF(root_feedback_id IS NULL, own_key, COALESCE(
+            CASE root_feedback_id WHEN p1_id THEN p1_key WHEN p2_id THEN p2_key WHEN p3_id THEN p3_key END,
+            CONCAT('feedback:', root_feedback_id)
+          )) AS natural_key,
+          IF(root_feedback_id IN (p1_id, p2_id, p3_id), root_feedback_id, NULL) AS found_root_id
+        FROM fb_rooted
+      ),
+      signals AS (
+        SELECT
+          natural_key, 'feedback' AS source, timestamp, client, actor_id, feedback_id,
+          -- One request per root report: a root and its follow-ups count once.
+          COALESCE(root_feedback_id, feedback_id) AS request_id,
+          kind, urgency, impact, summary
+        FROM fb
         UNION ALL
         SELECT
           CONCAT('column:', LOWER(denied_resource)),
           'denial', timestamp, client, NULLIF(actor_id, ''),
-          CAST(NULL AS STRING), CAST(NULL AS STRING), CAST(NULL AS STRING), CAST(NULL AS STRING), CAST(NULL AS STRING)
+          CAST(NULL AS STRING), CAST(NULL AS STRING),
+          CAST(NULL AS STRING), CAST(NULL AS STRING), CAST(NULL AS STRING), CAST(NULL AS STRING)
         FROM `${var.billing_project_id}.mcp_telemetry.v_events`
         WHERE timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 28 DAY)
           AND event = 'policy_denied'
           AND policy_rule = 'contract.uncontracted_column'
           AND REGEXP_CONTAINS(LOWER(denied_resource), r'^[a-z0-9_]+\.[a-z0-9_]+\.[a-z0-9_]+$')   -- drops "dataset.*"
+      ),
+      -- Every report of a cluster, and the root report a follow-up reached even when it is older than 28 days.
+      linked_ids AS (
+        SELECT natural_key, ARRAY_AGG(DISTINCT id ORDER BY id LIMIT 50) AS feedback_ids
+        FROM (
+          SELECT natural_key, feedback_id AS id FROM fb
+          UNION ALL
+          SELECT natural_key, found_root_id FROM fb
+        )
+        WHERE id IS NOT NULL
+        GROUP BY natural_key
       ),
       gap_clusters AS (
         SELECT
@@ -226,14 +296,14 @@ locals {
           SPLIT(natural_key, ':')[OFFSET(0)] AS demand_type,
           SUBSTR(natural_key, STRPOS(natural_key, ':') + 1) AS target,
           ARRAY_AGG(DISTINCT source ORDER BY source) AS sources,
-          ARRAY_AGG(DISTINCT feedback_id IGNORE NULLS ORDER BY feedback_id LIMIT 50) AS feedback_ids,
-          COUNTIF(source = 'feedback') AS feedback_count_28d,
+          IFNULL(ANY_VALUE(linked_ids.feedback_ids), ARRAY<STRING>[]) AS feedback_ids,
+          COUNT(DISTINCT IF(source = 'feedback', request_id, NULL)) AS feedback_count_28d,
           COUNTIF(source = 'denial') AS denial_count_28d,
           0 AS runs_28d,
           COUNT(DISTINCT actor_id) AS distinct_actors_28d,
           COUNT(DISTINCT IF(actor_id IS NULL, client, NULL)) AS shared_clients_28d,
           MAX(CASE urgency WHEN 'high' THEN 3 WHEN 'normal' THEN 2 WHEN 'low' THEN 1 ELSE 0 END) AS urgency_rank,
-          COUNTIF(impact = 'blocked') AS blocked_count_28d,
+          COUNT(DISTINCT IF(impact = 'blocked', request_id, NULL)) AS blocked_count_28d,
           0.0 AS est_usd_28d,
           MIN(timestamp) AS first_seen,
           MAX(timestamp) AS last_seen,
@@ -245,6 +315,7 @@ locals {
           CAST(NULL AS STRING) AS sample_job_id,
           ARRAY<STRING>[] AS referenced_tables
         FROM signals
+        LEFT JOIN linked_ids USING (natural_key)
         GROUP BY natural_key
         HAVING COUNTIF(source = 'feedback') > 0 OR COUNTIF(source = 'denial') >= 3 OR COUNT(DISTINCT actor_id) >= 2
       ),

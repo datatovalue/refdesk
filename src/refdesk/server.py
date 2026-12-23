@@ -62,7 +62,13 @@ from refdesk.config import (
     load_gateway_config,
     physical_key,
 )
-from refdesk.feedback import RELATED_TABLE_INPUT_PATTERN, FeedbackRejected, RateLimiter, build_feedback_event
+from refdesk.feedback import (
+    FOLLOWS_UP_INPUT_PATTERN,
+    RELATED_TABLE_INPUT_PATTERN,
+    FeedbackRejected,
+    RateLimiter,
+    build_feedback_event,
+)
 from refdesk.mcp_common import (
     GATEWAY_TOOLSETS,
     MAX_ERROR_BYTES,
@@ -1884,6 +1890,7 @@ class GatewayRuntime:
         related_tables: list[str] | None = None,
         related_job_id: str = "",
         suggested_grain: str = "",
+        follows_up: str = "",
     ) -> dict[str, Any]:
         groups = self._groups()
         mode = self.config.feedback.requester_identity
@@ -1909,6 +1916,7 @@ class GatewayRuntime:
                 related_tables=related_tables,
                 related_job_id=related_job_id,
                 suggested_grain=suggested_grain,
+                follows_up=follows_up,
             )
         except FeedbackRejected as exc:
             raise ToolError(f"Feedback rejected: {exc}") from exc
@@ -2256,6 +2264,17 @@ def create_mcp_server(config: GatewayConfig, bq_client: Any | None = None, *, cu
             suggested_grain: Annotated[
                 str, Field(max_length=120, description="Grain the user needs, e.g. daily by country.")
             ] = "",
+            follows_up: Annotated[
+                str,
+                Field(
+                    max_length=64,
+                    pattern=FOLLOWS_UP_INPUT_PATTERN,
+                    description=(
+                        "Only when this adds to a request already filed: the feedback_id an earlier report_feedback "
+                        "returned, so both count as one request."
+                    ),
+                ),
+            ] = "",
         ) -> Annotated[CallToolResult, ReportFeedbackOutput]:
             return tool_result(rt.report_feedback(
                 kind=kind,
@@ -2269,6 +2288,7 @@ def create_mcp_server(config: GatewayConfig, bq_client: Any | None = None, *, cu
                 related_tables=related_tables,
                 related_job_id=related_job_id,
                 suggested_grain=suggested_grain,
+                follows_up=follows_up,
             ))
 
     @mcp.resource("guide://agent-skill")

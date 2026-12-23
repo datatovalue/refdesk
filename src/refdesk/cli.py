@@ -246,10 +246,13 @@ def cmd_triage(args: argparse.Namespace) -> int:
     if args.format == "json":
         print(json.dumps(jsonable(rows), indent=2))
     else:
-        print("feedback_id\ttimestamp\tkind\turgency\tsummary")
+        print("feedback_id\ttimestamp\tkind\turgency\tfollows_up\tsummary")
         for row in rows:
             summary = " ".join((row["summary"] or "").split())[:80]
-            print(f"{row['feedback_id']}\t{jsonable(row['timestamp'])}\t{row['kind']}\t{row['urgency']}\t{summary}")
+            print(
+                f"{row['feedback_id']}\t{jsonable(row['timestamp'])}\t{row['kind']}\t{row['urgency']}\t"
+                f"{row.get('follows_up') or ''}\t{summary}"
+            )
     return 0
 
 
