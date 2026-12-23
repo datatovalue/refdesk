@@ -144,12 +144,13 @@ def load_shipped(path: str | Path, *, missing_ok: bool = False) -> tuple[Shipped
     """Entries of the shipped file at `path`; `()` when it is absent and `missing_ok`. Anything invalid raises."""
     path = Path(path)
     try:
-        with path.open("rb") as handle:
-            data = handle.read(MAX_FILE_BYTES + 1)
+        handle = path.open("rb")
     except FileNotFoundError:
         if missing_ok:
             return ()
         raise
+    with handle:
+        data = handle.read(MAX_FILE_BYTES + 1)
     return _parse_shipped_bytes(data, path)
 
 
@@ -159,10 +160,11 @@ def load_shipped_with_status(path: str | Path) -> tuple[tuple[ShippedEntry, ...]
     existing ledger is never read as an absent one."""
     path = Path(path)
     try:
-        with path.open("rb") as handle:
-            data = handle.read(MAX_FILE_BYTES + 1)
+        handle = path.open("rb")
     except FileNotFoundError:
         return (), True
+    with handle:
+        data = handle.read(MAX_FILE_BYTES + 1)
     return _parse_shipped_bytes(data, path), False
 
 
