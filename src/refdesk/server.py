@@ -168,8 +168,8 @@ RUN_METRIC_FILTERS_TOO_LARGE = (
 )
 # ...or the metric's own fields overflow without any echo.
 RUN_METRIC_FIELDS_TOO_LARGE = (
-    "This metric's caveats, labels or other fields exceed the 64 KiB response limit on their own, so run_metric cannot "
-    "return any result for it; ask the data team to shorten them."
+    "This request's metric caveats, labels or grouping fields exceed the 64 KiB response limit on their own; "
+    "try fewer `group_by` dimensions or ask the data team to shorten the metric's fields."
 )
 # A filtered run_metric call no row matched: most often a value spelled in another letter case than the data.
 METRIC_NO_MATCH_NOTE = "No rows matched the filter(s) and date range; check filter values and letter case."
