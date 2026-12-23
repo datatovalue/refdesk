@@ -338,8 +338,9 @@ class RequestThrottle:
 
 
 def _size_cap_hint(kept: int, total: int, columnar: bool) -> str:
-    """The `response_size_cap` hint; it offers `format: "columns"` only to a result still in the default row objects."""
-    recovery = "Select" if columnar else 'Pass format "columns" to fit more rows, select'
+    """The `response_size_cap` hint. It offers `format: "columns"` only to a result still in the default row objects
+    that kept at least one row: when not even the first row fits, its values are the problem, not repeated names."""
+    recovery = "Select" if columnar or kept == 0 else 'Pass format "columns" to fit more rows, select'
     return (
         f"Result truncated at the 64 KiB response limit after {kept} of {total} rows. The limit counts every row "
         f"twice (text and structuredContent). {recovery} fewer or narrower columns, or aggregate in SQL. Dashboards "
@@ -386,7 +387,8 @@ def _fit_query_rows(response: dict[str, Any], stamp_reserve: int) -> dict[str, A
             "hint": _size_cap_hint(kept, total, columnar),
         }
 
-    # The hint for len(rows) has the most digits any kept count can need, so this header is never too small.
+    # The hint for len(rows) is the longest any kept count can need (the most digits, and the format advice that only
+    # a count of 0 drops), so this header is never too small.
     header = size({**capped(0), "hint": _size_cap_hint(len(rows), total, columnar)})
     kept = fitting(header, len(rows) - 1) if header <= MAX_RESULT_BYTES else 0
     while kept + 1 < len(rows) and size(capped(kept + 1)) <= MAX_RESULT_BYTES:  # a shorter count can free a row

@@ -77,7 +77,8 @@ def _wait_text(seconds: int) -> str:
 class RateLimiter:
     """`feedback.rate_limit_per_hour`: at most `max_per_hour` accepted reports per key (`client:actor_id`; every caller
     of one static key shares one) in any 3600 seconds. A report leaves the window exactly 3600 seconds after it was
-    accepted, the moment a refused caller is told it may report again."""
+    accepted, the moment a refused caller is told it may report again. The count lives in this process's memory: each
+    Cloud Run instance keeps its own, and a restart clears it."""
 
     WINDOW_S = 3600.0
 
@@ -87,8 +88,10 @@ class RateLimiter:
         self._lock = threading.Lock()
 
     def check_and_record(self, key: str, now: float | None = None) -> None:
-        ts = time.monotonic() if now is None else now
         with self._lock:
+            # Read the clock only while holding the lock: a time read before it could reach the window after a later
+            # one, leaving the deque out of order and promising a wait past the hour.
+            ts = time.monotonic() if now is None else now
             window = self._hits[key]
             cutoff = ts - self.WINDOW_S
             while window and window[0] <= cutoff:

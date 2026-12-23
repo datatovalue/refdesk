@@ -6,7 +6,8 @@ sends each row as an array of its values in `columns` order and marks the result
 exactly as it was. Rows are fitted in the shape they are sent, and each shape has its own cached and in-flight
 results, so a "columns" caller gets every row its shape fits and a "rows" caller never receives arrays.
 
-Each test calls run_query with `format`, which a gateway without the feature refuses, so each fails on its own there.
+Each test calls run_query with `format`, which a gateway without the feature refuses, or asserts the hint it brought,
+so each fails on its own there.
 """
 from __future__ import annotations
 
@@ -142,6 +143,20 @@ def test_a_wide_table_fits_far_more_rows_as_columns_under_the_same_cap():
     assert as_columns["hint"] == (
         f"Result truncated at the 64 KiB response limit after {kept_columns} of 1000 {common} Select fewer or narrower "
         "columns, or aggregate in SQL. Dashboards must display a partial-data warning."
+    )
+
+
+def test_a_cut_that_kept_no_row_never_offers_format_columns():
+    """A 40 KB cell is too big for the budget however its row is shaped, so when not even the first row fits, the hint
+    in the default row objects keeps only the advice that can help."""
+    rows = [{"order_date": date(2026, 12, 1), "note": "x" * 40_000}, {"order_date": date(2026, 12, 2), "note": "y"}]
+    result = _runtime(rows)[0].run_query(REQUEST_SQL, max_rows=2)
+    assert "format" not in result and (result["rows"], result["total_rows"]) == ([], 2)
+    assert (result["truncated"], result["truncated_reason"]) == (True, "response_size_cap")
+    assert result["hint"] == (
+        "Result truncated at the 64 KiB response limit after 0 of 2 rows. The limit counts every row twice (text and "
+        "structuredContent). Select fewer or narrower columns, or aggregate in SQL. Dashboards must display a "
+        "partial-data warning."
     )
 
 

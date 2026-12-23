@@ -673,11 +673,22 @@ UPSTREAM = "acme-dwh.sqlmesh__serving"
 RAW = "acme-dwh.raw_events"
 
 
-def _upstream_warning(name: str) -> str:
+def _table_warning(table: str, name: str = UPSTREAM) -> str:
+    """tables.get on a base table behind a view was refused: that table's freshness is known to be missing."""
     return (
-        f"Cannot read metadata on upstream {name} (403); run_query and run_metric will omit data_as_of_utc for "
+        f"Cannot read metadata on upstream table {table} (403); run_query and run_metric will omit data_as_of_utc for "
         f"authorized views. Grant roles/bigquery.metadataViewer on {name} (no row-read permission) to enable "
         "freshness timestamps."
+    )
+
+
+def _dataset_warning(name: str) -> str:
+    """datasets.get, the fallback with no base table found, was refused: table freshness is unverified, not missing."""
+    return (
+        f"Dataset metadata on upstream {name} was denied (403). No base table behind a view was found there in this "
+        "run, so table freshness (data_as_of_utc) could not be verified. Grant roles/bigquery.metadataViewer on "
+        f"{name} (no row-read permission) if run_query and run_metric should report freshness timestamps for views "
+        "over it."
     )
 
 
@@ -707,12 +718,12 @@ def test_readable_upstream_metadata_adds_no_warning_and_reads_each_base_table_on
 def test_a_refused_upstream_table_is_a_warning_and_isolation_still_passes(tmp_path):
     bq = IsolationWarehouse({VIEW: [HASH1]}, metadata_denied={HASH1})
     code, report, warnings = _with_warnings(_config(tmp_path), bq)
-    assert warnings == [_upstream_warning(UPSTREAM)]
+    assert warnings == [_table_warning(HASH1)]
     assert (code, report["status"], report["counts"]) == (0, "pass", {"PASS": 3, "INDETERMINATE": 0, "FAIL": 0})
     assert report["warnings"] == warnings
     text = vi().render_text(report)
     lines = text.splitlines()
-    assert lines[-2] == f"Warning: {_upstream_warning(UPSTREAM)}"
+    assert lines[-2] == f"Warning: {_table_warning(HASH1)}"
     assert lines[-1].startswith("verify-isolation: pass (3 PASS, 0 INDETERMINATE, 0 FAIL)")
     assert MARKER not in json.dumps(report) + text  # never BigQuery's own message
 
@@ -722,20 +733,20 @@ def test_a_dataset_no_view_was_found_reading_is_checked_with_datasets_get(tmp_pa
     bq = IsolationWarehouse({VIEW: [HASH1]}, metadata_denied={RAW})
     code, report, warnings = _with_warnings(path, bq)
     assert [(call, name) for call, name, _, _ in bq.metadata_reads] == [("get_table", HASH1), ("get_dataset", RAW)]
-    assert (code, warnings) == (0, [_upstream_warning(RAW)])
+    assert (code, warnings) == (0, [_dataset_warning(RAW)])
     # A view whose base tables this run could not find leaves its upstream dataset to datasets.get as well.
     bq = IsolationWarehouse({VIEW: [HASH1]}, denied_views={VIEW}, metadata_denied={UPSTREAM})
     code, report, warnings = _with_warnings(path, bq)
     assert code == 2 and _rows(report) == [("view", VIEW, "FAIL", "view_unreadable")]
     assert [(call, name) for call, name, _, _ in bq.metadata_reads] == [("get_dataset", UPSTREAM), ("get_dataset", RAW)]
-    assert warnings == [_upstream_warning(UPSTREAM)]
+    assert warnings == [_dataset_warning(UPSTREAM)]
     assert MARKER not in json.dumps(report) + vi().render_text(report)
 
 
 def test_one_refused_table_warns_once_for_its_dataset(tmp_path):
     bq = IsolationWarehouse({VIEW: [HASH1, HASH2]}, metadata_denied={HASH1, HASH2})
     code, _, warnings = _with_warnings(_config(tmp_path), bq)
-    assert (code, warnings) == (0, [_upstream_warning(UPSTREAM)])
+    assert (code, warnings) == (0, [_table_warning(HASH1)])
     assert [name for _, name, _, _ in bq.metadata_reads] == [HASH1]  # the dataset's answer is known at the first denial
 
 
@@ -754,6 +765,55 @@ def test_a_metadata_error_that_is_not_a_denial_warns_without_the_provider_messag
         "run_metric omit data_as_of_utc for authorized views."
     ]
     assert MARKER not in json.dumps(report) + vi().render_text(report)
+
+
+def test_a_refused_table_and_a_refused_dataset_fallback_say_different_things(tmp_path):
+    path = _edit(_config(tmp_path), lambda doc: doc["bigquery"]["authorized_view_upstream_datasets"].append(RAW))
+    bq = IsolationWarehouse({VIEW: [HASH1]}, metadata_denied={HASH1, RAW})
+    code, report, warnings = _with_warnings(path, bq)
+    assert [(call, name) for call, name, _, _ in bq.metadata_reads] == [("get_table", HASH1), ("get_dataset", RAW)]
+    assert (code, warnings) == (0, [_table_warning(HASH1), _dataset_warning(RAW)])
+    # tables.get named the table run_query reads for data_as_of_utc; datasets.get read the dataset's metadata only, so
+    # its warning never claims the timestamp will be missing.
+    assert "will omit" not in warnings[1]
+
+
+def test_an_unexpected_client_error_is_a_redacted_warning_and_the_report_survives(tmp_path, monkeypatch, capsys):
+    error = KeyError(f"lastModifiedTime {MARKER}")  # a malformed API response: no client library documents it
+
+    def warehouse():
+        return IsolationWarehouse({VIEW: [HASH1]}, metadata_errors={HASH1: error})
+
+    unchecked = (
+        f"Could not check metadata access on upstream {UPSTREAM} (KeyError (unknown)); if it is not readable, run_query "
+        "and run_metric omit data_as_of_utc for authorized views."
+    )
+    code, report, warnings = _with_warnings(_config(tmp_path), warehouse())
+    assert (code, report["status"], warnings) == (0, "pass", [unchecked])
+    monkeypatch.setattr(cli.bigquery, "Client", lambda project=None, location=None: warehouse())
+    with pytest.raises(SystemExit) as exit_info:
+        cli.main(["verify-isolation", "--config", str(_config(tmp_path)), "--json"])
+    captured = capsys.readouterr()
+    report = json.loads(captured.out)
+    assert (exit_info.value.code, report["status"], report["warnings"]) == (0, "pass", [unchecked])
+    assert report["counts"] == {"PASS": 3, "INDETERMINATE": 0, "FAIL": 0}  # every isolation check still reported
+    assert MARKER not in captured.out + captured.err and "Traceback" not in captured.err
+
+
+def test_a_forbid_table_in_an_upstream_dataset_is_never_read_as_a_base_table(tmp_path):
+    """A `--forbid-table` is a table that must stay refused, not one a view was found reading: fully qualified or not,
+    the metadata check never takes it for a discovered base table, so its dataset still falls back to datasets.get."""
+    path = _edit(_config(tmp_path), lambda doc: doc["bigquery"]["authorized_view_upstream_datasets"].append(RAW))
+    forbid = (f"{UPSTREAM}.orders_raw", "sqlmesh__serving.orders_raw", f"{RAW}.events", "raw_events.events")
+    bq = IsolationWarehouse({VIEW: [HASH1]}, metadata_denied=set(forbid))  # read as a table, any of them would warn
+    code, report, warnings = _with_warnings(path, bq, forbid_tables=forbid)
+    probed = {(c["kind"], c["table"], c["status"]) for c in report["checks"] if c["kind"] == "direct" and not c["view"]}
+    assert probed == {
+        ("direct", f"{UPSTREAM}.orders_raw", "PASS"), ("direct", f"{RAW}.events", "PASS"),
+        ("direct", "sqlmesh__serving.orders_raw", "INDETERMINATE"), ("direct", "raw_events.events", "INDETERMINATE"),
+    }
+    assert [(call, name) for call, name, _, _ in bq.metadata_reads] == [("get_table", HASH1), ("get_dataset", RAW)]
+    assert (code, warnings) == (1, [])  # 1 for the unqualified names only
 
 
 def test_no_upstream_dataset_means_no_metadata_read(tmp_path, monkeypatch, capsys):
@@ -777,10 +837,10 @@ def test_the_cli_reports_the_warning_and_keeps_exit_code_0(tmp_path, monkeypatch
         cli.main(["verify-isolation", "--config", str(_config(tmp_path)), *(["--json"] if as_json else [])])
     assert exit_info.value.code == 0
     captured = capsys.readouterr()
-    line = f"Warning: {_upstream_warning(UPSTREAM)}"
+    line = f"Warning: {_table_warning(HASH1)}"
     if as_json:
         report = json.loads(captured.out)
-        assert report["status"] == "pass" and report["warnings"] == [_upstream_warning(UPSTREAM)]
+        assert report["status"] == "pass" and report["warnings"] == [_table_warning(HASH1)]
         assert captured.err.splitlines() == [line]  # like `refdesk inspect`, also on stderr
     else:
         assert line in captured.out.splitlines() and captured.err == ""

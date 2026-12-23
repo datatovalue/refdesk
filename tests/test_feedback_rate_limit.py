@@ -12,13 +12,16 @@ from __future__ import annotations
 
 import math
 import re
+import threading
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 from mcp.server.mcpserver.exceptions import ToolError
 from test_mcp_contract import ACME, VERSIONS, VALID_ARGS, _call, _gateway, _success, _tool_error, _wire
 from test_server_and_triage import OBS_CONFIG, FakeBQClient, _caller
 
+from refdesk import feedback
 from refdesk.config import load_gateway_config
 from refdesk.feedback import FeedbackRejected, RateLimiter
 from refdesk.server import GatewayRuntime
@@ -32,6 +35,11 @@ def _refusal(limiter: RateLimiter, now: float, key: str = KEY) -> str:
     with pytest.raises(FeedbackRejected) as raised:
         limiter.check_and_record(key, now=now)
     return str(raised.value)
+
+
+def _clock(monkeypatch, monotonic) -> None:
+    """The feedback module's clock, and only that module's: callers that pass no `now` read `monotonic()`."""
+    monkeypatch.setattr(feedback, "time", SimpleNamespace(monotonic=monotonic))
 
 
 @pytest.mark.parametrize(("elapsed", "wait"), [
@@ -114,7 +122,48 @@ def test_keys_are_counted_apart_and_a_zero_limit_refuses_without_a_retry_time():
     )
 
 
-def test_every_caller_of_one_static_key_shares_its_budget_while_oauth_actors_do_not():
+def test_a_clock_read_before_another_callers_report_never_lands_behind_it(monkeypatch):
+    """Two callers of one key race. A reads the clock first (T0) but B, reading it a second later, reaches the window
+    first. With the clock read outside the lock, A's earlier time lands behind B's report: the window goes out of
+    order and A is promised a wait past the hour (3601s). Read under the lock, A holds the window from its clock read
+    to its record, so B waits for it and is refused with the exact 3599s."""
+    limiter = RateLimiter(max_per_hour=1)
+    a_reading, b_done = threading.Event(), threading.Event()
+
+    def monotonic() -> float:
+        if threading.current_thread().name != "A":
+            return T0 + 1
+        a_reading.set()
+        b_done.wait(timeout=0.5)  # B runs to its end meanwhile, unless A's clock read holds the lock
+        return T0
+
+    _clock(monkeypatch, monotonic)
+    outcomes: dict[str, str] = {}
+
+    def report(name: str) -> None:
+        try:
+            limiter.check_and_record(KEY)
+            outcomes[name] = "accepted"
+        except FeedbackRejected as exc:
+            outcomes[name] = str(exc)
+        finally:
+            if name == "B":
+                b_done.set()
+
+    a = threading.Thread(target=report, args=("A",), name="A")
+    a.start()
+    assert a_reading.wait(timeout=5)
+    b = threading.Thread(target=report, args=("B",), name="B")
+    b.start()
+    a.join(timeout=5)
+    b.join(timeout=5)
+    assert outcomes["A"] == "accepted"
+    assert re.findall(r"\((\d+)s\)", outcomes["B"]) == ["3599"]
+    assert list(limiter._hits[KEY]) == [T0]
+
+
+def test_every_caller_of_one_static_key_shares_its_budget_while_oauth_actors_do_not(monkeypatch):
+    _clock(monkeypatch, lambda: T0)  # a fixed clock: the wait is exact however long the first report takes
     cfg = load_gateway_config(OBS_CONFIG)
     rt = GatewayRuntime(replace(cfg, feedback=replace(cfg.feedback, rate_limit_per_hour=1)), bq_client=FakeBQClient())
     args = {"kind": "data_gap", "summary": "Need a language breakdown on request activity."}
@@ -132,7 +181,8 @@ def test_every_caller_of_one_static_key_shares_its_budget_while_oauth_actors_do_
 
 
 @pytest.mark.parametrize("version", VERSIONS)
-def test_the_refusal_reaches_the_client_with_its_retry_time(version):
+def test_the_refusal_reaches_the_client_with_its_retry_time(version, monkeypatch):
+    _clock(monkeypatch, lambda: T0)  # a fixed clock: the wait is exact however long the first report takes
     config = replace(ACME, shipped=(), feedback=replace(ACME.feedback, rate_limit_per_hour=1))
     with _wire(_gateway(config), version) as wire:
         _success(_call(wire, "report_feedback", VALID_ARGS["report_feedback"]))

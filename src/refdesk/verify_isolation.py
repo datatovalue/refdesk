@@ -22,7 +22,8 @@ Then, for each `bigquery.authorized_view_upstream_datasets` entry, a non-fatal m
 (`upstream_metadata_warnings`): `tables.get` on each base table found behind a view in that dataset, or `datasets.get`
 when this run found none there. Both are read-only metadata calls that bill nothing. A refusal is a warning, never a
 check: isolation holds without `roles/bigquery.metadataViewer`, but `run_query` and `run_metric` cannot report
-`data_as_of_utc` for those views.
+`data_as_of_utc` for views over a table whose metadata is refused. `datasets.get` reads the dataset's metadata only,
+so its refusal says table freshness could not be verified, not that it will be missing.
 
 No row value and no provider message is ever reported. Refdesk never changes a view, a table or an IAM binding.
 """
@@ -50,7 +51,6 @@ from refdesk.query_guard import (
 from refdesk.spec import estate_groups
 from refdesk.triage import _partition_filter, _partition_type
 from refdesk.verify_tags import (
-    _API_ERRORS,
     _METADATA_RETRY,
     DENIED,
     METADATA_TIMEOUT_S,
@@ -71,9 +71,15 @@ TableKey = tuple[str, str, str]
 # BigQuery's job statistics list at most this many referenced tables; a query reading more gets an incomplete list.
 REFERENCED_TABLES_LIMIT = 50
 _ALL_COMBINATIONS_UP_TO = 12  # Phase 3 asks about every combination of up to 12 groups: 4,096 group sets
-UPSTREAM_METADATA_DENIED = (
-    "Cannot read metadata on upstream {name} (403); run_query and run_metric will omit data_as_of_utc for authorized "
-    "views. Grant roles/bigquery.metadataViewer on {name} (no row-read permission) to enable freshness timestamps."
+UPSTREAM_TABLE_METADATA_DENIED = (
+    "Cannot read metadata on upstream table {table} (403); run_query and run_metric will omit data_as_of_utc for "
+    "authorized views. Grant roles/bigquery.metadataViewer on {name} (no row-read permission) to enable freshness "
+    "timestamps."
+)
+UPSTREAM_DATASET_METADATA_DENIED = (
+    "Dataset metadata on upstream {name} was denied (403). No base table behind a view was found there in this run, so "
+    "table freshness (data_as_of_utc) could not be verified. Grant roles/bigquery.metadataViewer on {name} (no row-read "
+    "permission) if run_query and run_metric should report freshness timestamps for views over it."
 )
 UPSTREAM_METADATA_UNCHECKED = (
     "Could not check metadata access on upstream {name} ({detail}); if it is not readable, run_query and run_metric "
@@ -344,11 +350,13 @@ def upstream_metadata_warnings(bq: Any, config: GatewayConfig, checks: Sequence[
     """One warning per `authorized_view_upstream_datasets` entry whose metadata the gateway's identity cannot read, in
     configuration order; none, and no call, when there are no upstream datasets.
 
-    The tables read are the base tables `checks` found behind a view (its "direct" checks naming a view) in that
-    dataset, each with `tables.get` as `run_query` reads them for `data_as_of_utc`; with none found there in this run,
-    the dataset itself with `datasets.get`. Any denial is the 403 warning. Another error is a warning that access could
-    not be checked, naming only the error type and BigQuery reason code, never its message. A warning never changes a
-    check or the exit code."""
+    The tables read are the base tables `checks` found behind a view (its "direct" checks naming a view; never a
+    `--forbid-table`) in that dataset, each with `tables.get` as `run_query` reads them for `data_as_of_utc`; with none
+    found there in this run, the dataset itself with `datasets.get`. A table's denial names that table; a dataset's
+    says only that table freshness could not be verified. Any other error, even one no client library documents, is a
+    warning that access could not be checked, naming only the error type and BigQuery reason code, never its message:
+    the check is advisory, so it never costs the finished isolation report. A warning never changes a check or the exit
+    code."""
     upstream = config.authorized_view_upstream_datasets
     if not upstream:
         return []
@@ -364,17 +372,18 @@ def upstream_metadata_warnings(bq: Any, config: GatewayConfig, checks: Sequence[
         name = f"{project}.{dataset}"
         tables = behind.get(dataset_key(project, dataset))
         reads = [(bq.get_table, table) for table in tables] if tables else [(bq.get_dataset, name)]
-        denied, detail = False, ""
+        denied, detail = "", ""
         for read, ref in reads:
             try:
                 read(ref, retry=_METADATA_RETRY, timeout=METADATA_TIMEOUT_S)
-            except _API_ERRORS as exc:
+            except Exception as exc:  # advisory: no error here may cost the isolation report already computed
                 if _denied(exc):
-                    denied = True
+                    denied = ref
                     break
                 detail = detail or _error_detail(exc)
         if denied:
-            warnings.append(UPSTREAM_METADATA_DENIED.format(name=name))
+            template = UPSTREAM_TABLE_METADATA_DENIED if tables else UPSTREAM_DATASET_METADATA_DENIED
+            warnings.append(template.format(table=denied, name=name))
         elif detail:
             warnings.append(UPSTREAM_METADATA_UNCHECKED.format(name=name, detail=detail))
     return warnings
