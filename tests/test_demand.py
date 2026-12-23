@@ -96,7 +96,7 @@ def test_fetch_requester_emails():
     assert "requester_email" in sql and "a@example.com" not in sql
     select = _bigquery_select(sql, REQUESTERS_VIEW)
     assert [c.alias_or_name for c in select.expressions] == [
-        "feedback_id", "requester_email", "missing_entity", "stuck_metric", "related_tables"]
+        "feedback_id", "requester_email", "missing_entity", "stuck_metric", "related_tables", "follows_up"]
     assert evidence.fetch_requester_emails(FakeBigQuery(), CONFIG, []) == []
     for bad in ([f"fb_{i:016x}" for i in range(51)], ["fb_x"], ["fb_0123456789abcdef' OR 1=1"], [None]):
         with pytest.raises(ValueError):

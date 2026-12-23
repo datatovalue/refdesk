@@ -36,7 +36,7 @@ The CloudEvents 1.0 payload `report_feedback` builds. The log record flattens th
   - `trace_id`, `rid`, `actor_id`, `actor_groups`
   - `missing_entity` (≤ 160), `stuck_metric` (≤ 160), `expected_vs_actual` (≤ 300), `suggested_grain` (≤ 120)
   - `related_tables` (up to 10), `related_job_id`
-  - `follows_up` (`^fb_[0-9a-f]{12,32}$`): the earlier report this one adds to; absent when not given
+  - `follows_up` (`^fb_[0-9a-f]{12,32}$`): the earlier report this one adds to; absent when not given, and under `requester_identity: none`
   - `requester_email` (≤ 254), only with [requester email](/docs/authentication/#requester-email) on
 
 ## 3. `ticket.v1.schema.json`
@@ -80,4 +80,4 @@ Display text never comes from the file: Refdesk renders each entry from a fixed 
 
 - **Root:** `refdesk_gaps_version` (`1`) and `entries` (at most 200).
 - **Entry, required:** `id` (`^[a-z0-9][a-z0-9_-]{1,63}$`, unique in the file), `status` (`open` | `in_progress` | `partly_shipped` | `shipped`), `tables` (1–10 unique `DATASET.TABLE` or `PROJECT.DATASET.TABLE`).
-- **Entry, optional:** `entity` (the missing column or metric, `^[A-Za-z0-9_.-]{1,160}$`), `issue` (a positive issue number), `remaining` (only when `status` is `partly_shipped`: 1–160 printable ASCII characters without `<`, `>`, backticks, `@` or `://`).
+- **Entry, optional:** `entity` (the missing column or metric, `^[A-Za-z0-9_.-]{1,160}$`), `issue` (a positive issue number), `remaining` (only when `status` is `partly_shipped`: 1–160 printable ASCII characters without `<`, `>`, backticks, `@`, `//` or `](`).

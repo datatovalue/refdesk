@@ -124,10 +124,22 @@ def test_cli_passes_datasets_and_repeated_views(capsys):
 
 @pytest.mark.parametrize(("argv", "error"), [
     (["--billing-project", "acme-billing", "--view", "v_nope"], "invalid choice: 'v_nope' (choose from v_events, v_feedback"),
-    ([], "--billing-project is required without --config"),
+    ([], "--billing-project (or REFDESK_BILLING_PROJECT) is required without --config"),
     (["--billing-project", "Not_A_Project"], "must be a valid GCP project ID"),
     (["--billing-project", "acme-billing", "--telemetry-dataset", "bad-name"], "Invalid telemetry dataset 'bad-name'"),
 ])
-def test_cli_refuses_bad_arguments_with_exit_2(capsys, argv, error):
+def test_cli_refuses_bad_arguments_with_exit_2(capsys, monkeypatch, argv, error):
+    monkeypatch.delenv("REFDESK_BILLING_PROJECT", raising=False)
     code, out, err = _run(capsys, *argv)
     assert code == 2 and out == "" and error in err
+
+
+def test_cli_without_config_reads_the_billing_project_from_the_environment(capsys, monkeypatch):
+    monkeypatch.setenv("REFDESK_BILLING_PROJECT", "acme-env-billing")
+    code, out, _ = _run(capsys, "--print", "--view", "v_events")
+    assert code == 0 and STATEMENT.findall(out) == ["acme-env-billing.mcp_telemetry.v_events"]
+    code, out, _ = _run(capsys, "--billing-project", "acme-flag", "--view", "v_events")  # the flag still wins
+    assert code == 0 and STATEMENT.findall(out) == ["acme-flag.mcp_telemetry.v_events"]
+    monkeypatch.setenv("REFDESK_BILLING_PROJECT", "Not_A_Project")
+    code, out, err = _run(capsys, "--view", "v_events")
+    assert code == 2 and out == "" and "REFDESK_BILLING_PROJECT must be a valid GCP project ID" in err

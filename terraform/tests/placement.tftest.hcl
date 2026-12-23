@@ -785,13 +785,20 @@ run "create_reverse_intelligence_views" {
       one(google_bigquery_table.v_feedback_requesters).table_id == "v_feedback_requesters" &&
       startswith(
         replace(trimspace(output.reverse_intelligence_views_sql.v_feedback_requesters), "/\\s+/", " "),
-        "SELECT feedback_id, requester_email, LOWER(TRIM(IFNULL(missing_entity, ''))) AS missing_entity, LOWER(TRIM(IFNULL(stuck_metric, ''))) AS stuck_metric, related_tables, timestamp FROM "
+        "SELECT feedback_id, requester_email, LOWER(TRIM(IFNULL(missing_entity, ''))) AS missing_entity, LOWER(TRIM(IFNULL(stuck_metric, ''))) AS stuck_metric, related_tables, follows_up, timestamp FROM "
       ) &&
       strcontains(output.reverse_intelligence_views_sql.v_feedback_requesters, "${var.billing_project_id}.mcp_feedback.v_feedback") &&
       strcontains(output.reverse_intelligence_views_sql.v_feedback_requesters, "WHERE timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 180 DAY)") &&
-      strcontains(output.reverse_intelligence_views_sql.v_feedback_requesters, "AND requester_email IS NOT NULL")
+      strcontains(
+        replace(output.reverse_intelligence_views_sql.v_feedback_requesters, "/\\s+/", " "),
+        "AND ( requester_email IS NOT NULL "
+      ) &&
+      strcontains(
+        replace(output.reverse_intelligence_views_sql.v_feedback_requesters, "/\\s+/", " "),
+        "OR feedback_id IN ( SELECT follows_up FROM `${var.billing_project_id}.mcp_feedback.v_feedback` WHERE timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 180 DAY) AND follows_up IS NOT NULL ) )"
+      )
     )
-    error_message = "The requester view must expose only lookup fields for recent feedback with an email address."
+    error_message = "The requester view must expose only lookup fields for recent feedback with an email address, or that a later report follows up."
   }
 
   assert {

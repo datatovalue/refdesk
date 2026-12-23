@@ -743,7 +743,12 @@ def main(argv: list[str] | None = None) -> None:
     if args.command == "spec-check" and args.stage == "post" and args.billing_project:
         p_sc.error("--billing-project is only for --stage pre")
     if args.command == "views" and not (args.config or args.billing_project):
-        p_views.error("--billing-project is required without --config")
+        env_project = os.environ.get("REFDESK_BILLING_PROJECT", "")
+        if not env_project:
+            p_views.error("--billing-project (or REFDESK_BILLING_PROJECT) is required without --config")
+        if not _PROJECT_ID.fullmatch(env_project):
+            p_views.error("REFDESK_BILLING_PROJECT must be a valid GCP project ID")
+        args.billing_project = env_project
     if args.command == "verify-isolation" and args.groups is not None and not args.groups.replace(",", "").strip():
         p_vi.error("--groups needs at least one group name")  # never a vacuous pass as no group at all
     if args.command == "notify-shipped" and args.dm_requesters and not args.dry_run and not args.slack_token_env:

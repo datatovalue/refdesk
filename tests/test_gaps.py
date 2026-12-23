@@ -4,6 +4,7 @@ matching report_feedback to a caller who may read every table (and the column or
 from __future__ import annotations
 
 import dataclasses
+import io
 import json
 import shutil
 from dataclasses import replace
@@ -12,7 +13,7 @@ from pathlib import Path
 import jsonschema
 import pytest
 import yaml
-from test_mcp_contract import _call, _gateway, _listed_tools, _success, _wire
+from test_mcp_contract import _call, _gateway, _listed_tools, _pages, _success, _wire
 from test_server_and_triage import ROOT, SCHEMAS_DIR, FakeBQClient, _caller
 
 from refdesk import cli
@@ -29,7 +30,8 @@ from refdesk.gaps import (
     render_gap,
     stale_gap_warnings,
 )
-from refdesk.server import GatewayRuntime, create_mcp_server
+from refdesk.mcp_common import MAX_RESULT_BYTES
+from refdesk.server import GatewayRuntime, _fitting_gaps, create_mcp_server
 
 ACME = ROOT / "examples" / "acme-commerce"
 MARKETING = ("group:default/marketing",)
@@ -147,6 +149,11 @@ BAD_DOCS = {
     "remaining_with_backtick": _doc(_gap(status="partly_shipped", remaining="run `rm`")),
     "remaining_with_newline": _doc(_gap(status="partly_shipped", remaining="one\ntwo")),
     "remaining_non_ascii": _doc(_gap(status="partly_shipped", remaining="caf\u00e9 split")),
+    "remaining_with_markdown_link": _doc(_gap(status="partly_shipped", remaining="[click](//evil.example)")),
+    "remaining_with_relative_link": _doc(_gap(status="partly_shipped", remaining="See [docs](later/split)")),
+    "remaining_with_double_slash": _doc(_gap(status="partly_shipped", remaining="See //evil.example for it")),
+    "float_version": {"refdesk_gaps_version": 1.0, "entries": []},
+    "float_issue": _doc(_gap(issue=12.0)),
     "duplicate_ids": _doc(_gap(), _gap(tables=[SESSIONS])),
     "too_many_entries": _doc(*(_gap(f"gap-{i}") for i in range(201))),
 }
@@ -194,6 +201,19 @@ def test_only_a_missing_file_counts_as_absent(tmp_path):
         load_gaps(tmp_path / "gaps.yaml")
 
 
+def test_a_file_that_vanishes_after_it_was_opened_is_an_error_not_absence(tmp_path, monkeypatch):
+    path = tmp_path / "gaps.yaml"
+    path.write_text("refdesk_gaps_version: 1\nentries: []\n", encoding="utf-8")
+
+    class Vanishing(io.BytesIO):
+        def read(self, *args):
+            raise FileNotFoundError("gone while reading")
+
+    monkeypatch.setattr(Path, "open", lambda self, *args, **kwargs: Vanishing())
+    with pytest.raises(FileNotFoundError, match="gone while reading"):
+        load_gaps(path)
+
+
 def test_gaps_schema_is_strict_and_matches_the_loader():
     schema = json.loads((SCHEMAS_DIR / "gaps.v1.schema.json").read_text(encoding="utf-8"))
     assert load_schema("gaps.v1") == schema
@@ -205,9 +225,12 @@ def test_gaps_schema_is_strict_and_matches_the_loader():
     entry_schema = schema["$defs"]["entry"]
     assert schema["additionalProperties"] is False and entry_schema["additionalProperties"] is False
     assert set(entry_schema["properties"]) == {"id", "status", "tables", "entity", "issue", "remaining"}
-    for doc in (BAD_DOCS["remaining_when_open"], BAD_DOCS["remaining_with_url"], BAD_DOCS["boolean_issue"]):
+    for doc in (BAD_DOCS["remaining_when_open"], BAD_DOCS["remaining_with_url"], BAD_DOCS["boolean_issue"],
+                BAD_DOCS["remaining_with_markdown_link"], BAD_DOCS["remaining_with_relative_link"],
+                BAD_DOCS["remaining_with_double_slash"]):
         with pytest.raises(jsonschema.ValidationError):
             validator.validate(doc)
+    validator.validate(_doc(_gap(status="partly_shipped", remaining="Split (by channel) is next; [weekly] too / soon.")))
 
 
 def test_gaps_tables_follow_the_project_map_and_a_mapped_target_fails_the_load(estate):
@@ -220,6 +243,20 @@ def test_gaps_tables_follow_the_project_map_and_a_mapped_target_fails_the_load(e
     assert _known(cfg)[0]["tables"] == ["acme-dev.curated_mart.orders_daily", SESSIONS]
     with pytest.raises(ValueError, match=r"gaps\.yaml entry `gift-wrap` table .*names project `acme-dev`"):
         estate(_gap(tables=["acme-dev.curated_mart.orders_daily"]))
+
+
+def test_a_qualified_entity_follows_the_project_map_and_a_mapped_target_fails_the_load(estate):
+    doc = yaml.safe_load((estate.root / "gateway.yaml").read_text(encoding="utf-8"))
+    doc["bigquery"]["project_map"] = {"acme-analytics": "acme-dev"}
+    (estate.root / "gateway.yaml").write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+    (estate.root / "shipped.yaml").unlink()
+    cfg = estate(_gap(entity="acme-analytics.curated_mart.orders_daily.gift_wrap_flag"))
+    assert cfg.gaps[0].entity == "acme-dev.curated_mart.orders_daily.gift_wrap_flag"
+    assert _known(cfg)[0]["entity"] == "acme-dev.curated_mart.orders_daily.gift_wrap_flag"
+    cfg = estate(_gap(entity="curated_mart.orders_daily.gift_wrap_flag"))  # no project: nothing to map
+    assert cfg.gaps[0].entity == "curated_mart.orders_daily.gift_wrap_flag" and _known(cfg)
+    with pytest.raises(ValueError, match=r"gaps\.yaml entry `gift-wrap` entity .*names project `acme-dev`"):
+        estate(_gap(entity="acme-dev.curated_mart.orders_daily.gift_wrap_flag"))
 
 
 def test_a_changed_gaps_yaml_is_a_config_change_for_spec_check():
@@ -267,6 +304,31 @@ def test_an_ambiguous_short_name_hides_the_gap(estate):
 def test_a_column_entity_must_be_readable_by_the_caller(estate, entity, groups, shown):
     cfg = estate(_gap(tables=[EVENTS], entity=entity))
     assert bool(_known(cfg, groups)) is shown
+
+
+@pytest.mark.parametrize(("entity", "groups", "shown"), [
+    ("staging.customer_events.customer_email", MARKETING, False),   # another table, hidden from marketing
+    ("staging.customer_events.customer_email", ANALYTICS, False),   # another table: visible, not the gap's own
+    ("staging.customer_events.discount_code", ANALYTICS, False),
+    ("curated_mart.unknown_table.gift_wrap_flag", MARKETING, False),
+    ("other-project.curated_mart.orders_daily.gift_wrap_flag", MARKETING, False),
+    ("acme.analytics.curated_mart.orders_daily.gift_wrap_flag", MARKETING, False),  # five parts name no column
+])
+def test_a_qualified_entity_must_name_one_of_the_gaps_own_tables(estate, entity, groups, shown):
+    cfg = estate(_gap(tables=[ORDERS], entity=entity))
+    assert bool(_known(cfg, groups)) is shown
+
+
+@pytest.mark.parametrize(("tables", "entity", "groups"), [
+    ([ORDERS], "curated_mart.orders_daily.gift_wrap_flag", MARKETING),     # not declared yet: the usual gap
+    ([ORDERS], "acme-analytics.curated_mart.orders_daily.gift_wrap_flag", MARKETING),
+    ([ORDERS], "CURATED_MART.ORDERS_DAILY.GIFT_WRAP_FLAG", MARKETING),
+    ([EVENTS], "staging.customer_events.customer_email", PRIVACY),        # a declared column the caller may read
+    ([ORDERS, EVENTS], "staging.customer_events.discount_code", ANALYTICS),
+])
+def test_a_qualified_entity_on_a_readable_table_and_column_is_shown(estate, tables, entity, groups):
+    cfg = estate(_gap(tables=tables, entity=entity))
+    assert _known(cfg, groups)[0]["entity"] == entity
 
 
 def test_a_metric_entity_must_be_one_visible_metric(estate):
@@ -362,7 +424,7 @@ def test_report_feedback_names_the_matching_known_gaps(estate, fields, matched):
     assert result["status"] == "submitted_to_client_gcp" and result["feedback_id"].startswith("fb_")
     if matched:
         assert [g["id"] for g in result["known_gaps"]] == matched
-        assert "already tracks" in result["known_gaps_note"]
+        assert "may already track" in result["known_gaps_note"]
     else:
         assert "known_gaps" not in result and "known_gaps_note" not in result
 
@@ -377,10 +439,43 @@ def test_report_feedback_shows_only_gaps_the_caller_may_see(estate):
 def test_matching_gaps_ignores_tables_that_resolve_to_nothing():
     cfg = load_gateway_config(ACME / "gateway.yaml")
     entries = (GapEntry(id="table-gap", status="open", tables=(ORDERS,)),)
-    assert matching_gaps(cfg, entries, related_tables=["nowhere.orders_daily"], is_visible=lambda _: True) == []
-    assert matching_gaps(cfg, entries, related_tables=["orders_daily"], is_visible=lambda _: True) == []
-    assert matching_gaps(cfg, entries, related_tables=["CURATED_MART.ORDERS_DAILY"], is_visible=lambda _: True) == list(entries)
-    assert matching_gaps(cfg, entries, related_tables=[ORDERS], is_visible=lambda _: False) == []
+    visible = {"acme-analytics.curated_mart.orders_daily"}
+
+    def match(names, is_visible=lambda _: True, visible_fq=visible):
+        return matching_gaps(cfg, entries, related_tables=names, is_visible=is_visible, visible_fq=visible_fq)
+
+    assert match(["nowhere.orders_daily"]) == match(["orders_daily"]) == []
+    assert match(["CURATED_MART.ORDERS_DAILY"]) == list(entries)
+    assert match([ORDERS], is_visible=lambda _: False) == []
+    assert match([ORDERS], visible_fq=set()) == []  # a table the caller cannot see resolves to nothing
+
+
+def test_a_hidden_table_and_an_unknown_one_get_the_same_reply(estate):
+    """A report naming a table the caller cannot see must not learn that it is declared: it gets the reply a table
+    that does not exist gets, and neither matches a gap on another table."""
+    cfg = estate(_gap("email-gap", entity="customer_email"))   # on orders_daily, which marketing can query
+
+    def reply(**fields):  # the same bytes but for the report's own id
+        result = _report(cfg, MARKETING, **fields)
+        return json.dumps(result).replace(result["feedback_id"], "fb_")
+
+    hidden = reply(missing_entity="customer_email", related_tables=[EVENTS])
+    unknown = reply(missing_entity="customer_email", related_tables=["staging.payroll_runs"])
+    assert hidden == unknown and "known_gaps" not in json.loads(hidden)
+    assert reply(missing_entity="staging.customer_events.customer_email") == hidden
+    assert reply(missing_entity="staging.payroll_runs.customer_email") == hidden
+    assert [g["id"] for g in _report(cfg, MARKETING, missing_entity="customer_email")["known_gaps"]] == ["email-gap"]
+
+
+@pytest.mark.parametrize("fields", [
+    {"missing_entity": "status", "related_tables": ["crm.accounts"]},
+    {"missing_entity": "crm.accounts.status"},
+    {"stuck_metric": "Fulfilment v2.status"},   # free text: never split on its dots
+])
+def test_names_outside_the_estate_match_no_gap(estate, fields):
+    cfg = estate(_gap("status-gap", entity="status"))
+    assert "known_gaps" not in _report(cfg, **fields)
+    assert [g["id"] for g in _report(cfg, missing_entity="status")["known_gaps"]] == ["status-gap"]
 
 
 # ---------------------------------------------------------------------------
@@ -407,6 +502,55 @@ def test_known_gaps_reach_mcp_callers_through_the_declared_output_schemas(estate
         }))
         jsonschema.validate(reply, tools["report_feedback"]["outputSchema"])
         assert [g["id"] for g in reply["known_gaps"]] == ["gift-wrap"] and reply["known_gaps_note"]
+
+
+LONG_DATASET = "curated_mart_" + "x" * 90
+LONG_TABLE = "orders_daily_" + "y" * 48
+LONG_FQ = f"acme-analytics.{LONG_DATASET}.{LONG_TABLE}"
+
+
+def _spellings(ref: str, count: int) -> list[str]:
+    """`count` spellings of `ref` that differ only in letter case: distinct for `uniqueItems`, one table to resolve."""
+    letters = [i for i, ch in enumerate(ref) if ch.isalpha()]
+    return [ref] + [ref[:i] + ref[i].upper() + ref[i + 1:] for i in letters[:count - 1]]
+
+
+def test_twenty_large_gaps_never_push_list_tables_or_report_feedback_past_64_kib(estate):
+    """A schema-valid gaps.yaml at its limits (20 shown gaps, 10 table refs of 180 characters each) would double past
+    64 KiB as structured and text content. The gaps are trimmed: list_tables still lists tables on every page, and a
+    recorded report still returns its feedback_id."""
+    assert len(LONG_FQ) == 180
+    entity = "gift_wrap_flag_" + "z" * 145
+    gaps = [_gap(f"gap-{i:02d}-" + "g" * 56, status="partly_shipped", tables=_spellings(LONG_FQ, 10), entity=entity,
+                 issue=i + 1, remaining="R" * 160) for i in range(MAX_SHOWN_GAPS)]
+    cfg = estate(*gaps)
+    orders = cfg.find_table(ORDERS)
+    cfg = replace(  # orders_daily under a 180-character name; its contract and permits stay the same
+        cfg, tables=tuple(replace(t, dataset=LONG_DATASET, table=LONG_TABLE) if t is orders else t for t in cfg.tables),
+        allowed_datasets=(*cfg.allowed_datasets, ("acme-analytics", LONG_DATASET)),
+    )
+    rendered = [render_gap(entry, cfg.demand.issue_repo) for entry in cfg.gaps]
+    assert 2 * len(json.dumps(rendered)) > MAX_RESULT_BYTES
+    with _wire(_gateway(cfg)) as wire:
+        pages = _pages(wire, "list_tables", {}, "tables")
+        shown = pages[0]["known_gaps"]
+        assert 0 < len(shown) < MAX_SHOWN_GAPS and shown == rendered[:len(shown)]
+        assert all(page["tables"] and page["known_gaps"] == shown for page in pages)
+        assert f"{LONG_DATASET}.{LONG_TABLE}" in {table["table"] for page in pages for table in page["tables"]}
+        reply = _success(_call(wire, "report_feedback", {
+            "kind": "data_gap", "summary": "Need gift wrap flags on daily orders.", "missing_entity": entity,
+            "related_tables": [LONG_FQ],
+        }))
+        assert reply["feedback_id"].startswith("fb_") and reply["status"] == "submitted_to_client_gcp"
+        assert 0 < len(reply["known_gaps"]) < MAX_SHOWN_GAPS and reply["known_gaps_note"]
+        assert reply["known_gaps"] == rendered[:len(reply["known_gaps"])]
+
+
+def test_gaps_that_cannot_fit_are_left_out_whole():
+    gap = {"id": "gift-wrap", "status": "open", "tables": [ORDERS]}
+    assert _fitting_gaps({"note": "n" * 100}, [gap, gap], stamp_reserve=0) == [gap, gap]
+    assert _fitting_gaps({"note": "n" * 40_000}, [gap], stamp_reserve=0) == []
+    assert _fitting_gaps({}, [gap], stamp_reserve=0, reserve=MAX_RESULT_BYTES) == []
 
 
 @pytest.mark.parametrize("shipped", [True, False])

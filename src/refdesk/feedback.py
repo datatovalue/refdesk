@@ -148,8 +148,8 @@ def build_feedback_event(
 ) -> FeedbackPayload:
     """`anonymous` (forced by `requester_identity: none`) leaves out every key that joins the record to request or
     query telemetry; the rate limit still counts the real `actor_id`. `requester_email` is recorded only under
-    `requester_identity: email`. `follows_up` names an earlier report; it links feedback to feedback, never to
-    telemetry, so anonymous reports keep it."""
+    `requester_identity: email`. `follows_up` names an earlier report. Anonymous reports drop it after validating it:
+    the earlier report may have been filed before the switch to `none`, with its actor and request ids."""
     fb_cfg = config.feedback
     if not fb_cfg.enabled:
         raise FeedbackRejected("Feedback submission is disabled on this gateway.")
@@ -197,8 +197,8 @@ def build_feedback_event(
     rate_key = f"{client}:{actor_id or 'anon'}"
     anonymous = anonymous or fb_cfg.requester_identity == "none"
     if anonymous:
-        # A job id leads to the query event, which names the actor.
-        actor_id = rid = trace_id = clean_job_id = requester_email = ""
+        # A job id leads to the query event, which names the actor; an earlier report may name it too.
+        actor_id = rid = trace_id = clean_job_id = requester_email = clean_follows_up = ""
     elif fb_cfg.requester_identity != "email":
         requester_email = ""
     if requester_email and not is_valid_requester_email(requester_email):

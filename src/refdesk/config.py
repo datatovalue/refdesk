@@ -329,8 +329,9 @@ class FeedbackConfig:
     """`requester_identity` decides who a feedback record names:
 
     - `hashed` (default): the pseudonymous `actor_id`, `rid` and `trace_id`, as for every other event.
-    - `none`: the feedback record carries no `actor_id`, `rid`, `trace_id`, `mcp_session_id` or `related_job_id`,
-      so it cannot be joined to request or query telemetry by key. `client` and `actor_groups` stay. The
+    - `none`: the feedback record carries no `actor_id`, `rid`, `trace_id`, `mcp_session_id`, `related_job_id` or
+      `follows_up`, so it cannot be joined to request or query telemetry by key, nor through an earlier identified
+      report it follows up. `client` and `actor_groups` stay. The
       `request` event of the same call still carries the actor and its time, so a time-based join remains.
     - `email`: as `hashed`, plus the verified email of an OAuth caller whose JWT carries `email_verified: true`.
       Static-key callers never have one. The email goes only into the feedback record.
@@ -757,16 +758,23 @@ def map_shipped_entries(
 ) -> tuple[Any, ...]:
     """`shipped.yaml` (or `gaps.yaml`) entries with each `project.dataset.table` in its mapped project, so they name
     the tables of a config loaded with `project_map`; ValueError on one that already names a mapped target project.
+    A gap's `project.dataset.table.column` entity follows its table the same way.
     The loader, the What's New notice, `notify-shipped` and `spec-check` all read entries through it."""
     if not project_map:
         return tuple(entries)
     mapper = _ProjectMapper(project_map)
-    return tuple(
-        dataclasses.replace(entry, tables=tuple(
+
+    def mapped(entry: Any) -> Any:
+        changes: dict[str, Any] = {"tables": tuple(
             mapper.table_ref(ref, f"{source} entry `{entry.id}` table") for ref in entry.tables
-        ))
-        for entry in entries
-    )
+        )}
+        entity = getattr(entry, "entity", "")
+        if entity.count(".") == 3:
+            table, column = entity.rsplit(".", 1)
+            changes["entity"] = f"{mapper.table_ref(table, f'{source} entry `{entry.id}` entity')}.{column}"
+        return dataclasses.replace(entry, **changes)
+
+    return tuple(mapped(entry) for entry in entries)
 
 
 def yaml_text(value: Any) -> str:

@@ -73,12 +73,20 @@ fb_rooted AS (
 ),
 fb AS (
   SELECT *,
-    -- A follow-up takes its root's key, or `feedback:<root id>` when the root is not in the last 180 days.
-    IF(root_feedback_id IS NULL, own_key, COALESCE(
-      CASE root_feedback_id WHEN p1_id THEN p1_key WHEN p2_id THEN p2_key WHEN p3_id THEN p3_key END,
-      CONCAT('feedback:', root_feedback_id)
-    )) AS natural_key,
-    IF(root_feedback_id IN (p1_id, p2_id, p3_id), root_feedback_id, NULL) AS found_root_id
+    -- A follow-up takes its root report key. When the root is not in the last 180 days, it keeps its own key,
+    -- or gets `feedback:<root id>` when it has none.
+    CASE
+      WHEN root_feedback_id IS NULL THEN own_key
+      WHEN root_feedback_id = p1_id THEN p1_key
+      WHEN root_feedback_id = p2_id THEN p2_key
+      WHEN root_feedback_id = p3_id THEN p3_key
+      WHEN own_key LIKE 'feedback:%' THEN CONCAT('feedback:', root_feedback_id)
+      ELSE own_key
+    END AS natural_key,
+    -- The reports found along the chain up to its root, root included.
+    IF(root_feedback_id IS NOT NULL, p1_id, NULL) AS anc1_id,
+    IF(root_feedback_id IS NOT NULL AND root_feedback_id != follows_up, p2_id, NULL) AS anc2_id,
+    IF(root_feedback_id IS NOT NULL AND root_feedback_id NOT IN (follows_up, p1_up), p3_id, NULL) AS anc3_id
   FROM fb_rooted
 ),
 signals AS (
@@ -100,13 +108,17 @@ signals AS (
     AND policy_rule = 'contract.uncontracted_column'
     AND REGEXP_CONTAINS(LOWER(denied_resource), r'^[a-z0-9_]+\.[a-z0-9_]+\.[a-z0-9_]+$')   -- drops "dataset.*"
 ),
--- Every report of a cluster, and the root report a follow-up reached even when it is older than 28 days.
+-- Every report of a cluster, and every report a follow-up reached on its chain, even when older than 28 days.
 linked_ids AS (
   SELECT natural_key, ARRAY_AGG(DISTINCT id ORDER BY id LIMIT 50) AS feedback_ids
   FROM (
     SELECT natural_key, feedback_id AS id FROM fb
     UNION ALL
-    SELECT natural_key, found_root_id FROM fb
+    SELECT natural_key, anc1_id FROM fb
+    UNION ALL
+    SELECT natural_key, anc2_id FROM fb
+    UNION ALL
+    SELECT natural_key, anc3_id FROM fb
   )
   WHERE id IS NOT NULL
   GROUP BY natural_key

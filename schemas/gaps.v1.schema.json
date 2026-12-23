@@ -42,11 +42,11 @@
         },
         "issue": { "type": "integer", "minimum": 1, "maximum": 2147483647 },
         "remaining": {
-          "description": "partly_shipped only: what is still missing, reviewed in Git. Printable ASCII without <, >, backticks, @ or ://.",
+          "description": "partly_shipped only: what is still missing, reviewed in Git. Printable ASCII without <, >, backticks, @, // or ](.",
           "type": "string",
           "minLength": 1,
           "maxLength": 160,
-          "pattern": "^(?![\\s\\S]*://)[ -;=?A-_a-~]{1,160}(?![\\s\\S])"
+          "pattern": "^(?![\\s\\S]*(?://|\\]\\())[ -;=?A-_a-~]{1,160}(?![\\s\\S])"
         }
       },
       "allOf": [

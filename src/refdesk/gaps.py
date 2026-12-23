@@ -6,6 +6,7 @@ the caller may read, and the column or metric it names, when that exists, is vis
 """
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
@@ -47,6 +48,12 @@ def parse_gaps(doc: Any, *, source: str = "gaps.yaml") -> tuple[GapEntry, ...]:
     if error is not None:
         where = "/".join(str(part) for part in error.absolute_path) or "(root)"
         raise ValueError(f"{source}: invalid at {where}: {error.message[:300]}")
+    # JSON Schema counts 1.0 as an integer; YAML `12.0` would render as `#12.0` and `/issues/12.0`.
+    if type(doc["refdesk_gaps_version"]) is not int:
+        raise ValueError(f"{source}: invalid at refdesk_gaps_version: must be the integer 1.")
+    for position, item in enumerate(doc["entries"]):
+        if "issue" in item and type(item["issue"]) is not int:
+            raise ValueError(f"{source}: invalid at entries/{position}/issue: must be an integer.")
     entries = tuple(
         GapEntry(
             id=item["id"],
@@ -68,12 +75,13 @@ def load_gaps(path: str | Path, *, missing_ok: bool = True) -> tuple[GapEntry, .
     """Entries of the gaps file at `path`; `()` when it is absent and `missing_ok`. Anything invalid raises."""
     path = Path(path)
     try:
-        with path.open("rb") as handle:
-            data = handle.read(MAX_FILE_BYTES + 1)
-    except FileNotFoundError:
+        handle = path.open("rb")
+    except FileNotFoundError:  # only a missing file counts as absent; a failure after opening it raises
         if missing_ok:
             return ()
         raise
+    with handle:
+        data = handle.read(MAX_FILE_BYTES + 1)
     if len(data) > MAX_FILE_BYTES:
         raise ValueError(f"{path.name}: larger than {MAX_FILE_BYTES} bytes.")
     try:
@@ -83,10 +91,27 @@ def load_gaps(path: str | Path, *, missing_ok: bool = True) -> tuple[GapEntry, .
     return parse_gaps(doc, source=path.name)
 
 
-def _unique_table(config: GatewayConfig, name: str) -> TableSpec | None:
+def _unique_table(config: GatewayConfig, name: str, visible_fq: set[str] | None = None) -> TableSpec | None:
+    """The one declared table `name` (`dataset.table` or `project.dataset.table`, any case) names; with `visible_fq`,
+    only those tables count, so a hidden table neither resolves nor makes a visible one ambiguous."""
     key = name.strip().strip("`").lower()
-    matches = [t for t in config.tables if key in (t.fq_name.lower(), t.short_name.lower())]
+    matches = [
+        t for t in config.tables
+        if key in (t.fq_name.lower(), t.short_name.lower()) and (visible_fq is None or t.fq_name.lower() in visible_fq)
+    ]
     return matches[0] if len(matches) == 1 else None
+
+
+_PART = re.compile(r"[A-Za-z0-9_-]+")
+_DOTTED = re.compile(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*")
+
+
+def qualified_column(value: str) -> tuple[str, str] | None:
+    """`(table, column)` of a `dataset.table.column` or `project.dataset.table.column` reference, else None."""
+    parts = (value or "").strip().strip("`").split(".")
+    if len(parts) in (3, 4) and all(_PART.fullmatch(part) for part in parts):
+        return ".".join(parts[:-1]), parts[-1]
+    return None
 
 
 def gap_visible(
@@ -97,9 +122,10 @@ def gap_visible(
     policy: PolicyEngine,
     is_metric_visible: Callable[[MetricSpec], bool],
 ) -> bool:
-    """Every table resolves to exactly one declared table in `visible_fq` (fully qualified, lowercased). An entity
-    that names a declared column of one of them, or a declared metric, must be visible to `groups` as well; an
-    entity that names nothing declared yet (the usual gap) adds no condition."""
+    """Every table resolves to exactly one declared table in `visible_fq` (fully qualified, lowercased). A qualified
+    entity (`dataset.table.column`) must name one of those tables, and its column, when declared there, must be
+    readable by `groups`. Any other entity that names a declared column of the gap's tables, or a declared metric,
+    must be visible as well; an entity that names nothing declared yet (the usual gap) adds no condition."""
     specs: list[TableSpec] = []
     for name in entry.tables:
         table = _unique_table(config, name)
@@ -108,6 +134,15 @@ def gap_visible(
         specs.append(table)
     if not specs:
         return False
+    qualified = qualified_column(entry.entity) if entry.entity else None
+    if qualified:
+        table = _unique_table(config, qualified[0])
+        if table is None or table not in specs or not policy.can_access_table(groups, table).allowed:
+            return False  # a qualifier outside the gap's own tables, unresolved or hidden, hides the gap
+        column = table.column_map().get(qualified[1].lower())
+        return column is None or policy.can_access_column(groups, table, column).allowed
+    if entry.entity.count(".") >= 2:
+        return False  # three or more dots but not a column reference: nothing to check it against
     if entry.entity:
         column_name = entry.entity.rsplit(".", 1)[-1].lower()
         for table in specs:
@@ -132,26 +167,12 @@ def active_gaps(entries: Iterable[GapEntry], is_visible: Callable[[GapEntry], bo
 
 
 def _names(value: str) -> set[str]:
-    """An identifier as written and its last dotted part, lowercased: `curated.orders.discount_code` also names
-    `discount_code`."""
-    value = value.strip().strip("`").lower()
-    return {value, value.rsplit(".", 1)[-1]} - {""}
-
-
-def report_tables(config: GatewayConfig, related_tables: Iterable[str], missing_entity: str = "") -> set[str]:
-    """Fully qualified, lowercased names of the declared tables a report names: its `related_tables`, and the table
-    of a qualified `missing_entity` (`dataset.table.column`). Names that resolve to no single declared table are
-    dropped."""
-    names = [name for name in related_tables if isinstance(name, str)]
-    entity = (missing_entity or "").strip().strip("`")
-    if entity.count(".") >= 2:
-        names.append(entity.rsplit(".", 1)[0])
-    out: set[str] = set()
-    for name in names:
-        table = _unique_table(config, name)
-        if table is not None:
-            out.add(table.fq_name.lower())
-    return out
+    """An identifier as written and, for a dotted identifier, its last part, lowercased: `curated.orders.discount_code`
+    also names `discount_code`. Free text (`Fulfilment v2.status`) is only itself."""
+    value = (value or "").strip().strip("`").lower()
+    if not value:
+        return set()
+    return {value, value.rsplit(".", 1)[-1]} if _DOTTED.fullmatch(value) else {value}
 
 
 def matching_gaps(
@@ -162,15 +183,23 @@ def matching_gaps(
     missing_entity: str = "",
     stuck_metric: str = "",
     is_visible: Callable[[GapEntry], bool],
+    visible_fq: set[str],
 ) -> list[GapEntry]:
     """Active, visible gaps a `report_feedback` call is about, at most `MAX_SHOWN_GAPS`.
 
-    A gap that names an entity matches when that entity is the report's `missing_entity` or `stuck_metric`
-    (case-insensitive, either side qualified or not) and, when the report names tables, one of them is the gap's.
-    A gap without an entity matches when one of its tables is one the report names."""
-    tables = report_tables(config, related_tables, missing_entity)
-    asked = _names(missing_entity or "") | _names(stuck_metric or "")
-    if not tables and not asked:
+    The report names tables when it has `related_tables` or a qualified `missing_entity` (`dataset.table.column`).
+    Those names resolve only against the caller's visible tables (`visible_fq`), so a hidden table and one that does
+    not exist give the same reply. When the report names tables, a gap matches only if one of them is the gap's.
+    Then a gap with an entity matches when that entity is the report's `missing_entity` (case-insensitive, either
+    side qualified or not) or its whole `stuck_metric`; a gap without one matches on the table overlap alone."""
+    names = [name for name in related_tables if isinstance(name, str)]
+    qualified = qualified_column(missing_entity)
+    if qualified:
+        names.append(qualified[0])
+    named_tables = bool(names)
+    tables = {t.fq_name.lower() for name in names if (t := _unique_table(config, name, visible_fq)) is not None}
+    asked = _names(missing_entity) | ({(stuck_metric or "").strip().lower()} - {""})
+    if not named_tables and not asked:
         return []
     out: list[GapEntry] = []
     for entry in entries:
@@ -179,10 +208,9 @@ def matching_gaps(
         if not entry.active:
             continue
         gap_tables = {t.fq_name.lower() for name in entry.tables if (t := _unique_table(config, name)) is not None}
-        if entry.entity:
-            if not _names(entry.entity) & asked or (tables and not gap_tables & tables):
-                continue
-        elif not gap_tables & tables:
+        if named_tables and not gap_tables & tables:
+            continue
+        if not (_names(entry.entity) & asked if entry.entity else named_tables):
             continue
         if is_visible(entry):
             out.append(entry)

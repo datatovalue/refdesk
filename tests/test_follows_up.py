@@ -8,6 +8,7 @@ from __future__ import annotations
 import dataclasses
 import datetime as dt
 import json
+from collections import Counter
 
 import jsonschema
 import pytest
@@ -105,14 +106,21 @@ def test_the_schemas_refuse_what_the_writer_refuses():
         assert not TELEMETRY_SCHEMA.is_valid({**_sink_line(payload), "follows_up": bad})
 
 
-def test_anonymous_reports_keep_the_link_to_another_report():
-    cfg = dataclasses.replace(ACME_CONFIG, feedback=dataclasses.replace(ACME_CONFIG.feedback, requester_identity="none"))
-    payload = build_feedback_event(
-        config=cfg, rate_limiter=RateLimiter(10), client="claude_ai", actor_id="a_0123456789abcdef", actor_groups=(),
-        rid="rid-1", kind="data_gap", summary="Still need discount codes on daily orders.", follows_up=ROOT_ID,
-    )
-    assert payload.cloudevent["data"]["follows_up"] == ROOT_ID
-    assert "actor_id" not in payload.cloudevent["data"] and payload.log_record["follows_up"] == ROOT_ID
+@pytest.mark.parametrize(("identity", "anonymous"), [("none", False), ("email", True)])
+def test_anonymous_reports_drop_the_link_to_another_report(identity, anonymous):
+    """Under `requester_identity: none` the earlier report may predate the switch and carry an actor and request id,
+    so the link is left out of both the CloudEvent and the sink line, like the other joining keys."""
+    cfg = dataclasses.replace(ACME_CONFIG, feedback=dataclasses.replace(ACME_CONFIG.feedback, requester_identity=identity))
+    build = dict(config=cfg, rate_limiter=RateLimiter(10), client="claude_ai", actor_id="a_0123456789abcdef",
+                 actor_groups=(), rid="rid-1", kind="data_gap", summary="Still need discount codes on daily orders.",
+                 anonymous=anonymous)
+    payload = build_feedback_event(**build, follows_up=ROOT_ID)
+    for keys in (payload.cloudevent["data"], payload.log_record):
+        assert "follows_up" not in keys and "actor_id" not in keys and "rid" not in keys
+    FEEDBACK_SCHEMA.validate(payload.cloudevent)
+    TELEMETRY_SCHEMA.validate(_sink_line(payload))
+    with pytest.raises(FeedbackRejected, match="Invalid `follows_up`"):
+        build_feedback_event(**build, follows_up="fb_not-an-id")  # still validated before it is dropped
 
 
 @pytest.mark.parametrize("version", VERSIONS)
@@ -154,7 +162,8 @@ def wh(shared):
 
 
 def _report(wh, feedback_id: str, *, hours: float = 1, follows_up: str | None = None, entity: str = "",
-            metric: str = "", actor: str = "a_actor_one", impact: str = "", urgency: str = "normal") -> None:
+            metric: str = "", actor: str = "a_actor_one", impact: str = "", urgency: str = "normal",
+            related_tables: list[str] | None = None, requester_email: str = "") -> None:
     """One feedback sink row as the gateway logs it, `hours` before NOW."""
     payload = {
         "event": "feedback", "feedback_id": feedback_id, "client": "claude_ai", "actor_id": actor, "kind": "data_gap",
@@ -163,6 +172,10 @@ def _report(wh, feedback_id: str, *, hours: float = 1, follows_up: str | None = 
     }
     if follows_up is not None:
         payload["follows_up"] = follows_up
+    if related_tables is not None:
+        payload["related_tables"] = related_tables
+    if requester_email:
+        payload["requester_email"] = requester_email
     with wh._lock:
         sink.insert_event(wh._con, wh.project, wh._routes["feedback"], timestamp=NOW - dt.timedelta(hours=hours),
                           insert_id=f"live-{feedback_id}-{hours}", payload=payload)
@@ -227,18 +240,40 @@ def test_a_follow_up_to_a_root_older_than_28_days_joins_its_cluster(wh):
 
 
 @pytest.mark.parametrize("root_hours", [None, 200 * 24])  # never logged, or older than the 180-day lookup
-def test_follow_ups_to_a_report_it_cannot_find_group_under_that_id(wh, root_hours):
+def test_follow_ups_to_a_report_it_cannot_find_keep_their_own_key(wh, root_hours):
+    """A wrong or expired id must not pull a report out of its column or metric cluster; only a report with no key of
+    its own groups under the id. Follow-ups to the same missing root count as one request in each cluster."""
     missing = _fid(1)
     if root_hours is not None:
         _report(wh, missing, entity=ENTITY, hours=root_hours)
     _report(wh, _fid(2), follows_up=missing, entity=ENTITY, hours=4)
-    _report(wh, _fid(3), follows_up=missing, metric="Gift wrap rate", actor="a_two", hours=2)
+    _report(wh, _fid(3), follows_up=missing, entity=ENTITY, actor="a_two", hours=3)
+    _report(wh, _fid(4), follows_up=missing, metric="Gift wrap rate", hours=2)
+    _report(wh, _fid(5), follows_up=missing, hours=2)
+    _report(wh, _fid(6), follows_up=missing, actor="a_two", hours=1)
     clusters = _clusters(wh)
+    assert _counted(clusters[COL]) == (1, 0, [_fid(2), _fid(3)])
+    assert clusters[COL]["distinct_actors_28d"] == 2
+    assert _counted(clusters["metric:gift_wrap_rate"]) == (1, 0, [_fid(4)])
     row = clusters[f"feedback:{missing}"]
-    assert _counted(row) == (1, 0, [_fid(2), _fid(3)])  # an id it never found is not listed
+    assert _counted(row) == (1, 0, [_fid(5), _fid(6)])  # an id it never found is not listed
     assert row["cluster_key"] == S.cluster_key(f"feedback:{missing}") == S.cluster_from_row(row).cluster_key
-    assert row["distinct_actors_28d"] == 2
-    assert COL not in clusters and "metric:gift_wrap_rate" not in clusters
+    _report(wh, _fid(7), entity=ENTITY, actor="a_three", hours=1)  # an unlinked report is a request of its own
+    assert _counted(_clusters(wh)[COL]) == (2, 0, [_fid(2), _fid(3), _fid(7)])
+    assert wh.faults == []
+
+
+def test_a_follow_up_lists_every_report_on_its_chain(wh):
+    """The reports between a follow-up and its root are listed in its cluster even when older than 28 days, so
+    notify-shipped and the spec see them; they add no demand."""
+    a, b, c, d = (_fid(n) for n in range(1, 5))
+    _report(wh, a, entity=ENTITY, hours=100 * 24)
+    _report(wh, b, follows_up=a, hours=60 * 24)
+    _report(wh, c, follows_up=b, hours=40 * 24)
+    _report(wh, d, follows_up=c, hours=1)    # d -> c -> b -> a: only d is within 28 days
+    row = _clusters(wh)[COL]
+    assert _counted(row) == (1, 0, [a, b, c, d])
+    assert row["distinct_actors_28d"] == 1 and S.cluster_from_row(row).feedback_ids == (a, b, c, d)
     assert wh.faults == []
 
 
@@ -253,7 +288,7 @@ def test_a_three_hop_chain_resolves_and_a_longer_one_is_cut(wh):
     _report(wh, e, follows_up=d, hours=20)   # e -> d -> c -> b -> a: cut at its third ancestor, b
     clusters = _clusters(wh)
     assert _counted(clusters[COL]) == (1, 0, [a, b, c, d])
-    assert _counted(clusters[f"feedback:{b}"]) == (1, 0, [b, e])
+    assert _counted(clusters[f"feedback:{b}"]) == (1, 0, [b, c, d, e])  # with the reports between e and b
     assert wh.faults == []
 
 
@@ -306,6 +341,72 @@ def test_report_feedback_follow_up_counts_once_end_to_end(wh):
     assert {r["feedback_id"]: r["follows_up"] for r in rows if r["feedback_id"] in (first, second)} == {
         first: None, second: first}
     assert wh.faults == []
+
+
+def test_a_metric_spec_reads_the_related_tables_of_a_root_older_than_28_days(wh):
+    root, follow = _fid(1), _fid(2)
+    _report(wh, root, metric="Gift wrap rate", related_tables=["curated_mart.orders_daily"], hours=40 * 24)
+    _report(wh, follow, follows_up=root, hours=2)   # "still need this": no tables of its own
+    natural = "metric:gift_wrap_rate"
+    assert _clusters(wh)[natural]["feedback_ids"] == [root, follow]
+    config = dataclasses.replace(ACME_CONFIG, billing_project=wh.project)
+    spec = evidence.synthesize_spec(wh, config, cluster_key=S.cluster_key(natural)).spec
+    assert spec["feedback_ids"] == [root, follow]
+    assert spec["target"]["related_tables"] == ["curated_mart.orders_daily"]
+    assert wh.faults == []
+
+
+def test_an_opted_in_follow_up_without_its_own_entity_is_told_when_its_root_ships(wh):
+    """The root report left no address; the follow-up did, and names nothing itself. The requesters view returns the
+    root as well, as a report another one follows up, and the notifier keys the follow-up by it."""
+    root, follow, stranger = _fid(1), _fid(2), _fid(3)
+    _report(wh, root, entity=ENTITY, hours=10 * 24)
+    _report(wh, follow, follows_up=root, requester_email="asker@example.com", hours=2)
+    _report(wh, stranger, requester_email="stranger@example.com", hours=1)  # unrelated, never listed
+    row = _clusters(wh)[COL]
+    assert row["feedback_ids"] == [root, follow]
+    config = dataclasses.replace(ACME_CONFIG, billing_project=wh.project)
+    rows = evidence.fetch_requester_emails(wh, config, list(row["feedback_ids"]))
+    assert [(r["feedback_id"], r["requester_email"], r["follows_up"]) for r in rows] == [
+        (root, None, None), (follow, "asker@example.com", root)]
+    entry = ShippedEntry(id=row["cluster_key"], shipped=NOW.date(), change_type="expose_existing_column",
+                         tables=("curated_mart.orders_daily",), column="gift_wrap_flag",
+                         feedback_ids=tuple(row["feedback_ids"]))
+    counts: Counter = Counter()
+    assert notify.requester_recipients(entry, rows, counts) == ["asker@example.com"]
+    assert counts == Counter(requester_rows=1)
+    # The root must be listed on the entry too: without it the follow-up is keyed by the id alone, and dropped.
+    unlisted = dataclasses.replace(entry, feedback_ids=(follow,))
+    counts = Counter()
+    assert notify.requester_recipients(unlisted, rows, counts) == []
+    assert counts == Counter(requester_rows=1, dropped_cluster_mismatch=1)
+    assert wh.faults == []
+
+
+def test_requester_chains_resolve_as_v_demand_clusters_does():
+    def row(n, email, up=None, entity=""):
+        return {"feedback_id": _fid(n), "requester_email": email, "missing_entity": entity, "stuck_metric": "",
+                "related_tables": None, "follows_up": _fid(up) if up else None}
+
+    rows = [
+        row(1, None, entity=ENTITY),                 # the root, without an address
+        row(2, "b@example.com", up=1),
+        row(3, "c@example.com", up=2),
+        row(4, "d@example.com", up=3),               # three hops to the root
+        row(5, "e@example.com", up=4),               # four: cut at report 2, keyed `feedback:` report 2
+        row(6, "l@example.com", up=7),               # a loop counts as unlinked
+        row(7, "m@example.com", up=6),
+        row(8, "x@example.com", up=9),               # a root not listed, and no key of its own
+        row(10, "y@example.com", up=11, entity=ENTITY),  # a root not listed: keeps its own column key
+        {**row(12, "forged@example.com", entity=ENTITY), "follows_up": "FB_NOT_AN_ID"},  # not listed at all
+    ]
+    entry = ShippedEntry(id=S.cluster_key(COL), shipped=NOW.date(), change_type="expose_existing_column",
+                         tables=("curated_mart.orders_daily",), column="gift_wrap_flag",
+                         feedback_ids=tuple(_fid(n) for n in (1, 2, 3, 4, 5, 6, 7, 8, 10)))
+    counts: Counter = Counter()
+    assert notify.requester_recipients(entry, rows, counts) == [
+        "b@example.com", "c@example.com", "d@example.com", "y@example.com"]
+    assert counts == Counter(requester_rows=9, dropped_cluster_mismatch=5)
 
 
 # --- Views from an older release ---------------------------------------------------------------------------------
@@ -395,7 +496,7 @@ def test_triage_mcp_tools_return_the_refresh():
 
 def test_only_the_inbox_reads_the_new_column(wh):
     # `v_demand_clusters` keeps its v0.3.3 columns, and synth-ticket reads none it did not read before, so only the
-    # inbox needs refreshed views.
+    # inbox and notify-shipped's requester lookup (`v_feedback_requesters`) need refreshed views.
     (row, *_) = wh.query("SELECT * FROM `acme-analytics-mcp.mcp_telemetry.v_demand_clusters`").result()
     columns = set(dict(row.items()))
     assert columns == set(_row(COL)) == {c.strip() for c in evidence._CLUSTER_COLUMNS.split(",")}

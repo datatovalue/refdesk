@@ -70,6 +70,7 @@ from refdesk.feedback import (
     build_feedback_event,
 )
 from refdesk.mcp_common import (
+    CURSOR_MAX_CHARS,
     GATEWAY_TOOLSETS,
     MAX_ERROR_BYTES,
     MAX_RESULT_BYTES,
@@ -401,6 +402,25 @@ def _with_cursor(result: dict[str, Any], next_cursor: str | None) -> dict[str, A
     if next_cursor:
         result["next_cursor"] = next_cursor
     return result
+
+
+# Room a list_tables page keeps beside its header for one table entry (description and instructions are cut at 400
+# characters each; a typical entry is well under 2 KiB), so `known_gaps` never leaves a page without a table.
+_TABLE_ENTRY_RESERVE = 8 * 1024
+
+
+def _fitting_gaps(
+    measured: dict[str, Any], gaps: list[dict[str, Any]], *, stamp_reserve: int, reserve: int = 0,
+    extra: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """The longest leading run of `gaps` for which `measured` with that run as `known_gaps` (and `extra` beside it),
+    plus `reserve`, stays within MAX_RESULT_BYTES as a tool result; empty when not even one gap fits. Gaps are
+    optional context, so a schema-valid gaps.yaml can trim them but never make a result too large."""
+    for count in range(len(gaps), 0, -1):
+        candidate = {**measured, "known_gaps": gaps[:count], **(extra or {})}
+        if estimate_tool_result_bytes(candidate, stamp_reserve=stamp_reserve) + reserve <= MAX_RESULT_BYTES:
+            return gaps[:count]
+    return []
 
 
 class _LazyEntries(Sequence):
@@ -926,11 +946,15 @@ class GatewayRuntime:
         whats_new = self._whats_new(groups)
         if whats_new:
             listing["whats_new"] = whats_new
-        known_gaps = self._known_gaps(groups)
-        if known_gaps:
-            listing["known_gaps"] = known_gaps
         if not builders:
             listing["hint"] = self._empty_catalog_hint(discovery_failed)
+        # Every page repeats this header, so the gaps fit beside the longest cursor and one table on any page.
+        known_gaps = _fitting_gaps(
+            {**listing, "next_cursor": "x" * CURSOR_MAX_CHARS}, self._known_gaps(groups),
+            stamp_reserve=self.stamp_reserve, reserve=_TABLE_ENTRY_RESERVE,
+        )
+        if known_gaps:
+            listing["known_gaps"] = known_gaps
         return listing, _LazyEntries(builders)
 
     def _declared_catalog_entry(self, spec: TableSpec, groups: tuple[str, ...]) -> dict[str, Any]:
@@ -1968,14 +1992,19 @@ class GatewayRuntime:
             matches = matching_gaps(
                 self.config, self.config.gaps, related_tables=data.get("related_tables", ()),
                 missing_entity=data.get("missing_entity", ""), stuck_metric=data.get("stuck_metric", ""),
-                is_visible=lambda entry: self._gap_visible(entry, groups, visible_fq),
+                is_visible=lambda entry: self._gap_visible(entry, groups, visible_fq), visible_fq=visible_fq,
             )
-            if matches:
-                result["known_gaps"] = [render_gap(entry, self.config.demand.issue_repo) for entry in matches]
-                result["known_gaps_note"] = (
-                    "The data team already tracks this gap (see known_gaps). Tell the user it is known, with its "
-                    "status; their report was still recorded and adds to the demand for it."
-                )
+            note = {"known_gaps_note": (
+                "The data team may already track this (see known_gaps): check its tables and status with the user. "
+                "Their report was recorded either way and adds to the demand."
+            )}
+            # The report is already recorded: the receipt must always fit, so the gaps are trimmed, or left out.
+            fitted = _fitting_gaps(
+                result, [render_gap(entry, self.config.demand.issue_repo) for entry in matches],
+                stamp_reserve=self.stamp_reserve, extra=note,
+            )
+            if fitted:
+                result.update(known_gaps=fitted, **note)
         return result
 
 
@@ -2319,8 +2348,8 @@ def create_mcp_server(config: GatewayConfig, bq_client: Any | None = None, *, cu
                     max_length=64,
                     pattern=FOLLOWS_UP_INPUT_PATTERN,
                     description=(
-                        "Only when this adds to a request already filed: the feedback_id an earlier report_feedback "
-                        "returned, so both count as one request."
+                        "Only when this adds to a request already filed: the first report's feedback_id (as "
+                        "report_feedback returned it), so all of them count as one request."
                     ),
                 ),
             ] = "",

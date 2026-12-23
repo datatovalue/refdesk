@@ -368,21 +368,73 @@ class _LookupFailed(Exception):
     """users.lookupByEmail did not confirm a user or a missing user."""
 
 
+_FOLLOWS_UP = re.compile(r"fb_[0-9a-f]{12,32}")  # the ids v_demand_clusters follows; anything else is no link
+
+
+def _own_key(row: dict[str, Any]) -> str | None:
+    try:
+        return spec_mod.natural_key(
+            feedback_id=row.get("feedback_id"), missing_entity=row.get("missing_entity"),
+            stuck_metric=row.get("stuck_metric"), related_tables=row.get("related_tables"),
+        )
+    except (ValueError, AttributeError, TypeError):
+        return None
+
+
+def _follows_up(row: dict[str, Any] | None) -> str | None:
+    value = (row or {}).get("follows_up")
+    return value if isinstance(value, str) and _FOLLOWS_UP.fullmatch(value) else None
+
+
+def _chain_key(row: dict[str, Any], parents: dict[str, dict[str, Any]]) -> str | None:
+    """The natural key `v_demand_clusters` gives `row`: its root report's key, found up to 3 hops along
+    `follows_up` among `parents`. A loop keeps the row's own key, and a root that is not in `parents` keeps it too,
+    or gives `feedback:<root id>` when the row has none. Any key that cannot be derived is None."""
+    own = _own_key(row)
+    up = _follows_up(row)
+    if own is None or up is None:
+        return own
+    chain = [row]
+    for _ in range(3):
+        parent = parents.get(_follows_up(chain[-1]) or "")
+        if parent is None:
+            break
+        chain.append(parent)
+    ups = [_follows_up(report) for report in chain]  # ups[i] is the id that chain[i] follows up
+    seen = [row.get("feedback_id")]
+    for report_up in ups:
+        if report_up is not None and report_up in seen:
+            return own  # a loop: its reports count as unlinked
+        seen.append(report_up)
+    root = ups[0]  # the last report the chain reaches, or the first id it cannot find
+    for hop in (1, 2):
+        if hop >= len(chain) or ups[hop] is None:
+            break
+        root = ups[hop]
+    found = {report.get("feedback_id"): report for report in chain[1:]}
+    if root in found:
+        return _own_key(found[root])
+    return f"feedback:{root}" if own.startswith("feedback:") else own
+
+
 def requester_recipients(entry: ShippedEntry, rows: list[dict[str, Any]], counts: Counter) -> list[str]:
     """Valid addresses of `rows` whose feedback belongs to `entry`: the id is listed on the entry AND the cluster key
-    re-derived from the row's own feedback fields equals `entry.id`. Everything else is dropped and counted."""
+    re-derived from the row's feedback fields equals `entry.id`. A follow-up takes the key of its root report, found
+    among the listed rows as `v_demand_clusters` finds it. Rows without an address only serve as such roots. Everything
+    else is dropped and counted."""
     listed = set(entry.feedback_ids)
+    parents: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        if row.get("feedback_id") in listed:
+            parents.setdefault(row["feedback_id"], row)
     recipients: dict[str, str] = {}
     for row in rows:
+        if row.get("requester_email") is None:
+            continue
         counts["requester_rows"] += 1
         feedback_id = row.get("feedback_id")
-        try:
-            key = spec_mod.cluster_key(spec_mod.natural_key(
-                feedback_id=feedback_id, missing_entity=row.get("missing_entity"), stuck_metric=row.get("stuck_metric"),
-                related_tables=row.get("related_tables"),
-            ))
-        except (ValueError, AttributeError, TypeError):
-            key = None
+        natural = _chain_key(row, parents)
+        key = spec_mod.cluster_key(natural) if natural is not None else None
         if feedback_id not in listed or key != entry.id:
             counts["dropped_cluster_mismatch"] += 1
             continue

@@ -665,14 +665,15 @@ def fetch_demand_cluster(bq_client: bigquery.Client, config: GatewayConfig, clus
 def fetch_feedback_related_tables(
     bq_client: bigquery.Client, config: GatewayConfig, feedback_ids: list[str],
 ) -> tuple[str, ...]:
-    """`related_tables` named by a cluster's feedback (28 days). The names are only looked up in the estate."""
+    """`related_tables` named by a cluster's feedback. Read over 180 days, the horizon `v_demand_clusters` follows a
+    follow-up back to its root in, so an older root's tables count. The names are only looked up in the estate."""
     ids = [fid for fid in dict.fromkeys(feedback_ids) if spec_mod.FEEDBACK_ID.fullmatch(fid)][:50]
     if not ids:
         return ()
     sql = f"""
         SELECT feedback_id, related_tables
         FROM `{config.billing_project}.mcp_feedback.v_feedback`
-        WHERE timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 28 DAY)
+        WHERE timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 180 DAY)
           AND feedback_id IN UNNEST(@feedback_ids)
         ORDER BY timestamp DESC, feedback_id
         LIMIT 50
@@ -686,15 +687,16 @@ def fetch_feedback_related_tables(
 def fetch_requester_emails(
     bq_client: bigquery.Client, config: GatewayConfig, feedback_ids: list[str],
 ) -> list[dict[str, Any]]:
-    """`feedback_id, requester_email, missing_entity, stuck_metric, related_tables` from the least-privilege, 180-day
-    `v_feedback_requesters` view. Callers must re-derive each row's cluster before using its address."""
+    """`feedback_id, requester_email, missing_entity, stuck_metric, related_tables, follows_up` from the
+    least-privilege, 180-day `v_feedback_requesters` view. Callers must re-derive each row's cluster before using its
+    address."""
     ids = list(dict.fromkeys(feedback_ids))
     if len(ids) > 50 or not all(isinstance(fid, str) and spec_mod.FEEDBACK_ID.fullmatch(fid) for fid in ids):
         raise ValueError("feedback_ids must be at most 50 ids matching fb_<16 hex>.")
     if not ids:
         return []
     sql = f"""
-        SELECT feedback_id, requester_email, missing_entity, stuck_metric, related_tables
+        SELECT feedback_id, requester_email, missing_entity, stuck_metric, related_tables, follows_up
         FROM `{config.billing_project}.mcp_feedback.v_feedback_requesters`
         WHERE feedback_id IN UNNEST(@feedback_ids)
         ORDER BY feedback_id
