@@ -753,7 +753,7 @@ def test_an_unqualified_overlay_follows_its_contract_when_terraform_sets_the_dat
 
 def test_project_map_is_trailing_digested_and_reviewed_by_spec_check(tmp_path, monkeypatch):
     names = [f.name for f in dataclasses.fields(GatewayConfig)]
-    assert names[-1] == "project_map" and "project_map" in config_mod._DIGEST_FIELDS
+    assert names[-2:] == ["project_map", "gaps"] and "project_map" in config_mod._DIGEST_FIELDS  # 0.4 added gaps
     base = load_gateway_config(standalone(tmp_path / "base"))
     old = [getattr(base, name) for name in names[:names.index("allow_static_keys_with_oauth")]]  # a 0.2.0 call
     assert GatewayConfig(*old).project_map == {}

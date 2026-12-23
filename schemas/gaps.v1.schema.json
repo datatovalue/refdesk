@@ -1,0 +1,60 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://refdesk.dev/schemas/gaps.v1.schema.json",
+  "title": "refdesk known gaps v1",
+  "description": "gaps.yaml next to gateway.yaml: data gaps the data team already tracks, as structured identifiers and at most one short operator-reviewed note. The gateway shows a caller only the gaps whose every table it may read.",
+  "type": "object",
+  "required": ["refdesk_gaps_version", "entries"],
+  "additionalProperties": false,
+  "properties": {
+    "refdesk_gaps_version": { "const": 1 },
+    "entries": {
+      "type": "array",
+      "maxItems": 200,
+      "items": { "$ref": "#/$defs/entry" }
+    }
+  },
+  "$defs": {
+    "table": {
+      "description": "dataset.table or project.dataset.table, as declared in the estate.",
+      "type": "string",
+      "maxLength": 256,
+      "pattern": "^(?:[A-Za-z0-9][A-Za-z0-9-]*\\.)?[A-Za-z0-9_]+\\.[A-Za-z0-9_]+(?![\\s\\S])"
+    },
+    "entry": {
+      "type": "object",
+      "required": ["id", "status", "tables"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "description": "Unique within the file.", "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{1,63}(?![\\s\\S])" },
+        "status": { "enum": ["open", "in_progress", "partly_shipped", "shipped"] },
+        "tables": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 10,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/table" }
+        },
+        "entity": {
+          "description": "The missing column or metric, as an identifier.",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.-]{1,160}(?![\\s\\S])"
+        },
+        "issue": { "type": "integer", "minimum": 1, "maximum": 2147483647 },
+        "remaining": {
+          "description": "partly_shipped only: what is still missing, reviewed in Git. Printable ASCII without <, >, backticks, @ or ://.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160,
+          "pattern": "^(?![\\s\\S]*://)[ -;=?A-_a-~]{1,160}(?![\\s\\S])"
+        }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "status": { "const": "partly_shipped" } } },
+          "else": { "not": { "required": ["remaining"] } }
+        }
+      ]
+    }
+  }
+}

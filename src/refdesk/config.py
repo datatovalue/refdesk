@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any
 import yaml
 
 if TYPE_CHECKING:
+    from refdesk.gaps import GapEntry
     from refdesk.shipped import ShippedEntry
 
 
@@ -472,6 +473,9 @@ class GatewayConfig:
     # 0.3.3: `bigquery.project_map` (or REFDESK_PROJECT_MAP), source project -> target project. `load_gateway_config`
     # has already rewritten every project reference above with it; kept for inspect, spec-check and the digest.
     project_map: dict[str, str] = field(default_factory=dict)
+    # 0.4: `gaps.yaml` next to gateway.yaml, the gaps the data team already tracks; empty when absent. Always last, so
+    # no positional constructor call shifts.
+    gaps: tuple[GapEntry, ...] = ()
 
     def __post_init__(self) -> None:
         normalize_project_map(self.project_map, "bigquery.project_map")  # the loader's rules, for direct callers too
@@ -748,16 +752,18 @@ class _ProjectMapper:
         return rule if resource_id == rule.resource_id else dataclasses.replace(rule, resource_id=resource_id)
 
 
-def map_shipped_entries(entries: Iterable[ShippedEntry], project_map: dict[str, str]) -> tuple[ShippedEntry, ...]:
-    """`shipped.yaml` entries with each `project.dataset.table` in its mapped project, so they name the tables of a
-    config loaded with `project_map`; ValueError on one that already names a mapped target project. The loader, the
-    What's New notice, `notify-shipped` and `spec-check` all read entries through it."""
+def map_shipped_entries(
+    entries: Iterable[Any], project_map: dict[str, str], *, source: str = "shipped.yaml",
+) -> tuple[Any, ...]:
+    """`shipped.yaml` (or `gaps.yaml`) entries with each `project.dataset.table` in its mapped project, so they name
+    the tables of a config loaded with `project_map`; ValueError on one that already names a mapped target project.
+    The loader, the What's New notice, `notify-shipped` and `spec-check` all read entries through it."""
     if not project_map:
         return tuple(entries)
     mapper = _ProjectMapper(project_map)
     return tuple(
         dataclasses.replace(entry, tables=tuple(
-            mapper.table_ref(ref, f"shipped.yaml entry `{entry.id}` table") for ref in entry.tables
+            mapper.table_ref(ref, f"{source} entry `{entry.id}` table") for ref in entry.tables
         ))
         for entry in entries
     )
@@ -1126,7 +1132,8 @@ class _GatewayYamlLoader(yaml.SafeLoader):
 
 
 def load_gateway_config(config_path: str | Path) -> GatewayConfig:
-    """Load gateway.yaml, optionally merging a Stringline estate and the `shipped.yaml` next to it."""
+    """Load gateway.yaml, optionally merging a Stringline estate and the `shipped.yaml` and `gaps.yaml` next to it."""
+    from refdesk.gaps import load_gaps
     from refdesk.shipped import load_shipped
     from refdesk.stringline_loader import PolicyParseError, load_stringline_estate
 
@@ -1278,6 +1285,7 @@ def load_gateway_config(config_path: str | Path) -> GatewayConfig:
     demand = _load_demand(raw)
     whats_new = _load_whats_new(raw)
     shipped = load_shipped(base_dir / "shipped.yaml", missing_ok=True)
+    gaps = load_gaps(base_dir / "gaps.yaml", missing_ok=True)
 
     if project_map:
         # Before any access check: every table, metric source, policy and shipped entry names its mapped project.
@@ -1290,6 +1298,7 @@ def load_gateway_config(config_path: str | Path) -> GatewayConfig:
         ]
         policies = [mapper.policy(rule) for rule in policies]
         shipped = map_shipped_entries(shipped, project_map)
+        gaps = map_shipped_entries(gaps, project_map, source="gaps.yaml")
 
     return GatewayConfig(
         server_name=srv_cfg.get("name", f"BigQuery {data_project} - governed"),
@@ -1321,4 +1330,5 @@ def load_gateway_config(config_path: str | Path) -> GatewayConfig:
         whats_new=whats_new,
         shipped=shipped,
         project_map=project_map,
+        gaps=gaps,
     )

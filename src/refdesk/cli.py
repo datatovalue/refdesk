@@ -25,6 +25,7 @@ from refdesk.evidence import (
     synthesize_spec,
     synthesize_with_metadata,
 )
+from refdesk.gaps import stale_gap_warnings
 from refdesk.policy import PolicyEngine
 from refdesk.query_guard import (
     DryRunFacts,
@@ -77,6 +78,7 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         for t in cfg.physical_tables().values()
         if t.project.lower() != cfg.data_project.lower()
     ]
+    warnings += stale_gap_warnings(cfg.gaps, cfg.shipped)
     payload = {
         "server_name": cfg.server_name,
         "org": cfg.org,

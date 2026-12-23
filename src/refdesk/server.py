@@ -121,6 +121,7 @@ from refdesk.query_guard import (
     pin_current_date,
     sql_fingerprint,
 )
+from refdesk.gaps import GapEntry, active_gaps, gap_visible, matching_gaps, render_gap
 from refdesk.semantic import MAX_LOOKUP_QUERY_CHARS, SemanticEngine
 from refdesk.shipped import ShippedEntry, entry_visible, render_entry_summary, visible_entries
 from refdesk.telemetry import (
@@ -432,10 +433,17 @@ class _Output(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+KNOWN_GAPS_DESCRIPTION = (
+    "Data gaps the data team already tracks (gaps.yaml): id, status, tables, and optionally entity, issue, issue_url "
+    "and remaining. Tell the user a gap is already tracked instead of filing it again."
+)
+
+
 class ListTablesOutput(_Output):
     estate_notes: str
     tables: list[dict[str, Any]]
     whats_new: list[dict[str, Any]] | None = None
+    known_gaps: list[dict[str, Any]] | None = Field(default=None, description=KNOWN_GAPS_DESCRIPTION)
     hint: str | None = None
     next_cursor: str | None = None
 
@@ -566,6 +574,8 @@ class ReportFeedbackOutput(_Output):
     feedback_id: str
     sovereignty_mode: str
     message: str
+    known_gaps: list[dict[str, Any]] | None = Field(default=None, description=KNOWN_GAPS_DESCRIPTION)
+    known_gaps_note: str | None = None  # only with known_gaps
 
 
 class GatewayRuntime:
@@ -916,6 +926,9 @@ class GatewayRuntime:
         whats_new = self._whats_new(groups)
         if whats_new:
             listing["whats_new"] = whats_new
+        known_gaps = self._known_gaps(groups)
+        if known_gaps:
+            listing["known_gaps"] = known_gaps
         if not builders:
             listing["hint"] = self._empty_catalog_hint(discovery_failed)
         return listing, _LazyEntries(builders)
@@ -987,7 +1000,7 @@ class GatewayRuntime:
     def _whats_new(self, groups: tuple[str, ...]) -> list[dict[str, Any]]:
         if not self.config.shipped:
             return []
-        visible_fq = {t.fq_name.lower() for t in self.policy.visible_tables(groups)}
+        visible_fq = self._visible_fq(groups)
         entries = visible_entries(
             self.config.shipped,
             today=datetime.now(timezone.utc).date(),
@@ -1003,6 +1016,23 @@ class GatewayRuntime:
             }
             for entry in entries
         ]
+
+    def _gap_visible(self, entry: GapEntry, groups: tuple[str, ...], visible_fq: set[str]) -> bool:
+        return gap_visible(
+            self.config, entry, groups, visible_fq, self.policy,
+            lambda metric: self.semantic.is_metric_visible(metric, groups),
+        )
+
+    def _visible_fq(self, groups: tuple[str, ...]) -> set[str]:
+        return {t.fq_name.lower() for t in self.policy.visible_tables(groups)}
+
+    def _known_gaps(self, groups: tuple[str, ...]) -> list[dict[str, Any]]:
+        """`gaps.yaml` entries not yet shipped whose every table this caller may read, at most 20."""
+        if not self.config.gaps:
+            return []
+        visible_fq = self._visible_fq(groups)
+        entries = active_gaps(self.config.gaps, lambda entry: self._gap_visible(entry, groups, visible_fq))
+        return [render_gap(entry, self.config.demand.issue_repo) for entry in entries]
 
     def describe_table(self, table: str) -> dict[str, Any]:
         groups = self._groups()
@@ -1923,7 +1953,7 @@ class GatewayRuntime:
 
         # Under `none` the ambient rid, trace and session ids must not be put back onto the record.
         self._log(lambda: payload.log_record, attach_context=mode != "none")
-        return {
+        result: dict[str, Any] = {
             "status": "submitted_to_client_gcp",
             "feedback_id": payload.feedback_id,
             "sovereignty_mode": self.config.feedback.sovereignty_mode,
@@ -1932,6 +1962,21 @@ class GatewayRuntime:
                 f"as {payload.feedback_id}. Delivery to BigQuery typically takes 1-2 minutes."
             ),
         }
+        if self.config.gaps:
+            data = payload.cloudevent["data"]  # the recorded, normalized values
+            visible_fq = self._visible_fq(groups)
+            matches = matching_gaps(
+                self.config, self.config.gaps, related_tables=data.get("related_tables", ()),
+                missing_entity=data.get("missing_entity", ""), stuck_metric=data.get("stuck_metric", ""),
+                is_visible=lambda entry: self._gap_visible(entry, groups, visible_fq),
+            )
+            if matches:
+                result["known_gaps"] = [render_gap(entry, self.config.demand.issue_repo) for entry in matches]
+                result["known_gaps_note"] = (
+                    "The data team already tracks this gap (see known_gaps). Tell the user it is known, with its "
+                    "status; their report was still recorded and adds to the demand for it."
+                )
+        return result
 
 
 def create_mcp_server(config: GatewayConfig, bq_client: Any | None = None, *, cursor_signer: CursorSigner | None = None):
@@ -2006,9 +2051,13 @@ def create_mcp_server(config: GatewayConfig, bq_client: Any | None = None, *, cu
             "List the tables this caller may query, with descriptions, freshness and estate notes. Start here; call "
             "describe_table before writing SQL."
             + (
+                " Mention `whats_new` items once, briefly; `known_gaps` are already tracked: say so, do not file them."
+                if config.shipped and config.gaps else
                 " When the result has `whats_new` (recently shipped data changes), mention those items to the user "
                 "once, briefly."
-                if config.shipped else ""
+                if config.shipped else
+                " When the result has `known_gaps`, tell the user those gaps are already tracked; do not file them again."
+                if config.gaps else ""
             )
         ),
     )
