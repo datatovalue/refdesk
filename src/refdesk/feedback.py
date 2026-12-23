@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime
+import math
 import re
 import threading
 import time
@@ -65,7 +66,21 @@ class FeedbackRejected(ValueError):
     """Feedback input failed validation, PII/row-dump checks, or rate limiting."""
 
 
+def _wait_text(seconds: int) -> str:
+    """`seconds` (1 to 3600) for a person: whole minutes when exact, else "about" the nearest minute."""
+    if seconds < 60:
+        return "less than a minute"
+    minutes = (seconds + 30) // 60
+    return f"{'' if seconds % 60 == 0 else 'about '}{minutes} minute{'' if minutes == 1 else 's'}"
+
+
 class RateLimiter:
+    """`feedback.rate_limit_per_hour`: at most `max_per_hour` accepted reports per key (`client:actor_id`; every caller
+    of one static key shares one) in any 3600 seconds. A report leaves the window exactly 3600 seconds after it was
+    accepted, the moment a refused caller is told it may report again."""
+
+    WINDOW_S = 3600.0
+
     def __init__(self, max_per_hour: int):
         self.max_per_hour = max_per_hour
         self._hits: dict[str, deque[float]] = defaultdict(deque)
@@ -75,13 +90,18 @@ class RateLimiter:
         ts = time.monotonic() if now is None else now
         with self._lock:
             window = self._hits[key]
-            cutoff = ts - 3600.0
-            while window and window[0] < cutoff:
+            cutoff = ts - self.WINDOW_S
+            while window and window[0] <= cutoff:
                 window.popleft()
             if len(window) >= self.max_per_hour:
+                plural = "" if self.max_per_hour == 1 else "s"
+                limit = f"Feedback rate limit reached ({self.max_per_hour} submission{plural} per hour)."
+                if not window:  # a limit of 0 accepts no report, so waiting never helps
+                    raise FeedbackRejected(f"{limit} Do not retry; ask the user to follow up directly with their data team.")
+                retry_after_s = max(1, math.ceil(self.WINDOW_S - (ts - window[0])))
                 raise FeedbackRejected(
-                    f"Feedback rate limit reached ({self.max_per_hour} submissions per hour). "
-                    "Do not retry; ask the user to follow up directly with their data team."
+                    f"{limit} Next report allowed in {_wait_text(retry_after_s)} ({retry_after_s}s). Do not retry "
+                    "before then; if it cannot wait, ask the user to follow up directly with their data team."
                 )
             window.append(ts)
 

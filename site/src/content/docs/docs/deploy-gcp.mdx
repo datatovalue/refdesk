@@ -239,5 +239,5 @@ Refused SQL text is also no longer logged by default; set `telemetry.log_refused
 ## Connect Claude for Teams
 
 1. **Endpoint:** add a custom MCP connector pointing to `terraform output -raw mcp_endpoint_url` (`https://<service>-<project-number>.<region>.run.app/mcp`), or to the Cloudflare Worker URL for per-user OAuth.
-2. **Key:** for static-key connectors, paste that connector's token from `REFDESK_KEYS`. Use one connector and key per access group (for example `claude_editorial` and `claude_analytics`).
+2. **Key:** for static-key connectors, paste that connector's token from `REFDESK_KEYS`. Use one connector and key per access group (for example `claude_editorial` and `claude_analytics`). Everyone who shares a key shares its `feedback.rate_limit_per_hour` budget (default `10` reports an hour for the whole team): raise it for a shared key, for example to `50`–`100`, or use [per-user OAuth](#per-user-oauth) so each person gets a budget of their own (see [`report_feedback`](/docs/feedback-and-triage/#report_feedback)).
 3. **Skill:** run `refdesk export-skill --config gateway.yaml --groups group:default/analytics --zip acme-skill.zip` and upload the zip to Claude, so agents start with your metrics and rules.
