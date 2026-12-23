@@ -49,7 +49,7 @@ import functools
 import hashlib
 import re
 import zoneinfo
-from collections.abc import Container, Iterator
+from collections.abc import Container
 from dataclasses import dataclass, field
 
 import sqlglot
@@ -58,6 +58,7 @@ from sqlglot.errors import SqlglotError
 from sqlglot.optimizer.scope import Scope, traverse_scope, walk_in_scope
 from sqlglot.tokens import Token, TokenType
 
+from refdesk._metric_sql import metric_columns
 from refdesk.config import GatewayConfig, MetricSpec, TableSpec, dataset_key, is_flat_scalar_type, physical_key
 from refdesk.policy import PolicyEngine
 from refdesk.telemetry import tool_visible
@@ -1728,108 +1729,53 @@ def check_flat_output(fields: tuple[tuple[str, str, str], ...] | None, stage: st
 # ---------------------------------------------------------------------------
 
 METRIC_VALUE_COLUMN = "metric_value"
-_METRIC_AGGREGATES = (exp.Sum, exp.Count, exp.CountIf, exp.Min, exp.Max, exp.Avg)
-# Every node type an executable metric expression may hold, with the arguments it may set (None, False and [] count
-# as unset, so `IGNORE NULLS`, `ORDER BY`, `OVER`, a string literal or a qualified column fails). Exact types only: a
-# subclass is not trusted by inheritance.
-_METRIC_BINARY = frozenset({"this", "expression"})
-_METRIC_NODE_ARGS: dict[type, frozenset[str]] = {
-    exp.Sum: frozenset({"this"}), exp.Count: frozenset({"this", "big_int"}), exp.CountIf: frozenset({"this"}),
-    exp.Min: frozenset({"this"}), exp.Max: frozenset({"this"}), exp.Avg: frozenset({"this"}),
-    exp.Distinct: frozenset({"expressions"}), exp.Star: frozenset(),
-    exp.SafeDivide: _METRIC_BINARY, exp.Nullif: _METRIC_BINARY, exp.Coalesce: frozenset({"this", "expressions"}),
-    exp.Round: frozenset({"this", "decimals"}), exp.Abs: frozenset({"this"}),
-    exp.Add: _METRIC_BINARY, exp.Sub: _METRIC_BINARY, exp.Mul: _METRIC_BINARY, exp.Div: _METRIC_BINARY,
-    exp.Neg: frozenset({"this"}), exp.Paren: frozenset({"this"}),
-    exp.Cast: frozenset({"this", "to"}), exp.DataType: frozenset({"this"}),
-    exp.Column: frozenset({"this"}), exp.Identifier: frozenset({"this", "quoted"}), exp.Literal: frozenset({"this"}),
-}
-_METRIC_CAST_TYPES = frozenset({exp.DataType.Type.DOUBLE, exp.DataType.Type.DECIMAL, exp.DataType.Type.BIGINT})
-_METRIC_COLUMN = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,299}")
-# No string literal or identifier of a valid metric can hold these, so each one is a comment or a statement list.
-_METRIC_FORBIDDEN_TEXT = ("--", "/*", "*/", "#", ";")
-
-
-def _metric_node_label(node: exp.Expr) -> str:
-    if isinstance(node, exp.Anonymous):
-        return f"{node.name.upper()}()"
-    if isinstance(node, exp.Func):
-        return f"{node.sql_name()}()"
-    return {exp.Select: "a query", exp.Subquery: "a subquery", exp.Window: "a window (OVER)"}.get(type(node), type(node).__name__)
+# The range variable every compiled metric query reads its table through (`__refdesk_src_1`, `_2`, ... when a
+# contract column has that name, letter case aside). BigQuery resolves a bare name that is also its table's name to
+# the whole row, a STRUCT, so `COUNT(daily) FROM ds.daily` would count rows instead of the column: every column of a
+# compiled query is qualified with this alias.
+METRIC_SOURCE_ALIAS = "__refdesk_src"
+# Constructs Stringline's metric SQL never holds. sqlglot finding one in text that definition accepted means the two
+# read it differently, so the metric fails closed.
+_METRIC_FOREIGN_NODES = (
+    exp.Query, exp.Subquery, exp.Table, exp.Window, exp.Parameter, exp.Placeholder, exp.Anonymous, exp.Dot,
+)
 
 
 def parse_metric_aggregate(sql: str) -> tuple[exp.Expr, tuple[str, ...]]:
-    """One deterministic aggregate expression and the lowercased columns it reads; ValueError for anything else.
+    """One executable metric expression and the lowercased columns it reads, sorted; ValueError naming what is not
+    allowed.
 
-    Accepted: SUM, COUNT (with `*` or one DISTINCT argument), COUNTIF, MIN, MAX and AVG, combined with `+ - * /`,
-    unary minus, parentheses, SAFE_DIVIDE, COALESCE, IFNULL, NULLIF, ROUND(x[, integer]), ABS, numeric literals and
-    CAST(... AS FLOAT64|NUMERIC|INT64). Every column is unqualified and inside exactly one aggregate, and there is at
-    least one aggregate. Refused: statement lists, comments, queries, subqueries, CTEs, windows, string literals,
-    nested aggregates, aggregate modifiers and every other function (UDFs, APPROX_*, RAND, ...).
+    What is allowed is Stringline's metric SQL (`_metric_sql.metric_columns`, vendored with its conformance cases):
+    the text is checked as written first, because sqlglot repairs text outside that definition (`COUNT()`, `SUM(,a)`,
+    `a::INT64`, `NVL(...)`, a CASE without THEN, an out-of-range number, ...) and so never decides what is allowed.
+    sqlglot then parses the accepted text for compilation; it must read exactly the same columns, all bare, and no
+    construct outside the definition, or the metric fails closed.
     """
-    text = sql if isinstance(sql, str) else ""
-    if not text.strip():
-        raise ValueError("the SQL expression is empty")
-    if _UNSAFE_CHAR.search(text):
-        raise ValueError("the SQL expression must be printable ASCII")
-    if any(token in text for token in _METRIC_FORBIDDEN_TEXT):
-        raise ValueError("comments and semicolons are not allowed")
+    columns = metric_columns(sql)
     try:
-        statements = [s for s in sqlglot.parse(text, read="bigquery") if s is not None]
+        tree = sqlglot.parse_one(sql, read="bigquery")
     except (SqlglotError, RecursionError) as exc:
-        raise ValueError(f"the SQL expression does not parse ({type(exc).__name__})") from None
-    if len(statements) != 1:
-        raise ValueError("the SQL must be exactly one expression")
-    tree = statements[0]
-    aggregates, columns = 0, []
-    for node in tree.walk():
-        kind, parent = type(node), node.parent
-        allowed = _METRIC_NODE_ARGS.get(kind)
-        if allowed is None:
-            raise ValueError(f"{_metric_node_label(node)} is not allowed")
-        if any(key not in allowed and value not in (None, False, []) for key, value in node.args.items()):
-            raise ValueError(
-                "string literals are not allowed" if kind is exp.Literal
-                else "qualified columns are not allowed: write the bare column name" if kind is exp.Column
-                else f"{_metric_node_label(node)} takes no modifiers or extra arguments here"
-            )
-        in_aggregate = any(isinstance(a, _METRIC_AGGREGATES) for a in _ancestors(node))
-        if kind in _METRIC_AGGREGATES:
-            aggregates += 1
-            if in_aggregate:
-                raise ValueError("nested aggregates are not allowed")
-        elif kind is exp.Distinct:
-            if not (type(parent) is exp.Count and node.arg_key == "this" and len(node.expressions) == 1):
-                raise ValueError("DISTINCT is allowed only as COUNT(DISTINCT column)")
-        elif kind is exp.Star:
-            if not (type(parent) is exp.Count and node.arg_key == "this"):
-                raise ValueError("`*` is allowed only as COUNT(*)")
-        elif kind is exp.DataType:
-            if not (type(parent) is exp.Cast and node.arg_key == "to" and node.this in _METRIC_CAST_TYPES):
-                raise ValueError("CAST is allowed only to FLOAT64, NUMERIC or INT64")
-        elif kind is exp.Identifier:
-            if not (type(parent) is exp.Column and node.arg_key == "this"):
-                raise ValueError(f"`{node.name}` is not a column reference")
-        elif kind is exp.Column:
-            if not in_aggregate:
-                raise ValueError(f"column `{node.name}` must sit inside an aggregate")
-            if not _METRIC_COLUMN.fullmatch(node.name):
-                raise ValueError("column names must be [A-Za-z_][A-Za-z0-9_]*")
-            columns.append(node.name.lower())
-        elif kind is exp.Round:
-            decimals = node.args.get("decimals")
-            if decimals is not None and _integer(decimals) is None:
-                raise ValueError("ROUND takes an integer literal number of decimals")
-    if not aggregates:
-        raise ValueError("the expression must aggregate (SUM, COUNT, COUNTIF, MIN, MAX or AVG)")
-    return tree, tuple(dict.fromkeys(columns))
+        raise ValueError(f"refdesk cannot compile it ({type(exc).__name__})") from None
+    read = list(tree.find_all(exp.Column))
+    if (
+        any(isinstance(node, _METRIC_FOREIGN_NODES) for node in tree.walk())
+        or any(isinstance(node, exp.Star) and type(node.parent) is not exp.Count for node in tree.walk())
+        or any(len(node.parts) != 1 for node in read)
+        or sorted({node.name.lower() for node in read}) != columns
+    ):
+        raise ValueError("refdesk's SQL compiler reads it differently from the metric SQL definition")
+    return tree, tuple(columns)
 
 
-def _ancestors(node: exp.Expr) -> Iterator[exp.Expr]:
-    parent = node.parent
-    while parent is not None:
-        yield parent
-        parent = parent.parent
+def _metric_source_alias(table: TableSpec) -> str:
+    """`METRIC_SOURCE_ALIAS`, or the first numbered variant no contract column of `table` is named, letter case aside:
+    BigQuery resolves `a.b` to the range variable `a` before a column `a`, but no compiled query relies on that."""
+    taken = {column.name.lower() for column in table.columns}
+    alias, number = METRIC_SOURCE_ALIAS, 0
+    while alias.lower() in taken:
+        number += 1
+        alias = f"{METRIC_SOURCE_ALIAS}_{number}"
+    return alias
 
 
 @dataclass(frozen=True)
@@ -1840,15 +1786,21 @@ class ExecutableMetric:
     table: TableSpec
     date_field: str              # the contract's spelling
     columns: tuple[str, ...]     # the contract spelling of every column the expression reads
-    expression_sql: str          # the expression with every column quoted in its contract spelling
+    expression_sql: str          # the expression, each column quoted in its contract spelling and `source_alias`-qualified
+    source_alias: str = METRIC_SOURCE_ALIAS  # the table's range variable (`_metric_source_alias`)
 
     @property
     def table_key(self) -> TableKey:
         return (self.table.project, self.table.dataset, self.table.table)
 
+    def column_sql(self, name: str) -> str:
+        """`name` (a contract spelling) as the compiled query reads it: quoted and qualified with `source_alias`."""
+        return exp.column(name, table=self.source_alias, quoted=True).sql(dialect="bigquery")
+
     def sql(self, start: datetime.date, end: datetime.date) -> str:
         """The one query `run_metric` runs for start..end, both days included. Dates are emitted as typed DATE literals
-        from date objects and every identifier is the operator's own, quoted; no caller text reaches the SQL."""
+        from date objects and every identifier is the operator's own, quoted; no caller text reaches the SQL. The table
+        is read through `source_alias`, and every column is qualified with it."""
         for day in (start, end):
             if type(day) is not datetime.date:
                 raise TypeError(f"run_metric dates must be datetime.date (got {type(day).__name__})")
@@ -1856,8 +1808,9 @@ class ExecutableMetric:
             this=exp.to_identifier(self.table.table, quoted=True),
             db=exp.to_identifier(self.table.dataset, quoted=True),
             catalog=exp.to_identifier(self.table.project, quoted=True),
+            alias=exp.TableAlias(this=exp.to_identifier(self.source_alias, quoted=True)),
         ).sql(dialect="bigquery")
-        field = exp.column(self.date_field, quoted=True).sql(dialect="bigquery")
+        field = self.column_sql(self.date_field)
         return (
             f"SELECT {self.expression_sql} AS {METRIC_VALUE_COLUMN} FROM {table} "
             f"WHERE {field} >= DATE '{start.isoformat()}' AND {field} <= DATE '{end.isoformat()}'"
@@ -1913,12 +1866,15 @@ def executable_metric(metric: MetricSpec, config: GatewayConfig) -> ExecutableMe
     for column in (date_column, *(contract[name] for name in columns)):
         if (denied := engine.gateway_denial(table, column)) is not None:
             raise fail(f"it reads `{column.name}`, which this gateway never serves ({denied.rule_id}).")
+    alias = _metric_source_alias(table)
     tree = tree.copy()
     for column in tree.find_all(exp.Column):
         column.set("this", exp.to_identifier(contract[column.name.lower()].name, quoted=True))
+        column.set("table", exp.to_identifier(alias, quoted=True))
     compiled = ExecutableMetric(
         metric=metric, table=table, date_field=date_column.name,
         columns=tuple(contract[column].name for column in columns), expression_sql=tree.sql(dialect="bigquery"),
+        source_alias=alias,
     )
     # Layers 1-2 depend on neither the caller nor the dates (every date prints 10 characters), so they run here once:
     # a metric they would refuse fails the load, not a request.
@@ -1930,25 +1886,50 @@ def executable_metric(metric: MetricSpec, config: GatewayConfig) -> ExecutableMe
         raise fail(f"its compiled query fails the SQL guard: {exc}") from None
     if [physical_key(*key) for key in facts.direct_tables] != [physical_key(*compiled.table_key)]:
         raise fail("its compiled query does not read exactly its source table.")
+    # Layer 2 must resolve every name to a column of that table through the alias: never the whole row, a correlated
+    # or alias-shadowed name, or a column the expression and date_field do not account for.
+    expected = {date_column.name.lower(), *columns}
+    if set(facts.table_columns.get(facts.direct_tables[0], ())) != expected or (
+        facts.star_tables or facts.conditional_refs or facts.using_sides
+    ):
+        raise fail("its compiled query does not read exactly its declared columns.")
     return compiled
 
 
-def check_executable_metrics(config: GatewayConfig) -> dict[str, ExecutableMetric]:
-    """Every executable metric of `config` by metric_id, checked (`executable_metric`); ValueError on the first that
-    fails, or whose name or metric_id also names another metric, so `run_metric`'s exact lookup is never ambiguous."""
+def validate_executable_metrics(
+    config: GatewayConfig,
+) -> tuple[dict[str, ExecutableMetric], list[tuple[MetricSpec, str]]]:
+    """Every executable metric of `config` checked (`executable_metric`), without stopping at the first that fails:
+    (the valid ones by metric_id, `(metric, reason)` for each invalid one, in config order). A metric whose name or
+    metric_id also names another metric is invalid, so `run_metric`'s exact lookup is never ambiguous."""
     metrics = config.metrics
-    out: dict[str, ExecutableMetric] = {}
+    valid: dict[str, ExecutableMetric] = {}
+    invalid: list[tuple[MetricSpec, str]] = []
     for index, metric in enumerate(metrics):
         if not metric.executable:
             continue
         own = {metric.name.lower(), metric.metric_id.lower()}
         if any(i != index and {m.name.lower(), m.metric_id.lower()} & own for i, m in enumerate(metrics)):
-            raise ValueError(
+            invalid.append((metric, (
                 f"Metric `{metric.name}` is marked executable, but its name or metric_id also names another metric; "
                 "run_metric needs a unique exact name."
-            )
-        out[metric.metric_id] = executable_metric(metric, config)
-    return out
+            )))
+            continue
+        try:
+            valid[metric.metric_id] = executable_metric(metric, config)
+        except ValueError as exc:
+            invalid.append((metric, str(exc)))
+    return valid, invalid
+
+
+def check_executable_metrics(config: GatewayConfig) -> dict[str, ExecutableMetric]:
+    """Every executable metric of `config` by metric_id, checked (`validate_executable_metrics`); ValueError naming the
+    first that fails. Serving (`SemanticEngine`, so `GatewayRuntime` and `refdesk serve`) and `spec-check` call this
+    whatever the config was loaded with: no server starts, and no spec passes, with a broken executable metric."""
+    valid, invalid = validate_executable_metrics(config)
+    if invalid:
+        raise ValueError(invalid[0][1])
+    return valid
 
 
 def check_table_name(name: str) -> str:

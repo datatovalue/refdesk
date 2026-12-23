@@ -151,6 +151,8 @@ def valid_telemetry(events: list[dict]) -> None:
 
 
 # --- The aggregate grammar ---------------------------------------------------------------------------------------
+# What is allowed is Stringline's metric SQL (src/refdesk/_metric_sql.py); tests/test_metric_sql_conformance.py runs
+# its shared cases. These pin Refdesk's own use of it.
 
 @pytest.mark.parametrize("sql, columns", [
     ("SAFE_DIVIDE(SUM(csat_avg * csat_responses), SUM(csat_responses))", ("csat_avg", "csat_responses")),
@@ -162,46 +164,59 @@ def valid_telemetry(events: list[dict]) -> None:
     ("CAST(SUM(a) AS FLOAT64) + CAST(SUM(b) AS NUMERIC) + CAST(SUM(c) AS INT64)", ("a", "b", "c")),
     ("SUM(CAST(a AS FLOAT64)) * 100.0", ("a",)),
     ("SUM(`Mixed_Case`)", ("mixed_case",)),
+    # Conditional aggregates (Stringline metric SQL): conditions may compare with string and DATE literals.
+    ("SUM(IF(x > 0, 1, 0))", ("x",)),
+    ("SUM(CASE WHEN x > 0 THEN 1 END)", ("x",)),
+    ("COUNTIF(x > 0)", ("x",)),
+    ("COUNTIF(status != 'paid') + SUM(IF(a > 0, a, 0))", ("a", "status")),
+    ("SUM(IF(order_date >= DATE '2026-01-01' AND channel IN ('web', 'app'), amount, 0))",
+     ("amount", "channel", "order_date")),
 ])
 def test_the_grammar_accepts_deterministic_aggregates(sql, columns):
     _, read = query_guard.parse_metric_aggregate(sql)
-    assert sorted(read) == sorted(columns)
+    assert read == tuple(sorted(columns))
 
 
 @pytest.mark.parametrize("sql, why", [
-    ("SUM(x); DROP TABLE t", "semicolon"),
-    ("SUM(x);", "semicolon"),
-    ("SUM(x) -- note", "comment"),
-    ("SUM(x) /* note */", "comment"),
-    ("SUM(x) # note", "comment"),
-    ("(SELECT SUM(x) FROM t)", "subquery"),
-    ("WITH a AS (SELECT 1 AS x) SELECT SUM(x) FROM a", "query"),
-    ("SUM(x) OVER ()", "window"),
-    ("SUM(x) + y", "inside an aggregate"),
-    ("x", "inside an aggregate"),
-    ("1", "must aggregate"),
-    ("SUM(SUM(x))", "nested"),
-    ("SUM(DISTINCT x)", "DISTINCT"),
-    ("COUNT(DISTINCT x, y)", "DISTINCT"),
-    ("APPROX_COUNT_DISTINCT(x)", "not allowed"),
-    ("RAND() * SUM(x)", "not allowed"),
-    ("my_udf(SUM(x))", "not allowed"),
-    ("SUM(IF(x > 0, 1, 0))", "not allowed"),
-    ("SUM(CASE WHEN x > 0 THEN 1 END)", "not allowed"),
-    ("COUNTIF(x > 0)", "not allowed"),
+    ("SUM(x); DROP TABLE t", "; is not allowed"),
+    ("SUM(x);", "; is not allowed"),
+    ("SUM(x) -- note", "-- is not allowed"),
+    ("SUM(x) /* note */", "/* is not allowed"),
+    ("SUM(x) # note", "# is not allowed"),
+    ("(SELECT SUM(x) FROM t)", "SELECT is not allowed"),
+    ("WITH a AS (SELECT 1 AS x) SELECT SUM(x) FROM a", "WITH is not allowed"),
+    ("SUM(x) OVER ()", "OVER is not allowed"),
+    ("SUM(x) + y", "outside an aggregate"),
+    ("x", "outside an aggregate"),
+    ("1", "no aggregate"),
+    ("SUM(SUM(x))", "aggregate inside an aggregate"),
+    ("SUM(DISTINCT x)", "DISTINCT is not allowed"),
+    ("COUNT(DISTINCT x, y)", ", is not allowed"),
+    ("APPROX_COUNT_DISTINCT(x)", "APPROX_COUNT_DISTINCT() is not allowed"),
+    ("RAND() * SUM(x)", "RAND() is not allowed"),
+    ("my_udf(SUM(x))", "my_udf() is not allowed"),
     ("SUM(t.x)", "qualified"),
-    ("SUM('a')", "string literal"),
-    ("SUM(DATE '2026-01-01')", "string literal"),
-    ("CAST(SUM(x) AS STRING)", "CAST"),
-    ("CAST(SUM(x) AS NUMERIC(10, 2))", "modifiers"),
-    ("SAFE_CAST(SUM(x) AS FLOAT64)", "not allowed"),
-    ("ROUND(SUM(x), y)", "integer literal"),
-    ("SUM(x IGNORE NULLS)", "not allowed"),
-    ("SUM(@p)", "not allowed"),
-    ("SUM(x) AS y", "not allowed"),
-    ("COUNT(*) + *", "COUNT(*)"),
+    ("SUM('a')", "where a number is expected"),
+    ("SUM(DATE '2026-01-01')", "where a number is expected"),
+    ("CAST(SUM(x) AS STRING)", "STRING is not allowed"),
+    ("CAST(SUM(x) AS NUMERIC(10, 2))", "( is not allowed"),
+    ("SAFE_CAST(SUM(x) AS FLOAT64)", "SAFE_CAST() is not allowed"),
+    ("ROUND(SUM(x), y)", "whole number of decimals"),
+    ("SUM(x IGNORE NULLS)", "IGNORE is not allowed"),
+    ("SUM(@p)", "@ is not allowed"),
+    ("SUM(x) AS y", "AS is not allowed"),
+    ("COUNT(*) + *", "* is not allowed"),
     ("SUM(é)", "ASCII"),
-    ("", "empty"),
+    ("", "no expression"),
+    # Refused by the definition, though the 0.3 grammar accepted them because sqlglot repairs or reads them as
+    # something else first (`COUNT()`, `a::INT64`, `NVL`, reserved words, out-of-range numbers).
+    ("COUNT()", ") is not allowed"),
+    ("SUM(revenue::INT64)", ": is not allowed"),
+    ("SUM(NVL(revenue, 0))", "NVL() is not allowed"),
+    ("SUM(CAST(revenue AS BIGINT))", "BIGINT is not allowed"),
+    ("SUM(order)", "order is not allowed"),
+    ("SUM(revenue) + 9223372036854775808", "out of range"),
+    ("SUM(revenue) * 1e999", "out of range"),
 ])
 def test_the_grammar_refuses_everything_else(sql, why):
     with pytest.raises(ValueError, match=f"(?i){re.escape(why)}"):
@@ -211,10 +226,12 @@ def test_the_grammar_refuses_everything_else(sql, why):
 def test_the_compiled_query_is_the_operators_text_with_typed_date_literals(estate):
     cfg = executable(estate, csat="ticket_date")
     compiled = query_guard.check_executable_metrics(cfg)["metric:support/csat"]
+    # Every column is qualified with the source alias, so none can resolve to the table itself (`daily`.`daily`).
     assert compiled.sql(dt.date(2026, 11, 1), dt.date(2026, 11, 30)) == (
-        "SELECT SAFE_DIVIDE(SUM(`csat_avg` * `csat_responses`), SUM(`csat_responses`)) AS metric_value "
-        "FROM `acme-analytics`.`curated_mart`.`support_tickets_daily` "
-        "WHERE `ticket_date` >= DATE '2026-11-01' AND `ticket_date` <= DATE '2026-11-30'"
+        "SELECT SAFE_DIVIDE(SUM(`__refdesk_src`.`csat_avg` * `__refdesk_src`.`csat_responses`), "
+        "SUM(`__refdesk_src`.`csat_responses`)) AS metric_value "
+        "FROM `acme-analytics`.`curated_mart`.`support_tickets_daily` AS `__refdesk_src` "
+        "WHERE `__refdesk_src`.`ticket_date` >= DATE '2026-11-01' AND `__refdesk_src`.`ticket_date` <= DATE '2026-11-30'"
     )
     with pytest.raises(TypeError):
         compiled.sql("2026-11-01", dt.date(2026, 11, 30))  # never caller text
@@ -231,7 +248,8 @@ def test_new_fields_are_trailing_with_defaults_so_positional_construction_keeps_
     assert dataclasses.fields(QueryLimits)[-1].name == "actor_requests_per_minute"
     assert QueryLimits(2**30, 10, 5, 30.0, 1000, None, 7, 0).actor_requests_per_minute is None
     names = [f.name for f in dataclasses.fields(GatewayConfig)]
-    assert names[names.index("disable_run_query"):] == ["disable_run_query", "strict_flat_schema", "project_map"]
+    tail = ["disable_run_query", "strict_flat_schema", "project_map", "allow_invalid_metrics"]
+    assert names[names.index("disable_run_query"):] == tail
     old = [getattr(estate, f.name) for f in dataclasses.fields(GatewayConfig)[:names.index("disable_run_query")]]
     assert GatewayConfig(*old).disable_run_query is False
 
@@ -623,8 +641,9 @@ def test_a_metrics_only_server_never_offers_run_query(version):
         assert (structured["value"], structured["date_field"]) == ("1234.50", "order_date")
         executed = [sql for dry, sql in bq.executed_sql if not dry]
         assert executed == [
-            "SELECT SUM(`net_revenue_eur`) AS metric_value FROM `acme-analytics`.`curated_mart`.`orders_daily` "
-            "WHERE `order_date` >= DATE '2026-11-01' AND `order_date` <= DATE '2026-11-30'"
+            "SELECT SUM(`__refdesk_src`.`net_revenue_eur`) AS metric_value "
+            "FROM `acme-analytics`.`curated_mart`.`orders_daily` AS `__refdesk_src` "
+            "WHERE `__refdesk_src`.`order_date` >= DATE '2026-11-01' AND `__refdesk_src`.`order_date` <= DATE '2026-11-30'"
         ]
         assert gw.rt.list_metrics()[0].get("executable") is True
         with pytest.raises(ToolError, match="disabled"):

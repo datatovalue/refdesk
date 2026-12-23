@@ -330,6 +330,14 @@ class SemanticEngine:
           expression with no column, relation, subquery, wildcard, or aggregate reads.
         """
         groups = None if actor_groups is None else tuple(actor_groups)
+        compiled = self.executable_metrics.get(metric.metric_id)
+        if compiled is not None and compiled.metric == metric:
+            # Its compiled query reads exactly these columns of its one contracted table, each qualified with the
+            # source alias (`query_guard.executable_metric`): judge those reads. Read bare, a column named like its
+            # table would be that table's whole row.
+            return self._servable(groups, compiled.table) and all(
+                self._column_allowed_on_spec(groups, compiled.table, column) for column in compiled.columns
+            )
         expr = _parse_metric_expr(metric.sql_expression)
         if expr is None:
             return False  # an expression we cannot parse could read anything

@@ -36,6 +36,7 @@ from refdesk.query_guard import (
     dry_run_output_fields,
     jsonable,
     sql_fingerprint,
+    validate_executable_metrics,
 )
 from refdesk.semantic import SemanticEngine
 from refdesk.triage import FeedbackInput, TelemetryEvidence
@@ -47,14 +48,17 @@ def _billing_project_id(value: str) -> str:
     return value
 
 
-def _load_config(args: argparse.Namespace):
-    cfg = load_gateway_config(args.config)
+def _load_config(args: argparse.Namespace, *, allow_invalid_metrics: bool = False):
+    """The gateway config `args.config` names. Fails closed on an executable metric run_metric cannot run, unless
+    `allow_invalid_metrics`: the offline and triage commands that never serve a metric (inspect, triage, synth-ticket,
+    demand, spec) pass it, so one broken metric never stops unrelated work."""
+    cfg = load_gateway_config(args.config, allow_invalid_metrics=allow_invalid_metrics)
     bp = getattr(args, "billing_project", None)
     return replace(cfg, billing_project=bp) if bp else cfg
 
 
 def cmd_inspect(args: argparse.Namespace) -> int:
-    cfg = _load_config(args)
+    cfg = _load_config(args, allow_invalid_metrics=True)
     pe = PolicyEngine(cfg)
     tables = [
         {
@@ -76,6 +80,13 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         "names another environment's project, map it with `bigquery.project_map` or REFDESK_PROJECT_MAP."
         for t in cfg.physical_tables().values()
         if t.project.lower() != cfg.data_project.lower()
+    ]
+    # Loaded leniently: list every executable metric `refdesk serve` would refuse to start with, and why.
+    invalid_metrics = validate_executable_metrics(cfg)[1]
+    warnings += [
+        f"Executable metric `{metric.name}` ({metric.metric_id}) is invalid, so `refdesk serve` will not start with "
+        f"this config: {reason}"
+        for metric, reason in invalid_metrics
     ]
     payload = {
         "server_name": cfg.server_name,
@@ -104,6 +115,9 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         "tables": tables,
         "unlabelled_column_count": sum(len(t["unlabelled_columns"]) for t in tables),
         "metrics": [{"id": m.metric_id, "name": m.name, "synonyms": list(m.synonyms)} for m in cfg.metrics],
+        "invalid_executable_metrics": [
+            {"id": metric.metric_id, "name": metric.name, "reason": reason} for metric, reason in invalid_metrics
+        ],
         "concepts": [c.concept_id for c in cfg.concepts],
         "policies": [r.rule_id for r in cfg.policies],
         "warnings": warnings,
@@ -236,7 +250,7 @@ def _read_feedback_json(path: str) -> tuple[FeedbackInput, TelemetryEvidence]:
 
 
 def cmd_triage(args: argparse.Namespace) -> int:
-    cfg = _load_config(args)
+    cfg = _load_config(args, allow_invalid_metrics=True)
     bq = bigquery.Client(project=cfg.billing_project, location=cfg.location)
     try:
         rows = list_feedback_inbox(bq, cfg, days=args.days, limit=args.limit)
@@ -254,7 +268,7 @@ def cmd_triage(args: argparse.Namespace) -> int:
 
 
 def cmd_synth_ticket(args: argparse.Namespace) -> int:
-    cfg = _load_config(args)
+    cfg = _load_config(args, allow_invalid_metrics=True)
     bq = None
     if args.live_bq or not args.feedback_json:
         bq = bigquery.Client(project=cfg.billing_project, location=cfg.location)
@@ -320,7 +334,7 @@ def _bq(cfg) -> bigquery.Client:
 
 
 def cmd_demand(args: argparse.Namespace) -> int:
-    cfg = _load_config(args)
+    cfg = _load_config(args, allow_invalid_metrics=True)
     try:
         rows = list_demand_clusters(_bq(cfg), cfg, limit=args.limit, demand_type=args.demand_type)
     except EvidenceUnavailable as exc:
@@ -341,7 +355,7 @@ def cmd_demand(args: argparse.Namespace) -> int:
 def cmd_spec(args: argparse.Namespace) -> int:
     from refdesk import issues
 
-    cfg = _load_config(args)
+    cfg = _load_config(args, allow_invalid_metrics=True)
     feedback = _read_feedback_json(args.feedback_json)[0] if args.feedback_json else None
     bq = _bq(cfg) if args.cluster_key or args.live_bq else None
     try:

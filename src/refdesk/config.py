@@ -472,9 +472,16 @@ class GatewayConfig:
     # 0.3.3: `bigquery.project_map` (or REFDESK_PROJECT_MAP), source project -> target project. `load_gateway_config`
     # has already rewritten every project reference above with it; kept for inspect, spec-check and the digest.
     project_map: dict[str, str] = field(default_factory=dict)
+    # 0.4: build this config even when an executable metric is invalid, for the offline and triage commands
+    # (`load_gateway_config(..., allow_invalid_metrics=True)`), so one broken metric never stops unrelated work. It is
+    # never a way to serve one: SemanticEngine (so GatewayRuntime and `refdesk serve`) and spec-check run
+    # `query_guard.check_executable_metrics` whatever this says. Not part of `config_digest`.
+    allow_invalid_metrics: bool = False
 
     def __post_init__(self) -> None:
         normalize_project_map(self.project_map, "bigquery.project_map")  # the loader's rules, for direct callers too
+        if not isinstance(self.allow_invalid_metrics, bool):
+            raise ValueError(f"`allow_invalid_metrics` must be true or false (got {self.allow_invalid_metrics!r}).")
         if not isinstance(self.disable_run_query, bool):
             raise ValueError(f"`server.disable_run_query` must be true or false (got {self.disable_run_query!r}).")
         if not isinstance(self.strict_flat_schema, bool):
@@ -494,7 +501,7 @@ class GatewayConfig:
                     f"Tables `{other}` and `{key}` differ only in letter case. A dataset with case-insensitive names "
                     "reads both as one table under two declarations: declare one spelling."
                 )
-        if any(metric.executable for metric in self.metrics):
+        if any(metric.executable for metric in self.metrics) and not self.allow_invalid_metrics:
             from refdesk.query_guard import check_executable_metrics  # query_guard imports this module
 
             check_executable_metrics(self)  # fail closed: no config holds an executable metric run_metric cannot run
@@ -1125,8 +1132,12 @@ class _GatewayYamlLoader(yaml.SafeLoader):
         return super().construct_document(node)
 
 
-def load_gateway_config(config_path: str | Path) -> GatewayConfig:
-    """Load gateway.yaml, optionally merging a Stringline estate and the `shipped.yaml` next to it."""
+def load_gateway_config(config_path: str | Path, *, allow_invalid_metrics: bool = False) -> GatewayConfig:
+    """Load gateway.yaml, optionally merging a Stringline estate and the `shipped.yaml` next to it.
+
+    Fails closed on an executable metric `run_metric` cannot run, unless `allow_invalid_metrics` (for offline and triage
+    commands, which list the invalid ones with `query_guard.validate_executable_metrics`; see
+    `GatewayConfig.allow_invalid_metrics`)."""
     from refdesk.shipped import load_shipped
     from refdesk.stringline_loader import PolicyParseError, load_stringline_estate
 
@@ -1321,4 +1332,5 @@ def load_gateway_config(config_path: str | Path) -> GatewayConfig:
         whats_new=whats_new,
         shipped=shipped,
         project_map=project_map,
+        allow_invalid_metrics=allow_invalid_metrics,
     )

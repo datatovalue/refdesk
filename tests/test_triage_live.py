@@ -687,7 +687,7 @@ def test_export_skill_cli_writes_group_filtered_zip(acme, monkeypatch, tmp_path)
     marketing = "group:default/marketing"
     deny_sessions = PolicyRule("deny_sessions", "forbid", "dataset", "dataset:commerce/web_sessions_daily", (marketing,))
     config = replace(acme, policies=(*acme.policies, deny_sessions))
-    monkeypatch.setattr("refdesk.cli.load_gateway_config", lambda _: config)
+    monkeypatch.setattr("refdesk.cli.load_gateway_config", lambda _, **__: config)
     zip_path = tmp_path / "skill.zip"
     _run("export-skill", "--config", str(ACME_CONFIG),
          "--groups", marketing, "--zip", str(zip_path))
@@ -706,7 +706,7 @@ def test_live_inbox_and_synthesis_cli_use_billing_location_and_job_metadata(monk
         [ROW], [ROW], [ROW], [{"client": "shared", "event": "query", "job_id": FEEDBACK.related_job_id}],
         [{"job_id": FEEDBACK.related_job_id, "error_reason": "invalidQuery"}], [COLUMN],
     )
-    monkeypatch.setattr("refdesk.cli.load_gateway_config", lambda _: CONFIG)
+    monkeypatch.setattr("refdesk.cli.load_gateway_config", lambda _, **__: CONFIG)
 
     def client(*, project, location):
         assert (project, location) == (CONFIG.billing_project, CONFIG.location)
@@ -731,7 +731,7 @@ def test_live_inbox_and_synthesis_cli_use_billing_location_and_job_metadata(monk
 
 
 def test_offline_cli_skips_live_client_and_warehouse_probe(monkeypatch, capsys, tmp_path):
-    monkeypatch.setattr("refdesk.cli.load_gateway_config", lambda _: CONFIG)
+    monkeypatch.setattr("refdesk.cli.load_gateway_config", lambda _, **__: CONFIG)
 
     def client(**kwargs):
         pytest.fail("offline synthesis must not instantiate a BigQuery client")
@@ -1022,7 +1022,7 @@ def test_github_issue_cli_uses_same_sanitized_payload_for_preview_and_creation(
     import subprocess
     from unittest.mock import Mock
 
-    monkeypatch.setattr("refdesk.cli.load_gateway_config", lambda _: CONFIG)
+    monkeypatch.setattr("refdesk.cli.load_gateway_config", lambda _, **__: CONFIG)
     run = Mock()
     monkeypatch.setattr(subprocess, "run", run)
     feedback = tmp_path / "feedback.json"
@@ -1053,7 +1053,7 @@ def test_github_issue_cli_uses_same_sanitized_payload_for_preview_and_creation(
 def test_github_issue_cli_neutralizes_mentions_and_inline_code_breakout(monkeypatch, capsys, tmp_path):
     import shlex
 
-    monkeypatch.setattr("refdesk.cli.load_gateway_config", lambda _: CONFIG)
+    monkeypatch.setattr("refdesk.cli.load_gateway_config", lambda _, **__: CONFIG)
     feedback = tmp_path / "feedback.json"
     feedback.write_text(json.dumps({
         "kind": "data_gap", "summary": MENTION_PAYLOAD, "goal": f"cc {MENTION_PAYLOAD}", "missing_entity": BREAKOUT_PAYLOAD,
@@ -1071,7 +1071,7 @@ def test_github_issue_cli_neutralizes_mentions_and_inline_code_breakout(monkeypa
 def test_github_issue_cli_never_publishes_failed_sql_sample(monkeypatch, capsys, tmp_path):
     sentinel = "sentinel-literal-4242@example.com"
     sample = f"SELECT request_count FROM `{TARGET.fq_name}` WHERE email = '{sentinel}'"
-    monkeypatch.setattr("refdesk.cli.load_gateway_config", lambda _: CONFIG)
+    monkeypatch.setattr("refdesk.cli.load_gateway_config", lambda _, **__: CONFIG)
     monkeypatch.setattr(bigquery, "Client", lambda **_: FakeBigQuery([dict(COLUMN, column_name="request_count")]))
     feedback = tmp_path / "feedback.json"
     feedback.write_text(json.dumps({
