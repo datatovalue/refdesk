@@ -22,12 +22,13 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import yaml
 
 if TYPE_CHECKING:
     from refdesk.gaps import GapEntry
+    from refdesk.questions import QuestionEntry
     from refdesk.shipped import ShippedEntry
 
 
@@ -457,6 +458,39 @@ class WhatsNewConfig:
             )
 
 
+QUESTION_REQUESTER_IDENTITIES = ("none", "hashed", "email")
+
+
+@dataclass(frozen=True)
+class QuestionsConfig:
+    """`questions:` in gateway.yaml, independent of `feedback`. 0.5 reads `resolved_window_days` (how long a resolved
+    question stays in `list_questions(status="resolved")`); the other settings are validated now and used by answering,
+    its read-back and the questions app."""
+
+    requester_identity: Literal["none", "hashed", "email"] = "hashed"  # as `feedback.requester_identity`
+    rate_limit_per_hour: int = 30
+    resolved_window_days: int = 30
+    read_cache_s: int = 30
+    mcp_app_global_entrypoint: bool = False
+
+    def __post_init__(self) -> None:
+        if self.requester_identity not in QUESTION_REQUESTER_IDENTITIES:
+            raise ValueError(
+                f"`questions.requester_identity` must be one of {', '.join(QUESTION_REQUESTER_IDENTITIES)} "
+                f"(got {self.requester_identity!r})."
+            )
+        for name, low, high in (
+            ("rate_limit_per_hour", 1, 10_000), ("resolved_window_days", 1, 365), ("read_cache_s", 0, 3600),
+        ):
+            value = getattr(self, name)
+            if not _is_int(value) or not low <= value <= high:
+                raise ValueError(f"`questions.{name}` must be a whole number in [{low}, {high}] (got {value!r}).")
+        if not isinstance(self.mcp_app_global_entrypoint, bool):
+            raise ValueError(
+                f"`questions.mcp_app_global_entrypoint` must be true or false (got {self.mcp_app_global_entrypoint!r})."
+            )
+
+
 @dataclass(frozen=True)
 class GatewayConfig:
     server_name: str
@@ -502,9 +536,12 @@ class GatewayConfig:
     # never a way to serve one: SemanticEngine (so GatewayRuntime and `refdesk serve`) and spec-check run
     # `query_guard.check_executable_metrics` whatever this says. Not part of `config_digest`.
     allow_invalid_metrics: bool = False
-    # 0.4: `gaps.yaml` next to gateway.yaml, the gaps the data team already tracks; empty when absent. Always last, so
-    # no positional constructor call shifts.
+    # 0.4: `gaps.yaml` next to gateway.yaml, the gaps the data team already tracks; empty when absent.
     gaps: tuple[GapEntry, ...] = ()
+    # 0.5: the `questions:` settings, and `questions.yaml` next to gateway.yaml (empty when absent: no question tools).
+    # New fields stay last, so no positional constructor call shifts.
+    questions_config: QuestionsConfig = field(default_factory=QuestionsConfig)
+    questions: tuple[QuestionEntry, ...] = ()
 
     def __post_init__(self) -> None:
         normalize_project_map(self.project_map, "bigquery.project_map")  # the loader's rules, for direct callers too
@@ -786,8 +823,9 @@ class _ProjectMapper:
 def map_shipped_entries(
     entries: Iterable[Any], project_map: dict[str, str], *, source: str = "shipped.yaml",
 ) -> tuple[Any, ...]:
-    """`shipped.yaml` (or `gaps.yaml`) entries with each `project.dataset.table` in its mapped project, so they name
-    the tables of a config loaded with `project_map`; ValueError on one that already names a mapped target project.
+    """`shipped.yaml` (or `gaps.yaml`, `questions.yaml`) entries with each `project.dataset.table` in its mapped
+    project, so they name the tables of a config loaded with `project_map`; ValueError on one that already names a
+    mapped target project.
     A gap's `project.dataset.table.column` entity follows its table the same way.
     The loader, the What's New notice, `notify-shipped` and `spec-check` all read entries through it."""
     if not project_map:
@@ -860,7 +898,7 @@ def load_schema(name: str) -> dict[str, Any]:
 # Every key gateway.yaml may hold, per mapping. Each mapping is read with these, so a misspelled setting fails the
 # load rather than silently keeping its default. `stringline.dataset_map` and `triage.dataset_layers` are free-form.
 _TOP_LEVEL_KEYS = frozenset({
-    "server", "bigquery", "stringline", "auth", "telemetry", "feedback", "triage", "demand", "whats_new",
+    "server", "bigquery", "stringline", "auth", "telemetry", "feedback", "triage", "demand", "whats_new", "questions",
     "tables", "metrics", "concepts", "policies",
 })
 _SERVER_KEYS = frozenset({"name", "instructions", "instructions_file", "allowed_hosts", "disable_run_query"})
@@ -1156,6 +1194,11 @@ def _load_whats_new(raw: dict[str, Any]) -> WhatsNewConfig:
     return WhatsNewConfig(**_section(raw, "whats_new", {f.name for f in dataclasses.fields(WhatsNewConfig)}))
 
 
+def _load_questions_config(raw: dict[str, Any]) -> QuestionsConfig:
+    # Values pass uncoerced, so QuestionsConfig refuses `"30"`, 2.5 or `yes` from YAML.
+    return QuestionsConfig(**_mapping(raw, "questions", {f.name for f in dataclasses.fields(QuestionsConfig)}))
+
+
 class _GatewayYamlLoader(yaml.SafeLoader):
     """SafeLoader that refuses a key given twice on the way to `bigquery.project_map`, which PyYAML would resolve
     last-wins: a second source (directly or through a `<<` merge), `project_map:` or `bigquery:` must never silently
@@ -1207,6 +1250,7 @@ def load_gateway_config_with_meta(
 ) -> tuple[GatewayConfig, ConfigLoadFacts]:
     """`load_gateway_config`, plus facts about the same read of the files, so a caller never reads them twice."""
     from refdesk.gaps import load_gaps
+    from refdesk.questions import load_questions
     from refdesk.shipped import load_shipped_with_status
     from refdesk.stringline_loader import PolicyParseError, load_stringline_estate
 
@@ -1361,6 +1405,8 @@ def load_gateway_config_with_meta(
     # (a missing `shipped.v1` schema included) fails the load.
     shipped, shipped_missing = load_shipped_with_status(base_dir / "shipped.yaml")
     gaps = load_gaps(base_dir / "gaps.yaml", missing_ok=True)
+    questions_config = _load_questions_config(raw)
+    questions = load_questions(base_dir / "questions.yaml", missing_ok=True, issue_repo=demand.issue_repo)
 
     if project_map:
         # Before any access check: every table, metric source, policy and shipped entry names its mapped project.
@@ -1374,6 +1420,7 @@ def load_gateway_config_with_meta(
         policies = [mapper.policy(rule) for rule in policies]
         shipped = map_shipped_entries(shipped, project_map)
         gaps = map_shipped_entries(gaps, project_map, source="gaps.yaml")
+        questions = map_shipped_entries(questions, project_map, source="questions.yaml")
 
     facts = ConfigLoadFacts(whats_new_configured="whats_new" in raw, shipped_missing=shipped_missing)
     return GatewayConfig(
@@ -1408,4 +1455,6 @@ def load_gateway_config_with_meta(
         project_map=project_map,
         allow_invalid_metrics=allow_invalid_metrics,
         gaps=gaps,
+        questions_config=questions_config,
+        questions=questions,
     ), facts

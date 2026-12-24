@@ -38,6 +38,6 @@ Business users are mega data-hungry. Once you give them Claude (or any AI assist
 | **GCP Terraform** | Cloud Run, a least-privilege reader, Secret Manager, Cloud Quotas, Billing Budgets, log sinks, BigQuery views and data-free email alerts. See [Deploy on GCP](/docs/deploy-gcp/). |
 | **Open schemas** | `telemetry.v1`, `feedback.v1`, `ticket.v1`, `spec.v1`, `shipped.v1`. See [Open Schemas](/docs/schemas/). |
 
-A connection can show its agent fewer tools than its groups allow with `?read_only=true` or `?toolsets=catalog,metrics,concepts,query,metric_query,feedback` on the MCP URL (or the `X-MCP-Readonly` and `X-MCP-Toolsets` headers): selectors only narrow, a hidden tool disappears from every tool list, prompt, resource and instruction, and an invalid selector gets HTTP 400.
+A connection can show its agent fewer tools than its groups allow with `?read_only=true` or `?toolsets=catalog,metrics,concepts,query,metric_query,feedback,questions` on the MCP URL (or the `X-MCP-Readonly` and `X-MCP-Toolsets` headers): selectors only narrow, a hidden tool disappears from every tool list, prompt, resource and instruction, and an invalid selector gets HTTP 400.
 
 Start with [Getting Started](/docs/getting-started/) to run Refdesk offline in a few minutes, or see [Connect a Client](/docs/connect/) for Claude, Claude Code, Codex, Cursor and ChatGPT setup.

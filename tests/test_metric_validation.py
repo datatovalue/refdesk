@@ -140,7 +140,7 @@ def test_an_invalid_executable_metric_is_listed_not_raised_only_when_asked(tmp_p
         load_gateway_config(gateway)  # the default fails closed, as before
     cfg = load_gateway_config(gateway, allow_invalid_metrics=True)
     valid, invalid = query_guard.validate_executable_metrics(cfg)
-    assert valid == {} and [(m.metric_id, "no_such_column" in why) for m, why in invalid] == [
+    assert list(valid) == ["metric:commerce/net_revenue"] and [(m.metric_id, "no_such_column" in why) for m, why in invalid] == [
         ("metric:broken_revenue", True),
     ]
     # Serving and spec-check refuse it whatever the loader was told.
@@ -166,7 +166,7 @@ def test_every_invalid_executable_metric_is_listed_with_its_reason(tmp_path):
     doc["metrics"].append({**BROKEN, "name": "fine", "sql": "SUM(net_revenue_eur)"})
     gateway.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
     valid, invalid = query_guard.validate_executable_metrics(load_gateway_config(gateway, allow_invalid_metrics=True))
-    assert list(valid) == ["metric:fine"]
+    assert list(valid) == ["metric:commerce/net_revenue", "metric:fine"]
     assert [m.name for m, _ in invalid] == ["broken_revenue", "grammar"]
     assert "order is not allowed" in invalid[1][1]
 

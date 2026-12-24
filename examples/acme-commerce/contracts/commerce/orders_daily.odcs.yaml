@@ -27,7 +27,8 @@ schema:
          customProperties: [{property: personalData, value: none, vendor: acme}]}
       - {name: channel, logicalType: string, physicalType: STRING, required: true, description: "Channel of the web session that placed the order.",
          customProperties: [{property: personalData, value: none, vendor: acme}]}
-      - {name: country, logicalType: string, physicalType: STRING, required: true, description: "Two-letter country code assigned to the order's web session. Unknown is ZZ.",
+      - {name: country, logicalType: string, physicalType: STRING, required: true, semanticType: dimension,
+         description: "Two-letter country code assigned to the order's web session. Unknown is ZZ.",
          customProperties: [{property: personalData, value: none, vendor: acme}]}
       - {name: orders, logicalType: integer, physicalType: INT64, required: true, description: "Number of non-cancelled web orders.",
          customProperties: [{property: personalData, value: none, vendor: acme}]}

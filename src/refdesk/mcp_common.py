@@ -28,7 +28,6 @@ import dataclasses
 import hashlib
 import hmac
 import json
-import math
 import re
 import secrets
 import threading
@@ -52,6 +51,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, create_model
 from pydantic.json_schema import GenerateJsonSchema
 
 from refdesk.telemetry import current_visible_tools
+from refdesk.wire import _compact_json, estimate_tool_result_bytes, result_bytes
+from refdesk.wire import sanitize_control_and_bidi as sanitize_control_and_bidi  # re-exported for the servers
 
 # Budgets for one serialized tool result (the JSON-RPC `result` object), measured by `result_bytes`. MAX_RESULT_BYTES
 # is the budget for a successful tool result; MAX_ERROR_BYTES bounds every error result this module returns or passes
@@ -82,29 +83,6 @@ SNAPSHOT_MAX_BYTES = 8 * 1024 * 1024
 _TOOL_NAME = re.compile(r"[A-Za-z0-9_.-]{1,128}")
 _CLIPPED_MARK = " [truncated]"
 _MIN_TEXT_ROOM = len(_CLIPPED_MARK) + 12  # the mark plus one character at its longest escaped form
-
-# Untrusted text that reaches an agent or a terminal: ANSI CSI and OSC escape sequences (each introducer and string
-# terminator in its 7-bit or C1 form, mixed as terminals accept them: OSC is ESC ] or 0x9D and ends at BEL, ESC \ or
-# 0x9C, the first of them), then the remaining C0 and C1 controls except tab and newline, then bidi controls (Trojan
-# Source), then tag characters (invisible instructions; they also drop the subdivision of a tag-sequence flag emoji).
-# ZWSP, ZWNJ and ZWJ stay: emoji and Indic text need ZWJ, and triage inserts ZWSP on purpose.
-_ANSI_ESCAPE = re.compile(
-    r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|(?:\x1b\]|\x9d)[^\x07\x1b\x9c\x9d]*(?:\x07|\x1b\\|\x9c)"
-)
-_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
-_BIDI_CONTROL = re.compile("[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
-_TAG_CHARACTER = re.compile("[\U000e0000-\U000e007f]")
-
-
-def sanitize_control_and_bidi(text: str) -> str:
-    """`text` without terminal escape sequences, control characters (tab and newline stay), bidi controls or tag
-    characters. Idempotent: once the controls are gone, nothing left can form a sequence again. Never applied to
-    `run_query` cells, which must come back exactly as stored."""
-    text = _ANSI_ESCAPE.sub("", text)
-    text = _CONTROL.sub("", text)
-    text = _BIDI_CONTROL.sub("", text)
-    return _TAG_CHARACTER.sub("", text)
-
 
 class StrictArgModelBase(ArgModelBase):
     """Tool arguments: no unknown keys, no type coercion, and no caller input in validation messages."""
@@ -189,35 +167,6 @@ def _untitled(schema: Any) -> Any:
     return out
 
 
-def result_bytes(result: Mapping[str, Any]) -> int:
-    """Bytes of `result` under the largest serializer any transport uses.
-
-    Modern HTTP writes `json.dumps` with ASCII escapes (6 bytes per BMP character, 12 per astral one); legacy HTTP
-    and stdio write pydantic's compact UTF-8, which is never longer.
-    """
-    return len(json.dumps(result, separators=(",", ":"), ensure_ascii=True))
-
-
-def _finite(value: Any) -> Any:
-    """`value` with every NaN and infinity replaced by None, as pydantic serializes them into structuredContent."""
-    if isinstance(value, float):
-        return value if math.isfinite(value) else None
-    if isinstance(value, Mapping):
-        return {key: _finite(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_finite(item) for item in value]
-    return value
-
-
-def _compact_json(value: Any) -> str:
-    """One-line JSON of `value` as a tool result's text block carries it: raw UTF-8, `str()` for types JSON lacks,
-    and null for NaN and infinities, so the text parses to exactly the structuredContent the SDK sends."""
-    try:
-        return json.dumps(value, separators=(",", ":"), ensure_ascii=False, default=str, allow_nan=False)
-    except ValueError:
-        return json.dumps(_finite(value), separators=(",", ":"), ensure_ascii=False, default=str)
-
-
 def tool_result(structured: Mapping[str, Any]) -> CallToolResult:
     """A successful result: one compact JSON text block and `structuredContent`, holding the same object.
 
@@ -239,17 +188,6 @@ def stamp_reserve(server: MCPServer) -> int:
     """Bytes the 2026-07-28 envelope adds to any result of `server`: `resultType` and the `serverInfo` stamp."""
     stamp = server._lowlevel_server.server_info_stamp  # the pinned SDK exposes it only on the low-level server
     return result_bytes({"resultType": "complete", "_meta": {SERVER_INFO_META_KEY: stamp}}) - 1  # braces off, comma on
-
-
-def estimate_tool_result_bytes(structured: Mapping[str, Any], *, stamp_reserve: int) -> int:
-    """`result_bytes` of `tool_result(structured)` on the wire, plus `stamp_reserve` for the 2026-07-28 envelope.
-
-    With `stamp_reserve(server)` the estimate is the exact size on 2026-07-28 and an upper bound on 2025-06-18, so a
-    result that fits here fits on every protocol version and transport.
-    """
-    text = _compact_json(structured)
-    wire = {"content": [{"type": "text", "text": text}], "structuredContent": json.loads(text), "isError": False}
-    return result_bytes(wire) + stamp_reserve
 
 
 def _clip_text(text: str, room: int) -> str:
@@ -366,6 +304,7 @@ GATEWAY_TOOLSETS: Mapping[str, tuple[str, ...]] = MappingProxyType({
     "query": ("run_query",),
     "metric_query": ("run_metric",),
     "feedback": ("report_feedback",),
+    "questions": ("list_questions", "get_question"),
 })
 _READ_ONLY_VALUES = {"true": True, "false": False}
 _SELECTOR_HEADERS = {"read_only": "x-mcp-readonly", "toolsets": "x-mcp-toolsets"}  # query key -> header name

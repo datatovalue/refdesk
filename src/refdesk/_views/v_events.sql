@@ -28,7 +28,8 @@ SELECT
   SAFE_CAST(JSON_VALUE(j, '$.slot_ms') AS INT64) AS slot_ms,
   SAFE_CAST(JSON_VALUE(j, '$.dry_run_bytes') AS INT64) AS dry_run_bytes,
   SAFE_CAST(JSON_VALUE(j, '$.total_rows') AS INT64) AS total_rows,
-  JSON_VALUE(j, '$.question_category') AS question_category
+  JSON_VALUE(j, '$.question_category') AS question_category,
+  NULLIF(JSON_VALUE(j, '$.question_id'), '') AS question_id
 FROM (
   SELECT timestamp, TO_JSON_STRING(jsonPayload) AS j
   FROM `{billing_project}.{telemetry_dataset}.run_googleapis_com_stdout`

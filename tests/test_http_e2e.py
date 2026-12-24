@@ -703,12 +703,9 @@ def test_smoke_test_script_passes_against_live_server(monkeypatch, capsys, confi
 
 
 def _metrics_only_acme() -> GatewayConfig:
-    """acme-commerce with net_revenue executable and no free-form SQL (`server.disable_run_query`)."""
+    """acme-commerce (whose net_revenue is executable) with no free-form SQL (`server.disable_run_query`)."""
     acme = load_gateway_config(ROOT / "examples" / "acme-commerce" / "gateway.yaml")
-    metrics = tuple(
-        replace(m, executable=True, date_field="order_date") if m.name == "net_revenue" else m for m in acme.metrics
-    )
-    return replace(acme, metrics=metrics, disable_run_query=True)
+    return replace(acme, disable_run_query=True)
 
 
 def test_smoke_test_script_has_a_metrics_only_expectation(monkeypatch, capsys):
@@ -727,7 +724,8 @@ def test_smoke_test_script_has_a_metrics_only_expectation(monkeypatch, capsys):
     assert exit_code == 1 and "FAIL MCP tools/list — missing tools: run_query" in report, report
     # ... and the metrics-only expectation fails a server that offers run_query or lacks run_metric.
     acme = load_gateway_config(ROOT / "examples" / "acme-commerce" / "gateway.yaml")
-    exit_code, report = _run_smoke_test(monkeypatch, capsys, acme, ["--metrics-only"])
+    discovery_only = replace(acme, metrics=tuple(replace(m, executable=False) for m in acme.metrics))
+    exit_code, report = _run_smoke_test(monkeypatch, capsys, discovery_only, ["--metrics-only"])
     assert exit_code == 1 and "FAIL MCP tools/list — missing tools: run_metric" in report, report
     with_sql = replace(metrics_only, disable_run_query=False)
     exit_code, report = _run_smoke_test(monkeypatch, capsys, with_sql, ["--metrics-only"])

@@ -28,6 +28,7 @@ from refdesk.evidence import (
 )
 from refdesk.gaps import stale_gap_warnings
 from refdesk.policy import PolicyEngine
+from refdesk.questions import question_warnings
 from refdesk.query_guard import (
     DryRunFacts,
     QueryRejected,
@@ -109,6 +110,7 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         for d in excluded_dimensions
         if d["table"] in metric_tables
     ]
+    warnings += question_warnings(cfg, valid_metrics, pe)
     # The loader reads shipped.yaml beside the resolved config, and an absent file is valid: say so only when the
     # config sets `whats_new` itself, so a minimal config stays quiet.
     if meta.whats_new_configured and meta.shipped_missing:
@@ -149,6 +151,7 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         "excluded_metric_dimensions": excluded_dimensions,
         "concepts": [c.concept_id for c in cfg.concepts],
         "policies": [r.rule_id for r in cfg.policies],
+        "questions": len(cfg.questions),
         "warnings": warnings,
     }
     for warning in warnings:
