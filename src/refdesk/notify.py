@@ -227,8 +227,7 @@ def config_at_commit(
             raise NotifyError(f"The estate at {sha[:12]} cannot be read from git ({problems[0]}). Nothing was sent.")
         try:
             # Leniently: `entry_visible` never shows an executable metric run_metric cannot run.
-            with spec_mod._without_config_env():
-                config = load_gateway_config(Path(tmp) / config_rel, allow_invalid_metrics=True)
+            config = load_gateway_config(Path(tmp) / config_rel, allow_invalid_metrics=True, env={})
         except Exception as exc:
             # The exception message may quote file contents.
             raise NotifyError(

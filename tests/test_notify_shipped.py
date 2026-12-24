@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import threading
 import urllib.parse
 
 import pytest
@@ -426,6 +427,45 @@ def test_the_committed_head_config_wins_over_ambient_refdesk_settings(estate, mo
         assert result["visible_to_default_groups"] == 1 and result["dm"]["recipients"] == 1
     assert os.environ["REFDESK_BILLING_PROJECT"] == "acme-ambient-billing"  # the environment is left as it was
     assert json.loads(os.environ["REFDESK_PROJECT_MAP"]) == {"acme-analytics": "acme-ambient-dev"}
+
+
+def test_concurrent_head_config_reads_never_touch_the_environment(estate, monkeypatch):
+    """Two reads in one process at once: neither sees the ambient REFDESK_* settings, and neither changes them for the
+    other (popping and restoring os.environ would expose one read's environment to the other)."""
+    head = _ship(estate)
+    monkeypatch.setenv("REFDESK_BILLING_PROJECT", "acme-ambient-billing")
+    real_load = notify.load_gateway_config
+    both_loading = threading.Barrier(2, timeout=10)
+    first_done = threading.Event()
+    ambient: dict[str, str | None] = {}
+    billing: dict[str, str] = {}
+
+    def load(*args, **kwargs):
+        name = threading.current_thread().name
+        both_loading.wait()  # both reads are inside config_at_commit, past anything it does before loading
+        ambient[name] = os.environ.get("REFDESK_BILLING_PROJECT")
+        if name == "second":
+            first_done.wait(10)  # the first read has finished and put back anything it changed
+        return real_load(*args, **kwargs)
+
+    def read():
+        name = threading.current_thread().name
+        try:
+            with notify.config_at_commit(estate.gateway, head) as config:
+                billing[name] = config.billing_project
+        finally:
+            if name == "first":
+                first_done.set()
+
+    monkeypatch.setattr(notify, "load_gateway_config", load)
+    threads = [threading.Thread(target=read, name=name) for name in ("first", "second")]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(30)
+    assert billing == {"first": "acme-analytics-mcp", "second": "acme-analytics-mcp"}
+    assert ambient == {"first": "acme-ambient-billing", "second": "acme-ambient-billing"}  # never removed meanwhile
+    assert os.environ["REFDESK_BILLING_PROJECT"] == "acme-ambient-billing"
 
 
 @pytest.mark.parametrize("project_map", [None, {"acme-analytics": "acme-dev"}])

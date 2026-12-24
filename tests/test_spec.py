@@ -497,6 +497,27 @@ def test_a_gateway_yaml_overlay_is_one_served_table_for_spec_targets(estate, tmp
     assert S._shipped_diff(post_spec, tmp_path / "base", estate.estate, collided) == ["shipped_entry_mismatch"]
 
 
+def test_one_table_in_two_contract_files_stays_ambiguous(estate):
+    expose, metric = _expose_spec(estate), _metric_spec(estate)  # Tier A while one contract file declares the table
+    # A second contract file declaring the same physical table, `id` and all: which file to edit is ambiguous.
+    (estate.estate / CONTRACT).with_name("web_sessions_daily_legacy.odcs.yaml").write_text(
+        (estate.estate / CONTRACT).read_text())
+    config = estate.config()
+    assert len(config.tables) == 4 and len(config.physical_tables()) == 3
+    column = S.classify_tier(_column_cluster(), config, probe=PROBE)
+    assert column.risk_tier == S.TIER_B and S.R_AMBIGUOUS in column.reasons and column.table == ""
+    related = S.classify_tier(_metric_cluster(), config, related_tables=["curated_mart.web_sessions_daily"])
+    assert related.risk_tier == S.TIER_B and S.R_RELATED_UNRESOLVED in related.reasons
+    assert f"gate:{S.R_AMBIGUOUS}" in S.check_spec_pre(expose, config, probe=PROBE)
+    assert f"gate:{S.R_RELATED_UNRESOLVED}" in S.check_spec_pre(metric, config)
+    assert S._unique_table(config, "acme-analytics.curated_mart.web_sessions_daily") is None
+    # A gateway.yaml overlay on top does not settle it: two contract files still declare the table.
+    estate.edit("gateway.yaml", lambda text: text + sessions_overlay())
+    overlaid = estate.config()
+    assert S.R_AMBIGUOUS in S.classify_tier(_column_cluster(), overlaid, probe=PROBE).reasons
+    assert S._unique_table(overlaid, "curated_mart.web_sessions_daily") is None
+
+
 @pytest.mark.parametrize(("demand_type", "target", "change", "reason"), [
     ("query", "0123456789abcdef", "materialize_recurring_query", S.R_MATERIALIZE),
     ("entity", "refund_reasons", "none", S.R_DEMAND_TYPE),

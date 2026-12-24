@@ -16,8 +16,7 @@ import re
 import subprocess
 import tarfile
 import tempfile
-from collections.abc import Iterable, Iterator
-from contextlib import contextmanager
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
@@ -496,13 +495,19 @@ def permitted_groups(config: GatewayConfig, table: TableSpec, engine: PolicyEngi
     return tuple(g for g in estate_groups(config) if engine.can_access_table((g,), table).allowed)
 
 
+def _contract_files_disagree(config: GatewayConfig, table: TableSpec) -> bool:
+    """Two or more Stringline contract files declare `table`'s physical table, so which one a change belongs in is
+    ambiguous. A `gateway.yaml` overlay has no contract file: an overlay and one contract are one table."""
+    return sum(1 for t in config.tables if t.physical_key == table.physical_key and t.contract_file) > 1
+
+
 def _unique_table(config: GatewayConfig, name: str) -> TableSpec | None:
-    """The served declaration named `name` (short or fully qualified) if exactly one matches. A `gateway.yaml` overlay
-    and the contract it supersedes are one table (`GatewayConfig.physical_tables`), resolving to the overlay, which
-    has no contract file for the factory to edit."""
+    """The served declaration named `name` (short or fully qualified) if exactly one matches and at most one contract
+    file declares it. A `gateway.yaml` overlay and the contract it supersedes are one table
+    (`GatewayConfig.physical_tables`), resolving to the overlay, which has no contract file for the factory to edit."""
     key = (name or "").strip().strip("`").lower()
     matches = [t for t in config.physical_tables().values() if key in (t.short_name.lower(), t.fq_name.lower())]
-    return matches[0] if len(matches) == 1 else None
+    return matches[0] if len(matches) == 1 and not _contract_files_disagree(config, matches[0]) else None
 
 
 def resolve_column_target(config: GatewayConfig, target: str) -> tuple[TableSpec | None, str]:
@@ -539,9 +544,10 @@ class Classification:
 def _classify_column(cluster: ClusterEvidence, config: GatewayConfig, probe: ColumnProbe | None) -> Classification:
     reasons: list[str] = []
     table_name, _, column = cluster.target.rpartition(".")
-    # Served declarations: an overlay and its contract are one table; the same short name in two projects is two.
+    # Served declarations: an overlay and its contract are one table; the same short name in two projects is two, and
+    # one table in two contract files stays ambiguous.
     matches = [t for t in config.physical_tables().values() if t.short_name.lower() == table_name.lower()]
-    target = matches[0] if len(matches) == 1 else None
+    target = matches[0] if len(matches) == 1 and not _contract_files_disagree(config, matches[0]) else None
     if not matches:
         reasons.append(R_TARGET_UNDECLARED)
     elif target is None:
@@ -1286,22 +1292,6 @@ def strict_yaml_load(text: str) -> Any:
     return yaml.load(text, Loader=StrictYamlLoader)
 
 
-_CONFIG_ENV = (
-    "REFDESK_BILLING_PROJECT", "REFDESK_DATA_PROJECT", "REFDESK_LOCATION", "REFDESK_DEFAULT_DATASET",
-    "REFDESK_ACTOR_HASH_SALT", "REFDESK_ALLOWED_HOSTS", "REFDESK_PROJECT_MAP",
-)
-
-
-@contextmanager
-def _without_config_env() -> Iterator[None]:
-    """Load both commits' configs from their files alone: environment overrides would apply to both."""
-    saved = {name: os.environ.pop(name) for name in _CONFIG_ENV if name in os.environ}
-    try:
-        yield
-    finally:
-        os.environ.update(saved)
-
-
 def _ossie_sources(config: GatewayConfig) -> dict[str, tuple[str, str, str]]:
     from refdesk.stringline_loader import _estate_files, _parse_ossie_semantic
 
@@ -1663,15 +1653,15 @@ def check_spec_post(spec: Any, config_path: str | Path, *, base: str, head: str 
                     reasons.append("strict_yaml_rejected")
         if reasons:
             return list(dict.fromkeys(reasons))
-        with _without_config_env():
-            try:
-                base_cfg = load_gateway_config(trees["base"] / config_rel)
-            except Exception as exc:
-                raise SpecCheckError(f"The estate does not load at the base commit: {str(exc)[:200]}") from None
-            try:
-                head_cfg = load_gateway_config(trees["head"] / config_rel)
-            except Exception:
-                return ["head_estate_does_not_load"]
+        # Both commits' configs from their files alone (`env={}`): environment overrides would apply to both.
+        try:
+            base_cfg = load_gateway_config(trees["base"] / config_rel, env={})
+        except Exception as exc:
+            raise SpecCheckError(f"The estate does not load at the base commit: {str(exc)[:200]}") from None
+        try:
+            head_cfg = load_gateway_config(trees["head"] / config_rel, env={})
+        except Exception:
+            return ["head_estate_does_not_load"]
 
         reasons.extend(_rederive(spec, base_cfg, probe_from_spec(spec)))
         target = None

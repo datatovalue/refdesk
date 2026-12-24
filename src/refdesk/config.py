@@ -18,7 +18,7 @@ import json
 import math
 import os
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
@@ -768,12 +768,12 @@ def _parse_project_map_env(raw: str) -> dict[str, str]:
     return normalize_project_map(parsed, "REFDESK_PROJECT_MAP")
 
 
-def _load_project_map(bq_cfg: dict[str, Any]) -> dict[str, str]:
-    """REFDESK_PROJECT_MAP when set, else `bigquery.project_map` (default `{}`). gateway.yaml's map is validated
-    either way, so a broken one never hides behind the environment variable."""
+def _load_project_map(bq_cfg: dict[str, Any], env: Mapping[str, str]) -> dict[str, str]:
+    """REFDESK_PROJECT_MAP when `env` sets it, else `bigquery.project_map` (default `{}`). gateway.yaml's map is
+    validated either way, so a broken one never hides behind the environment variable."""
     from_file = normalize_project_map(bq_cfg["project_map"], "bigquery.project_map") if "project_map" in bq_cfg else {}
-    if "REFDESK_PROJECT_MAP" in os.environ:
-        return _parse_project_map_env(os.environ["REFDESK_PROJECT_MAP"])
+    if "REFDESK_PROJECT_MAP" in env:
+        return _parse_project_map_env(env["REFDESK_PROJECT_MAP"])
     return from_file
 
 
@@ -1289,17 +1289,21 @@ class ConfigLoadFacts:
     shipped_missing: bool        # no `shipped.yaml` beside the resolved gateway.yaml
 
 
-def load_gateway_config(config_path: str | Path, *, allow_invalid_metrics: bool = False) -> GatewayConfig:
+def load_gateway_config(
+    config_path: str | Path, *, allow_invalid_metrics: bool = False, env: Mapping[str, str] | None = None,
+) -> GatewayConfig:
     """Load gateway.yaml, optionally merging a Stringline estate and the `shipped.yaml` and `gaps.yaml` next to it.
 
     Fails closed on an executable metric `run_metric` cannot run, unless `allow_invalid_metrics` (for offline and triage
     commands, which list the invalid ones with `query_guard.validate_executable_metrics`; see
-    `GatewayConfig.allow_invalid_metrics`)."""
-    return load_gateway_config_with_meta(config_path, allow_invalid_metrics=allow_invalid_metrics)[0]
+    `GatewayConfig.allow_invalid_metrics`). The REFDESK_* overrides (billing project, data project, location, default
+    dataset, actor hash salt, allowed hosts, project map) are read from `env`, `os.environ` when None; `env={}` loads
+    the files alone without touching the process environment."""
+    return load_gateway_config_with_meta(config_path, allow_invalid_metrics=allow_invalid_metrics, env=env)[0]
 
 
 def load_gateway_config_with_meta(
-    config_path: str | Path, *, allow_invalid_metrics: bool = False
+    config_path: str | Path, *, allow_invalid_metrics: bool = False, env: Mapping[str, str] | None = None,
 ) -> tuple[GatewayConfig, ConfigLoadFacts]:
     """`load_gateway_config`, plus facts about the same read of the files, so a caller never reads them twice."""
     from refdesk.gaps import load_gaps
@@ -1312,15 +1316,16 @@ def load_gateway_config_with_meta(
     raw = _known_keys({} if raw is None else raw, _TOP_LEVEL_KEYS, "gateway.yaml")
     base_dir = path.parent
 
+    env = os.environ if env is None else env
     bq_cfg = _mapping(raw, "bigquery", _BIGQUERY_KEYS)
-    project_map = _load_project_map(bq_cfg)
+    project_map = _load_project_map(bq_cfg, env)
     mapper = _ProjectMapper(project_map)
-    billing_project = os.environ.get("REFDESK_BILLING_PROJECT") or bq_cfg["billing_project"]
-    env_data_project = os.environ.get("REFDESK_DATA_PROJECT")
+    billing_project = env.get("REFDESK_BILLING_PROJECT") or bq_cfg["billing_project"]
+    env_data_project = env.get("REFDESK_DATA_PROJECT")
     raw_data_project = env_data_project or bq_cfg.get("data_project", billing_project)
     data_project = mapper.project(raw_data_project) if project_map else raw_data_project
-    location = os.environ.get("REFDESK_LOCATION") or bq_cfg.get("location", "US")
-    default_dataset = os.environ.get("REFDESK_DEFAULT_DATASET") or bq_cfg["default_dataset"]
+    location = env.get("REFDESK_LOCATION") or bq_cfg.get("location", "US")
+    default_dataset = env.get("REFDESK_DEFAULT_DATASET") or bq_cfg["default_dataset"]
     # The project unqualified declarations (and Stringline contracts naming none) sit in before mapping. When
     # REFDESK_DATA_PROJECT names a map target that gateway.yaml's own data_project maps to, as a Terraform deployment
     # of a shared estate sets it, they stay in the file's project, which the map rewrites to that same target.
@@ -1390,7 +1395,7 @@ def load_gateway_config_with_meta(
     telemetry = TelemetryConfig(
         enabled=_require_bool(tel_raw, "enabled", True, "telemetry.enabled"),
         actor_id_mode=actor_id_mode,
-        actor_hash_salt=os.environ.get("REFDESK_ACTOR_HASH_SALT") or str(tel_raw.get("actor_hash_salt") or ""),
+        actor_hash_salt=env.get("REFDESK_ACTOR_HASH_SALT") or str(tel_raw.get("actor_hash_salt") or ""),
         log_refused_sql=_require_bool(
             tel_raw, "log_refused_sql", TelemetryConfig.log_refused_sql, "telemetry.log_refused_sql"),
         log_sql_fingerprint=_require_bool(tel_raw, "log_sql_fingerprint", True, "telemetry.log_sql_fingerprint"),
@@ -1442,7 +1447,7 @@ def load_gateway_config_with_meta(
     if srv_cfg.get("instructions_file"):
         instructions_extra = (base_dir / srv_cfg["instructions_file"]).read_text(encoding="utf-8")
 
-    env_hosts = [h.strip() for h in os.environ.get("REFDESK_ALLOWED_HOSTS", "").split(",") if h.strip()]
+    env_hosts = [h.strip() for h in env.get("REFDESK_ALLOWED_HOSTS", "").split(",") if h.strip()]
     allowed_hosts = tuple(env_hosts or srv_cfg.get("allowed_hosts", []))
 
     auth_cfg = _mapping(raw, "auth", _AUTH_KEYS)
