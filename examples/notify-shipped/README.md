@@ -16,8 +16,8 @@ new entries than `--max-posts` (default 10) refuses the whole run.
   fail instead of announcing everything.
 - **Pinned actions.** `actions/checkout` and `actions/setup-python` are pinned to full commit SHAs, with the
   version as a comment.
-- **Pinned refdesk.** The workflow installs the exact PyPI release, `"refdesk==0.3.3"`. For a strict lock, commit a
-  `requirements.txt` holding `refdesk==0.3.3 --hash=sha256:<digest>` and every dependency with its hash (for
+- **Pinned refdesk.** The workflow installs the exact PyPI release, `"refdesk==0.4.0"`. For a strict lock, commit a
+  `requirements.txt` holding `refdesk==0.4.0 --hash=sha256:<digest>` and every dependency with its hash (for
   example from `uv pip compile --generate-hashes`), and install with `pip install --require-hashes -r requirements.txt`.
   To install from source instead, pin the tag's full commit SHA
   (`git+https://github.com/datatovalue/refdesk@<full commit sha>`).
@@ -45,9 +45,14 @@ The commented `dm-requesters` job messages the people whose feedback led to an e
 
 - Requester email turned on: `feedback.requester_identity: email` in `gateway.yaml` and the OAuth Worker's
   `FORWARD_REQUESTER_EMAIL: "true"` (see Requester email in the Refdesk Authentication docs).
-- A service account that can read only `mcp_feedback.v_feedback_requesters`. Make it an authorized view on its
-  source dataset and grant the account `roles/bigquery.dataViewer` on that one view. Grant it
-  `roles/bigquery.jobUser` on the billing project and nothing else.
+- A service account with `roles/bigquery.dataViewer` on `mcp_feedback` and `roles/bigquery.jobUser` on the
+  billing project. The command reads `<billing project>.mcp_feedback.v_feedback_requesters`, which reads
+  `v_feedback` and the feedback sink table in the same dataset, so the account can read every feedback report in
+  `mcp_feedback`, not only the requester rows. Isolating `v_feedback_requesters` with authorized views needs the
+  read view in a separate dataset in the same location, which `notify-shipped` cannot read from yet. If authorized
+  views are ever added to `mcp_feedback`, move its `google_bigquery_dataset_iam_member` grants (the Refdesk
+  Terraform's feedback sink writer and `triage_viewers`) to `google_bigquery_dataset_access`: the dataset IAM
+  resources remove authorized-view entries.
 - Workload Identity Federation, so no key file exists. Restrict the provider to this repository and the `main`
   branch. Only this job gets `id-token: write`.
 - A Slack bot token (`SLACK_BOT_TOKEN` in the same environment) with `users:read`, `users:read.email`
