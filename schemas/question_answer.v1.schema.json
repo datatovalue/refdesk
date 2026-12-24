@@ -1,0 +1,96 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://refdesk.dev/schemas/question_answer.v1.schema.json",
+  "title": "refdesk question answer CloudEvent v1",
+  "description": "CloudEvents 1.0 envelope for one answer to a data-team question (questions.yaml), recorded append-only inside client-owned GCP. The gateway writes it as one flattened stdout line (event question_answer) that a Cloud Logging sink routes to the mcp_questions dataset.",
+  "type": "object",
+  "required": ["specversion", "type", "source", "id", "time", "datacontenttype", "data"],
+  "additionalProperties": true,
+  "properties": {
+    "specversion": { "const": "1.0" },
+    "type": { "const": "dev.refdesk.question_answer.v1" },
+    "source": { "type": "string", "minLength": 1, "maxLength": 256 },
+    "id": {
+      "description": "The answer_id: minted fresh by the gateway for every accepted answer_question call, never a content hash.",
+      "type": "string",
+      "pattern": "^ans_[0-9a-f]{24}(?![\\s\\S])"
+    },
+    "time": { "type": "string", "format": "date-time" },
+    "datacontenttype": { "const": "application/json" },
+    "data": {
+      "type": "object",
+      "required": [
+        "client",
+        "question_id",
+        "question_revision",
+        "question_digest_at_submit",
+        "choice_id",
+        "choice_label_snapshot",
+        "explanation",
+        "identity_basis"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "client": { "type": "string", "maxLength": 64 },
+        "actor_id": {
+          "description": "Pseudonymous OAuth actor; present only when identity_basis is oauth.",
+          "type": "string",
+          "maxLength": 64
+        },
+        "actor_groups": { "type": "array", "items": { "type": "string", "maxLength": 128 } },
+        "rid": { "type": "string", "maxLength": 64 },
+        "trace_id": { "type": "string", "maxLength": 64 },
+        "question_id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{1,63}(?![\\s\\S])" },
+        "question_revision": {
+          "description": "The question's revision when answered: rev_ and 12 hex of SHA-256 over its prompt, choices and allow_other.",
+          "type": "string",
+          "pattern": "^rev_[0-9a-f]{12}(?![\\s\\S])"
+        },
+        "question_digest_at_submit": {
+          "description": "sha256: over everything the question showed (prompt, choices, allow_other, context, evidence) on the answering instance.",
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}(?![\\s\\S])"
+        },
+        "choice_id": {
+          "description": "One of the question's choice ids, or __other__ when allow_other is true.",
+          "type": "string",
+          "pattern": "^(?:__other__|[a-z0-9][a-z0-9_-]{1,63})(?![\\s\\S])"
+        },
+        "choice_label_snapshot": {
+          "description": "The chosen choice's label at answer time; Other for __other__.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "explanation": {
+          "description": "The respondent's reasoning: 10 to 2,000 characters, at most 24 KiB as escaped JSON, with no control, bidi or tag characters, email address, secret or pasted table.",
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 2000
+        },
+        "self_reported_name": {
+          "description": "A name the respondent typed (never verified, never derived from an email): required on shared keys, optional under OAuth, absent when anonymous.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "identity_basis": {
+          "description": "oauth: a verified OAuth caller, whose newest answer replaces its earlier ones. shared_key: a static key shared by a team, append-only. anonymous: questions.requester_identity none, append-only.",
+          "type": "string",
+          "enum": ["oauth", "shared_key", "anonymous"]
+        },
+        "owner_token": {
+          "description": "OAuth only: ot_ and 24 hex of HMAC-SHA-256 over the question and actor, so the gateway can find a caller's own answer without reading actor_id.",
+          "type": "string",
+          "pattern": "^ot_[0-9a-f]{24}(?![\\s\\S])"
+        },
+        "requester_email": {
+          "description": "Verified email of an OAuth respondent; present only under questions.requester_identity: email.",
+          "type": "string",
+          "maxLength": 254,
+          "pattern": "^(?=[A-Za-z0-9._%+-]{1,64}@)[A-Za-z0-9_%+-]+(?:\\.[A-Za-z0-9_%+-]+)*@(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\\.)+(?:[A-Za-z]{2,63}|[Xx][Nn]--[A-Za-z0-9][A-Za-z0-9-]{0,57}[A-Za-z0-9])(?![\\s\\S])"
+        }
+      }
+    }
+  }
+}

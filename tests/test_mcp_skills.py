@@ -196,7 +196,7 @@ def test_no_skill_file_names_a_hidden_tool_or_a_restricted_column(version, query
                 assert metric.sql_expression not in text and "SAFE_DIVIDE" not in text
             if not files:
                 # no workflow tool, no skill: feedback alone, or the questions surface
-                assert visible in (("report_feedback",), ("list_questions", "get_question")), visible
+                assert visible in (("report_feedback",), ("list_questions", "get_question", "answer_question")), visible
 
 
 def test_selectors_choose_the_reference_files():

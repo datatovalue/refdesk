@@ -402,10 +402,14 @@ class AuthMiddleware:
         return f"a_{digest[:32]}", groups
 
     def _requester_email(self, claims: dict[str, Any]) -> str:
-        """The lowercased `email` of verified claims from the one configured issuer, only under
-        `requester_identity: email` and with a Boolean `email_verified: true`; otherwise ""."""
+        """The lowercased `email` of verified claims from the one configured issuer, only when enabled feedback or
+        configured questions record it (`requester_identity: email` under `feedback` or `questions`; each tool checks
+        its own setting again) and with a Boolean `email_verified: true`; otherwise ""."""
         feedback = self.config.feedback
-        if not feedback.enabled or feedback.requester_identity != "email" or claims.get("email_verified") is not True:
+        wanted = (feedback.enabled and feedback.requester_identity == "email") or (
+            bool(self.config.questions) and self.config.questions_config.requester_identity == "email"
+        )
+        if not wanted or claims.get("email_verified") is not True:
             return ""
         email = claims.get("email")
         return email.lower() if is_valid_requester_email(email) else ""

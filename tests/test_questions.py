@@ -941,12 +941,13 @@ def test_selectors_scope_the_question_tools(version):
     bq = FakeBQClient(rows=[], referenced_tables=[ORDERS_REF])
     with http_gateway(acme, bq) as gw:
         read_only = Wire(gw.client, version, query="?read_only=true").tool_names()
-        assert {"list_questions", "get_question"} <= set(read_only) and "report_feedback" not in read_only
+        assert {"list_questions", "get_question"} <= set(read_only)
+        assert "report_feedback" not in read_only and "answer_question" not in read_only
         tools = Wire(gw.client, version).result("tools/list")["tools"]
         hints = {t["name"]: t.get("annotations", {}).get("readOnlyHint") for t in tools}
-        assert hints["list_questions"] is True and hints["get_question"] is True
+        assert hints["list_questions"] is True and hints["get_question"] is True and hints["answer_question"] is False
         scoped = Wire(gw.client, version, query="?toolsets=questions")
-        assert scoped.tool_names() == ["list_questions", "get_question"]
+        assert scoped.tool_names() == ["list_questions", "get_question", "answer_question"]
         content = structured(scoped.call("get_question", {"question_id": QID}))
         assert content["evidence_status"] == "skipped_by_selector"
         assert [m["id"] for m in content["evidence"]["metrics"]] == ["zz_daily_revenue", "total_daily_revenue"]

@@ -275,7 +275,7 @@ class SemanticEngine:
         if not self.executable_metrics:
             tools.discard("run_metric")
         if not config.questions:
-            tools.difference_update(("list_questions", "get_question"))
+            tools.difference_update(("list_questions", "get_question", "answer_question"))
         # Every gateway tool this configuration registers; `create_mcp_server` registers exactly these.
         self.configured_tools = frozenset(tools)
 

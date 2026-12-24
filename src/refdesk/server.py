@@ -10,9 +10,10 @@ Exposes:
     - run_query (unless `server.disable_run_query`)
     - run_metric (only when a metric is marked `executable`)
     - list_questions, get_question (only when questions.yaml has an entry)
-  Explicit user-approved feedback tool (readOnlyHint=False — triggers confirmation card in Claude),
-  registered only when `feedback.enabled`:
-    - report_feedback
+  Explicit user-approved write tools (readOnlyHint=False — triggers confirmation card in Claude), each a stdout line a
+  Cloud Logging sink exports, never a BigQuery write:
+    - report_feedback (only when `feedback.enabled`)
+    - answer_question (only when questions.yaml has an entry)
   MCP Resources:
     - guide://agent-skill
     - metric://{name}
@@ -138,6 +139,15 @@ from refdesk.query_guard import (
     sql_fingerprint,
 )
 from refdesk.gaps import GapEntry, active_gaps, gap_visible, matching_gaps, render_gap
+from refdesk.question_answers import (
+    CHOICE_ID_PATTERN,
+    REVISION_PATTERN,
+    AnswerNotRecorded,
+    AnswerRejected,
+    build_answer,
+    emit_answer_line,
+    emit_schema_init,
+)
 from refdesk.questions import (
     QuestionEntry,
     question_visible,
@@ -414,6 +424,7 @@ FOLLOWER_WAIT_MARGIN_S = 30.0
 # Served skill catalogs kept per instance, one per distinct (policy-relevant groups, visible tools).
 MAX_SKILL_CATALOG_CACHE = 64
 _skills_log = logging.getLogger("refdesk.skills")
+_answers_log = logging.getLogger("refdesk.questions")
 
 
 @dataclass(frozen=True)
@@ -953,6 +964,17 @@ class GetQuestionOutput(_Output):
     evidence_status: Literal["ran", "not_requested", "skipped_by_selector", "none_declared"]
 
 
+class AnswerQuestionOutput(_Output):
+    answer_id: str
+    question_id: str
+    revision: str
+    choice_id: str
+    identity_basis: Literal["oauth", "shared_key", "anonymous"]
+    submitted_at_utc: str
+    sync_status: Literal["submitted_pending_warehouse_sync"]
+    note: str
+
+
 class GatewayRuntime:
     """Core tool handlers separated from HTTP/MCP transport for fast, deterministic testing.
 
@@ -967,6 +989,10 @@ class GatewayRuntime:
         self.policy = PolicyEngine(config)
         self.semantic = SemanticEngine(config, self.policy)
         self.rate_limiter = RateLimiter(config.feedback.rate_limit_per_hour)
+        # Answers keep their own count, so neither feedback nor answers use up the other's limit.
+        self.answer_rate_limiter = RateLimiter(
+            config.questions_config.rate_limit_per_hour, label="Answer", unit="answer",
+        )
         self.throttle = RequestThrottle(config.limits.actor_requests_per_minute)
         self._bq = bq_client
         self._bq_lock = threading.Lock()  # client construction can be slow (ADC lookup); keep it off `_lock`
@@ -2776,6 +2802,36 @@ class GatewayRuntime:
         result["evidence"]["metrics"] = metrics
         return self._fit_evidence({**result, "evidence_status": "ran"})
 
+    def answer_question(
+        self, question_id: str, revision: str, choice_id: str, explanation: str, respondent_name: str = "",
+    ) -> dict[str, Any]:
+        """Record one answer to a question this caller may see, as one stdout line for the answers sink, and return
+        its receipt. `Unknown question.` for any other id, as get_question says. The question must be open, `revision`
+        its current revision and `choice_id` one of its choices; the name and explanation must pass `build_answer`;
+        and the caller must be within `questions.rate_limit_per_hour` (its own limit, apart from feedback's). A
+        refused answer records nothing and uses none of the limit. When stdout cannot take the line, the call fails
+        and no receipt is returned: an answer is never reported as accepted unless its record was written."""
+        groups = self._groups()
+        entry = next((q for q in self.config.questions if q.id == question_id), None)
+        if entry is None or not self._question_visible(entry, groups, served_tables(self.config, self.policy, groups)):
+            raise ToolError(UNKNOWN_QUESTION)
+        client, actor_id = current_client.get(), current_actor_id.get()
+        try:
+            submission = build_answer(
+                config=self.config, question=entry, revision=revision, choice_id=choice_id, explanation=explanation,
+                respondent_name=respondent_name, client=client, actor_id=actor_id, actor_groups=groups,
+                rid=current_rid.get(), trace_id=current_trace_id.get(), requester_email=current_requester_email.get(),
+            )
+            self.answer_rate_limiter.check_and_record(f"{client}:{actor_id or 'anon'}")
+        except (AnswerRejected, FeedbackRejected) as exc:
+            raise ToolError(f"Answer refused: {exc}") from exc
+        try:
+            emit_answer_line(submission.record)
+        except AnswerNotRecorded as exc:
+            _answers_log.error("An answer to %s was not recorded: %s", entry.id, exc)
+            raise ToolError("The answer could not be recorded, so nothing was saved; try again in a minute.") from exc
+        return submission.receipt()
+
     def _fit_evidence(self, result: dict[str, Any]) -> dict[str, Any]:
         """`result` fitted to 64 KiB on every protocol version. While not even zero rows per metric fit (a wide scalar
         value, say), the answered metric whose loss frees the most of that zero-row result becomes `unavailable` with
@@ -3176,6 +3232,42 @@ def create_mcp_server(config: GatewayConfig, bq_client: Any | None = None, *, cu
         ) -> Annotated[CallToolResult, GetQuestionOutput]:
             return tool_result(rt.get_question(question_id, run_evidence))
 
+    # Registered with the two read tools; `?read_only=true` hides it (its readOnlyHint is false).
+    if "answer_question" in configured:
+        answer_identity = config.questions_config.requester_identity
+
+        @mcp.tool(
+            title="Answer question",
+            annotations=_tool_annotations(read_only=False),
+            description=(
+                "Record the user's answer to a data-team question, ONLY after they confirm the choice, explanation "
+                "and name. Pass the revision get_question returned. No personal data or secrets."
+                + (
+                    " Their verified sign-in email is recorded; tell the user when confirming."
+                    if answer_identity == "email" else
+                    " Answers are anonymous: leave respondent_name empty." if answer_identity == "none" else ""
+                )
+            ),
+        )
+        def answer_question(
+            question_id: Annotated[str, Field(pattern=QUESTION_ID_PATTERN, description="The question's id.")],
+            revision: Annotated[str, Field(pattern=REVISION_PATTERN, description="The revision get_question returned.")],
+            choice_id: Annotated[
+                str, Field(pattern=CHOICE_ID_PATTERN, description="One of its choice ids, or __other__ if allow_other."),
+            ],
+            explanation: Annotated[
+                str, Field(min_length=10, max_length=2000, description="Why this choice, as the user confirmed it."),
+            ],
+            respondent_name: Annotated[
+                str,
+                Field(
+                    max_length=60,
+                    description="Name shown with the answer: required on a shared team key, optional when signed in.",
+                ),
+            ] = "",
+        ) -> Annotated[CallToolResult, AnswerQuestionOutput]:
+            return tool_result(rt.answer_question(question_id, revision, choice_id, explanation, respondent_name))
+
     # With feedback disabled the server advertises only read-only tools; GatewayRuntime.report_feedback
     # still refuses direct calls.
     if config.feedback.enabled:
@@ -3341,6 +3433,28 @@ def create_mcp_server(config: GatewayConfig, bq_client: Any | None = None, *, cu
     return mcp, rt
 
 
+class _QuestionSchemaInit:
+    """ASGI wrapper: writes the questions schema-init record (`question_answers.emit_schema_init`) once, when the
+    server's lifespan starts, so a fresh answers sink table gets every column before any answer or view needs it. A
+    server built without being started (most tests) writes nothing. A failed write fails the startup."""
+
+    def __init__(self, app: Any, config: GatewayConfig) -> None:
+        self.app, self.config, self.started = app, config, False
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "lifespan":
+            return await self.app(scope, receive, send)
+
+        async def receive_startup():
+            message = await receive()
+            if message.get("type") == "lifespan.startup" and not self.started:
+                self.started = True
+                emit_schema_init(self.config)
+            return message
+
+        return await self.app(scope, receive_startup, send)
+
+
 def _cursor_signer(config: GatewayConfig, keys_json: str | None) -> CursorSigner:
     """The cursor key all instances of one deployment derive alike, so a cursor resumes on any of them.
 
@@ -3368,6 +3482,8 @@ def build_asgi_app(config: GatewayConfig, bq_client: Any | None = None, keys_jso
         allowed_origins=[f"https://{h}" for h in hosts] + ["https://claude.ai"],
     )
     mcp_app = mcp.streamable_http_app(stateless_http=True, json_response=True, transport_security=sec)
+    if config.questions:
+        mcp_app = _QuestionSchemaInit(mcp_app, config)
     request_log = RequestLog(mcp_app, telemetry_enabled=config.telemetry.enabled)
     return AuthMiddleware(request_log, config=config, keys_json=keys_json, tools=registered_tools(mcp)), rt
 
