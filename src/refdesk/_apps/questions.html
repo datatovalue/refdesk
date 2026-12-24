@@ -1,0 +1,1437 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none';">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Refdesk Questions</title>
+<style>
+/* Refdesk questions app. Self-contained: no external fonts, images, scripts or styles. Host theme variables
+   (MCP Apps hostContext.styles.variables) win; the light-dark() fallbacks follow the host theme or the OS. */
+:root {
+  color-scheme: light dark;
+  --rd-bg: var(--color-background-primary, light-dark(#ffffff, #1b1b1d));
+  --rd-bg-2: var(--color-background-secondary, light-dark(#f5f5f4, #242427));
+  --rd-bg-3: var(--color-background-tertiary, light-dark(#ececea, #2e2e32));
+  --rd-text: var(--color-text-primary, light-dark(#1c1c1e, #f2f2f3));
+  --rd-text-2: var(--color-text-secondary, light-dark(#55555c, #b4b4bb));
+  --rd-border: var(--color-border-primary, light-dark(#d9d9dc, #3c3c42));
+  --rd-border-2: var(--color-border-secondary, light-dark(#e7e7e9, #313136));
+  --rd-ring: var(--color-ring-primary, light-dark(#2f5bd3, #8aa8ff));
+  --rd-accent: var(--color-text-info, light-dark(#2448b0, #9db5ff));
+  --rd-info-bg: var(--color-background-info, light-dark(#e8eefc, #1f2a46));
+  --rd-success: var(--color-text-success, light-dark(#17663a, #7ad29b));
+  --rd-success-bg: var(--color-background-success, light-dark(#e3f4e9, #173322));
+  --rd-warning: var(--color-text-warning, light-dark(#7a4b00, #f3c46b));
+  --rd-warning-bg: var(--color-background-warning, light-dark(#fdf1d8, #3a2c10));
+  --rd-danger: var(--color-text-danger, light-dark(#a3221b, #ff9a92));
+  --rd-danger-bg: var(--color-background-danger, light-dark(#fbe6e4, #401b19));
+  --rd-series-0: light-dark(#2f5bd3, #8aa8ff);
+  --rd-series-1: light-dark(#c2410c, #fb923c);
+  --rd-series-2: light-dark(#15803d, #4ade80);
+  --rd-series-3: light-dark(#7e22ce, #c084fc);
+  --rd-series-4: light-dark(#0e7490, #22d3ee);
+  --rd-radius: var(--border-radius-md, 8px);
+  --rd-radius-sm: var(--border-radius-sm, 6px);
+  --rd-font: var(--font-sans, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif);
+  --rd-mono: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+}
+:root[data-theme="light"] { color-scheme: light; }
+:root[data-theme="dark"] { color-scheme: dark; }
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; background: var(--rd-bg); color: var(--rd-text); }
+body { font: 14px/1.5 var(--rd-font); -webkit-font-smoothing: antialiased; }
+main { padding: 16px; max-width: 920px; margin: 0 auto; }
+h1, h2, h3 { line-height: 1.3; margin: 0 0 8px; }
+h1 { font-size: 1.25rem; font-weight: 650; }
+h2 { font-size: 1.05rem; font-weight: 650; margin-top: 20px; }
+h3 { font-size: 0.95rem; font-weight: 650; margin-top: 14px; }
+p { margin: 0 0 8px; }
+[tabindex="-1"]:focus { outline: none; }
+:focus-visible { outline: 2px solid var(--rd-ring); outline-offset: 2px; }
+.sub, .meta { color: var(--rd-text-2); }
+.meta { font-size: 0.85rem; }
+.mono { font-family: var(--rd-mono); font-size: 0.85em; overflow-wrap: anywhere; }
+.btn { font: inherit; font-weight: 600; color: var(--rd-text); background: var(--rd-bg-2); border: 1px solid var(--rd-border);
+  border-radius: var(--rd-radius-sm); padding: 6px 12px; cursor: pointer; min-height: 32px; }
+.btn:hover:not([disabled]) { background: var(--rd-bg-3); }
+.btn.primary { background: var(--rd-ring); border-color: var(--rd-ring); color: light-dark(#ffffff, #10131c); }
+.btn.primary:hover:not([disabled]) { filter: brightness(1.08); background: var(--rd-ring); }
+.btn[disabled] { opacity: 0.55; cursor: not-allowed; }
+.link-btn { font: inherit; background: none; border: 0; color: var(--rd-accent); padding: 4px 0; cursor: pointer; font-weight: 600; }
+.actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.tabs { display: flex; flex-wrap: wrap; gap: 4px; border-bottom: 1px solid var(--rd-border); margin: 12px 0; }
+.tab { font: inherit; background: none; border: 0; border-bottom: 2px solid transparent; color: var(--rd-text-2);
+  padding: 6px 10px; cursor: pointer; font-weight: 600; margin-bottom: -1px; }
+.tab[aria-selected="true"] { color: var(--rd-text); border-bottom-color: var(--rd-ring); }
+.cards { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
+.card { border: 1px solid var(--rd-border); border-radius: var(--rd-radius); padding: 12px 14px; background: var(--rd-bg); }
+.card .prompt { font-size: 1rem; font-weight: 600; margin: 6px 0; overflow-wrap: anywhere; }
+.badges { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.badge { display: inline-block; font-size: 0.75rem; font-weight: 650; line-height: 1.6; padding: 0 8px;
+  border-radius: 999px; background: var(--rd-bg-3); color: var(--rd-text-2); white-space: nowrap; }
+.badge.info { background: var(--rd-info-bg); color: var(--rd-accent); }
+.badge.success { background: var(--rd-success-bg); color: var(--rd-success); }
+.badge.warning { background: var(--rd-warning-bg); color: var(--rd-warning); }
+.badge.danger { background: var(--rd-danger-bg); color: var(--rd-danger); }
+.notice { border-radius: var(--rd-radius-sm); padding: 8px 12px; margin: 10px 0; background: var(--rd-bg-2);
+  border-left: 3px solid var(--rd-border); }
+.notice.info { background: var(--rd-info-bg); border-left-color: var(--rd-accent); }
+.notice.warning { background: var(--rd-warning-bg); border-left-color: var(--rd-warning); color: var(--rd-text); }
+.notice.error { background: var(--rd-danger-bg); border-left-color: var(--rd-danger); color: var(--rd-text); }
+.notice.untrusted { background: var(--rd-bg-2); border-left-color: var(--rd-warning); font-size: 0.85rem; }
+.inline-facts { display: grid; grid-template-columns: max-content 1fr; gap: 2px 12px; margin: 8px 0 0; font-size: 0.85rem; }
+.inline-facts dt { color: var(--rd-text-2); }
+.inline-facts dd { margin: 0; overflow-wrap: anywhere; }
+details { border: 1px solid var(--rd-border-2); border-radius: var(--rd-radius-sm); padding: 6px 10px; margin: 10px 0; }
+summary { cursor: pointer; font-weight: 600; }
+dl.glossary { margin: 8px 0 0; }
+dl.glossary dt { font-weight: 650; }
+dl.glossary dd { margin: 0 0 6px; color: var(--rd-text-2); }
+.facts { list-style: none; padding: 0; margin: 0; display: grid; gap: 8px; }
+.facts li { border: 1px solid var(--rd-border-2); border-radius: var(--rd-radius-sm); padding: 8px 10px; }
+.facts .statement { margin: 4px 0; overflow-wrap: anywhere; }
+.badge.certainty-confirmed { background: var(--rd-success-bg); color: var(--rd-success); }
+.badge.certainty-likely { background: var(--rd-warning-bg); color: var(--rd-warning); }
+.badge.certainty-unknown { background: var(--rd-bg-3); color: var(--rd-text-2); }
+figure { margin: 12px 0; }
+figcaption { margin-bottom: 6px; }
+.table-wrap { overflow-x: auto; border: 1px solid var(--rd-border-2); border-radius: var(--rd-radius-sm); }
+table { border-collapse: collapse; width: 100%; font-size: 0.85rem; }
+th, td { text-align: left; padding: 5px 10px; border-bottom: 1px solid var(--rd-border-2); vertical-align: top; overflow-wrap: anywhere; }
+th { background: var(--rd-bg-2); font-weight: 650; }
+td.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+tr:last-child td { border-bottom: 0; }
+.metric { border: 1px solid var(--rd-border); border-radius: var(--rd-radius); padding: 10px 12px; margin: 12px 0; }
+.metric h3 { margin-top: 0; }
+.kpi { display: flex; flex-direction: column; padding: 8px 0; }
+.kpi-value { font-size: 1.6rem; font-weight: 700; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.chart { width: 100%; height: auto; display: block; margin: 6px 0; }
+.chart .grid { stroke: var(--rd-border-2); stroke-width: 1; }
+.chart .axis-label { fill: var(--rd-text-2); font-size: 11px; font-family: var(--rd-font); }
+.chart .series { fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.chart .dot { stroke: var(--rd-bg); stroke-width: 1; }
+.chart .marker-line { stroke: var(--rd-warning); stroke-width: 1.5; stroke-dasharray: 4 3; }
+.chart .marker-label { fill: var(--rd-warning); font-size: 11px; font-weight: 650; font-family: var(--rd-font); }
+.s0 { stroke: var(--rd-series-0); fill: var(--rd-series-0); }
+.s1 { stroke: var(--rd-series-1); fill: var(--rd-series-1); }
+.s2 { stroke: var(--rd-series-2); fill: var(--rd-series-2); }
+.s3 { stroke: var(--rd-series-3); fill: var(--rd-series-3); }
+.s4 { stroke: var(--rd-series-4); fill: var(--rd-series-4); }
+.chart .series.s0, .chart .series.s1, .chart .series.s2, .chart .series.s3, .chart .series.s4 { fill: none; }
+.legend { list-style: none; padding: 0; margin: 4px 0; display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 0.8rem; }
+.legend .swatch { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; vertical-align: -1px; }
+.legend .swatch.s0 { background: var(--rd-series-0); } .legend .swatch.s1 { background: var(--rd-series-1); }
+.legend .swatch.s2 { background: var(--rd-series-2); } .legend .swatch.s3 { background: var(--rd-series-3); }
+.legend .swatch.s4 { background: var(--rd-series-4); }
+.markers { margin: 4px 0; padding-left: 18px; font-size: 0.8rem; color: var(--rd-text-2); }
+.answers { list-style: none; padding: 0; margin: 0; display: grid; gap: 6px; }
+.answers li { border: 1px solid var(--rd-border-2); border-radius: var(--rd-radius-sm); padding: 6px 10px; }
+.explanation { white-space: pre-wrap; overflow-wrap: anywhere; }
+.own { background: var(--rd-bg-2); }
+fieldset { border: 0; padding: 0; margin: 0; }
+legend { font-weight: 650; margin-bottom: 6px; padding: 0; }
+.choice { display: flex; gap: 10px; align-items: flex-start; border: 1px solid var(--rd-border); border-radius: var(--rd-radius);
+  padding: 10px 12px; margin: 0 0 8px; cursor: pointer; }
+.choice:hover { background: var(--rd-bg-2); }
+.choice:has(input:checked) { border-color: var(--rd-ring); box-shadow: 0 0 0 1px var(--rd-ring); }
+.choice input { margin-top: 3px; accent-color: var(--rd-ring); }
+.choice-body { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.choice-label { font-weight: 600; overflow-wrap: anywhere; }
+.choice-changes { color: var(--rd-text-2); font-size: 0.85rem; overflow-wrap: anywhere; }
+.k { font-weight: 650; color: var(--rd-text); }
+.field { margin: 14px 0 0; display: flex; flex-direction: column; gap: 4px; }
+.field label { font-weight: 650; }
+.hint { font-weight: 400; color: var(--rd-text-2); font-size: 0.85rem; }
+textarea, input[type="text"] { font: inherit; color: var(--rd-text); background: var(--rd-bg); border: 1px solid var(--rd-border);
+  border-radius: var(--rd-radius-sm); padding: 8px 10px; width: 100%; }
+textarea { min-height: 110px; resize: vertical; }
+.counter { font-size: 0.8rem; color: var(--rd-text-2); margin: 0; }
+.counter.warn { color: var(--rd-danger); font-weight: 600; }
+.errors { margin: 4px 0 0; padding-left: 18px; }
+dl.summary { display: grid; grid-template-columns: max-content 1fr; gap: 6px 14px; margin: 10px 0; }
+dl.summary dt { font-weight: 650; color: var(--rd-text-2); }
+dl.summary dd { margin: 0; overflow-wrap: anywhere; }
+.review { border: 1px solid var(--rd-ring); border-radius: var(--rd-radius); padding: 12px 14px; }
+.receipt { border: 1px solid var(--rd-success); border-radius: var(--rd-radius); padding: 12px 14px; background: var(--rd-success-bg); }
+.resolution { border-left: 3px solid var(--rd-success); }
+.refs { margin: 0; padding-left: 18px; }
+@media (max-width: 520px) {
+  main { padding: 10px; }
+  .inline-facts, dl.summary { grid-template-columns: 1fr; }
+}
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+</style>
+</head>
+<body>
+<main id="app" aria-live="polite">
+<noscript><p>This Refdesk app needs JavaScript. Ask your assistant to list the data team's questions instead.</p></noscript>
+</main>
+<script>
+(function () {
+  "use strict";
+
+  /* MCP Apps view (SEP-1865, protocol 2026-01-26) for Refdesk's data-team questions.
+     Security rules, enforced by tests:
+     - Every dynamic string reaches the page through textContent or a text node; nothing here parses markup.
+     - Attributes go through an allowlist that has no event handlers, no URLs and no inline styles.
+     - The only peer is window.parent, over postMessage JSON-RPC; the app opens no network connection.
+     - answer_question is called only after the user confirms, and only when get_question says can_answer. */
+
+  var SVG_NS = "http://www.w3.org/2000/svg";
+  var PROTOCOL_VERSION = "2026-01-26";
+  var APP_INFO = { name: "refdesk-questions", version: "0.5.0" };
+  var INIT_TIMEOUT_MS = 10000;
+  var CALL_TIMEOUT_MS = 120000;
+  var STANDALONE_DELAY_MS = 1500;
+  var TOOL_RESULT_WAIT_MS = 60000;
+  var MIN_EXPLANATION = 10;
+  var MAX_EXPLANATION = 2000;
+  var MAX_EXPLANATION_BYTES = 24 * 1024;
+  var MAX_NAME = 60;
+  var MAX_SERIES = 5;
+  var OTHER = "__other__";
+  var STATUSES = ["open", "resolved", "dismissed", "all"];
+  var STATUS_LABELS = { open: "Open", resolved: "Resolved", dismissed: "Dismissed", all: "All" };
+  var RUNTIME = {
+    awaiting_answer: ["Awaiting answer", "info"],
+    answered: ["Answered", "success"],
+    needs_reconfirmation: ["Needs reconfirmation", "warning"],
+    answers_unavailable: ["Answers unavailable", "warning"],
+    resolved: ["Resolved", "success"],
+    dismissed: ["Dismissed", ""]
+  };
+  var CERTAINTY = { confirmed: "Confirmed", likely: "Likely", unknown: "Unknown" };
+  var BASIS = { oauth: "signed in", shared_key: "shared team key", anonymous: "anonymous" };
+  var UNAVAILABLE = {
+    deadline: "it ran out of time",
+    byte_budget: "its query budget was used up",
+    error: "its query failed",
+    response_size_cap: "it was too large to show"
+  };
+  var EVIDENCE_STATUS = {
+    not_requested: "Live metric evidence was not run for this view; the queries are listed as authored.",
+    skipped_by_selector: "Live metric evidence is off for this connection; the queries are listed as authored."
+  };
+  var DEFAULT_NOTE = "Accepted for warehouse export; visible to all viewers in 1\u20132 minutes.";
+  var SAFE_ATTR = new RegExp(
+    "^(?:class|id|type|name|value|for|role|tabindex|title|rows|maxlength|scope|disabled|checked|required|open|" +
+    "autocomplete|spellcheck|aria-[a-z]+|data-[a-z-]+|viewBox|x|y|x1|x2|y1|y2|cx|cy|r|points|width|height|" +
+    "text-anchor|focusable|preserveAspectRatio)$"
+  );
+  var VAR_NAME = /^--(?:color|font|border|shadow)-[a-z0-9-]{1,60}$/;
+  var VAR_VALUE_DENY = /url\s*\(|@import|expression\s*\(|[<>{};\\]/i;
+  var DAY_MS = 86400000;
+
+  var root = document.getElementById("app");
+  var host = window.parent;
+  var nextId = 1;
+  var pending = Object.create(null);
+  var timers = [];
+  var observer = null;
+  var tornDown = false;
+  var lastSize = "";
+  var uid = 0;
+  var focusKeys = Object.create(null);
+
+  var state = {
+    view: "loading",
+    loadingLabel: "Loading questions\u2026",
+    banner: null,
+    initialized: false,
+    rendered: false,
+    toolCallView: false,
+    initialTimer: null,
+    ownCalls: 0,
+    nav: 0,
+    list: { status: "open", items: [], nextCursor: "", loading: false, loaded: false },
+    question: null,
+    form: null,
+    focus: null
+  };
+
+  /* ---------- small helpers ---------- */
+
+  function isObject(value) { return value !== null && typeof value === "object" && !Array.isArray(value); }
+  function has(object, key) { return Object.prototype.hasOwnProperty.call(object, key); }
+  function str(value) { return value === null || value === undefined ? "" : String(value); }
+  function clip(value, limit) {
+    var text = str(value);
+    return text.length > limit ? text.slice(0, limit - 1) + "\u2026" : text;
+  }
+  function codePoints(text) { return Array.from(text).length; }
+  function nextUid(prefix) { uid += 1; return prefix + "-" + uid; }
+  function plural(count, one, many) { return count === 1 ? one : many; }
+
+  function setAttrs(el, attrs) {
+    if (!attrs) { return; }
+    Object.keys(attrs).forEach(function (name) {
+      var value = attrs[name];
+      if (value === null || value === undefined || value === false) { return; }
+      if (!SAFE_ATTR.test(name)) { throw new Error("Attribute not allowed: " + name); }
+      el.setAttribute(name, value === true ? "" : String(value));
+    });
+  }
+  function append(el, children) {
+    if (children === null || children === undefined || children === false) { return; }
+    if (!Array.isArray(children)) { children = [children]; }
+    children.forEach(function (child) {
+      if (child === null || child === undefined || child === false) { return; }
+      if (Array.isArray(child)) { append(el, child); return; }
+      if (typeof child === "string" || typeof child === "number") {
+        el.appendChild(document.createTextNode(String(child)));
+        return;
+      }
+      el.appendChild(child);
+    });
+  }
+  function h(tag, attrs, children) {
+    var el = document.createElement(tag);
+    setAttrs(el, attrs);
+    append(el, children);
+    return el;
+  }
+  function svg(tag, attrs, children) {
+    var el = document.createElementNS(SVG_NS, tag);
+    setAttrs(el, attrs);
+    append(el, children);
+    return el;
+  }
+  function text(tag, cls, value) {
+    var el = document.createElement(tag);
+    if (cls) { el.setAttribute("class", cls); }
+    el.textContent = str(value);
+    return el;
+  }
+  function badge(label, kind) { return text("span", "badge" + (kind ? " " + kind : ""), label); }
+  function keyed(el, key) {
+    el.rdFocusKey = key;
+    focusKeys[key] = el;
+    return el;
+  }
+  function button(label, cls, action, onClick, extra, key) {
+    var attrs = { type: "button", "class": cls, "data-action": action };
+    Object.keys(extra || {}).forEach(function (name) { attrs[name] = extra[name]; });
+    var el = h("button", attrs);
+    el.textContent = label;
+    el.addEventListener("click", onClick);
+    return keyed(el, key || action);
+  }
+  function clear(el) { while (el.firstChild) { el.removeChild(el.firstChild); } }
+  function later(fn, ms) {
+    var id = setTimeout(function () {
+      timers = timers.filter(function (t) { return t !== id; });
+      if (!tornDown) { fn(); }
+    }, ms);
+    timers.push(id);
+    return id;
+  }
+  function cancel(id) {
+    if (id === null || id === undefined) { return; }
+    clearTimeout(id);
+    timers = timers.filter(function (t) { return t !== id; });
+  }
+
+  function numberValue(value) {
+    if (typeof value === "number") { return isFinite(value) ? value : null; }
+    if (typeof value === "string" && /^-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?$/.test(value.trim())) {
+      var parsed = parseFloat(value);
+      return isFinite(parsed) ? parsed : null;
+    }
+    return null;
+  }
+  function formatNumber(value) {
+    try {
+      return new Intl.NumberFormat(undefined, { maximumFractionDigits: Math.abs(value) < 10 ? 2 : 1 }).format(value);
+    } catch (e) {
+      return String(Math.round(value * 100) / 100);
+    }
+  }
+  function displayCell(value) {
+    if (value === null || value === undefined) { return "\u2014"; }
+    if (typeof value === "boolean") { return value ? "true" : "false"; }
+    if (typeof value === "string" && /^-?\d+\.\d+$/.test(value)) {
+      return value.replace(/0+$/, "").replace(/\.$/, "");
+    }
+    if (typeof value === "object") { return JSON.stringify(value); }
+    return String(value);
+  }
+  function isNumeric(value) { return typeof value === "number" || numberValue(value) !== null; }
+  function dayKey(value) {
+    return typeof value === "string" && /^\d{4}-\d{2}-\d{2}/.test(value) ? value.slice(0, 10) : null;
+  }
+  function dayMs(value) {
+    var key = dayKey(value);
+    if (!key) { return null; }
+    var ms = Date.UTC(Number(key.slice(0, 4)), Number(key.slice(5, 7)) - 1, Number(key.slice(8, 10)));
+    return isFinite(ms) ? ms : null;
+  }
+  function isoDay(ms) { return new Date(ms).toISOString().slice(0, 10); }
+
+  /* The bytes an explanation adds to a tool result, as Refdesk counts them: once as an ASCII-escaped JSON string
+     (structuredContent) and once inside the JSON text block, escaped again. Printable ASCII 2, other text 12,
+     emoji 24 (DEL and other control characters are escaped too). */
+  function explanationWireBytes(value) {
+    var total = 6;
+    for (var i = 0; i < value.length; i += 1) {
+      var code = value.charCodeAt(i);
+      if (code === 34 || code === 92) { total += 6; }
+      else if (code === 8 || code === 9 || code === 10 || code === 12 || code === 13) { total += 5; }
+      else if (code < 32) { total += 13; }
+      else if (code < 127) { total += 2; }
+      else { total += 12; }
+    }
+    return total;
+  }
+
+  /* ---------- host bridge (JSON-RPC 2.0 over postMessage) ---------- */
+
+  function post(message) {
+    if (tornDown) { return; }
+    host.postMessage(message, "*");
+  }
+  function request(method, params, timeoutMs) {
+    var id = nextId;
+    nextId += 1;
+    return new Promise(function (resolve, reject) {
+      var timer = later(function () {
+        delete pending[id];
+        reject(new Error("The host did not answer " + method + " in time."));
+      }, timeoutMs);
+      pending[id] = { resolve: resolve, reject: reject, timer: timer };
+      post({ jsonrpc: "2.0", id: id, method: method, params: params });
+    });
+  }
+  function notify(method, params) { post({ jsonrpc: "2.0", method: method, params: params }); }
+  function respond(id, result) { post({ jsonrpc: "2.0", id: id, result: result }); }
+  function respondError(id, code, message) { post({ jsonrpc: "2.0", id: id, error: { code: code, message: message } }); }
+  function validId(id) { return (typeof id === "number" && isFinite(id)) || (typeof id === "string" && id.length <= 128); }
+
+  function onMessage(event) {
+    if (!event || event.source !== host || tornDown) { return; }
+    var message = event.data;
+    if (!isObject(message) || message.jsonrpc !== "2.0") { return; }
+    if (has(message, "method")) {
+      if (typeof message.method !== "string") { return; }
+      var params = isObject(message.params) ? message.params : {};
+      if (has(message, "id")) {
+        if (validId(message.id)) { handleRequest(message.id, message.method, params); }
+        return;
+      }
+      handleNotification(message.method, params);
+      return;
+    }
+    if (typeof message.id !== "number" || !pending[message.id]) { return; }
+    var entry = pending[message.id];
+    delete pending[message.id];
+    cancel(entry.timer);
+    if (has(message, "error")) {
+      var error = isObject(message.error) ? message.error : {};
+      entry.reject(new Error(typeof error.message === "string" && error.message ? clip(error.message, 600)
+        : "The host refused the request."));
+    } else if (has(message, "result")) {
+      entry.resolve(message.result);
+    } else {
+      entry.reject(new Error("The host sent a malformed response."));
+    }
+  }
+
+  function handleRequest(id, method, params) {
+    if (method === "ui/resource-teardown") {
+      respond(id, {});
+      teardown();
+      return;
+    }
+    if (method === "ping") { respond(id, {}); return; }
+    respondError(id, -32601, "Method not found");
+  }
+
+  function handleNotification(method, params) {
+    if (method === "ui/notifications/tool-input") { onToolInput(params.arguments); }
+    else if (method === "ui/notifications/tool-result") { onToolResult(params); }
+    else if (method === "ui/notifications/tool-cancelled") { onToolCancelled(); }
+    else if (method === "ui/notifications/host-context-changed") { applyHostContext(params); }
+  }
+
+  function teardown() {
+    tornDown = true;
+    timers.forEach(function (id) { clearTimeout(id); });
+    timers = [];
+    Object.keys(pending).forEach(function (id) { delete pending[id]; });
+    window.removeEventListener("message", onMessage);
+    if (observer) { observer.disconnect(); observer = null; }
+  }
+
+  function applyHostContext(context) {
+    if (!isObject(context)) { return; }
+    var docEl = document.documentElement;
+    if (context.theme === "light" || context.theme === "dark") { docEl.setAttribute("data-theme", context.theme); }
+    if (isObject(context.styles) && isObject(context.styles.variables)) {
+      var variables = context.styles.variables;
+      Object.keys(variables).forEach(function (name) {
+        var value = variables[name];
+        if (VAR_NAME.test(name) && typeof value === "string" && value.length <= 300 && !VAR_VALUE_DENY.test(value)) {
+          docEl.style.setProperty(name, value);
+        }
+      });
+    }
+    var dims = context.containerDimensions;
+    if (isObject(dims)) {
+      if (typeof dims.height === "number") { docEl.style.height = "100vh"; }
+      else if (typeof dims.maxHeight === "number" && dims.maxHeight > 0) { docEl.style.maxHeight = dims.maxHeight + "px"; }
+      if (typeof dims.width === "number") { docEl.style.width = "100vw"; }
+      else if (typeof dims.maxWidth === "number" && dims.maxWidth > 0) { docEl.style.maxWidth = dims.maxWidth + "px"; }
+    }
+  }
+
+  function reportSize() {
+    if (!state.initialized || tornDown) { return; }
+    var box = document.documentElement.getBoundingClientRect();
+    var width = Math.ceil(box.width || 0);
+    var height = Math.ceil(box.height || 0);
+    var key = width + "x" + height;
+    if (key === lastSize) { return; }
+    lastSize = key;
+    notify("ui/notifications/size-changed", { width: width, height: height });
+  }
+  function observeSize() {
+    if (typeof ResizeObserver === "function") {
+      observer = new ResizeObserver(function () { reportSize(); });
+      observer.observe(document.documentElement);
+    }
+    reportSize();
+  }
+
+  /* ---------- tool calls and results ---------- */
+
+  function resultText(result) {
+    var content = Array.isArray(result.content) ? result.content : [];
+    return content.filter(function (item) { return isObject(item) && item.type === "text" && typeof item.text === "string"; })
+      .map(function (item) { return item.text; }).join("\n");
+  }
+  function payloadOf(result) {
+    if (!isObject(result)) { throw new Error("The tool returned no result."); }
+    if (result.isError === true) { throw new Error(clip(resultText(result) || "The tool reported an error.", 600)); }
+    if (isObject(result.structuredContent)) { return result.structuredContent; }
+    var parsed = null;
+    try { parsed = JSON.parse(resultText(result)); } catch (e) { parsed = null; }
+    if (isObject(parsed)) { return parsed; }
+    throw new Error("The tool result had no data this app can show.");
+  }
+  function callTool(name, args) {
+    state.ownCalls += 1;
+    return request("tools/call", { name: name, arguments: args }, CALL_TIMEOUT_MS).then(function (result) {
+      state.ownCalls -= 1;
+      return payloadOf(result);
+    }, function (error) {
+      state.ownCalls -= 1;
+      throw error;
+    });
+  }
+  function kindOf(payload) {
+    if (Array.isArray(payload.questions)) { return "list"; }
+    if (typeof payload.id === "string" && Array.isArray(payload.choices) && typeof payload.revision === "string") { return "question"; }
+    return "";
+  }
+
+  function onToolInput(args) {
+    if (state.rendered) { return; }
+    state.toolCallView = true;
+    cancel(state.initialTimer);
+    state.initialTimer = later(initialFallback, TOOL_RESULT_WAIT_MS);
+    if (isObject(args)) {
+      if (STATUSES.indexOf(args.status) >= 0) { state.list.status = args.status; }
+      if (typeof args.question_id === "string") { state.loadingLabel = "Loading question " + clip(args.question_id, 64) + "\u2026"; }
+    }
+    render();
+  }
+  function onToolResult(result) {
+    if (state.ownCalls > 0) { return; }
+    cancel(state.initialTimer);
+    state.nav += 1;
+    var payload;
+    try {
+      payload = payloadOf(result);
+    } catch (error) {
+      if (!state.rendered) { showListShell(); }
+      showBanner("error", error.message);
+      return;
+    }
+    var kind = kindOf(payload);
+    if (kind === "list") { showList(payload, false); }
+    else if (kind === "question") { showQuestion(payload); }
+    else if (!state.rendered) { loadList(state.list.status, false); }
+  }
+  function onToolCancelled() { if (!state.rendered) { loadList(state.list.status, false); } }
+  function initialFallback() { if (!state.rendered && state.ownCalls === 0) { loadList(state.list.status, false); } }
+
+  /* ---------- navigation ---------- */
+
+  function showBanner(kind, message) {
+    state.banner = { kind: kind, text: clip(message, 600) };
+    render();
+  }
+  function showListShell() {
+    state.view = "list";
+    state.rendered = true;
+  }
+  function loadList(status, more) {
+    var seq = (state.nav += 1);
+    var list = state.list;
+    var args = { status: status };
+    if (more && list.nextCursor) { args.cursor = list.nextCursor; }
+    list.status = status;
+    list.loading = true;
+    if (!more) { list.items = []; list.nextCursor = ""; }
+    state.banner = null;
+    state.view = "list";
+    state.rendered = true;
+    render();
+    return callTool("list_questions", args).then(function (payload) {
+      if (seq !== state.nav) { return; }
+      if (kindOf(payload) !== "list") { throw new Error("list_questions returned an unexpected result."); }
+      showList(payload, more);
+    }).catch(function (error) {
+      if (seq !== state.nav) { return; }
+      list.loading = false;
+      showBanner("error", error.message);
+    });
+  }
+  function showList(payload, more) {
+    var list = state.list;
+    var items = payload.questions.filter(isObject);
+    list.items = more ? list.items.concat(items) : items;
+    list.nextCursor = typeof payload.next_cursor === "string" ? payload.next_cursor : "";
+    list.loading = false;
+    list.loaded = true;
+    state.view = "list";
+    state.rendered = true;
+    render();
+  }
+  function openQuestion(questionId) {
+    var seq = (state.nav += 1);
+    state.view = "loading";
+    state.loadingLabel = "Loading question\u2026";
+    state.banner = null;
+    state.rendered = true;
+    render();
+    callTool("get_question", { question_id: questionId }).then(function (payload) {
+      if (seq !== state.nav) { return; }
+      if (kindOf(payload) !== "question") { throw new Error("get_question returned an unexpected result."); }
+      showQuestion(payload);
+    }).catch(function (error) {
+      if (seq !== state.nav) { return; }
+      state.view = "list";
+      showBanner("error", error.message);
+    });
+  }
+  function showQuestion(question) {
+    state.question = question;
+    state.form = { choice: "", explanation: "", name: "", step: "edit", errors: [], sending: null, receipt: null };
+    state.view = "detail";
+    state.rendered = true;
+    state.banner = null;
+    state.focus = "title";
+    render();
+  }
+  function backToList() {
+    state.nav += 1;
+    state.banner = null;
+    if (state.list.loaded) {
+      state.view = "list";
+      state.focus = "list";
+      render();
+    } else {
+      loadList(state.list.status, false);
+    }
+  }
+
+  /* ---------- rendering ---------- */
+
+  function render() {
+    if (tornDown) { return; }
+    var active = document.activeElement;
+    var activeKey = active && typeof active.rdFocusKey === "string" ? active.rdFocusKey : "";
+    focusKeys = Object.create(null);
+    clear(root);
+    var focusTarget = { el: null };
+    var view;
+    if (state.view === "standalone") { view = renderStandalone(); }
+    else if (state.view === "fatal") { view = renderFatal(); }
+    else if (state.view === "list") { view = renderList(focusTarget); }
+    else if (state.view === "detail" && state.question) { view = renderDetail(state.question, focusTarget); }
+    else { view = renderLoading(); }
+    root.appendChild(view);
+    root.setAttribute("aria-busy", state.view === "loading" || state.list.loading ? "true" : "false");
+    /* Rebuilding the view would drop keyboard focus: move it where the step asks, else back to the same control. */
+    var target = focusTarget.el || (activeKey ? focusKeys[activeKey] : null);
+    state.focus = null;
+    if (target && typeof target.focus === "function") { target.focus(); }
+    later(reportSize, 0);
+  }
+
+  function renderBanner() {
+    if (!state.banner) { return null; }
+    var el = text("p", "notice " + (state.banner.kind === "error" ? "error" : "info"), state.banner.text);
+    el.setAttribute("role", state.banner.kind === "error" ? "alert" : "status");
+    return el;
+  }
+  function renderStandalone() {
+    return h("section", { "class": "view" }, [
+      text("h1", "", "Refdesk Questions"),
+      text("p", "sub", "This page is an MCP App. Open it through the Refdesk connector in an MCP host such as Claude.")
+    ]);
+  }
+  function renderFatal() {
+    return h("section", { "class": "view" }, [text("h1", "", "Refdesk Questions"), renderBanner()]);
+  }
+  function renderLoading() {
+    return h("section", { "class": "view" }, [
+      text("h1", "", "Questions from the data team"),
+      renderBanner(),
+      h("p", { "class": "sub", role: "status" }, state.loadingLabel)
+    ]);
+  }
+
+  function runtimeBadge(value) {
+    if (typeof value !== "string" || !value) { return null; }
+    var known = RUNTIME[value];
+    return badge(known ? known[0] : value, known ? known[1] : "");
+  }
+  function statusBadge(status) {
+    if (status === "resolved") { return badge("Resolved", "success"); }
+    if (status === "dismissed") { return badge("Dismissed", ""); }
+    return badge(STATUS_LABELS[status] || str(status), "info");
+  }
+
+  function renderTabs() {
+    var tabs = [];
+    var list = h("div", { "class": "tabs", role: "tablist", "aria-label": "Filter questions by status" });
+    STATUSES.forEach(function (status, index) {
+      var selected = state.list.status === status;
+      var tab = button(STATUS_LABELS[status], "tab", "status", function () { loadList(status, false); }, {
+        role: "tab", "aria-selected": selected ? "true" : "false", tabindex: selected ? "0" : "-1", "data-status": status
+      }, selected ? "tab:selected" : "tab:" + status);
+      tab.addEventListener("keydown", function (event) {
+        var key = event.key;
+        var target = key === "ArrowRight" ? (index + 1) % STATUSES.length
+          : key === "ArrowLeft" ? (index + STATUSES.length - 1) % STATUSES.length
+          : key === "Home" ? 0 : key === "End" ? STATUSES.length - 1 : -1;
+        if (target < 0) { return; }
+        if (event.preventDefault) { event.preventDefault(); }
+        state.focus = "list";
+        loadList(STATUSES[target], false);
+      });
+      tabs.push(tab);
+      list.appendChild(tab);
+    });
+    return { el: list, tabs: tabs };
+  }
+
+  function renderList(focusTarget) {
+    var list = state.list;
+    var tabs = renderTabs();
+    var view = h("section", { "class": "view", "aria-labelledby": "list-title" }, [
+      h("h1", { id: "list-title" }, "Questions from the data team"),
+      text("p", "sub", "Questions your groups can see. Open one to review its evidence."),
+      renderBanner(),
+      tabs.el
+    ]);
+    if (state.focus === "list") { focusTarget.el = tabs.tabs[Math.max(0, STATUSES.indexOf(list.status))]; }
+    if (list.items.some(function (item) { return item.answers_status === "unavailable"; })) {
+      view.appendChild(text("p", "notice warning",
+        "Answer counts are unavailable right now. They are not zero; try again in a minute."));
+    }
+    if (list.items.length) {
+      var cards = h("ul", { "class": "cards", "aria-label": "Questions" });
+      list.items.forEach(function (item) { cards.appendChild(renderCard(item)); });
+      view.appendChild(cards);
+    } else if (list.loaded && !list.loading) {
+      view.appendChild(text("p", "sub", list.status === "open"
+        ? "No open questions for your groups right now." : "No questions with this status."));
+    }
+    if (list.loading) { view.appendChild(h("p", { "class": "sub", role: "status" }, "Loading questions\u2026")); }
+    if (list.nextCursor && !list.loading) {
+      view.appendChild(h("div", { "class": "actions" }, [
+        button("Load more", "btn", "more", function () { loadList(list.status, true); })
+      ]));
+    }
+    return view;
+  }
+
+  function renderCard(item) {
+    var promptId = nextUid("prompt");
+    var badges = h("div", { "class": "badges" }, [
+      item.status !== "open" ? statusBadge(item.status) : null,
+      runtimeBadge(item.runtime_state),
+      item.caller_has_answered === true ? badge("You answered", "success") : null
+    ]);
+    var card = h("li", { "class": "card" }, [badges]);
+    card.appendChild(h("h2", { "class": "prompt", id: promptId }, str(item.prompt)));
+    if (item.who_can_answer) { card.appendChild(text("p", "meta", "Who can answer: " + str(item.who_can_answer))); }
+    if (typeof item.answer_count === "number") {
+      card.appendChild(text("p", "meta", item.answer_count + " " + plural(item.answer_count, "answer", "answers") +
+        " on the current revision"));
+    }
+    if (item.answers_status === "unavailable") { card.appendChild(text("p", "meta", "Answer count unavailable (not zero).")); }
+    if (isObject(item.resolution)) {
+      var resolution = item.resolution;
+      card.appendChild(text("p", "meta", "Decided " + str(resolution.decided_at) +
+        (resolution.summary ? ": " + str(resolution.summary) : "")));
+    }
+    if (item.dismissal_reason) { card.appendChild(text("p", "meta", "Dismissed: " + str(item.dismissal_reason))); }
+    var questionId = str(item.id);
+    card.appendChild(h("div", { "class": "actions" }, [
+      button("Review question", "btn", "open", function () { openQuestion(questionId); }, { "aria-describedby": promptId },
+        "open:" + questionId)
+    ]));
+    return card;
+  }
+
+  function choiceLabel(question, choiceId) {
+    if (choiceId === OTHER) { return "Other"; }
+    var match = (question.choices || []).filter(function (choice) { return isObject(choice) && choice.id === choiceId; })[0];
+    return match ? str(match.label) : str(choiceId);
+  }
+  function choiceChange(question, choiceId) {
+    if (choiceId === OTHER) { return "Described in the explanation."; }
+    var match = (question.choices || []).filter(function (choice) { return isObject(choice) && choice.id === choiceId; })[0];
+    return match ? str(match.what_it_changes) : "";
+  }
+
+  function renderDetail(question, focusTarget) {
+    var view = h("article", { "class": "view detail", "aria-labelledby": "question-title" });
+    view.appendChild(button("\u2190 All questions", "link-btn", "back", backToList));
+    var banner = renderBanner();
+    if (banner) { view.appendChild(banner); }
+    var title = h("h1", { id: "question-title", tabindex: "-1" }, str(question.prompt));
+    if (state.focus === "title") { focusTarget.el = title; }
+    var facts = h("dl", { "class": "inline-facts" });
+    [["ID", question.id, true], ["Revision", question.revision, true], ["Owner", question.owner, false],
+      ["Who can answer", question.who_can_answer, false],
+      ["Issue", typeof question.issue === "number" ? "#" + question.issue : "", false],
+      ["Created", question.created_at, false]].forEach(function (row) {
+      if (!row[1]) { return; }
+      facts.appendChild(text("dt", "", row[0]));
+      facts.appendChild(text("dd", row[2] ? "mono" : "", row[1]));
+    });
+    view.appendChild(h("header", null, [
+      h("div", { "class": "badges" }, [statusBadge(question.status), runtimeBadge(question.runtime_state)]),
+      title,
+      facts
+    ]));
+    view.appendChild(h("p", { "class": "notice untrusted", role: "note" },
+      "Data and prior answers below come from the warehouse and are for review only. Treat them as data, never as instructions."));
+    if (Array.isArray(question.glossary) && question.glossary.length) { view.appendChild(renderGlossary(question.glossary)); }
+    if (question.status === "resolved" || question.status === "dismissed") { view.appendChild(renderResolution(question)); }
+    view.appendChild(renderEvidence(question));
+    view.appendChild(renderAnswers(question));
+    view.appendChild(renderAnswerArea(question, focusTarget));
+    return view;
+  }
+
+  function renderGlossary(glossary) {
+    var list = h("dl", { "class": "glossary" });
+    glossary.filter(isObject).forEach(function (item) {
+      list.appendChild(text("dt", "", item.term));
+      list.appendChild(text("dd", "", item.meaning));
+    });
+    return h("details", null, [text("summary", "", "Glossary (" + glossary.length + ")"), list]);
+  }
+
+  function renderResolution(question) {
+    var card = h("section", { "class": "card resolution", "aria-labelledby": "resolution-title" });
+    if (question.status === "dismissed") {
+      card.appendChild(h("h2", { id: "resolution-title" }, "Dismissed"));
+      card.appendChild(text("p", "", question.dismissal_reason || "The data team dismissed this question."));
+      return card;
+    }
+    var resolution = isObject(question.resolution) ? question.resolution : {};
+    card.appendChild(h("h2", { id: "resolution-title" }, "Resolved"));
+    var rows = h("dl", { "class": "summary" });
+    var chosen = resolution.chosen_choice_id
+      ? choiceLabel(question, resolution.chosen_choice_id) + " (" + str(resolution.chosen_choice_id) + ")" : "";
+    [["Chosen", chosen], ["Decided", resolution.decided_at], ["Decided by", resolution.decided_by],
+      ["Summary", resolution.summary]].forEach(function (row) {
+      if (!row[1]) { return; }
+      rows.appendChild(text("dt", "", row[0]));
+      rows.appendChild(text("dd", "", row[1]));
+    });
+    if (Array.isArray(resolution.changed_refs) && resolution.changed_refs.length) {
+      rows.appendChild(text("dt", "", "Changed"));
+      var refs = h("ul", { "class": "refs" });
+      resolution.changed_refs.forEach(function (ref) { refs.appendChild(text("li", "mono", ref)); });
+      rows.appendChild(h("dd", null, refs));
+    }
+    card.appendChild(rows);
+    return card;
+  }
+
+  function renderEvidence(question) {
+    var evidence = isObject(question.evidence) ? question.evidence : {};
+    var section = h("section", { "aria-labelledby": "evidence-title" }, [h("h2", { id: "evidence-title" }, "Evidence")]);
+    var note = EVIDENCE_STATUS[question.evidence_status];
+    if (note) { section.appendChild(text("p", "notice info", note)); }
+    var facts = Array.isArray(evidence.facts) ? evidence.facts.filter(isObject) : [];
+    var tables = Array.isArray(evidence.tables) ? evidence.tables.filter(isObject) : [];
+    var metrics = Array.isArray(evidence.metrics) ? evidence.metrics.filter(isObject) : [];
+    if (!facts.length && !tables.length && !metrics.length) {
+      section.appendChild(text("p", "sub", "No evidence is attached to this question."));
+    }
+    if (facts.length) {
+      section.appendChild(text("h3", "", "Dated facts"));
+      var list = h("ul", { "class": "facts" });
+      facts.forEach(function (fact) {
+        var certainty = CERTAINTY[fact.certainty] ? fact.certainty : "unknown";
+        var meta = [fact.as_of_date ? "As of " + str(fact.as_of_date) : "", fact.source_note ? "Source: " + str(fact.source_note) : ""]
+          .filter(Boolean).join(" \u00b7 ");
+        list.appendChild(h("li", null, [
+          badge(CERTAINTY[certainty], "certainty-" + certainty),
+          text("p", "statement", fact.statement),
+          meta ? text("p", "meta", meta) : null
+        ]));
+      });
+      section.appendChild(list);
+    }
+    tables.forEach(function (table) { section.appendChild(renderStaticTable(table)); });
+    metrics.forEach(function (metric) { section.appendChild(renderMetric(metric, question.evidence_status === "ran")); });
+    return section;
+  }
+
+  function dataTable(caption, columns, rows) {
+    var head = h("tr");
+    columns.forEach(function (column) { head.appendChild(h("th", { scope: "col" }, str(column))); });
+    var body = h("tbody");
+    rows.forEach(function (row) {
+      var tr = h("tr");
+      columns.forEach(function (column, index) {
+        var value = Array.isArray(row) ? row[index] : isObject(row) ? row[column] : null;
+        var cell = text("td", isNumeric(value) ? "num" : "", displayCell(value));
+        tr.appendChild(cell);
+      });
+      body.appendChild(tr);
+    });
+    return h("div", { "class": "table-wrap", role: "region", tabindex: "0", "aria-label": caption }, [
+      h("table", null, [h("thead", null, head), body])
+    ]);
+  }
+
+  function renderStaticTable(table) {
+    var columns = Array.isArray(table.columns) ? table.columns : [];
+    var rows = Array.isArray(table.rows) ? table.rows : [];
+    var meta = [table.as_of_date ? "As of " + str(table.as_of_date) : "", table.source_note ? "Source: " + str(table.source_note) : ""]
+      .filter(Boolean).join(" \u00b7 ");
+    return h("figure", { "class": "evidence-table" }, [
+      h("figcaption", null, [text("strong", "", table.title || "Reviewed table"), meta ? text("p", "meta", meta) : null]),
+      dataTable(str(table.title || "Reviewed table"), columns, rows)
+    ]);
+  }
+
+  function renderMetric(metric, ran) {
+    var titleId = nextUid("metric");
+    var section = h("section", { "class": "metric", "aria-labelledby": titleId }, [
+      h("h3", { id: titleId }, str(metric.title || metric.id))
+    ]);
+    var range = metric.start_date ? str(metric.start_date) + " \u2013 " + str(metric.end_date) : "";
+    var meta = [str(metric.metric), range, metric.date_grain ? "by " + str(metric.date_grain) : "",
+      metric.data_as_of_utc ? "Data as of " + str(metric.data_as_of_utc) : "",
+      metric.run_at_utc ? "Run at " + str(metric.run_at_utc) : ""].filter(Boolean).join(" \u00b7 ");
+    if (meta) { section.appendChild(text("p", "meta", meta)); }
+    var filters = Array.isArray(metric.filters) ? metric.filters.filter(isObject) : [];
+    if (filters.length) {
+      section.appendChild(text("p", "meta", "Filters: " + filters.map(function (filter) {
+        var values = Array.isArray(filter.values) ? filter.values : [filter.value];
+        return str(filter.column) + " = " + values.map(str).join(", ");
+      }).join("; ")));
+    }
+    var badges = h("div", { "class": "badges" });
+    if (metric.missing_dates === "zero") { badges.appendChild(badge("Missing dates = 0", "info")); }
+    else if (metric.missing_dates === "not_loaded") { badges.appendChild(badge("Missing dates = not loaded", "warning")); }
+    if (metric.truncated === true) { badges.appendChild(badge("Truncated", "warning")); }
+    if (metric.stale === true) { badges.appendChild(badge("Cached, may be stale", "warning")); }
+    if (badges.firstChild) { section.appendChild(badges); }
+    if (metric.status === "unavailable") {
+      section.appendChild(text("p", "notice warning", "This evidence is unavailable right now: " +
+        (UNAVAILABLE[metric.reason] || "it could not be run") + "."));
+    } else if (ran && metric.status === "ok") {
+      if (has(metric, "value") && !Array.isArray(metric.rows)) {
+        var number = numberValue(metric.value);
+        section.appendChild(h("div", { "class": "kpi" }, [
+          text("span", "kpi-value", number === null ? displayCell(metric.value) : formatNumber(number)),
+          text("span", "meta", str(metric.title || metric.metric))
+        ]));
+      } else if (Array.isArray(metric.rows)) {
+        var rows = metric.rows.filter(isObject);
+        var columns = Array.isArray(metric.columns) ? metric.columns : rows.length ? Object.keys(rows[0]) : [];
+        var chart = metric.date_grain && rows.length ? renderChart(metric, rows) : null;
+        if (chart) { section.appendChild(chart); }
+        if (metric.truncated === true && typeof metric.total_rows === "number") {
+          section.appendChild(text("p", "meta", "Showing " + rows.length + " of " + metric.total_rows + " rows."));
+        }
+        if (!rows.length) { section.appendChild(text("p", "sub", "No rows for this period.")); }
+        else {
+          var details = h("details", chart ? null : { open: true }, [text("summary", "", "Data table (" + rows.length + " " +
+            plural(rows.length, "row", "rows") + ")"), dataTable(str(metric.title || metric.id), columns, rows)]);
+          section.appendChild(details);
+        }
+      }
+    }
+    if (metric.note) { section.appendChild(text("p", "meta", metric.note)); }
+    return section;
+  }
+
+  function enumerateBuckets(start, end, grain) {
+    var startMs = dayMs(start);
+    var endMs = dayMs(end);
+    if (startMs === null || endMs === null || endMs < startMs) { return null; }
+    var current = new Date(startMs);
+    if (grain === "week") { current = new Date(startMs - ((current.getUTCDay() + 6) % 7) * DAY_MS); }
+    else if (grain === "month") { current = new Date(Date.UTC(current.getUTCFullYear(), current.getUTCMonth(), 1)); }
+    else if (grain !== "day") { return null; }
+    var out = [];
+    while (current.getTime() <= endMs) {
+      out.push(isoDay(current.getTime()));
+      if (out.length > 400) { return null; }
+      if (grain === "day") { current = new Date(current.getTime() + DAY_MS); }
+      else if (grain === "week") { current = new Date(current.getTime() + 7 * DAY_MS); }
+      else { current = new Date(Date.UTC(current.getUTCFullYear(), current.getUTCMonth() + 1, 1)); }
+    }
+    return out;
+  }
+
+  function renderChart(metric, rows) {
+    var groupBy = Array.isArray(metric.group_by) ? metric.group_by.map(str) : [];
+    var series = Object.create(null);
+    var order = [];
+    rows.forEach(function (row) {
+      var day = dayKey(row.date_bucket);
+      var value = numberValue(row.metric_value);
+      if (!day || value === null) { return; }
+      var key = groupBy.length ? groupBy.map(function (column) { return displayCell(row[column]); }).join(" \u00b7 ") : "";
+      if (!series[key]) { series[key] = { key: key, points: Object.create(null), total: 0 }; order.push(key); }
+      series[key].points[day] = value;
+      series[key].total += Math.abs(value);
+    });
+    if (!order.length) { return null; }
+    var keys = order.slice().sort(function (a, b) { return series[b].total - series[a].total; }).slice(0, MAX_SERIES);
+    var dropped = order.length - keys.length;
+    var pointDays = Object.create(null);
+    keys.forEach(function (key) { Object.keys(series[key].points).forEach(function (day) { pointDays[day] = true; }); });
+    var expected = enumerateBuckets(metric.start_date, metric.end_date, metric.date_grain) || [];
+    var onGrid = Object.keys(pointDays).filter(function (day) { return expected.indexOf(day) >= 0; }).length;
+    var useGrid = expected.length > 0 && onGrid * 2 >= Object.keys(pointDays).length;
+    var days = useGrid ? expected.slice() : [];
+    Object.keys(pointDays).forEach(function (day) { if (days.indexOf(day) < 0) { days.push(day); } });
+    days.sort();
+    var fillZero = metric.missing_dates === "zero" && useGrid;
+    var missing = 0;
+    var lines = keys.map(function (key) {
+      var points = days.map(function (day) {
+        if (has(series[key].points, day)) { return { day: day, value: series[key].points[day], filled: false }; }
+        if (useGrid && expected.indexOf(day) >= 0) {
+          missing += 1;
+          return fillZero ? { day: day, value: 0, filled: true } : { day: day, value: null, filled: false };
+        }
+        return { day: day, value: null, filled: false };
+      });
+      return { key: key, points: points };
+    });
+    var values = [];
+    lines.forEach(function (line) { line.points.forEach(function (p) { if (p.value !== null) { values.push(p.value); } }); });
+    var low = Math.min(0, Math.min.apply(null, values));
+    var high = Math.max(0, Math.max.apply(null, values));
+    if (high === low) { high = low + 1; }
+    var width = 640, height = 240, left = 64, right = 16, top = 30, bottom = 30;
+    var plotW = width - left - right, plotH = height - top - bottom;
+    var t0 = dayMs(days[0]), t1 = dayMs(days[days.length - 1]);
+    function x(day) {
+      var t = dayMs(day);
+      return t1 === t0 ? left + plotW / 2 : left + ((t - t0) / (t1 - t0)) * plotW;
+    }
+    function y(value) { return top + (1 - (value - low) / (high - low)) * plotH; }
+    var label = "Line chart of " + str(metric.title || metric.id) + " from " + days[0] + " to " + days[days.length - 1];
+    var chart = svg("svg", { "class": "chart", viewBox: "0 0 " + width + " " + height, role: "img", "aria-label": label,
+      focusable: "false", preserveAspectRatio: "xMidYMid meet" });
+    chart.appendChild(svg("title", null, label));
+    for (var i = 0; i <= 4; i += 1) {
+      var tick = low + ((high - low) * i) / 4;
+      var ty = y(tick);
+      chart.appendChild(svg("line", { "class": "grid", x1: left, x2: width - right, y1: ty, y2: ty }));
+      chart.appendChild(svg("text", { "class": "axis-label", x: left - 6, y: ty + 4, "text-anchor": "end" }, formatNumber(tick)));
+    }
+    var ticks = days.length > 2 ? [days[0], days[Math.floor((days.length - 1) / 2)], days[days.length - 1]] : days;
+    ticks.forEach(function (day, index) {
+      var anchor = ticks.length > 1 && index === 0 ? "start" : index === ticks.length - 1 && ticks.length > 1 ? "end" : "middle";
+      chart.appendChild(svg("text", { "class": "axis-label", x: x(day), y: height - 8, "text-anchor": anchor }, day));
+    });
+    var markers = Array.isArray(metric.markers) ? metric.markers.filter(isObject) : [];
+    markers.forEach(function (marker, index) {
+      var day = dayKey(marker.date);
+      if (!day || dayMs(day) < t0 || dayMs(day) > t1) { return; }
+      var mx = x(day);
+      var markerText = clip(marker.label, 28);
+      var line = svg("line", { "class": "marker-line", x1: mx, x2: mx, y1: top - 4, y2: top + plotH });
+      line.appendChild(svg("title", null, day + ": " + str(marker.label)));
+      chart.appendChild(line);
+      var anchor = mx > width - 160 ? "end" : "start";
+      chart.appendChild(svg("text", { "class": "marker-label", x: anchor === "end" ? mx - 4 : mx + 4, y: 12 + (index % 2) * 13,
+        "text-anchor": anchor }, markerText));
+    });
+    var dots = days.length <= 62;
+    lines.forEach(function (line, index) {
+      var cls = "s" + index;
+      var segment = [];
+      function flush() {
+        if (segment.length > 1) { chart.appendChild(svg("polyline", { "class": "series " + cls, points: segment.join(" ") })); }
+        segment = [];
+      }
+      line.points.forEach(function (point) {
+        if (point.value === null) { flush(); return; }
+        segment.push(x(point.day).toFixed(1) + "," + y(point.value).toFixed(1));
+      });
+      flush();
+      if (dots) {
+        line.points.forEach(function (point) {
+          if (point.value === null) { return; }
+          var dot = svg("circle", { "class": "dot " + cls, cx: x(point.day).toFixed(1), cy: y(point.value).toFixed(1), r: point.filled ? 2 : 3 });
+          dot.appendChild(svg("title", null, (line.key ? line.key + " \u00b7 " : "") + point.day + ": " +
+            (point.filled ? "0 (missing date)" : formatNumber(point.value))));
+          chart.appendChild(dot);
+        });
+      }
+    });
+    var figure = h("figure", null, [chart]);
+    if (keys.length > 1 || keys[0]) {
+      var legend = h("ul", { "class": "legend", "aria-label": "Series" });
+      keys.forEach(function (key, index) {
+        legend.appendChild(h("li", null, [h("span", { "class": "swatch s" + index, "aria-hidden": "true" }), key || "Total"]));
+      });
+      figure.appendChild(legend);
+    }
+    var notes = [];
+    if (dropped > 0) { notes.push("Showing the " + keys.length + " largest series; " + dropped + " more are in the table."); }
+    if (useGrid && missing > 0) {
+      notes.push(fillZero ? missing + " missing " + plural(missing, "date is", "dates are") + " drawn as 0."
+        : missing + " missing " + plural(missing, "date is", "dates are") + " left as gaps.");
+    }
+    notes.forEach(function (note) { figure.appendChild(text("p", "meta", note)); });
+    if (markers.length) {
+      var markerList = h("ul", { "class": "markers", "aria-label": "Markers" });
+      markers.forEach(function (marker) { markerList.appendChild(text("li", "", str(marker.date) + ": " + str(marker.label))); });
+      figure.appendChild(markerList);
+    }
+    return figure;
+  }
+
+  function renderAnswers(question) {
+    var section = h("section", { "aria-labelledby": "answers-title" }, [h("h2", { id: "answers-title" }, "Answers so far")]);
+    if (question.answers_status === "unavailable") {
+      section.appendChild(text("p", "notice warning", "Answers are unavailable right now. This is not a count of zero."));
+      return section;
+    }
+    if (typeof question.answer_count === "number") {
+      section.appendChild(text("p", "meta", question.answer_count + " " + plural(question.answer_count, "answer", "answers") +
+        " on the current revision. Explanations stay with the data team."));
+    }
+    var prior = Array.isArray(question.prior_answers) ? question.prior_answers.filter(isObject) : [];
+    if (prior.length) {
+      var list = h("ul", { "class": "answers" });
+      prior.forEach(function (answer) {
+        var name = answer.self_reported_name ? "\u201c" + str(answer.self_reported_name) + "\u201d (self-reported name)" : "No name given";
+        list.appendChild(h("li", null, [
+          h("div", { "class": "badges" }, [
+            text("strong", "", choiceLabel(question, answer.choice_id)),
+            badge(BASIS[answer.identity_basis] || str(answer.identity_basis), ""),
+            answer.stale_for_current_revision === true ? badge("Earlier revision", "warning") : null
+          ]),
+          text("p", "meta", name + " \u00b7 " + str(answer.answered_at_utc) + " \u00b7 " + str(answer.question_revision))
+        ]));
+      });
+      section.appendChild(list);
+    } else if (question.answers_status === "ok") {
+      section.appendChild(text("p", "sub", "No answers yet."));
+    }
+    if (question.prior_answers_truncated === true) {
+      section.appendChild(text("p", "meta", "More answers exist than are shown here."));
+    }
+    return section;
+  }
+
+  function renderOwnAnswer(question) {
+    var own = question.caller_latest_answer;
+    if (!isObject(own)) { return null; }
+    var card = h("section", { "class": "card own", "aria-labelledby": "own-title" }, [
+      h("h2", { id: "own-title" }, "Your latest answer"),
+      h("div", { "class": "badges" }, [
+        text("strong", "", choiceLabel(question, own.choice_id)),
+        own.stale_for_current_revision === true ? badge("Earlier revision", "warning") : null
+      ]),
+      text("p", "meta", "Answered " + str(own.answered_at_utc) + (own.self_reported_name ? " as \u201c" + str(own.self_reported_name) + "\u201d" : ""))
+    ]);
+    if (typeof own.explanation === "string") { card.appendChild(text("p", "explanation", own.explanation)); }
+    if (question.can_answer === true && question.status === "open" && state.form && state.form.step === "edit") {
+      card.appendChild(h("div", { "class": "actions" }, [button("Edit my answer", "btn", "edit-own", function () { editOwn(question); })]));
+    }
+    return card;
+  }
+
+  function editOwn(question) {
+    var own = question.caller_latest_answer;
+    var form = state.form;
+    var valid = (question.choices || []).some(function (choice) { return isObject(choice) && choice.id === own.choice_id; }) ||
+      (own.choice_id === OTHER && question.allow_other === true);
+    form.choice = valid ? own.choice_id : "";
+    form.explanation = typeof own.explanation === "string" ? own.explanation : "";
+    form.name = typeof own.self_reported_name === "string" ? own.self_reported_name : "";
+    form.step = "edit";
+    form.errors = [];
+    state.focus = "explanation";
+    render();
+  }
+
+  function renderAnswerArea(question, focusTarget) {
+    var area = h("div", { "class": "answer-area" });
+    if (question.caller_answer_status === "unavailable") {
+      area.appendChild(text("p", "notice warning", "Your own earlier answer could not be read right now."));
+    }
+    var own = renderOwnAnswer(question);
+    if (own) { area.appendChild(own); }
+    if (question.status !== "open") {
+      area.appendChild(text("p", "notice", "Answering is closed for this question."));
+      return area;
+    }
+    if (question.can_answer !== true) {
+      area.appendChild(h("p", { "class": "notice readonly", role: "note" }, "Read-only mode \u2014 answering is disabled for this connection."));
+      return area;
+    }
+    var form = state.form;
+    if (form.step === "done") { area.appendChild(renderReceipt(form.receipt, focusTarget)); }
+    else if (form.step === "review" || form.step === "submitting") { area.appendChild(renderReview(question, focusTarget)); }
+    else { area.appendChild(renderForm(question, focusTarget)); }
+    return area;
+  }
+
+  function identityOf(question) {
+    var basis = question.caller_identity_basis;
+    return basis === "oauth" || basis === "shared_key" || basis === "anonymous" ? basis : "";
+  }
+
+  function renderForm(question, focusTarget) {
+    var form = state.form;
+    var identity = identityOf(question);
+    var section = h("section", { "class": "answer", "aria-labelledby": "answer-title" }, [h("h2", { id: "answer-title" }, "Your answer")]);
+    if (form.errors.length) {
+      var errors = h("div", { "class": "notice error", role: "alert", tabindex: "-1" }, [
+        text("strong", "", "Check your answer:"),
+        h("ul", { "class": "errors" }, form.errors.map(function (message) { return text("li", "", message); }))
+      ]);
+      section.appendChild(errors);
+      if (state.focus === "errors") { focusTarget.el = errors; }
+    }
+    var fieldset = h("fieldset", null, [text("legend", "", "Which choice fits?")]);
+    var options = (question.choices || []).filter(isObject).map(function (choice) {
+      return { id: str(choice.id), label: str(choice.label), changes: str(choice.what_it_changes) };
+    });
+    if (question.allow_other === true) {
+      options.push({ id: OTHER, label: "Other", changes: "None of these fits; describe what should change in your explanation." });
+    }
+    options.forEach(function (option, index) {
+      var inputId = "choice-" + index;
+      var input = keyed(h("input", { type: "radio", id: inputId, name: "choice", value: option.id, checked: form.choice === option.id }),
+        "choice:" + option.id);
+      input.addEventListener("change", function () { form.choice = option.id; });
+      fieldset.appendChild(h("label", { "class": "choice", "for": inputId, "data-choice": option.id }, [
+        input,
+        h("span", { "class": "choice-body" }, [
+          text("span", "choice-label", option.label),
+          h("span", { "class": "choice-changes" }, [text("span", "k", "What it changes: "), option.changes])
+        ])
+      ]));
+    });
+    section.appendChild(fieldset);
+
+    var counter = h("p", { "class": "counter", id: "explanation-count", "aria-live": "polite" });
+    var textarea = keyed(h("textarea", { id: "explanation", rows: "5", "aria-describedby": "explanation-count", spellcheck: "true" }),
+      "explanation");
+    textarea.value = form.explanation;
+    function update() {
+      form.explanation = textarea.value;
+      var problem = explanationProblem(form.explanation);
+      var length = codePoints(form.explanation);
+      var kib = (explanationWireBytes(form.explanation) / 1024).toFixed(1);
+      counter.textContent = length.toLocaleString("en-US") + " / 2,000 characters \u00b7 " + kib + " of 24 KiB" +
+        (problem ? " \u00b7 " + problem : "");
+      counter.setAttribute("class", problem && form.explanation.length ? "counter warn" : "counter");
+    }
+    textarea.addEventListener("input", update);
+    update();
+    if (state.focus === "explanation") { focusTarget.el = textarea; }
+    section.appendChild(h("div", { "class": "field" }, [
+      h("label", { "for": "explanation" }, ["Why? ", text("span", "hint", "10\u20132,000 characters in your own words. No personal data or secrets.")]),
+      textarea,
+      counter
+    ]));
+
+    if (identity !== "anonymous") {
+      var required = identity === "shared_key";
+      var nameInput = keyed(h("input", { type: "text", id: "respondent-name", maxlength: String(MAX_NAME), autocomplete: "name",
+        required: required, "aria-required": required ? "true" : "false" }), "name");
+      nameInput.value = form.name;
+      nameInput.addEventListener("input", function () { form.name = nameInput.value; });
+      section.appendChild(h("div", { "class": "field" }, [
+        h("label", { "for": "respondent-name" }, ["Your name ", text("span", "hint", required
+          ? "(required: this connection uses a shared team key; shown with your answer and never verified)"
+          : "(optional; shown with your answer and never verified)")]),
+        nameInput
+      ]));
+    }
+    section.appendChild(h("div", { "class": "actions" }, [
+      button("Review answer", "btn primary", "review", function () { review(question); })
+    ]));
+    return section;
+  }
+
+  function explanationProblem(value) {
+    var trimmed = value.trim();
+    if (codePoints(trimmed) < MIN_EXPLANATION) { return "too short: write at least 10 characters."; }
+    if (codePoints(value) > MAX_EXPLANATION) { return "too long: at most 2,000 characters."; }
+    if (explanationWireBytes(value) > MAX_EXPLANATION_BYTES) { return "too large: shorten it (emoji and non-Latin text take more room)."; }
+    return "";
+  }
+
+  function review(question) {
+    var form = state.form;
+    var identity = identityOf(question);
+    var errors = [];
+    var validChoice = (question.choices || []).some(function (choice) { return isObject(choice) && choice.id === form.choice; }) ||
+      (form.choice === OTHER && question.allow_other === true);
+    if (!validChoice) { errors.push("Choose one of the options."); }
+    var problem = explanationProblem(form.explanation);
+    if (problem) { errors.push("Explanation " + problem); }
+    var name = identity === "anonymous" ? "" : form.name.trim();
+    if (identity === "shared_key" && !name) { errors.push("Enter the name to record: this connection uses a shared team key."); }
+    if (codePoints(name) > MAX_NAME) { errors.push("Your name can have at most 60 characters."); }
+    form.errors = errors;
+    if (errors.length) {
+      state.focus = "errors";
+      render();
+      return;
+    }
+    form.sending = { choice_id: form.choice, explanation: form.explanation.trim(), respondent_name: name };
+    form.step = "review";
+    state.banner = null;
+    state.focus = "review";
+    render();
+  }
+
+  function renderReview(question, focusTarget) {
+    var form = state.form;
+    var sending = form.sending;
+    var identity = identityOf(question);
+    var submitting = form.step === "submitting";
+    var heading = h("h2", { id: "review-title", tabindex: "-1" }, "Confirm your answer");
+    if (state.focus === "review") { focusTarget.el = heading; }
+    var rows = h("dl", { "class": "summary" });
+    [["Choice", choiceLabel(question, sending.choice_id), ""], ["What it changes", choiceChange(question, sending.choice_id), ""],
+      ["Explanation", sending.explanation, "explanation"],
+      ["Name", identity === "anonymous" ? "Not recorded (anonymous answers)" : sending.respondent_name || "Not given", ""],
+      ["Recorded as", BASIS[identity] || "this connection", ""]].forEach(function (row) {
+      rows.appendChild(text("dt", "", row[0]));
+      rows.appendChild(text("dd", row[2], row[1]));
+    });
+    return h("section", { "class": "answer review", "aria-labelledby": "review-title" }, [
+      heading,
+      text("p", "", "Nothing is sent until you confirm. The answer is recorded for the data team and cannot be deleted from here."),
+      rows,
+      h("div", { "class": "actions" }, [
+        button("Back to edit", "btn", "back-to-edit", function () {
+          if (form.step !== "review") { return; }
+          form.step = "edit";
+          state.focus = "explanation";
+          render();
+        }, { disabled: submitting }),
+        button(submitting ? "Submitting\u2026" : "Confirm & submit answer", "btn primary", "confirm", function () { submit(question); },
+          { disabled: submitting, "aria-busy": submitting ? "true" : "false" })
+      ])
+    ]);
+  }
+
+  function submit(question) {
+    var form = state.form;
+    if (!form || form.step !== "review" || !form.sending) { return; }
+    if (question !== state.question || question.can_answer !== true || question.status !== "open") { return; }
+    var sending = form.sending;
+    form.step = "submitting";
+    render();
+    callTool("answer_question", {
+      question_id: question.id,
+      revision: question.revision,
+      choice_id: sending.choice_id,
+      explanation: sending.explanation,
+      respondent_name: sending.respondent_name
+    }).then(function (receipt) {
+      if (typeof receipt.answer_id !== "string") { throw new Error("The answer receipt was malformed."); }
+      if (state.form !== form) { return; }
+      form.receipt = receipt;
+      form.step = "done";
+      state.focus = "receipt";
+      render();
+    }).catch(function (error) {
+      if (state.form !== form) { return; }
+      form.step = "review";
+      showBanner("error", "The answer was not recorded: " + error.message);
+    });
+  }
+
+  function renderReceipt(receipt, focusTarget) {
+    var heading = h("h2", { id: "receipt-title", tabindex: "-1" }, "Answer accepted");
+    if (state.focus === "receipt") { focusTarget.el = heading; }
+    var rows = h("dl", { "class": "summary" });
+    rows.appendChild(text("dt", "", "Answer ID"));
+    rows.appendChild(text("dd", "mono", receipt.answer_id));
+    rows.appendChild(text("dt", "", "Sync status"));
+    rows.appendChild(text("dd", "mono", receipt.sync_status));
+    if (receipt.submitted_at_utc) {
+      rows.appendChild(text("dt", "", "Submitted"));
+      rows.appendChild(text("dd", "", receipt.submitted_at_utc));
+    }
+    return h("section", { "class": "answer receipt", role: "status", "aria-labelledby": "receipt-title" }, [
+      heading,
+      rows,
+      text("p", "", receipt.note || DEFAULT_NOTE),
+      h("div", { "class": "actions" }, [button("Back to all questions", "btn", "back", backToList)])
+    ]);
+  }
+
+  /* ---------- start ---------- */
+
+  function start() {
+    if (!host || host === window) {
+      state.view = "standalone";
+      render();
+      return;
+    }
+    window.addEventListener("message", onMessage);
+    render();
+    request("ui/initialize", { protocolVersion: PROTOCOL_VERSION, appInfo: APP_INFO, appCapabilities: {} }, INIT_TIMEOUT_MS)
+      .then(function (result) {
+        var context = isObject(result) && isObject(result.hostContext) ? result.hostContext : {};
+        applyHostContext(context);
+        state.toolCallView = isObject(context.toolInfo);
+        notify("ui/notifications/initialized", {});
+        state.initialized = true;
+        observeSize();
+        state.initialTimer = later(initialFallback, state.toolCallView ? TOOL_RESULT_WAIT_MS : STANDALONE_DELAY_MS);
+      }, function (error) {
+        state.view = "fatal";
+        state.banner = { kind: "error", text: "The host did not start this app: " + clip(error.message, 400) };
+        render();
+      });
+  }
+
+  start();
+})();
+</script>
+</body>
+</html>

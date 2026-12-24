@@ -74,7 +74,7 @@ RESOLUTION = {
     "changed_refs": ["contracts/commerce/orders_daily.odcs.yaml"],
 }
 SUMMARY_FIELDS = {"id", "status", "revision", "created_at", "prompt", "who_can_answer", "issue", "issue_url"}
-ANSWER_FIELDS = {"answers_status", "runtime_state", "answer_count", "caller_has_answered"}  # the live answer state
+ANSWER_FIELDS = {"answers_status", "runtime_state", "answer_count", "caller_has_answered", "can_answer"}  # live state
 ANSWERS_VIEW = "v_question_answers_public"  # the read-back view every answers read names
 THIRD_METRIC = {
     "id": "zz_weekly_revenue", "title": "Weekly net revenue for country ZZ", "metric": "net_revenue",
