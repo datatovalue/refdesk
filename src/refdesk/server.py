@@ -28,6 +28,7 @@ import dataclasses
 import decimal
 import functools
 import hashlib
+import itertools
 import json
 import logging
 import math
@@ -36,7 +37,7 @@ import re
 import threading
 import time
 from collections import OrderedDict, deque
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import Future
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
@@ -266,14 +267,16 @@ class ByteAllowance:
     remaining: int
 
     def charge_job(self, job: Any, job_cap: int) -> None:
-        """Charge one submitted job (`job` is None when the submission itself failed) once it ends: the bytes BigQuery
-        reports it billed, or nothing for a confirmed cache hit that reports none. Any other outcome (it failed, timed
-        out, returned no handle or reported nothing) keeps the whole `maximum_bytes_billed` it was submitted with
-        (`job_cap`) reserved: BigQuery may still bill up to that, so a later job can never spend those bytes again."""
-        billed = getattr(job, "total_bytes_billed", None) if job is not None else None
+        """Charge one submitted job (`job` is None when the submission itself failed) once it ends. A job BigQuery
+        reports `DONE` is charged the bytes it reports billed, or nothing for a confirmed cache hit that reports none.
+        Any other outcome (it failed to submit, is still pending or running, as a timed-out job is, or reported
+        nothing) keeps the whole `maximum_bytes_billed` it was submitted with (`job_cap`) reserved: BigQuery may still
+        bill up to that, so a later job can never spend those bytes again. A running job's figures are never final."""
+        done = job is not None and getattr(job, "state", None) == "DONE"
+        billed = getattr(job, "total_bytes_billed", None) if done else None
         if billed is not None:
             charge = int(billed)
-        elif job is not None and getattr(job, "cache_hit", None) is True:
+        elif done and getattr(job, "cache_hit", None) is True:
             charge = 0
         else:
             charge = job_cap
@@ -292,6 +295,38 @@ def _cancel_in_background(job: Any) -> None:
             pass
 
     threading.Thread(target=cancel, name="refdesk-cancel", daemon=True).start()
+
+
+def _drain_rows(rows: Iterable[Any], limit: int, deadline_monotonic: float | None) -> list[Any]:
+    """The first `limit` rows of a query result. With a deadline, a row iterator is read on a daemon thread that the
+    caller waits on only until the deadline, then a TimeoutError: BigQuery may return fewer rows than the page size
+    asked for, with a page token, and google-cloud-bigquery fetches the next page with an HTTP timeout of at least
+    120 s. A reader still waiting on a page then stops after it. A list or tuple already holds its rows, so it is
+    read in place."""
+    if deadline_monotonic is None or isinstance(rows, (list, tuple)):
+        return list(itertools.islice(rows, limit))
+    read: list[Any] = []
+    failed: list[Exception] = []
+    stop = threading.Event()
+
+    def pull() -> None:
+        try:
+            for row in itertools.islice(rows, limit):
+                if stop.is_set():
+                    return
+                read.append(row)
+        except Exception as exc:  # raised again in the caller, if it still waits
+            failed.append(exc)
+
+    reader = threading.Thread(target=pull, name="refdesk-rows", daemon=True)
+    reader.start()
+    reader.join(max(0.0, deadline_monotonic - time.monotonic()))
+    if reader.is_alive():
+        stop.set()
+        raise TimeoutError
+    if failed:
+        raise failed[0]
+    return read
 
 
 ISO_DATE_PATTERN = r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"  # ASCII digits only: `\d` matches any Unicode digit
@@ -1789,15 +1824,17 @@ class GatewayRuntime:
         `deadline_monotonic` (a `time.monotonic()` instant) and `byte_allowance` hold this one request to the time and
         bytes its caller has left. Every BigQuery call it makes (the strict profile's schema reads, the dry run, the job,
         its rows and the freshness reads) gets the time left as its timeout and retry deadline, and neither the dry run
-        nor the job is ever resubmitted by the client (`job_retry`). Rows are fetched in one page of `limit` and read
-        only until the deadline; a call that fails once the deadline has passed is a timeout, and its job is cancelled
-        in the background (`_cancel_in_background`). One wait stays outside Refdesk's reach: a single
-        `getQueryResults` poll the client library sends, which BigQuery may hold for about 10 s and the library gives
-        an HTTP timeout of at least 120 s, can outlast the deadline if the job is still running or the server stalls.
-        The job's `maximum_bytes_billed` shrinks to the allowance, a dry run over it is refused before any job, and a
-        submitted job is charged to it once it ends (`ByteAllowance.charge_job`). Such a request never leads or joins
-        an identical in-flight query (singleflight would hold one caller to another's limits); a fresh L3 entry still
-        answers it. `question_id` stamps every telemetry event of the call.
+        nor the job is ever resubmitted by the client (`job_retry`). Rows are asked for in one page of `limit`, and the
+        caller waits on them, however many pages BigQuery returns, only until the deadline (`_drain_rows`); a call that
+        fails once the deadline has passed is a timeout, and its job is cancelled in the background
+        (`_cancel_in_background`). One wait stays outside Refdesk's reach: while the job is still running,
+        `job.result` polls `getQueryResults`. BigQuery may hold one poll for about 10 s, the library gives it an HTTP
+        timeout of at least 120 s, and polls retried after a 503 keep the retry deadline set when that wait began, so
+        that wait can outlast the deadline. The job's `maximum_bytes_billed` shrinks to the allowance, a dry run
+        over it is refused before any job, and a submitted job is charged to it once it ends
+        (`ByteAllowance.charge_job`). Such a request never leads or joins an identical in-flight query
+        (singleflight would hold one caller to another's limits); a fresh L3 entry still answers it.
+        `question_id` stamps every telemetry event of the call.
         """
         columnar = row_format == "columns"
         isolated = deadline_monotonic is not None or byte_allowance is not None
@@ -1995,7 +2032,8 @@ class GatewayRuntime:
                 **waits(job_retry=None),
             )
             # The time left is read again once the job is in: submitting it took some of it. A deadline-held request
-            # asks for its `limit` rows in one page, so reading them needs no page fetch with that older time left.
+            # asks for its `limit` rows in one page; BigQuery may still return fewer with a page token, so the rows
+            # are drained only until the deadline (`_drain_rows`), never for the next page's own longer timeout.
             waited = waits(job_retry=None, page_size=limit) or {"timeout": timeout_s}
             result = bounded(job.result, max_results=limit, **waited)
             query_ms = int((time.monotonic() - t0) * 1000)
@@ -2006,11 +2044,7 @@ class GatewayRuntime:
 
             columns = [f.name for f in result.schema]
             rows: list[dict[str, Any]] | list[list[Any]] = []
-            for idx, row in enumerate(result):
-                if idx >= limit:
-                    break
-                if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
-                    raise TimeoutError  # a later page arrived too late: answered as a timeout, the job cancelled
+            for row in bounded(_drain_rows, result, limit, deadline_monotonic):
                 cells = {k: jsonable(v) for k, v in row.items()}
                 # Positional values read by the schema's own names, so each array lines up with `columns`.
                 rows.append([cells[name] for name in columns] if columnar else cells)

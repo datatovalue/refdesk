@@ -22,6 +22,7 @@ import re
 import shutil
 import threading
 import time
+import unicodedata
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -36,6 +37,8 @@ import requests
 import yaml
 from google.api_core import exceptions as gexc
 from google.api_core.exceptions import BadRequest
+from google.auth.credentials import AnonymousCredentials
+from google.cloud import bigquery
 from mcp.server.mcpserver.exceptions import ToolError
 from test_mcp_scoping import ORDERS_REF, VERSIONS, Wire
 from test_mcp_scoping import gateway as http_gateway
@@ -279,6 +282,7 @@ class _ScriptedJob:
                  cache_hit: bool | None, page_delay: float, cancel_delay: float):
         self._inner, self._record, self._delay, self._billed = inner, record, delay, billed
         self._error, self._cache_hit, self._page_delay, self._cancel_delay = error, cache_hit, page_delay, cancel_delay
+        self.state = "RUNNING"  # BigQuery's job state: DONE once its scripted delay has passed
 
     def result(self, timeout=None, max_results=None, **kwargs):
         self._record.timeout, self._record.result_kwargs = timeout, kwargs
@@ -287,6 +291,7 @@ class _ScriptedJob:
                 time.sleep(timeout)
                 raise concurrent.futures.TimeoutError  # as google-cloud-bigquery's QueryJob.result does
             time.sleep(self._delay)
+            self.state = "DONE"
             if self._error is not None:
                 raise self._error
             rows = self._inner.result(timeout=timeout, max_results=max_results, **kwargs)
@@ -372,6 +377,59 @@ class Scripted:
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self.inner, name)
+
+
+class _HeldPages(requests.Session):
+    """The real BigQuery client's transport, where every request (a result page after the first) is held `hold_s`
+    seconds, or until `released`, and then times out, as a stalled server would. Records each request's timeout."""
+
+    is_mtls = False  # read by google-cloud-core, as on its own AuthorizedSession
+
+    def __init__(self, hold_s: float):
+        super().__init__()
+        self.hold_s, self.timeouts, self.released = hold_s, [], threading.Event()
+
+    def request(self, method, url, **kwargs):
+        self.timeouts.append(kwargs.get("timeout"))
+        self.released.wait(self.hold_s)
+        raise requests.exceptions.ReadTimeout("read timed out")
+
+
+def _api_cell(value: Any) -> Any:
+    """`value` as BigQuery's REST API writes a cell: a string (a date in ISO form), or null."""
+    return None if value is None else value.isoformat() if isinstance(value, dt.date) else str(value)
+
+
+class _ShortFirstPageJob:
+    """A scripted job whose rows come from the real client's RowIterator, built as `QueryJob.result` builds it: the
+    first row in the job's own first page, the rest behind a page token fetched over the client's transport."""
+
+    def __init__(self, job: _ScriptedJob, client: bigquery.Client):
+        self._job, self._client = job, client
+
+    def result(self, timeout=None, max_results=None, page_size=None, retry=None, **kwargs):
+        local = self._job.result(timeout=timeout, max_results=max_results, page_size=page_size, retry=retry, **kwargs)
+        first = [{"f": [{"v": _api_cell(value)} for value in row.values()]} for row in list(local)[:1]]
+        return self._client._list_rows_from_query_results(
+            self._job.job_id, "EU", "acme-analytics-mcp", list(local.schema), total_rows=local.total_rows,
+            max_results=max_results, page_size=page_size, retry=retry, timeout=timeout,
+            first_page_response={"rows": first, "pageToken": "page-2", "totalRows": str(local.total_rows)},
+        )
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._job, name)
+
+
+class _ShortFirstPage(Scripted):
+    """Scripted, each job's rows read through the real client's RowIterator (`_ShortFirstPageJob`) over `http`."""
+
+    def __init__(self, inner, http: requests.Session):
+        super().__init__(inner)
+        self.client = bigquery.Client(project="acme-analytics-mcp", credentials=AnonymousCredentials(), _http=http)
+
+    def query(self, sql, job_config=None, **kwargs):
+        job = super().query(sql, job_config=job_config, **kwargs)
+        return job if job_config is not None and job_config.dry_run else _ShortFirstPageJob(job, self.client)
 
 
 def statuses(result: dict[str, Any]) -> list[tuple[str, str | None]]:
@@ -1098,10 +1156,12 @@ def test_an_indeterminate_job_keeps_its_whole_reservation(tmp_path, wh, outcome,
     assert [job.config.maximum_bytes_billed for job in bq.jobs] == [allowance] and len(bq.dry_runs) == 1
 
 
-def test_a_timed_out_job_keeps_its_whole_reservation(tmp_path, wh):
+@pytest.mark.parametrize("billed", [UNREPORTED, 0], ids=["unreported", "running_job_reports_zero"])
+def test_a_timed_out_job_keeps_its_whole_reservation(tmp_path, wh, billed):
     cfg = load(tmp_path)
     allowance = cfg.limits.max_bytes_billed
-    bq = Scripted(wh, scanned=0, delays=[30.0], billed=[UNREPORTED])
+    # Still RUNNING at its timeout: whatever it reports so far is not its final bill
+    bq = Scripted(wh, scanned=0, delays=[30.0], billed=[billed])
     left = refdesk.server.ByteAllowance(allowance - GIB)  # a job's cap is what is left, never more
     with as_caller(MARKETING):
         with pytest.raises(ToolError, match="did not finish in the time left"):
@@ -1120,6 +1180,22 @@ def test_a_timed_out_job_keeps_its_whole_reservation(tmp_path, wh):
             skip_throttle=True,
         )
     assert left.remaining == allowance - 7 * MIB
+
+
+@pytest.mark.parametrize("job,charged", [
+    (SimpleNamespace(state="DONE", total_bytes_billed=7 * MIB, cache_hit=False), 7 * MIB),
+    (SimpleNamespace(state="DONE", total_bytes_billed=None, cache_hit=True), 0),
+    (SimpleNamespace(state="DONE", total_bytes_billed=None, cache_hit=False), 64 * MIB),
+    (SimpleNamespace(state="RUNNING", total_bytes_billed=0, cache_hit=False), 64 * MIB),
+    (SimpleNamespace(state="PENDING", total_bytes_billed=None, cache_hit=True), 64 * MIB),
+    (SimpleNamespace(total_bytes_billed=0, cache_hit=True), 64 * MIB),  # no state reported
+    (None, 64 * MIB),  # no job handle
+], ids=["done_billed", "done_cache_hit", "done_unreported", "running_zero", "pending_cache_hit", "no_state",
+        "no_handle"])
+def test_only_a_finished_job_releases_its_reservation(job, charged):
+    allowance = refdesk.server.ByteAllowance(100 * MIB)
+    allowance.charge_job(job, 64 * MIB)
+    assert allowance.remaining == 100 * MIB - charged
 
 
 def test_refusals_and_cache_hits_spend_nothing(tmp_path, wh):
@@ -1252,10 +1328,38 @@ def test_group_names_may_be_group_addresses():
     "jan\u034f@acme.example",   # a combining grapheme joiner
     "jan\u3164@acme.example",   # a Hangul filler (NFKC folds it to U+1160)
     "jan\uffa0@acme.example",   # the halfwidth Hangul filler
+    "jan\U000e0100@acme.example",  # a supplementary variation selector
+    "jan\U000e01ef@acme.example",  # the last of them
+    "jan\u17b4@acme.example",   # a Khmer inherent vowel
+    "jan\u180b@acme.example",   # a Mongolian free variation selector
+    "jan\u206a@acme.example",   # a deprecated format control
+    "jan\u2065@acme.example",   # unassigned, but default-ignorable
+    "jan\ufff9@acme.example",   # an interlinear annotation anchor
 ])
 def test_an_email_cannot_hide_behind_invisible_or_fullwidth_characters(hidden):
     with pytest.raises(ValueError, match=r"invalid at entries/0/who_can_answer: it appears to contain an email"):
         _q().parse_questions(doc(entry(who_can_answer=f"Ask {hidden}")))
+
+
+@pytest.mark.parametrize("invisible", ["\U000e0100", "\U000e01ef", "\u17b4", "\u180b", "\u206a", "\ufff9"])
+def test_invisible_characters_never_hide_an_email_or_a_secret(invisible):
+    assert _q()._screened(f"jan{invisible}@acme.example") == "jan@acme.example"
+    token = "ghp_" + "a" * 18 + invisible + "a" * 18
+    with pytest.raises(ValueError, match=r"invalid at entries/0/who_can_answer: it appears to contain a secret"):
+        _q().parse_questions(doc(entry(who_can_answer=f"Use {token}")))
+
+
+def test_every_format_character_is_invisible_to_the_screens():
+    from refdesk.wire import INVISIBLE_CHARACTERS
+
+    stripped = {chr(c) for c in range(0x110000) if INVISIBLE_CHARACTERS.fullmatch(chr(c))}
+    format_characters = {chr(c) for c in range(0x110000) if unicodedata.category(chr(c)) == "Cf"}
+    assert not format_characters - stripped
+    # Beyond them only marks that render as nothing, the Hangul fillers and unassigned code points: no visible text
+    fillers = {"\u115f", "\u1160", "\u3164", "\uffa0"}
+    assert {unicodedata.category(ch) for ch in stripped - format_characters - fillers} <= {"Mn", "Cn"}
+    visible = "jan\u00e9 \U0001f4c8 \u0915\u094d\u0937"  # accented Latin, an emoji, a Devanagari conjunct
+    assert INVISIBLE_CHARACTERS.sub("", visible) == visible
 
 
 def test_evidence_carries_run_metrics_note_and_stale(tmp_path, wh):
@@ -1411,6 +1515,26 @@ def test_a_slow_cancel_never_holds_the_caller(tmp_path, wh, monkeypatch):
     assert statuses(result) == [("unavailable", "deadline"), ("unavailable", "deadline")]
     wait_for(lambda: bq.jobs[0].cancelled)  # still requested, once, in the background
     assert bq.jobs[0].cancel_kwargs == {"timeout": 1.0, "retry": None}
+
+
+def test_a_stalled_next_result_page_never_holds_the_caller(tmp_path, wh, monkeypatch):
+    # A finished job whose first page holds 1 of its 19 rows and a page token, as BigQuery may answer however large
+    # the page size asked for; the real RowIterator fetches the next page with an HTTP timeout of at least 120 s.
+    monkeypatch.setattr(refdesk.server, "QUESTION_EVIDENCE_DEADLINE_S", 0.5)
+    http = _HeldPages(hold_s=3.0)
+    bq = _ShortFirstPage(wh, http)
+    rt = GatewayRuntime(load(tmp_path), bq_client=bq)
+    try:
+        started = time.monotonic()
+        with as_caller(MARKETING):
+            result = rt.get_question(QID)
+        elapsed = time.monotonic() - started
+    finally:
+        http.released.set()
+    assert elapsed < 1.5, f"waited {elapsed:.2f}s on the stalled page"  # not the 3 s it was held
+    assert statuses(result) == [("unavailable", "deadline"), ("unavailable", "deadline")]
+    assert http.timeouts and all(timeout >= 120 for timeout in http.timeouts)
+    wait_for(lambda: bq.jobs[0].cancelled)
 
 
 class _ByShape(FakeBQClient):

@@ -131,6 +131,7 @@ class FakeBQClient:
 
         return SimpleNamespace(
             job_id=job_id,
+            state="DONE",
             total_bytes_billed=0 if self._cache_hit else self._bytes,
             cache_hit=self._cache_hit,
             slot_millis=15,

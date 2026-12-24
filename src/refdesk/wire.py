@@ -22,12 +22,19 @@ _ANSI_ESCAPE = re.compile(
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 _BIDI_CONTROL = re.compile("[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 _TAG_CHARACTER = re.compile("[\U000e0000-\U000e007f]")
-# Zero-width and other invisible characters, which sanitize_control_and_bidi keeps: in a title they hide text, alone
-# they make an empty one, and inside an address they hide it from a pattern. Soft hyphen, combining grapheme joiner,
-# the Hangul fillers (U+115F, U+1160, U+3164 and the halfwidth U+FFA0, which NFKC folds to U+1160), Mongolian vowel
-# separator, zero-width space, joiners and word joiner, invisible operators, variation selectors and BOM.
+# Invisible characters, which sanitize_control_and_bidi mostly keeps: in a title they hide text, alone they make an
+# empty one, and inside an address they hide it from a pattern. Every format character (Unicode category Cf) and
+# every Default_Ignorable_Code_Point: soft hyphen, combining grapheme joiner, Arabic, Syriac, Kaithi and Egyptian
+# format marks, the Hangul fillers (U+115F, U+1160, U+3164 and the halfwidth U+FFA0, which NFKC folds to U+1160),
+# Khmer inherent vowels, Mongolian free variation selectors and vowel separator, zero-width space, joiners and marks,
+# bidi controls, word joiner, invisible operators and the deprecated format controls (with the unassigned U+2065),
+# variation selectors (U+FE00..U+FE0F and the supplementary U+E0100..U+E01EF), BOM, U+FFF0..U+FFFB (interlinear
+# annotation marks), shorthand and musical format controls, and plane 14 (tags). A test checks every Cf character the
+# running Python knows is in here.
 INVISIBLE_CHARACTERS = re.compile(
-    "[\u00ad\u034f\u115f\u1160\u180e\u200b-\u200d\u2060-\u2064\u3164\ufe00-\ufe0f\ufeff\uffa0]"
+    "[\u00ad\u034f\u0600-\u0605\u061c\u06dd\u070f\u0890\u0891\u08e2\u115f\u1160\u17b4\u17b5\u180b-\u180f"
+    "\u200b-\u200f\u202a-\u202e\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff0-\ufffb"
+    "\U000110bd\U000110cd\U00013430-\U0001343f\U0001bca0-\U0001bca3\U0001d173-\U0001d17a\U000e0000-\U000e0fff]"
 )
 
 
