@@ -174,6 +174,23 @@ It reads `questions.yaml` and `mcp_questions.v_question_answers_latest` as the m
 
 `--share` reads no answers and needs no BigQuery access. It prints the open questions' ids, prompts and who can answer, with a line on asking an assistant connected to Refdesk (`review_open_questions`), ready to paste; a note on who can see each question goes to stderr.
 
+### Tell respondents: `refdesk notify-question-resolved`
+
+```bash
+refdesk notify-question-resolved --config gateway.yaml --base HEAD~1 --head HEAD --dry-run
+refdesk notify-question-resolved --config gateway.yaml --base "$BASE" --head "$HEAD" --slack-token-env SLACK_BOT_TOKEN
+```
+
+It sends a Slack DM to each person who answered a question that the push resolved:
+
+- **Which questions.** Entries `resolved` at the head commit whose id was not resolved at the base, both read from git objects, never the working tree. A re-run or a later edit to a resolved entry sends nothing again; a question reopened and resolved again is announced again. It refuses more than `--max-posts` (default 10) such questions, and an all-zero base unless `--allow-initial` is set. With none, it reads nothing and exits 0.
+- **Who.** Each verified address in `mcp_questions.v_question_respondents` (`questions.dataset`) for those questions, read with the cache off and the `triage.max_bytes_billed_gib` cap, in the billing project of the gateway config committed at the head commit (`--billing-project` overrides it). Only answers recorded under `questions.requester_identity: email` carry an address. Everyone who answered is told, whether or not `resolution.answer_ids` lists their answer, once per question even when two addresses map to one Slack user.
+- **What.** Identifiers only: the question id, `resolution.chosen_choice_id`, each `resolution.changed_refs` entry written as `kind:identifier` (others are left out and counted) and the question's `issue`, linked under `--repo-url` (an `https://` repository URL) or `demand.issue_repo`. Never the prompt, an explanation, the resolution summary, facts, evidence, names or addresses.
+- **How.** Slack's `users.lookupByEmail`, then `chat.postMessage` to the user, with the bot token from the environment variable `--slack-token-env` names (default `SLACK_BOT_TOKEN`; scopes `users:read`, `users:read.email`, `chat:write`). A lookup that fails for any reason but an unknown user stops every remaining DM.
+- **Output.** Counts (`resolved_questions`, `recipients_found`, `dms_sent`, `dms_skipped`, `dms_failed`), the question ids and reason codes, as text or with `--format json`; `--dry-run` adds each message and sends nothing. Exit `0` on success, `1` on an error or a failed delivery, `2` on a refusal. Errors name a field path and a reason code, never the file's text or an address.
+
+`examples/notify-question-resolved/` runs it as a least-privilege GitHub Actions workflow on pushes to `main`; its README lists what it needs.
+
 ### Retention and erasure
 
 - Terraform sets no table or partition expiration on `mcp_questions`, and `v_question_answers` reads every partition, so an answer to a question that stays open for months is never dropped. To keep answers for a fixed time, set `partition_expiration_days` on the sink table once the first record has created it.
