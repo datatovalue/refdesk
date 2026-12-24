@@ -1,9 +1,14 @@
 """notify-question-resolved: newly resolved questions between two commits, verified respondents, data-free DMs."""
 from __future__ import annotations
 
+import email.message
+import http.client as http_client
 import json
+import os
 import shutil
+import urllib.error
 import urllib.parse
+from collections import Counter
 
 import pytest
 import yaml
@@ -156,7 +161,7 @@ def test_reopened_then_resolved_is_new_again_but_never_twice(estate):
     assert ids(estate.base, first) == [QA]   # questions.yaml absent at the base: every resolved entry is new
     assert ids(first, reopened) == []
     assert ids(reopened, again) == [QA]
-    assert ids(first, again) == []           # resolved at both ends: a re-run over the range sends nothing
+    assert ids(first, again) == []           # resolved at both ends: a later push announces nothing again
 
 
 def test_all_zero_base_needs_allow_initial(estate):
@@ -406,11 +411,14 @@ def test_dms_go_once_per_slack_user_and_question(estate, monkeypatch):
     assert result == {
         "status": "sent", "base": base, "head": result["head"], "resolved_questions": 2, "question_ids": [QA, QE],
         "respondent_rows": 8, "recipients_found": 5, "dms_sent": 3, "dms_skipped": 2, "dms_failed": 0,
+        "dms_not_attempted": 0,
         "reasons": {"dropped_question_mismatch": 1, "dropped_invalid_address": 1, "no_slack_user": 1,
-                    "duplicate_slack_user": 1, "lookup_failed": 0, "post_failed": 0, "changed_refs_omitted": 0},
+                    "duplicate_slack_user": 1, "lookup_failed": 0, "post_failed": 0, "rate_limited": 0,
+                    "changed_refs_omitted": 0, "issue_link_omitted": 0},
     }
-    assert slack.lookups() == ["alice@example.com", "bob@example.com", "bob.work@example.com", "carol@example.com",
-                               "alice@example.com"]
+    # Each address is looked up once, across questions, and every lookup comes before the first post.
+    assert slack.lookups() == ["alice@example.com", "bob@example.com", "bob.work@example.com", "carol@example.com"]
+    assert [c[1].rsplit("/", 1)[1] for c in slack.calls] == ["users.lookupByEmail"] * 4 + ["chat.postMessage"] * 3
     assert [(p["channel"], p["text"]) for p in slack.posts()] == [
         ("U0000ALICE", expected_text(QA)), ("U00000BOB", expected_text(QA)), ("U0000ALICE", expected_text(QE)),
     ]
@@ -469,6 +477,7 @@ def test_a_failed_lookup_stops_every_dm_and_exits_nonzero(estate, monkeypatch, c
     result = json.loads(output)
     assert result["status"] == "partial_failure" and result["dms_failed"] == 1 and result["dms_sent"] == 0
     assert result["reasons"]["lookup_failed"] == 1 and "@" not in output
+    assert result["dms_not_attempted"] == result["recipients_found"] == 5
     assert len(slack.calls) == 1  # nobody else was looked up
 
 
@@ -556,3 +565,266 @@ def test_repo_url_and_issue_repo_set_the_issue_link(estate):
     estate.edit("gateway.yaml", lambda t: t.replace('issue_repo: "acme/commerce-estate"', 'issue_repo: ""'))
     commit(estate, entry(QA, "resolved"))
     assert run(estate, dry_run=True, bq_client=FakeBigQuery([]))["messages"][0]["text"] == expected_text(link="#112")
+
+
+def test_secret_shaped_repository_links_are_never_rendered_or_echoed(estate):
+    commit(estate, entry(QA, "resolved"))
+    with pytest.raises(notify.NotifyError, match="--repo-url must be an https:// repository URL") as exc:
+        run(estate, dry_run=True, bq_client=NoBigQuery(), repo_url=f"https://git.acme.example/data/{TOKEN}")
+    assert TOKEN not in str(exc.value)
+    estate.edit("gateway.yaml", lambda t: t.replace('issue_repo: "acme/commerce-estate"', f'issue_repo: "acme/{TOKEN}"'))
+    commit(estate, entry(QA, "resolved"))
+    result = run(estate, dry_run=True, bq_client=FakeBigQuery([]))
+    assert result["messages"][0]["text"] == expected_text(link="#112")
+    assert result["reasons"]["issue_link_omitted"] == 1 and TOKEN not in json.dumps(result)
+
+
+def test_only_known_changed_ref_kinds_are_named(estate):
+    commit(estate, entry(QA, "resolved", resolution={"changed_refs": [
+        "model:orders_daily_v2", "column:orders_daily.country", "note:call-the-analyst", "url:https", "phone:5551234567",
+    ]}))
+    result = run(estate, dry_run=True, bq_client=FakeBigQuery([]))
+    assert "\nChanged: `model:orders_daily_v2`, `column:orders_daily.country`\n" in result["messages"][0]["text"]
+    assert result["reasons"]["changed_refs_omitted"] == 3
+    for leaked in ("note:", "url:", "phone:", "5551234567"):
+        assert leaked not in json.dumps(result)
+
+
+def test_deeply_nested_questions_yaml_is_a_one_line_error(estate, monkeypatch):
+    (estate.estate / "questions.yaml").write_text(
+        "refdesk_questions_version: 1\nentries: " + "[" * 400 + "]" * 400 + "\n"
+    )
+    estate.commit()
+    with pytest.raises(notify.NotifyError, match=r" is invalid \(too_deep\)\. Nothing was sent\.$"):
+        notify_questions.newly_resolved_questions(estate.gateway, base=estate.base)
+
+    def deep(doc, **kwargs):
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr(notify_questions.questions_mod, "parse_questions", deep)
+    data = yaml.safe_dump({"refdesk_questions_version": 1, "entries": [entry(QA)]}).encode()
+    with pytest.raises(notify.NotifyError, match=r"^q at 0123 is invalid \(too_deep\)\. Nothing was sent\.$"):
+        notify_questions._parse_questions_bytes(data, "q at 0123")
+
+
+# ---------------------------------------------------------------------------
+# Which billing project and which repository
+# ---------------------------------------------------------------------------
+
+
+def test_the_committed_billing_project_wins_over_the_environment(estate, monkeypatch, capsys):
+    from refdesk import cli
+
+    commit(estate, entry(QA, "resolved"))
+    monkeypatch.setenv("REFDESK_BILLING_PROJECT", "acme-alternate")  # ambient: never used by this command
+    monkeypatch.setenv("REFDESK_LOCATION", "asia-northeast1")
+    clients: list[dict] = []
+    reads: list[FakeBigQuery] = []
+
+    def client(**kwargs):
+        clients.append(kwargs)
+        reads.append(FakeBigQuery([]))
+        return reads[-1]
+
+    monkeypatch.setattr(notify_questions.bigquery, "Client", client)
+    run(estate, dry_run=True)
+    run(estate, dry_run=True, billing_project="acme-override")
+    for argv in ([], ["--billing-project", "acme-cli-override"]):
+        with pytest.raises(SystemExit) as exc:
+            cli.main(["notify-question-resolved", "--config", str(estate.gateway), "--base", estate.base, "--dry-run",
+                      *argv])
+        assert exc.value.code == 0, capsys.readouterr().err
+    assert clients == [
+        {"project": "acme-analytics-mcp", "location": "EU"}, {"project": "acme-override", "location": "EU"},
+        {"project": "acme-analytics-mcp", "location": "EU"}, {"project": "acme-cli-override", "location": "EU"},
+    ]
+    assert [read.calls[0][0].split("`")[1] for read in reads] == [
+        VIEW, "acme-override.mcp_questions.v_question_respondents", VIEW,
+        "acme-cli-override.mcp_questions.v_question_respondents",
+    ]
+    assert os.environ["REFDESK_BILLING_PROJECT"] == "acme-alternate"  # the environment is left as it was
+
+
+def _second_repo(tmp_path) -> Estate:
+    repo = tmp_path / "other"
+    root = repo / "estate"
+    shutil.copytree(ACME, root, ignore=shutil.ignore_patterns("questions.yaml"))
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "base")
+    return Estate(repo=repo, estate=root, base=_git(repo, "rev-parse", "HEAD"))
+
+
+@pytest.mark.parametrize("target", ["estate", "repo"])
+def test_a_symlinked_directory_inside_the_repository_cannot_select_another_repository(estate, tmp_path, target):
+    other = _second_repo(tmp_path)
+    commit(estate, entry(QA, "resolved"))
+    commit(other, entry(QB, "resolved"))
+    link = estate.repo / "linked"
+    link.symlink_to(other.estate if target == "estate" else other.repo, target_is_directory=True)
+    config = link / "gateway.yaml" if target == "estate" else link / "estate" / "gateway.yaml"
+    with pytest.raises(notify.NotifyError, match="symlinked directory inside the repository"):
+        notify_questions.newly_resolved_questions(config, base="HEAD~1")
+    with pytest.raises(notify.NotifyError, match="symlinked directory inside the repository"):
+        notify_questions.notify_question_resolved(config, base="HEAD~1", dry_run=True, bq_client=NoBigQuery())
+
+
+def test_a_symlink_above_the_repository_and_a_missing_estate_directory_still_work(estate, tmp_path):
+    head = commit(estate, entry(QA, "resolved"))
+    alias = tmp_path / "alias"
+    alias.symlink_to(estate.repo, target_is_directory=True)
+    diff = notify_questions.newly_resolved_questions(alias / "estate" / "gateway.yaml", base=estate.base)
+    assert [e.id for e in diff.resolved] == [QA]
+    # The estate directory gone from the checkout: git objects are read at the path as written.
+    shutil.move(estate.estate, tmp_path / "moved-away")
+    result = run(estate, head=head, dry_run=True, bq_client=FakeBigQuery([]))
+    assert result["question_ids"] == [QA] and result["messages"][0]["text"] == expected_text(QA)
+    with pytest.raises(notify.NotifyError, match="not inside a git repository"):
+        notify_questions.newly_resolved_questions(tmp_path / "moved-away" / "gateway.yaml", base=estate.base)
+
+
+# ---------------------------------------------------------------------------
+# Re-runs, rate limits and transport failures
+# ---------------------------------------------------------------------------
+
+
+def test_running_the_same_range_again_sends_again(estate, monkeypatch):
+    # Nothing records what was sent; the docs say so and the example workflow refuses a re-run attempt by default.
+    commit(estate, entry(QA, "resolved"))
+    monkeypatch.setenv("SLACK_BOT_TOKEN", TOKEN)
+    slack = FakeSlack(SLACK_USERS)
+    for _ in range(2):
+        assert run(estate, bq_client=FakeBigQuery(_rows()[:1]), http=slack)["dms_sent"] == 1
+    assert len(slack.posts()) == 2
+
+
+class LimitedSlack(FakeSlack):
+    """FakeSlack answering HTTP 429 (with `Retry-After: retry_after` unless None) to the calls `limited(method, n)`
+    picks, `n` counting that Web API method's calls from 1."""
+
+    def __init__(self, users, limited, retry_after="1"):
+        super().__init__(users)
+        self.limited, self.retry_after, self.seen = limited, retry_after, Counter()
+
+    def __call__(self, method, url, *, headers, body=None):
+        name = url.rsplit("/", 1)[1]
+        self.seen[name] += 1
+        if self.limited(name, self.seen[name]):
+            self.calls.append((method, url, headers, body))
+            return 429, b"", {} if self.retry_after is None else {"Retry-After": self.retry_after}
+        return super().__call__(method, url, headers=headers, body=body)
+
+
+def _crowd(count: int = 30):
+    people = [f"person{i:02d}@example.com" for i in range(count)]
+    rows = [{"question_id": question, "requester_email": email} for question in (QA, QE) for email in people]
+    return rows, {email: f"U{i:08d}" for i, email in enumerate(people)}
+
+
+def test_each_address_is_looked_up_once_and_a_failed_lookup_sends_nothing(estate, monkeypatch):
+    commit(estate, entry(QA, "resolved"), entry(QE, "resolved"))
+    monkeypatch.setenv("SLACK_BOT_TOKEN", TOKEN)
+    rows, users = _crowd()
+    slack = FakeSlack(users)
+    result = run(estate, bq_client=FakeBigQuery(rows), http=slack)
+    assert (len(slack.lookups()), result["dms_sent"], result["status"]) == (30, 60, "sent")
+    # Slack refuses the 20th lookup with a wait past MAX_RETRY_WAIT_S: no wait, no retry, and not one DM.
+    slack = LimitedSlack(users, lambda name, n: name == "users.lookupByEmail" and n >= 20, retry_after="3600")
+    sleeps: list[float] = []
+    result = run(estate, bq_client=FakeBigQuery(rows), http=slack, sleep=sleeps.append)
+    assert sleeps == [] and slack.posts() == [] and len(slack.calls) == 20
+    assert (result["status"], result["dms_sent"], result["dms_failed"]) == ("partial_failure", 0, 1)
+    assert result["dms_not_attempted"] == result["recipients_found"] == 60
+    assert (result["reasons"]["lookup_failed"], result["reasons"]["rate_limited"]) == (1, 1)
+
+
+def test_http_429_is_retried_after_its_retry_after_for_lookups_and_posts(estate, monkeypatch):
+    commit(estate, entry(QA, "resolved"))
+    monkeypatch.setenv("SLACK_BOT_TOKEN", TOKEN)
+    slack = LimitedSlack(SLACK_USERS, lambda name, n: n == 1, retry_after="2")  # the first lookup and the first post
+    sleeps: list[float] = []
+    result = run(estate, bq_client=FakeBigQuery(_rows()), http=slack, sleep=sleeps.append)
+    assert sleeps == [2, 2] and [p["channel"] for p in slack.posts()] == ["U0000ALICE", "U0000ALICE", "U00000BOB"]
+    assert (result["status"], result["dms_sent"], result["dms_failed"], result["dms_not_attempted"]) == ("sent", 2, 0, 0)
+    assert result["reasons"]["rate_limited"] == 0
+
+
+@pytest.mark.parametrize(("retry_after", "total", "sleeps"), [
+    (None, 120, []),     # no Retry-After: not retried
+    ("soon", 120, []),   # not whole seconds
+    ("31", 120, []),     # longer than MAX_RETRY_WAIT_S
+    ("2", 3, [2]),       # the second wait would take the run past MAX_TOTAL_WAIT_S
+])
+def test_rate_limit_waits_are_bounded(estate, monkeypatch, retry_after, total, sleeps):
+    commit(estate, entry(QA, "resolved"))
+    monkeypatch.setenv("SLACK_BOT_TOKEN", TOKEN)
+    monkeypatch.setattr(notify_questions, "MAX_TOTAL_WAIT_S", total)
+    slack = LimitedSlack(SLACK_USERS, lambda name, n: name == "users.lookupByEmail" and n in (1, 3), retry_after)
+    waited: list[float] = []
+    result = run(estate, bq_client=FakeBigQuery(_rows()), http=slack, sleep=waited.append)
+    assert waited == sleeps and slack.posts() == []
+    assert (result["reasons"]["lookup_failed"], result["reasons"]["rate_limited"], result["dms_not_attempted"]) == (1, 1, 4)
+
+
+def test_a_post_rate_limit_past_its_bounds_stops_delivery_and_counts_the_rest(estate, monkeypatch):
+    commit(estate, entry(QA, "resolved"), entry(QE, "resolved"))
+    monkeypatch.setenv("SLACK_BOT_TOKEN", TOKEN)
+    slack = LimitedSlack(SLACK_USERS, lambda name, n: name == "chat.postMessage" and n >= 2)  # every post but the first
+    sleeps: list[float] = []
+    result = run(estate, bq_client=FakeBigQuery(_rows()), http=slack, sleep=sleeps.append)
+    assert sleeps == [1, 1] and len(slack.posts()) == 4  # the first post, then one post tried three times
+    assert (result["dms_sent"], result["dms_skipped"], result["dms_failed"], result["dms_not_attempted"]) == (1, 2, 1, 1)
+    assert result["recipients_found"] == 5 and result["reasons"]["rate_limited"] == 1
+    assert result["status"] == "partial_failure"
+
+
+def test_a_cut_off_slack_answer_is_a_failed_post_and_keeps_the_counts(estate, monkeypatch):
+    commit(estate, entry(QA, "resolved"), entry(QE, "resolved"))
+    monkeypatch.setenv("SLACK_BOT_TOKEN", TOKEN)
+    slack = FakeSlack(SLACK_USERS)
+    posts = Counter()
+
+    def cut_off(method, url, *, headers, body=None):
+        if url.endswith("chat.postMessage"):
+            posts["n"] += 1
+            if posts["n"] == 2:
+                raise http_client.IncompleteRead(b'{"ok": tr', 10)
+        return slack(method, url, headers=headers, body=body)
+
+    result = run(estate, bq_client=FakeBigQuery(_rows()), http=cut_off)
+    assert (result["dms_sent"], result["reasons"]["post_failed"], result["dms_not_attempted"]) == (2, 1, 0)
+    assert result["status"] == "partial_failure"
+
+
+def test_default_http_keeps_a_429s_headers_and_survives_a_cut_off_answer(monkeypatch):
+    limited = email.message.Message()
+    limited["Retry-After"] = "7"
+
+    class Opener:
+        def __init__(self, outcome):
+            self.outcome = outcome
+
+        def open(self, request, timeout):
+            if isinstance(self.outcome, Exception):
+                raise self.outcome
+            return self.outcome
+
+    class CutOff:
+        status = 200
+        headers = email.message.Message()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self, size):
+            raise http_client.IncompleteRead(b"{", 10)
+
+    url = notify.SLACK_API + "chat.postMessage"
+    error = urllib.error.HTTPError(url, 429, "Too Many Requests", limited, None)
+    monkeypatch.setattr(notify.urllib.request, "build_opener", lambda *handlers: Opener(error))
+    assert notify.default_http("POST", url, headers={}, body=b"{}") == (429, b"", {"retry-after": "7"})
+    monkeypatch.setattr(notify.urllib.request, "build_opener", lambda *handlers: Opener(CutOff()))
+    assert notify.default_http("POST", url, headers={}, body=b"{}") == (0, b"", {})

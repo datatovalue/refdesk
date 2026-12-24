@@ -21,8 +21,9 @@ import urllib.parse
 import urllib.request
 from collections import Counter
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
+from http.client import HTTPException
 from pathlib import Path
 from typing import Any
 
@@ -50,7 +51,8 @@ DEFAULT_MAX_POSTS = 10
 _HTTP_TIMEOUT_S = 15
 _MAX_RESPONSE_BYTES = 64 * 1024
 
-Http = Callable[..., tuple[int, bytes]]
+# `(status, body)` or `(status, body, headers)`: `default_http` adds the response headers, lower-cased names.
+Http = Callable[..., tuple]
 
 
 class NotifyError(RuntimeError):
@@ -167,25 +169,38 @@ def _shipped_at(root: Path, sha: str, rel: str) -> tuple[ShippedEntry, ...]:
 
 
 def _repo_paths(config_path: str | Path) -> tuple[Path, str]:
-    """The repository root and the repository-relative path of `config_path`."""
-    config_file = Path(config_path)
-    config_file = config_file.parent.resolve() / config_file.name
+    """The repository root and the repository-relative path of `config_path`, read from the path as written: the
+    root is its innermost ancestor holding `.git`, found before any symlink is followed, and a symlinked directory
+    between that root and the config is refused, so a link cannot swap in another checkout. Git objects are read at
+    the lexical path, so the config's directory need not exist in the working tree."""
+    lexical = Path(os.path.abspath(config_path))  # `..` collapsed lexically, nothing followed
+    root: Path | None = None
+    for part in (*reversed(lexical.parent.parents), lexical.parent):
+        if root is not None and part.is_symlink():
+            raise NotifyError("--config passes through a symlinked directory inside the repository; pass the real path.")
+        if os.path.lexists(part / ".git"):
+            root = part
+    if root is None:
+        raise NotifyError("--config is not inside a git repository.")
     try:
-        root = spec_mod.repo_root(config_file.parent)
+        found = spec_mod.repo_root(root)
     except spec_mod.SpecCheckError as exc:
         raise NotifyError(str(exc)) from None
-    try:
-        return root, config_file.relative_to(root).as_posix()
-    except ValueError:
-        raise NotifyError("--config is outside the git repository.") from None
+    if found != root.resolve():
+        raise NotifyError("--config is not inside a git repository whose root holds `.git`.")
+    return found, lexical.relative_to(root).as_posix()
 
 
 @contextmanager
-def config_at_commit(config_path: str | Path, sha: str) -> Iterator[GatewayConfig]:
+def config_at_commit(
+    config_path: str | Path, sha: str, *, repo_paths: tuple[Path, str] | None = None, env_overrides: bool = True,
+) -> Iterator[GatewayConfig]:
     """The gateway config and Stringline estate as committed at `sha`, extracted from git objects with the same
     bounded, blob-verified extraction as `spec-check --stage post`. The working tree is never read. The extracted
-    tree lives until the context exits."""
-    root, config_rel = _repo_paths(config_path)
+    tree lives until the context exits. `repo_paths` is `_repo_paths(config_path)` already computed; with
+    `env_overrides=False` the REFDESK_* settings (billing project, location, project map...) come from the committed
+    files alone, never the environment."""
+    root, config_rel = repo_paths or _repo_paths(config_path)
     with tempfile.TemporaryDirectory(prefix="refdesk-notify-") as tmp:
         try:
             config_dir, estate_rel, gateway_doc = spec_mod.estate_layout(root, sha, config_rel, label="head")
@@ -210,7 +225,8 @@ def config_at_commit(config_path: str | Path, sha: str) -> Iterator[GatewayConfi
             raise NotifyError(f"The estate at {sha[:12]} cannot be read from git ({problems[0]}). Nothing was sent.")
         try:
             # Leniently: `entry_visible` never shows an executable metric run_metric cannot run.
-            config = load_gateway_config(Path(tmp) / config_rel, allow_invalid_metrics=True)
+            with nullcontext() if env_overrides else spec_mod._without_config_env():
+                config = load_gateway_config(Path(tmp) / config_rel, allow_invalid_metrics=True)
         except Exception as exc:
             # The exception message may quote file contents.
             raise NotifyError(
@@ -295,16 +311,26 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None  # a 3xx surfaces as an HTTPError instead of being followed
 
 
-def default_http(method: str, url: str, *, headers: dict[str, str], body: bytes | None = None) -> tuple[int, bytes]:
-    """One HTTPS request without redirects; `(status, body)`, status 0 when it could not be sent."""
+def default_http(
+    method: str, url: str, *, headers: dict[str, str], body: bytes | None = None,
+) -> tuple[int, bytes, dict[str, str]]:
+    """One HTTPS request without redirects; `(status, body, headers)` with lower-cased header names (an HTTP error
+    keeps its headers, such as a 429's `Retry-After`), status 0 when it could not be sent or its answer was cut off."""
     request = urllib.request.Request(url, data=body, method=method, headers=headers)
     try:
         with urllib.request.build_opener(_NoRedirect).open(request, timeout=_HTTP_TIMEOUT_S) as response:
-            return int(response.status), response.read(_MAX_RESPONSE_BYTES)
+            return int(response.status), response.read(_MAX_RESPONSE_BYTES), _headers(response.headers)
     except urllib.error.HTTPError as exc:
-        return int(exc.code), b""
-    except (urllib.error.URLError, OSError, ValueError):
-        return 0, b""
+        return int(exc.code), b"", _headers(exc.headers)
+    except (urllib.error.URLError, OSError, ValueError, HTTPException):  # IncompleteRead included
+        return 0, b"", {}
+
+
+def _headers(message: Any) -> dict[str, str]:
+    try:
+        return {str(name).lower(): str(value) for name, value in message.items()}
+    except AttributeError:
+        return {}
 
 
 def _secret_from_env(name: str, flag: str) -> str:
@@ -335,8 +361,8 @@ def webhook_url_from_env(name: str) -> str:
 
 def post_webhook(url: str, text: str, *, http: Http = default_http) -> bool:
     payload = {"text": text, "parse": "none", "unfurl_links": False, "unfurl_media": False}
-    status, _ = http("POST", url, headers={"Content-Type": "application/json"}, body=json.dumps(payload).encode("utf-8"))
-    return status == 200
+    result = http("POST", url, headers={"Content-Type": "application/json"}, body=json.dumps(payload).encode("utf-8"))
+    return result[0] == 200
 
 
 def _slack_api(http: Http, token: str, method: str, *, form: dict[str, str] | None = None,
@@ -349,7 +375,8 @@ def _slack_api(http: Http, token: str, method: str, *, form: dict[str, str] | No
     else:
         headers["Content-Type"] = "application/json; charset=utf-8"
         body = json.dumps(payload).encode("utf-8")
-    status, raw = http("POST", SLACK_API + method, headers=headers, body=body)
+    result = http("POST", SLACK_API + method, headers=headers, body=body)
+    status, raw = result[0], result[1]
     if status != 200:
         return None
     try:

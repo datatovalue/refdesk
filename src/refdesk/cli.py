@@ -606,6 +606,31 @@ def cmd_notify_question_resolved(args: argparse.Namespace) -> int:
     return 1 if result["status"] == "partial_failure" else 0
 
 
+def _estate_for_draft(args: argparse.Namespace):
+    """The estate `question-draft` checks a draft against. A load failure becomes a DraftError naming a field path and
+    reason code, a YAML line, or the error type: never the files' text, which can hold addresses or secrets."""
+    import yaml
+
+    from refdesk import question_draft
+    from refdesk import questions as questions_mod
+
+    hint = f"run `refdesk inspect --config {args.config}` to see why"
+    try:
+        return _load_config(args, allow_invalid_metrics=True)
+    except questions_mod.QuestionsError as exc:
+        raise question_draft.DraftError(
+            f"questions.yaml is {question_draft.problem(exc, prefix='')[:-1]}; fix it before adding a question."
+        ) from None
+    except yaml.YAMLError as exc:
+        mark = getattr(exc, "problem_mark", None)
+        line = f" (line {mark.line + 1})" if isinstance(getattr(mark, "line", None), int) else ""
+        raise question_draft.DraftError(f"an estate file is not valid YAML{line}; {hint}.") from None
+    except RecursionError:
+        raise question_draft.DraftError(f"an estate file is nested too deeply; {hint}.") from None
+    except ValueError as exc:  # its message can quote a line of the file
+        raise question_draft.DraftError(f"the estate does not load ({type(exc).__name__}); {hint}.") from None
+
+
 def cmd_question_draft(args: argparse.Namespace) -> int:
     """Print one questions.yaml entry checked as the loader and the estate check it (YAML, or JSON with its revision,
     digest, size and warnings); with --write, also add it to the questions.yaml next to gateway.yaml. Exit 1 with a
@@ -621,7 +646,7 @@ def cmd_question_draft(args: argparse.Namespace) -> int:
             "allow_other": True if args.allow_other else None,
         }
         params.update({key: value for key, value in flags.items() if value is not None})
-        cfg = _load_config(args, allow_invalid_metrics=True)
+        cfg = _estate_for_draft(args)
         result = question_draft.draft_question(cfg, params)
         if args.write:
             path = Path(args.config).parent / "questions.yaml"
@@ -917,6 +942,9 @@ def main(argv: list[str] | None = None) -> None:
     p_nq.add_argument("--dry-run", action="store_true",
                       help="Read the respondents and show the messages; send nothing")
     p_nq.add_argument("--format", choices=("text", "json"), default="text")
+    p_nq.add_argument("--billing-project", type=_billing_project_id,
+                      help="Read respondents in this project instead of the head commit's bigquery.billing_project "
+                           "(REFDESK_BILLING_PROJECT is not read)")
     p_nq.set_defaults(func=cmd_notify_question_resolved)
 
     p_tk = sub.add_parser("synth-ticket", help="Synthesize an engineering ticket from feedback + telemetry + BQ metadata")
@@ -1009,7 +1037,7 @@ def main(argv: list[str] | None = None) -> None:
     p_srv.add_argument("--port", type=int, default=8765)
     p_srv.set_defaults(func=cmd_serve)
 
-    for p_bq in (p_ins, p_chk, p_triage, p_triage_mcp, p_demand, p_q, p_spec, p_sc, p_ns, p_nq, p_tk, p_vt, p_vi,
+    for p_bq in (p_ins, p_chk, p_triage, p_triage_mcp, p_demand, p_q, p_spec, p_sc, p_ns, p_tk, p_vt, p_vi,
                  p_views):
         p_bq.add_argument(
             "--billing-project",

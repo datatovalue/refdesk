@@ -1,8 +1,10 @@
 """Tell respondents how a question they answered was resolved: `refdesk notify-question-resolved`.
 
 Newly resolved questions are the `questions.yaml` entries with `status: resolved` at the head commit whose id was not
-resolved at the base commit, both read from git objects (never the working tree). A later run, or an edit to an entry
-that was already resolved, sends nothing again; a question reopened and resolved again is announced again.
+resolved at the base commit, both read from git objects (never the working tree). A later push, whose base already
+has the question resolved, does not announce it again, nor does an edit to an entry that was already resolved; a
+question reopened and resolved again is announced again. Nothing records what was sent: running the same base..head
+range again, or retrying after a partial failure, sends those DMs again.
 
 Respondents come from `<questions.dataset>.v_question_respondents`: the verified email of each person who answered
 (`questions.requester_identity: email`), read in the billing project and dataset of the gateway config committed at
@@ -12,15 +14,19 @@ question is told, whether or not `resolution.answer_ids` lists their answer.
 A message holds validated identifiers only: the question id, the chosen choice id, the `resolution.changed_refs` that
 are identifiers (`dataset:commerce/orders_daily`, `issue:112`) and the issue link. It never carries the prompt, an
 explanation, the resolution summary, facts, evidence, names or addresses. Output and errors are counts, question ids,
-field paths and reason codes. Slack delivery is `notify-shipped`'s: `users.lookupByEmail`, then `chat.postMessage` to
-the user id, one message per person and question.
+field paths and reason codes. Slack delivery uses `notify-shipped`'s calls: every distinct address is looked up once
+(`users.lookupByEmail`) before any DM is posted, so a failed lookup sends nothing, then one `chat.postMessage` per
+Slack user and question. An HTTP 429 is retried after its `Retry-After`, within bounds.
 """
 from __future__ import annotations
 
 import posixpath
 import re
+import time
 from collections import Counter
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
+from http.client import HTTPException
 from pathlib import Path
 from typing import Any
 
@@ -32,7 +38,7 @@ from google.cloud import bigquery
 from refdesk import questions as questions_mod
 from refdesk import spec as spec_mod
 from refdesk.config import _PROJECT_ID, GatewayConfig
-from refdesk.feedback import is_valid_requester_email
+from refdesk.feedback import _SECRET_RE, is_valid_requester_email
 from refdesk.notify import (
     DEFAULT_MAX_POSTS,
     ENV_NAME,
@@ -57,15 +63,23 @@ DEFAULT_TOKEN_ENV = "SLACK_BOT_TOKEN"
 RESPONDENTS_VIEW = "v_question_respondents"
 # More rows than this refuses the run rather than telling an arbitrary subset.
 MAX_RESPONDENT_ROWS = 1000
-# A `resolution.changed_refs` entry the message names: `kind:identifier`, no spaces, no address, no Slack markup.
-CHANGED_REF = re.compile(r"[a-z][a-z0-9_]{0,31}:[A-Za-z0-9][A-Za-z0-9_./:#-]{0,126}")
+# A `resolution.changed_refs` entry the message names: `kind:identifier` of a known kind, no spaces, no address, no
+# Slack markup. Any other kind (`note:`, `url:`, `phone:`) is left out and counted.
+CHANGED_REF_KINDS = (
+    "dataset", "table", "metric", "contract", "policy", "view", "issue", "pr", "gap", "question", "model", "column",
+)
+CHANGED_REF = re.compile(rf"(?:{'|'.join(CHANGED_REF_KINDS)}):[A-Za-z0-9][A-Za-z0-9_./:#-]{{0,126}}")
 REPO_URL = re.compile(r"https://[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?(?::[0-9]{1,5})?(?:/[A-Za-z0-9._~-]+)*/?")
 REASONS = (
     "dropped_question_mismatch", "dropped_invalid_address", "no_slack_user", "duplicate_slack_user", "lookup_failed",
-    "post_failed", "changed_refs_omitted",
+    "post_failed", "rate_limited", "changed_refs_omitted", "issue_link_omitted",
 )
-_PATH_PART = re.compile(r"[a-z_]{1,40}|[0-9]{1,6}|\(root\)")
-_CODE = re.compile(r"[A-Za-z_]{1,40}")
+# Slack's HTTP 429 names its wait in `Retry-After` (seconds). A request is retried at most MAX_RETRIES times, never
+# after a longer wait than MAX_RETRY_WAIT_S, and a run waits MAX_TOTAL_WAIT_S at most; past that it counts as
+# `rate_limited` and the request as failed.
+MAX_RETRIES = 2
+MAX_RETRY_WAIT_S = 30
+MAX_TOTAL_WAIT_S = 120
 
 
 @dataclass(frozen=True)
@@ -82,8 +96,8 @@ class ResolvedDiff:
 
 def _problem(exc: questions_mod.QuestionsError) -> str:
     """`field <path>: <code>` for an invalid questions document: schema field names and indices, never its text."""
-    path = "/".join(part if _PATH_PART.fullmatch(part) else "?" for part in str(exc.where).split("/"))
-    return f"field {path}: {exc.code if _CODE.fullmatch(str(exc.code)) else 'invalid'}"
+    where, code = questions_mod.error_location(exc)
+    return f"field {where}: {code}"
 
 
 def _parse_questions_bytes(data: bytes, where: str) -> tuple[QuestionEntry, ...]:
@@ -91,6 +105,8 @@ def _parse_questions_bytes(data: bytes, where: str) -> tuple[QuestionEntry, ...]
     path and a reason code, never the file's text."""
     try:
         doc = yaml.load(data.decode("utf-8"), Loader=questions_mod._QuestionsLoader)
+    except RecursionError:
+        raise NotifyError(f"{where} is invalid (too_deep). Nothing was sent.") from None
     except UnicodeDecodeError:
         raise NotifyError(f"{where} is invalid (not_utf8). Nothing was sent.") from None
     except yaml.YAMLError as exc:
@@ -102,6 +118,8 @@ def _parse_questions_bytes(data: bytes, where: str) -> tuple[QuestionEntry, ...]
         raise NotifyError(f"{where} is invalid (yaml_syntax). Nothing was sent.") from None
     try:
         return questions_mod.parse_questions(doc)
+    except RecursionError:
+        raise NotifyError(f"{where} is invalid (too_deep). Nothing was sent.") from None
     except questions_mod.QuestionsError as exc:
         raise NotifyError(f"{where} is invalid ({_problem(exc)}). Nothing was sent.") from None
     except (ValueError, KeyError, TypeError):
@@ -121,14 +139,15 @@ def _questions_at(root: Path, sha: str, rel: str) -> tuple[QuestionEntry, ...]:
 
 def newly_resolved_questions(
     config_path: str | Path, *, base: str, head: str = "HEAD", allow_initial: bool = False,
+    repo_paths: tuple[Path, str] | None = None,
 ) -> ResolvedDiff:
     """Entries of `<config dir>/questions.yaml` resolved at `head` and not resolved at `base`.
 
     A base commit that is not in the repository is an error (a shallow checkout must not notify for everything);
     `questions.yaml` absent at a valid base means every resolved head entry is new. An all-zero base is refused
-    unless `allow_initial`.
+    unless `allow_initial`. `repo_paths` is `notify._repo_paths(config_path)` already computed.
     """
-    root, config_rel = _repo_paths(config_path)
+    root, config_rel = repo_paths or _repo_paths(config_path)
     rel = posixpath.join(posixpath.dirname(config_rel), "questions.yaml")
     if isinstance(base, str) and ZERO_SHA.fullmatch(base):
         if not allow_initial:
@@ -154,14 +173,18 @@ def newly_resolved_questions(
 
 
 def is_repo_url(url: str) -> bool:
-    return isinstance(url, str) and REPO_URL.fullmatch(url) is not None
+    """A plain https:// URL with nothing secret-shaped (such as a token as a path segment) in it."""
+    return isinstance(url, str) and REPO_URL.fullmatch(url) is not None and _SECRET_RE.search(url) is None
 
 
 def issue_base_url(config: GatewayConfig, repo_url: str = "") -> str:
-    """Where `/issues/<n>` links point: `--repo-url`, else the head config's `demand.issue_repo` on GitHub, else none."""
+    """Where `/issues/<n>` links point: `--repo-url`, else the head config's `demand.issue_repo` on GitHub, else none.
+    A URL with anything secret-shaped in it is never rendered: none (`""`)."""
     if repo_url:
-        return repo_url.rstrip("/")
-    return f"https://github.com/{config.demand.issue_repo}" if config.demand.issue_repo else ""
+        url = repo_url.rstrip("/")
+    else:
+        url = f"https://github.com/{config.demand.issue_repo}" if config.demand.issue_repo else ""
+    return url if url and is_repo_url(url) else ""
 
 
 def resolution_message(entry: QuestionEntry, issue_base: str = "") -> tuple[str, int]:
@@ -254,31 +277,87 @@ def respondent_recipients(
     return {question_id: list(addresses.values()) for question_id, addresses in found.items()}
 
 
+class _Paced:
+    """`http` that waits out an HTTP 429 for its `Retry-After` and tries again, within MAX_RETRIES, MAX_RETRY_WAIT_S
+    and MAX_TOTAL_WAIT_S; `limited` counts the 429s it gave up on. A transport exception (an answer cut off mid-read
+    included) comes back as status 0, as `notify.default_http` reports it, so the counts made so far survive it."""
+
+    def __init__(self, http: Http, sleep: Callable[[float], None]) -> None:
+        self.http, self.sleep = http, sleep
+        self.waited = 0
+        self.limited = 0
+
+    def __call__(self, method: str, url: str, *, headers: dict[str, str], body: bytes | None = None) -> tuple:
+        for attempt in range(MAX_RETRIES + 1):
+            try:
+                result = self.http(method, url, headers=headers, body=body)
+            except (OSError, ValueError, HTTPException):  # urllib's URLError is an OSError; IncompleteRead is here
+                return 0, b""
+            if result[0] != 429:
+                return result
+            wait = _retry_after(result)
+            if attempt == MAX_RETRIES or wait is None or self.waited + wait > MAX_TOTAL_WAIT_S:
+                break
+            self.sleep(wait)
+            self.waited += wait
+        self.limited += 1
+        return result
+
+
+def _retry_after(result: tuple) -> int | None:
+    """A 429's `Retry-After` in whole seconds when it is at most MAX_RETRY_WAIT_S; None otherwise."""
+    headers = result[2] if len(result) > 2 and isinstance(result[2], Mapping) else {}
+    value = next((str(v).strip() for k, v in headers.items() if str(k).lower() == "retry-after"), "")
+    return int(value) if re.fullmatch(r"[0-9]{1,4}", value) and int(value) <= MAX_RETRY_WAIT_S else None
+
+
 def deliver(
     recipients: dict[str, list[str]], messages: dict[str, str], *, token: str, http: Http, counts: Counter,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> None:
-    """One DM per Slack user and question. A lookup that fails for any reason but `users_not_found` (bad token,
-    missing scope, rate limit, transport) stops every DM, since the next lookups would fail the same way."""
+    """One DM per Slack user and question. Every distinct address (in any letter case) is looked up once, across all
+    questions, before any DM is posted: a lookup that fails for any reason but `users_not_found` (bad token, missing
+    scope, a rate limit past its retry bounds, transport) sends nothing at all. A failed post is counted and the rest
+    go on, unless Slack's rate limit outlasted its retry bounds. Recipients whose DM was never attempted because
+    delivery stopped count as `not_attempted`, so `recipients` always equals sent + no_slack_user +
+    duplicate_slack_user + post_failed + not_attempted."""
+    paced = _Paced(http, sleep)
+    users: dict[str, str | None] = {}
+    for email in (address for addresses in recipients.values() for address in addresses):
+        if email.casefold() in users:
+            continue
+        try:
+            users[email.casefold()] = _lookup_slack_user(paced, token, email)
+        except _LookupFailed:
+            counts["lookup_failed"] += 1
+            counts["rate_limited"] += paced.limited
+            counts["not_attempted"] += sum(len(addresses) for addresses in recipients.values())
+            return
+    planned: list[tuple[str, str]] = []
     for question_id, addresses in recipients.items():
         told: set[str] = set()
         for email in addresses:
-            try:
-                user_id = _lookup_slack_user(http, token, email)
-            except _LookupFailed:
-                counts["lookup_failed"] += 1
-                return
+            user_id = users[email.casefold()]
             if user_id is None:
                 counts["no_slack_user"] += 1
-                continue
-            if user_id in told:  # two addresses of one Slack user
+            elif user_id in told:  # two addresses of one Slack user
                 counts["duplicate_slack_user"] += 1
-                continue
-            told.add(user_id)
-            posted = _slack_api(http, token, "chat.postMessage", payload={
-                "channel": user_id, "text": messages[question_id], "parse": "none", "unfurl_links": False,
-                "unfurl_media": False,
-            })
-            counts["sent" if posted is not None and posted.get("ok") is True else "post_failed"] += 1
+            else:
+                told.add(user_id)
+                planned.append((question_id, user_id))
+    for done, (question_id, user_id) in enumerate(planned, start=1):
+        posted = _slack_api(paced, token, "chat.postMessage", payload={
+            "channel": user_id, "text": messages[question_id], "parse": "none", "unfurl_links": False,
+            "unfurl_media": False,
+        })
+        if posted is not None and posted.get("ok") is True:
+            counts["sent"] += 1
+            continue
+        counts["post_failed"] += 1
+        if paced.limited:  # the next posts would meet the same limit
+            counts["rate_limited"] += paced.limited
+            counts["not_attempted"] += len(planned) - done
+            return
 
 
 # ---------------------------------------------------------------------------
@@ -299,11 +378,14 @@ def notify_question_resolved(
     billing_project: str = "",
     bq_client: Any | None = None,
     http: Http = default_http,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
     """Find newly resolved questions and DM their respondents. Raises NotifyRefused (exit 2) or NotifyError (exit 1).
 
     More newly resolved questions than `max_posts` refuses the whole run. With none, nothing else runs: no BigQuery
     read, no Slack call. A dry run reads the respondents and renders the messages but sends nothing and needs no token.
+    Respondents are read in the billing project of the gateway config committed at head (REFDESK_BILLING_PROJECT and
+    the other REFDESK_* settings never apply), or in `billing_project` when the operator passes one.
     """
     if isinstance(max_posts, bool) or not isinstance(max_posts, int) or max_posts < 1:
         raise NotifyError("--max-posts must be a positive whole number.")
@@ -313,7 +395,10 @@ def notify_question_resolved(
         raise NotifyError("--repo-url must be an https:// repository URL without credentials, query or fragment.")
     if not isinstance(slack_token_env, str) or not ENV_NAME.fullmatch(slack_token_env):
         raise NotifyError("--slack-token-env must name an environment variable.")
-    diff = newly_resolved_questions(config_path, base=base, head=head, allow_initial=allow_initial)
+    repo_paths = _repo_paths(config_path)  # once: the diff and the config read the same repository and path
+    diff = newly_resolved_questions(
+        config_path, base=base, head=head, allow_initial=allow_initial, repo_paths=repo_paths,
+    )
     question_ids = [entry.id for entry in diff.resolved]
     if len(question_ids) > max_posts:
         raise NotifyRefused(
@@ -323,7 +408,7 @@ def notify_question_resolved(
     messages: dict[str, str] = {}
     if question_ids:
         token = "" if dry_run else _secret_from_env(slack_token_env, "--slack-token-env")
-        with config_at_commit(config_path, diff.head_sha) as config:
+        with config_at_commit(config_path, diff.head_sha, repo_paths=repo_paths, env_overrides=False) as config:
             if billing_project:
                 config = replace(config, billing_project=billing_project)
             if bq_client is None:
@@ -336,6 +421,7 @@ def notify_question_resolved(
                     ) from None
             rows = fetch_respondents(bq_client, config, question_ids)
             issue_base = issue_base_url(config, repo_url)
+            link_unsafe = not issue_base and bool(repo_url or config.demand.issue_repo)
         if len(rows) > MAX_RESPONDENT_ROWS:
             raise NotifyRefused(f"More than {MAX_RESPONDENT_ROWS} respondent rows; nothing was sent.")
         recipients = respondent_recipients(rows, question_ids, counts)
@@ -343,8 +429,9 @@ def notify_question_resolved(
         for entry in diff.resolved:
             messages[entry.id], omitted = resolution_message(entry, issue_base)
             counts["changed_refs_omitted"] += omitted
+            counts["issue_link_omitted"] += link_unsafe and entry.issue is not None
         if not dry_run:
-            deliver(recipients, messages, token=token, http=http, counts=counts)
+            deliver(recipients, messages, token=token, http=http, counts=counts, sleep=sleep)
     result: dict[str, Any] = {
         "status": "dry_run" if dry_run else "sent",
         "base": diff.base_sha,
@@ -356,11 +443,12 @@ def notify_question_resolved(
         "dms_sent": counts["sent"],
         "dms_skipped": counts["no_slack_user"] + counts["duplicate_slack_user"],
         "dms_failed": counts["post_failed"] + counts["lookup_failed"],
+        "dms_not_attempted": counts["not_attempted"],
         "reasons": {reason: counts[reason] for reason in REASONS},
     }
     if dry_run:
         result["messages"] = [{"question_id": question_id, "text": text} for question_id, text in messages.items()]
-    if result["dms_failed"]:
+    if result["dms_failed"] or result["dms_not_attempted"]:
         result["status"] = "partial_failure"
     return result
 
@@ -373,7 +461,8 @@ def render_text(result: dict[str, Any]) -> str:
         f"commits: {(result['base'] or 'all-zero')[:12]}..{result['head'][:12]}",
         f"resolved questions: {result['resolved_questions']}" + (f" ({', '.join(ids)})" if ids else ""),
         f"recipients found: {result['recipients_found']} (from {result['respondent_rows']} respondent rows)",
-        f"DMs: {result['dms_sent']} sent, {result['dms_skipped']} skipped, {result['dms_failed']} failed",
+        f"DMs: {result['dms_sent']} sent, {result['dms_skipped']} skipped, {result['dms_failed']} failed, "
+        f"{result['dms_not_attempted']} not attempted",
     ]
     if reasons := [f"{name}={count}" for name, count in result["reasons"].items() if count]:
         lines.append("reasons: " + ", ".join(reasons))

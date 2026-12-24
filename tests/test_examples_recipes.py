@@ -1092,8 +1092,16 @@ def test_notify_question_resolved_workflow_is_least_privilege_pinned_and_never_r
     assert f'pip" install --disable-pip-version-check "refdesk=={__version__}"' in runs
     assert "notify-question-resolved --config" in runs and "--slack-token-env SLACK_BOT_TOKEN" in runs
     assert "--allow-initial" not in runs and 'if [[ "$BASE" =~ ^0+$ ]]' in runs
+    # Nothing records what was sent: the first step, before any checkout or credential, refuses a re-run attempt
+    # unless the repository variable opts in.
+    assert job["env"]["RUN_ATTEMPT"] == "${{ github.run_attempt }}"
+    assert job["env"]["ALLOW_RERUN"] == "${{ vars.REFDESK_NOTIFY_ALLOW_RERUN }}"
+    guard = job["steps"][0]["run"]
+    assert 'if [[ "$RUN_ATTEMPT" != "1" && "$ALLOW_RERUN" != "true" ]]; then' in guard and "exit 1" in guard
     readme = (NOTIFY_RESOLVED.parent / "README.md").read_text(encoding="utf-8")
     assert "v_question_respondents" in readme and "requester_identity: email" in readme
+    assert "first ships in Refdesk 0.5.0" in readme and "REFDESK_NOTIFY_ALLOW_RERUN" in readme
+    assert "sends nothing again" not in readme
 
 
 # ---------------------------------------------------------------------------

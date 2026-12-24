@@ -857,6 +857,10 @@ def test_draft_question_refusals_are_tool_errors(tmp_path):
     _, leaked = _draft_call(config, {**DRAFT, "prompt": f"Rotate {secret} before the backfill?"})
     assert leaked.is_error and "appears to contain a secret" in leaked.content[0].text
     assert secret not in leaked.content[0].text
+    address = "ops-lead@acme.example"  # an address may be a group, but a schema refusal must not quote it back
+    _, repeated = _draft_call(config, {**DRAFT, "audience_groups": [address, address]})
+    assert repeated.is_error and "invalid at audience_groups (uniqueItems)" in repeated.content[0].text
+    assert "ops-lead" not in repeated.content[0].text
     bad_metric = {"id": "rev", "title": "Revenue", "metric": "aov", "start_date": "2026-10-01", "end_date": "2026-10-14"}
     _, refused = _draft_call(config, {**DRAFT, "evidence_metrics": [bad_metric]})
     assert refused.is_error and "not a valid executable metric" in refused.content[0].text

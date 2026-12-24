@@ -32,7 +32,7 @@ The server uses your own Google credentials (`gcloud auth application-default lo
 the billing project. When your estate splits billing and data projects (as in Terraform production), pass
 `"--billing-project", "<billing-project-id>"` in `args` (or set `REFDESK_BILLING_PROJECT` in `env`). Read-only
 triage queries are cached in-process for 5 minutes by default (`--cache-ttl 300`; pass `0` to disable) to avoid
-burning BigQuery's 10 MiB minimum billing floor on repeated dashboard polls. The default process serves six read-only
+burning BigQuery's 10 MiB minimum billing floor on repeated dashboard polls. The default process serves seven read-only
 tools. The artifact binds the five below. Issue filing runs from your terminal after you review the copied command.
 
 The artifact declares the server as `host:refdesk-triage` with exactly five tools (`capabilities.json`):

@@ -4,14 +4,29 @@
 `main` resolves it in `questions.yaml`. Copy it to `.github/workflows/` in the estate repository. It assumes
 `gateway.yaml` and `questions.yaml` sit at the repository root; otherwise change `CONFIG` and `paths`.
 
+`refdesk notify-question-resolved` first ships in Refdesk 0.5.0. Install that release or a later one; an earlier
+release has no such command.
+
 `refdesk notify-question-resolved` reads `questions.yaml` at the base and head commits from git objects, never from
-the working tree. A question counts when it is `resolved` at the head commit and was not resolved at the base, so a
-re-run, or a later edit to a resolved entry, sends nothing again. More newly resolved questions than `--max-posts`
-(default 10) refuses the whole run.
+the working tree. A question counts when it is `resolved` at the head commit and was not resolved at the base. A
+later push, whose base already has it resolved, does not announce it again, and neither does a later edit to a
+resolved entry. More newly resolved questions than `--max-posts` (default 10) refuses the whole run.
+
+Nothing records what was sent. Running the command again over the same base and head sends the same DMs again, and
+so does a retry after a partial failure, to the people already told as well. The workflow therefore refuses a re-run
+attempt (`github.run_attempt` above 1) unless the repository variable `REFDESK_NOTIFY_ALLOW_RERUN` is `true`. Before
+you set it, weigh who would be told twice (`dms_sent`) against who was missed (`dms_failed`, `dms_not_attempted`).
 
 Respondents come from `mcp_questions.v_question_respondents` (`questions.dataset`), read in the billing project of
-the gateway config committed at the head commit. Everyone who answered gets one DM per question, even when two of
+the gateway config committed at the head commit. `REFDESK_BILLING_PROJECT` and the other `REFDESK_*` settings are
+ignored here; only `--billing-project` overrides it. Everyone who answered gets one DM per question, even when two of
 their addresses map to the same Slack user.
+
+Every address is looked up in Slack (`users.lookupByEmail`) once, before the first DM goes out. A lookup that fails
+(bad token, missing scope, transport, a rate limit that outlasts the retries) sends no DM at all. Slack's HTTP 429 is
+retried after its `Retry-After`: at most twice per call, 30 seconds per wait, 120 seconds per run. A post that fails
+is counted and the others still go. When the rate limit outlasts its retries, delivery stops, and the DMs not yet
+posted count as `not attempted` (`dms_not_attempted`).
 
 ## What a DM says
 
@@ -26,9 +41,12 @@ Thank you for answering. Ask your data team for the details.
 ```
 
 That is the question id, `resolution.chosen_choice_id`, each `resolution.changed_refs` entry written as
-`kind:identifier` (any other entry is left out and counted as `changed_refs_omitted`) and the question's `issue`,
-linked under `--repo-url` or `demand.issue_repo`. Never the prompt, an explanation, the resolution summary, facts,
-evidence, names or addresses. The command prints counts, question ids and reason codes, never addresses or the token.
+`kind:identifier` of a known kind (`dataset`, `table`, `metric`, `contract`, `policy`, `view`, `issue`, `pr`, `gap`,
+`question`, `model`, `column`; any other entry is left out and counted as `changed_refs_omitted`) and the question's
+`issue`, linked under `--repo-url` or `demand.issue_repo`. A link with anything token-shaped in it is never sent: such
+a `--repo-url` is refused, and such an `issue_repo` leaves the issue unlinked (`issue_link_omitted`). Never the
+prompt, an explanation, the resolution summary, facts, evidence, names or addresses. The command prints counts,
+question ids and reason codes, never addresses or the token.
 
 ## What it needs
 
@@ -54,6 +72,8 @@ evidence, names or addresses. The command prints counts, question ids and reason
 - **Protected secret.** `SLACK_BOT_TOKEN` lives in the `refdesk-notifications` environment. Restrict that
   environment to the `main` branch.
 - **No concurrency group.** Each push notifies for its own `github.event.before`..`github.sha` range.
+- **No silent re-send.** The first step refuses a re-run attempt, before any checkout or credential, unless
+  `REFDESK_NOTIFY_ALLOW_RERUN` is `true`.
 - **New branch.** A push that creates `main` has an all-zero base, so the job sends nothing.
 
 Try it locally first (it reads the respondents but sends nothing and needs no token):
@@ -62,6 +82,6 @@ Try it locally first (it reads the respondents but sends nothing and needs no to
 refdesk notify-question-resolved --config gateway.yaml --base HEAD~1 --head HEAD --dry-run
 ```
 
-Exit codes: `0` sent, dry run or nothing newly resolved; `1` an error or a failed delivery (a Slack lookup that
-fails for any reason but an unknown user stops every remaining DM); `2` a refusal (an all-zero base without
+Exit codes: `0` sent, dry run or nothing newly resolved; `1` an error, or a delivery with a failed or unattempted
+DM (a Slack lookup that fails for any reason but an unknown user sends none); `2` a refusal (an all-zero base without
 `--allow-initial`, more than `--max-posts` questions, more than 1,000 respondent rows).

@@ -475,24 +475,55 @@ def test_every_tool_is_titled_annotated_described_and_closed(surface):
         for prop, spec in schema.get("properties", {}).items():
             assert spec.get("description", "").strip(), (name, prop)
             kind = spec.get("type")
-            if kind == "string":
-                assert {"maxLength", "pattern", "enum"} & set(spec), (name, prop)
-            elif kind == "integer":
-                assert "minimum" in spec and "maximum" in spec, (name, prop)
-            elif kind == "array" and spec["items"].get("type") == "object":
-                # run_metric's filters and draft_question's lists: closed objects whose every string is bounded (by
-                # maxLength, an anchored pattern such as a questions.v1 slug or date, or an enum) and every array capped.
+            assert kind in ("string", "integer", "array", "boolean"), (name, prop, spec)
+            if kind == "array":
+                # A list of strings, or of closed objects with required fields (run_metric's filters, draft_question's
+                # lists), bounded at every depth.
                 items = spec["items"]
-                assert "maxItems" in spec and items["additionalProperties"] is False and items["required"], (name, prop)
-                for sub in items["properties"].values():
-                    node = sub["items"] if sub.get("type") == "array" else sub
-                    assert sub.get("type") != "array" or "maxItems" in sub, (name, prop)
-                    assert "type" in node or "enum" in node, (name, prop)
-                    assert "string" not in node.get("type", "") or {"maxLength", "pattern", "enum"} & set(node), (name, prop)
-            elif kind == "array":
-                assert "maxItems" in spec and spec["items"].get("type") == "string", (name, prop)
-            else:
-                assert kind == "boolean", (name, prop, spec)
+                assert items.get("type") == "string" or (items.get("type") == "object" and items["required"]), (name, prop)
+            if (name, prop) in (("run_metric", "group_by"), ("report_feedback", "related_tables")):
+                # Client lists capped in number but not yet per item: dimension names run_metric matches against the
+                # metric, and an anchored table reference that white space may pad on either side.
+                assert "maxItems" in spec and spec["items"]["type"] == "string", (name, prop)
+                continue
+            _assert_bounded(spec, (name, prop))
+
+
+def _finite_pattern(pattern: str) -> bool:
+    """A pattern that alone caps a string's length: anchored at both ends (`^...$`, or `^...(?![\\s\\S])` as
+    questions.v1 writes it) and repeating nothing without an upper bound (`*`, `+`, `{n,}`)."""
+    return (
+        pattern.startswith("^") and pattern.endswith(("$", r"(?![\s\S])"))
+        and re.search(r"(?<!\\)[*+]|\{[0-9]*,\}", pattern) is None
+    )
+
+
+def _assert_bounded(node: dict, where: tuple) -> None:
+    """Every string under `node` bounded by maxLength, a finite enum or a `_finite_pattern`; every integer ranged;
+    every array capped; every object closed. At any depth."""
+    if "enum" in node:
+        assert isinstance(node["enum"], list) and 0 < len(node["enum"]) <= 64, where
+        return
+    kinds = node["type"] if isinstance(node.get("type"), list) else [node.get("type")]
+    assert set(kinds) <= {"string", "integer", "number", "boolean", "null", "array", "object"}, (where, node)
+    if "string" in kinds:
+        assert "maxLength" in node or _finite_pattern(node.get("pattern", "")), (where, node)
+    if kinds in (["integer"], ["number"]):  # a filter value's string | integer | boolean is bounded by its maxLength
+        assert "minimum" in node and "maximum" in node, (where, node)
+    if "array" in kinds:
+        assert "maxItems" in node, (where, node)
+        _assert_bounded(node["items"], (*where, "items"))
+    if "object" in kinds:
+        assert node.get("additionalProperties") is False, (where, node)
+        for prop, sub in node.get("properties", {}).items():
+            _assert_bounded(sub, (*where, prop))
+
+
+def test_only_a_finite_anchored_pattern_bounds_a_string():
+    assert _finite_pattern(r"^[a-z0-9][a-z0-9_-]{1,63}(?![\s\S])")  # a questions.v1 slug
+    assert _finite_pattern(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+    for unbounded in (r"[a-z]{1,8}", r"^[a-z]{1,8}", r"^[a-z]+$", r"^[a-z]*$", r"^[a-z]{2,}$", r"^a(?![\s\S])b+"):
+        assert not _finite_pattern(unbounded), unbounded
 
 
 def _valid_call(surface: Surface, name: str) -> Reply:

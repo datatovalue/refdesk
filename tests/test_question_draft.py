@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import datetime as dt
 import io
 import json
 import os
 import shutil
 import stat
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -199,8 +201,8 @@ def test_unicode_text_round_trips(estate, tmp_path):
 
 def test_a_draft_over_the_24_kib_authored_budget_is_refused(estate):
     facts = [{"statement": EMOJI * 240, "certainty": "confirmed", "as_of_date": "2026-10-16"} for _ in range(8)]
-    message = refused(estate, r"the limit is 24576 \(24 KiB\)", params(facts=facts))
-    assert message.startswith("draft: question `q_returns_day` takes ")
+    message = refused(estate, r"more than 24576 bytes \(24 KiB\)", params(facts=facts))
+    assert message.startswith("draft: invalid (authored_budget): the question takes more than ")
 
 
 def test_the_budget_is_checked_again_once_project_map_renames_tables(tmp_path):
@@ -217,13 +219,13 @@ def test_the_budget_is_checked_again_once_project_map_renames_tables(tmp_path):
 
 
 @pytest.mark.parametrize("changes, match", [
-    ({"prompt": f"Rotate {TOKEN} before Friday?"}, "invalid at prompt: it appears to contain a secret"),
-    ({"prompt": f"Rotate {TOKEN} " + "x" * 400}, "invalid at prompt: it appears to contain a secret"),
+    ({"prompt": f"Rotate {TOKEN} before Friday?"}, r"invalid at prompt \(secret\): it appears to contain a secret"),
+    ({"prompt": f"Rotate {TOKEN} " + "x" * 400}, r"invalid at prompt \(maxLength\): too long"),
     ({"facts": [{"statement": f"key {TOKEN}", "certainty": "likely", "as_of_date": "2026-10-16"}]},
-     "invalid at evidence/facts/0/statement: it appears to contain a secret"),
-    ({"who_can_answer": "ops-lead@acme.example"}, "invalid at who_can_answer: it appears to contain an email"),
-    ({"prompt": "Ask ops-lead\uff20acme.example about the backfill"}, "invalid at prompt: it appears to contain an email"),
-    ({"prompt": "Who owns the \u202ebackfill decision?"}, "invalid at prompt: remove control, bidi or tag"),
+     r"invalid at evidence/facts/0/statement \(secret\): it appears to contain a secret"),
+    ({"who_can_answer": "ops-lead@acme.example"}, r"invalid at who_can_answer \(email\): it appears to contain an email"),
+    ({"prompt": "Ask ops-lead\uff20acme.example about the backfill"}, r"invalid at prompt \(email\): it appears to contain an email"),
+    ({"prompt": "Who owns the \u202ebackfill decision?"}, r"invalid at prompt \(control_char\): remove control, bidi or tag"),
 ], ids=["secret", "secret-in-overlong-text", "secret-in-fact", "email", "fullwidth-email", "bidi"])
 def test_secrets_emails_and_bidi_are_refused_without_echo(estate, changes, match):
     message = refused(estate, match, params(**changes))
@@ -239,14 +241,14 @@ def test_group_addresses_stay_allowed_as_owner_and_audience(estate):
     ({"choices": [{"id": "__other__", "label": "Other", "what_it_changes": "x"},
                   {"id": "keep", "label": "Keep", "what_it_changes": "y"}]}, "invalid at choices/0/id"),
     ({"choices": [{"id": "keep", "label": "A", "what_it_changes": "x"},
-                  {"id": "keep", "label": "B", "what_it_changes": "y"}]}, "choice ids must be unique"),
+                  {"id": "keep", "label": "B", "what_it_changes": "y"}]}, r"invalid at choices \(duplicate_id\): ids must be unique"),
     ({"choices": [{"id": "keep", "label": "A", "what_it_changes": "x"}]}, "invalid at choices"),
     ({"choices": [{"id": "keep", "label": "A"}, {"id": "drop", "label": "B", "what_it_changes": "y"}]},
      "invalid at choices/0"),
     ({"prompt": "Too short"}, "invalid at prompt"),
     ({"audience_groups": "group:default/marketing"}, "invalid at audience_groups"),
     ({"issue": 1.0}, "invalid at issue"),
-    ({"created_at": "2026-02-30"}, "not a calendar date"),
+    ({"created_at": "2026-02-30"}, r"invalid at created_at \(not_a_date\): not a calendar date"),
     ({"evidence_metrics": [{"id": "rev", "title": "Revenue", "metric": "net_revenue",
                             "start_date": "2026-10-14", "end_date": "2026-10-01"}]}, "start_date must be on or before"),
 ], ids=["reserved-other", "duplicate-choice", "one-choice", "choice-missing-field", "short-prompt", "not-a-list",
@@ -256,7 +258,8 @@ def test_every_loader_rule_applies_to_a_draft(estate, changes, match):
 
 
 def test_unknown_and_missing_fields_are_refused(estate):
-    refused(estate, r"unknown draft field\(s\): 'bogus'", params(bogus=1))
+    message = refused(estate, r"^1 unknown draft field\(s\); a draft takes only question_id, ", params(bogus=1))
+    assert "bogus" not in message
     refused(estate, r"missing required draft field\(s\): prompt, choices", params(prompt="", choices=[]))
 
 
@@ -356,7 +359,7 @@ def test_cli_refusals_are_one_line_without_a_traceback(estate, tmp_path, monkeyp
     argv = cli_args(estate)
     argv[argv.index("--prompt") + 1] = f"Rotate {TOKEN} first?\nThen\tdecide."
     code, out, err = run(monkeypatch, capsys, argv)
-    assert_one_line_error(code, out, err, "invalid at prompt: it appears to contain a secret")
+    assert_one_line_error(code, out, err, "invalid at prompt (secret): it appears to contain a secret")
     assert TOKEN not in err
     code, out, err = run(monkeypatch, capsys, cli_args(tmp_path / "missing" / "gateway.yaml"))
     assert_one_line_error(code, out, err)
@@ -446,7 +449,7 @@ def test_write_validates_the_complete_file_before_replacing_it(estate):
     path = estate.parent / "questions.yaml"
     old = path.read_bytes()
     entry = {**draft(estate)["entry"], "id": "q_orders_zz_country_spike"}  # a duplicate the estate check never saw
-    with pytest.raises(question_draft.DraftError, match="entry ids must be unique"):
+    with pytest.raises(question_draft.DraftError, match=r"questions.yaml would be invalid at entries \(duplicate_id\)"):
         question_draft.write_draft(path, entry)
     assert path.read_bytes() == old
 
@@ -465,7 +468,7 @@ def test_a_failed_replace_leaves_the_file_and_no_temporary_file(estate, monkeypa
     path = estate.parent / "questions.yaml"
     old = path.read_bytes()
 
-    def broken_replace(src, dst):
+    def broken_replace(src, dst, **kwargs):
         raise OSError("disk full")
 
     monkeypatch.setattr(question_draft.os, "replace", broken_replace)
@@ -473,3 +476,174 @@ def test_a_failed_replace_leaves_the_file_and_no_temporary_file(estate, monkeypa
     assert_one_line_error(code, out, err, "disk full")
     assert path.read_bytes() == old
     assert sorted(p.name for p in path.parent.iterdir()) == sorted(p.name for p in ACME_DIR.iterdir())
+
+
+# --- Refusals never quote the input ---------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("changes, where", [
+    ({"facts": [{"statement": "a" * 160_000, "certainty": "likely", "as_of_date": "2026-10-16"}]},
+     "evidence/facts/0/statement"),
+    ({"prompt": "a" * 255_000}, "prompt"),
+    ({"choices": [{"id": "keep", "label": "b" * 200_000, "what_it_changes": "x"}, SIMPLE["choices"][1]]},
+     "choices/0/label"),
+], ids=["fact", "prompt", "choice-label"])
+def test_an_over_long_string_fails_the_schema_before_any_text_scan(estate, monkeypatch, changes, where):
+    # The secret and address scans run only on text the schema has bounded; recorded, not timed.
+    cfg = config(estate)
+    scans = []
+    monkeypatch.setattr(questions, "_check_text", lambda *args, **kwargs: scans.append(args))
+    with pytest.raises(question_draft.DraftError, match=rf"^draft: invalid at {where} \(maxLength\): too long\.$"):
+        question_draft.draft_question(cfg, params(**changes))
+    assert scans == []
+
+
+def test_schema_refusals_never_quote_the_draft(estate):
+    address = "ops-lead@acme.example"
+    message = refused(estate, r"^draft: invalid at audience_groups \(uniqueItems\): an item is repeated\.$",
+                      params(audience_groups=[address, address]))
+    assert "ops-lead" not in message
+    message = refused(estate, r"^1 unknown draft field\(s\); ", {**params(), address: "x"})
+    assert "ops-lead" not in message and "acme.example" not in message
+
+
+@pytest.mark.parametrize("value", [False, 0, 123, [], ["2026-12-24"], {"day": 24}])
+def test_a_created_at_that_is_not_text_is_refused(estate, value):
+    refused(estate, r"^draft: invalid at created_at \(type\)", params(created_at=value))
+
+
+@pytest.mark.parametrize("value", [None, "", "absent"])
+def test_created_at_is_today_only_when_absent_or_empty(estate, value):
+    given = params(created_at=value)
+    if value == "absent":
+        del given["created_at"]
+    result = question_draft.draft_question(config(estate), given, today=dt.date(2026, 1, 2))
+    assert result["entry"]["created_at"] == "2026-01-02"
+
+
+@pytest.mark.parametrize("name, text, needle", [
+    ("questions.yaml", "refdesk_questions_version: 1\nentries:\n  - id: q_x\n    owner: [zoe@acme.example\n",
+     "the estate does not load (ValueError); run `refdesk inspect --config "),
+    ("questions.yaml", None, "questions.yaml is invalid at entries/0/audience_groups (uniqueItems): an item is "
+     "repeated; fix it before adding a question."),
+    ("gateway.yaml", "server:\n  name: refdesk\n  owner: [zoe@acme.example\n", "an estate file is not valid YAML (line "),
+], ids=["questions-yaml-syntax", "questions-schema", "gateway-yaml-syntax"])
+def test_an_estate_that_does_not_load_is_a_one_line_error_without_its_text(
+    estate, monkeypatch, capsys, name, text, needle,
+):
+    if text is None:
+        item = example_item()
+        item["audience_groups"] = ["zoe@acme.example", "zoe@acme.example"]
+        text = yaml.safe_dump({"refdesk_questions_version": 1, "entries": [item]}, sort_keys=False, allow_unicode=True)
+    (estate.parent / name).write_text(text, encoding="utf-8")
+    code, out, err = run(monkeypatch, capsys, cli_args(estate))
+    assert_one_line_error(code, out, err, needle)
+    assert "zoe" not in err and "acme.example" not in err
+
+
+def test_deeply_nested_input_is_a_one_line_error(estate, monkeypatch, capsys):
+    nested = b'{"facts": ' + b"[" * 20_000 + b"]" * 20_000 + b"}"
+    code, out, err = run(monkeypatch, capsys, ["question-draft", "--config", str(estate), "--from-json", "-"],
+                         stdin=nested)
+    assert_one_line_error(code, out, err, "--from-json: nested too deeply.")
+
+
+# --- --write: where it writes, and who else is writing ----------------------------------------------------------------
+
+def test_write_refuses_a_symlinked_directory_and_leaves_the_target_untouched(estate, tmp_path, monkeypatch, capsys):
+    external = tmp_path / "external"
+    shutil.copytree(estate.parent, external)
+    (external / "nested").mkdir()
+    before = (external / "questions.yaml").read_bytes()
+    link = tmp_path / "linked"
+    link.symlink_to(external, target_is_directory=True)
+    entry = draft(estate)["entry"]
+    for target in (link / "questions.yaml", link / "nested" / "questions.yaml"):
+        with pytest.raises(question_draft.DraftError, match="a directory on the path to questions.yaml is a symlink"):
+            question_draft.write_draft(target, entry)
+    code, out, err = run(monkeypatch, capsys, [*cli_args(link / "gateway.yaml"), "--write"])
+    assert_one_line_error(code, out, err, "a directory on the path to questions.yaml is a symlink")
+    assert (external / "questions.yaml").read_bytes() == before
+    assert sorted(p.name for p in (external / "nested").iterdir()) == []
+
+
+def test_write_refuses_a_read_only_file_and_leaves_it_unchanged(estate, monkeypatch, capsys):
+    path = estate.parent / "questions.yaml"
+    old = path.read_bytes()
+    path.chmod(0o444)
+    try:
+        code, out, err = run(monkeypatch, capsys, [*cli_args(estate), "--write"])
+        assert_one_line_error(code, out, err, "questions.yaml is read-only; nothing was changed.")
+        assert path.read_bytes() == old and stat.S_IMODE(path.stat().st_mode) == 0o444
+    finally:
+        path.chmod(0o644)
+
+
+def test_write_keeps_crlf_and_fills_a_commented_empty_list(estate):
+    path = estate.parent / "questions.yaml"
+    path.write_bytes(b"# reviewed in Git\r\nrefdesk_questions_version: 1\r\nentries: []  # queue\r\n")
+    question_draft.write_draft(path, draft(estate)["entry"])
+    written = path.read_bytes()
+    assert written.startswith(b"# reviewed in Git\r\nrefdesk_questions_version: 1\r\nentries:  # queue\r\n  - id: ")
+    assert b"\n" not in written.replace(b"\r\n", b"")
+    question_draft.write_draft(path, draft(estate, question_id="q_returns_week")["entry"])  # now the list ends it
+    assert path.read_bytes().startswith(written) and b"\n" not in path.read_bytes().replace(b"\r\n", b"")
+    assert [q.id for q in load_gateway_config(estate).questions] == ["q_returns_day", "q_returns_week"]
+
+
+def test_write_refuses_a_file_changed_meanwhile(estate, monkeypatch):
+    path = estate.parent / "questions.yaml"
+    entry = draft(estate)["entry"]
+    edited = path.read_bytes() + b"# saved in an editor meanwhile\n"
+    real = questions.parse_questions
+
+    def edit_then_parse(doc, **kwargs):
+        path.write_bytes(edited)
+        return real(doc, **kwargs)
+
+    monkeypatch.setattr(questions, "parse_questions", edit_then_parse)
+    with pytest.raises(question_draft.DraftError, match="changed while the entry was being added"):
+        question_draft.write_draft(path, entry)
+    assert path.read_bytes() == edited
+    assert not [p for p in path.parent.iterdir() if p.name.startswith(".questions.yaml.")]
+
+
+@pytest.mark.parametrize("existing", [True, False], ids=["existing-file", "absent-file"])
+def test_concurrent_writers_both_keep_their_entry(estate, monkeypatch, existing):
+    path = estate.parent / "questions.yaml"
+    first, second = (draft(estate, question_id=qid)["entry"] for qid in ("q_first_writer", "q_second_writer"))
+    if not existing:
+        path.unlink()
+    # The first writer pauses after reading and checking (up to 1 s) for the second to finish: a writer that does not
+    # wait its turn finishes then, and the first one's replace drops its entry.
+    first_paused, second_done = threading.Event(), threading.Event()
+    real = questions.parse_questions
+
+    def pausing(doc, **kwargs):
+        if threading.current_thread().name == "first" and not first_paused.is_set():
+            first_paused.set()
+            second_done.wait(timeout=1.0)
+        return real(doc, **kwargs)
+
+    monkeypatch.setattr(questions, "parse_questions", pausing)
+    errors = []
+
+    def write(entry, done=None):
+        try:
+            question_draft.write_draft(path, entry)
+        except Exception as exc:
+            errors.append(exc)
+        finally:
+            if done is not None:
+                done.set()
+
+    one = threading.Thread(target=write, args=(first,), name="first")
+    one.start()
+    assert first_paused.wait(timeout=10)
+    two = threading.Thread(target=write, args=(second, second_done), name="second")
+    two.start()
+    one.join(timeout=30)
+    two.join(timeout=30)
+    monkeypatch.undo()
+    assert errors == []
+    ids = [q.id for q in load_gateway_config(estate).questions]
+    assert ids == (["q_orders_zz_country_spike"] if existing else []) + ["q_first_writer", "q_second_writer"]

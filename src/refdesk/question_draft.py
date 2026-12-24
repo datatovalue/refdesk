@@ -7,6 +7,9 @@ evidence metric that is not a valid executable metric, fails it. What `refdesk i
 is not declared, an unknown metric, a filter or group_by column that is not one of the metric's dimensions) comes back
 as `warnings`.
 
+A refusal names a field path and a reason code, never the text it refuses: the schema runs first, so its length limits
+bound every later scan, and no message quotes a draft value.
+
 The YAML double-quotes every string, so `NO`, `yes`, `01` and `2026-10-16` stay text, and loads back as the same
 entry. Only the CLI's `--write` changes a file, and only to one the loader accepts.
 """
@@ -18,9 +21,10 @@ import datetime as dt
 import json
 import os
 import re
+import secrets
 import stat
 import sys
-import tempfile
+import time
 from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
@@ -47,6 +51,33 @@ _ITEM_PATHS = {
     "evidence_tables": ("$defs", "static_table"),
     "facts": ("$defs", "fact"),
 }
+# What a reason code (a questions.v1 keyword or a loader code) means, so a refusal explains itself without quoting.
+_REASONS = {
+    "secret": "it appears to contain a secret or token",
+    "email": "it appears to contain an email address",
+    "control_char": "remove control, bidi or tag characters",
+    "not_a_date": "not a calendar date (YYYY-MM-DD)",
+    "duplicate_id": "ids must be unique",
+    "date_order": "start_date must be on or before end_date",
+    "date_range": "the date is outside start_date..end_date",
+    "row_width": "each row needs one cell per column",
+    "not_integer": "must be an integer",
+    "typed_cell": "quote this value so it stays text",
+    "not_finite": "a cell must be a finite number, text or null",
+    "authored_budget": (
+        f"the question takes more than {q.MAX_AUTHORED_BYTES} bytes (24 KiB) as get_question returns it; shorten its "
+        "prompt, glossary, facts, static tables or choices (non-ASCII text counts up to 24 bytes per character)"
+    ),
+    "maxLength": "too long", "minLength": "too short", "pattern": "not in the expected form",
+    "type": "the wrong type", "required": "a required field is missing",
+    "additionalProperties": "a field questions.v1 does not have", "enum": "not one of the allowed values",
+    "const": "not the allowed value", "maxItems": "too many items", "minItems": "too few items",
+    "uniqueItems": "an item is repeated", "minimum": "too small", "maximum": "too large",
+    "anyOf": "none of the allowed forms", "oneOf": "none of the allowed forms", "not": "a value questions.v1 reserves",
+}
+# `entries: []` on a line of its own (a trailing comment kept), which `--write` replaces with the new entry.
+_EMPTY_ENTRIES = re.compile(r"(?m)^entries:[ \t]*\[\](?P<comment>[ \t]*(?:#[^\r\n]*)?)(?=\r?$)")
+LOCK_TIMEOUT_S = 10
 
 
 class DraftError(ValueError):
@@ -78,17 +109,22 @@ def _empty(value: Any) -> bool:
 
 
 def build_entry(params: Mapping[str, Any], *, today: dt.date | None = None) -> dict[str, Any]:
-    """The open questions.v1 entry `params` describe, not yet checked: `created_at` is today (UTC) unless given, and an
-    optional field that is empty (`""`, `[]`, null, or an `issue` of 0) is left out. `allow_other` is always written."""
+    """The open questions.v1 entry `params` describe, not yet checked: `created_at` is today (UTC) when absent, null or
+    `""` (any other value is checked as given), and another optional field that is empty (`""`, `[]`, null, or an
+    `issue` of 0) is left out. `allow_other` is always written. An unknown field is counted, never named."""
     if unknown := set(params) - {*REQUIRED_FIELDS, *OPTIONAL_FIELDS}:
-        raise DraftError(f"unknown draft field(s): {', '.join(sorted(repr(key)[:66] for key in unknown))}.")
+        raise DraftError(
+            f"{len(unknown)} unknown draft field(s); a draft takes only {', '.join((*REQUIRED_FIELDS, *OPTIONAL_FIELDS))}."
+        )
     if missing := [name for name in REQUIRED_FIELDS if _empty(params.get(name))]:
         raise DraftError(f"missing required draft field(s): {', '.join(missing)}.")
     given = {
         key: copy.deepcopy(value) for key, value in params.items()
         if not _empty(value) and not (key == "issue" and type(value) is int and value == 0)
     }
-    created = given.get("created_at") or (today or dt.datetime.now(dt.timezone.utc).date()).isoformat()
+    created = copy.deepcopy(params.get("created_at"))
+    if created is None or created == "":
+        created = (today or dt.datetime.now(dt.timezone.utc).date()).isoformat()
     entry: dict[str, Any] = {
         "id": given["question_id"], "status": "open", "created_at": created, "owner": given["owner"],
         "audience_groups": given["audience_groups"],
@@ -108,18 +144,23 @@ def build_entry(params: Mapping[str, Any], *, today: dt.date | None = None) -> d
     return entry
 
 
-def _entry_relative(message: str) -> str:
-    """A loader message about the draft's one-entry document, with its paths relative to the entry."""
-    return message.replace("invalid at entries/0/", "invalid at ").replace("invalid at entries/0:", "invalid:")
+def problem(exc: q.QuestionsError, prefix: str = "entries/0") -> str:
+    """`invalid at <path> (<code>): <meaning>` from the error's field path and reason code alone (paths relative to
+    `prefix`), so no refusal quotes the document: not a draft value, not a line of questions.yaml."""
+    where, code = q.error_location(exc)
+    where = "" if where == prefix else where.removeprefix(prefix + "/") if prefix else where
+    meaning = f": {_REASONS[code]}" if code in _REASONS else ""
+    return f"invalid{f' at {where}' if where and where != '(root)' else ''} ({code}){meaning}."
 
 
 def _parsed(entry: dict[str, Any], issue_repo: str) -> q.QuestionEntry:
+    """The entry as the loader reads it: the questions.v1 schema first, so its length limits bound the secret and
+    address scans that follow."""
     doc = {"refdesk_questions_version": q.QUESTIONS_VERSION, "entries": [entry]}
     try:
-        q._check_text(doc, (), SOURCE)  # before the schema, so no schema message quotes a secret or an address
         (parsed,) = q.parse_questions(doc, source=SOURCE, issue_repo=issue_repo)
     except q.QuestionsError as exc:
-        raise DraftError(_entry_relative(str(exc))) from None
+        raise DraftError(f"{SOURCE}: {problem(exc)}") from None
     return parsed
 
 
@@ -127,6 +168,13 @@ def draft_question(config: GatewayConfig, params: Mapping[str, Any], *, today: d
     """`{yaml, entry, revision, question_digest, authored_bytes, warnings}` for the entry `params` describe
     (`build_entry`), checked as the loader checks questions.yaml and against `config`'s estate; DraftError when either
     refuses it. Writes nothing."""
+    try:
+        return _draft_question(config, params, today=today)
+    except RecursionError:
+        raise DraftError("the draft is nested too deeply.") from None
+
+
+def _draft_question(config: GatewayConfig, params: Mapping[str, Any], *, today: dt.date | None) -> dict[str, Any]:
     issue_repo = config.demand.issue_repo
     entry = build_entry(params, today=today)
     parsed = _parsed(entry, issue_repo)
@@ -135,8 +183,10 @@ def draft_question(config: GatewayConfig, params: Mapping[str, Any], *, today: d
     try:
         mapped = map_shipped_entries((parsed,), config.project_map, source=SOURCE)
         q.check_authored_budget(mapped, source=SOURCE, issue_repo=issue_repo)  # mapped table names can be longer
-    except ValueError as exc:
-        raise DraftError(_entry_relative(str(exc))) from None
+    except q.QuestionsError as exc:
+        raise DraftError(f"{SOURCE}: {problem(exc, prefix='entries/0')}") from None
+    except ValueError as exc:  # project_map: names the draft's id and a table that both passed the checks above
+        raise DraftError(str(exc)) from None
     valid, _ = validate_executable_metrics(config)
     runnable = {name for c in valid.values() for name in (c.metric.name.lower(), c.metric.metric_id.lower())}
     for spec in parsed.evidence_metrics:
@@ -219,6 +269,8 @@ def read_params(source: str) -> dict[str, Any]:
         raise DraftError("--from-json: not UTF-8.") from None
     except json.JSONDecodeError as exc:
         raise DraftError(f"--from-json: not valid JSON (line {exc.lineno}, column {exc.colno}).") from None
+    except RecursionError:
+        raise DraftError("--from-json: nested too deeply.") from None
     if not isinstance(params, dict):
         raise DraftError("--from-json: must hold one JSON object of draft fields.")
     return params
@@ -227,75 +279,159 @@ def read_params(source: str) -> dict[str, Any]:
 def _load(text: str) -> Any:
     try:
         return yaml.load(text, Loader=q._QuestionsLoader)  # a SafeLoader subclass
-    except yaml.YAMLError:
+    except (yaml.YAMLError, RecursionError):
         return None
 
 
 def _appended(old_text: str, old_doc: dict[str, Any], entry: dict[str, Any]) -> str:
-    """`old_text` with `entry` added as the last item of its `entries` list, earlier bytes kept. The entry is added
-    at the end, indented two spaces or none (as the list is), or in place of an empty `entries: []`; a candidate counts
-    only when it loads as `old_doc` with this entry last."""
+    """`old_text` with `entry` added as the last item of its `entries` list, earlier bytes kept and new lines ending
+    as the file's do (CRLF when it uses CRLF). The entry is added at the end, indented two spaces or none (as the list
+    is), or in place of an `entries: []` line (a comment after it kept); a candidate counts only when it loads as
+    `old_doc` with this entry last."""
     entries = old_doc.get("entries")
     if not isinstance(entries, list):
         raise DraftError("questions.yaml has no `entries` list to add to; add the printed entry by hand.")
     expected = {**old_doc, "entries": [*entries, entry]}
-    item = render_yaml(entry)
-    base = old_text if old_text.endswith("\n") or not old_text else old_text + "\n"
+    newline = "\r\n" if "\r\n" in old_text else "\n"
+    item = render_yaml(entry).replace("\n", newline)
+    base = old_text if old_text.endswith("\n") or not old_text else old_text + newline
     candidates = [base + item, base + "".join(line[2:] for line in item.splitlines(keepends=True))]
-    if (empty := re.search(r"(?m)^entries:[ \t]*\[\][ \t]*$", old_text)) is not None:
-        candidates.append(old_text[:empty.start()] + "entries:\n" + item.rstrip("\n") + old_text[empty.end():])
+    if (empty := _EMPTY_ENTRIES.search(old_text)) is not None:
+        candidates.append(
+            old_text[:empty.start()] + "entries:" + empty["comment"] + newline + item.rstrip("\r\n")
+            + old_text[empty.end():]
+        )
     for text in candidates:
         if _load(text) == expected:
             return text
     raise DraftError(
-        "cannot add the entry to questions.yaml safely (its `entries` list is not the last block in the file); add "
-        "the printed entry by hand."
+        "cannot add the entry to questions.yaml safely: its `entries` list must end the file, indented zero or two "
+        "spaces, or be an `entries: []` line; add the printed entry by hand."
     )
+
+
+def _open_dir(path: Path) -> int:
+    """A descriptor of directory `path`, opened one component at a time from the root without following a symlink:
+    every later read, write and rename happens in that directory and no other."""
+    parts = Path(os.path.abspath(path)).parts  # `..` collapsed as written, nothing followed
+    fd = os.open(parts[0], os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in parts[1:]:
+            if stat.S_ISLNK(os.stat(part, dir_fd=fd, follow_symlinks=False).st_mode):
+                raise DraftError(
+                    "a directory on the path to questions.yaml is a symlink; pass its real path, or add the printed "
+                    "entry by hand."
+                )
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = child
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _lock(dir_fd: int) -> None:
+    """An exclusive advisory lock on the directory, waited for up to LOCK_TIMEOUT_S: cooperating `--write` runs take
+    turns over the whole read, check and replace. The directory is never replaced, so the lock outlives every swap of
+    the file; closing `dir_fd` releases it."""
+    import fcntl  # POSIX only, like `--write` itself
+
+    deadline = time.monotonic() + LOCK_TIMEOUT_S
+    while True:
+        try:
+            fcntl.flock(dir_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise DraftError("another `question-draft --write` is still changing questions.yaml; try again.") from None
+            time.sleep(0.05)
+
+
+def _read_at(dir_fd: int, name: str) -> tuple[bytes | None, os.stat_result | None]:
+    """The bytes and status of regular file `name` in the directory, or `(None, None)` when it is absent."""
+    try:
+        before = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None, None
+    if stat.S_ISLNK(before.st_mode):
+        raise DraftError(f"{name} is a symlink; add the printed entry by hand.")
+    if not stat.S_ISREG(before.st_mode):
+        raise DraftError(f"{name} is not a regular file; add the printed entry by hand.")
+    with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd), "rb") as handle:
+        status = os.fstat(handle.fileno())
+        data = handle.read(q.MAX_FILE_BYTES + 1)
+    if len(data) > q.MAX_FILE_BYTES:
+        raise DraftError(f"{name} is larger than {q.MAX_FILE_BYTES} bytes.")
+    return data, status
+
+
+def _identity(status: os.stat_result | None) -> tuple[int, ...] | None:
+    return None if status is None else (status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns)
 
 
 def write_draft(path: Path, entry: dict[str, Any], *, issue_repo: str = "") -> None:
     """Add `entry` to questions.yaml at `path`, or create the file with it, and replace the file atomically (a
     temporary file in the same directory, then `os.replace`): only when the complete result passes
     `questions.parse_questions`, so a duplicate id or a full list leaves the file as it was. Earlier text, comments
-    included, is kept byte for byte."""
+    and line endings included, is kept byte for byte.
+
+    Refused, the file unchanged: a path through a symlinked directory or to a symlink, a file that is not writable,
+    and a file changed by someone else while the entry was added. Cooperating writers take turns: each holds a lock
+    on the directory from the read to the replace (`_lock`)."""
     path = Path(path)
-    if path.is_symlink():
-        raise DraftError(f"{path} is a symlink; add the printed entry by hand.")
+    name = path.name
+    dir_fd = _open_dir(path.parent)
     try:
-        old = path.read_bytes()
-    except FileNotFoundError:
-        old = None
-    if old is None:
-        text = f"refdesk_questions_version: {q.QUESTIONS_VERSION}\nentries:\n{render_yaml(entry)}"
-        umask = os.umask(0)
-        os.umask(umask)
-        mode = 0o666 & ~umask
-    else:
+        _lock(dir_fd)
+        old, before = _read_at(dir_fd, name)
+        if old is None:
+            text = f"refdesk_questions_version: {q.QUESTIONS_VERSION}\nentries:\n{render_yaml(entry)}"
+            mode = None  # a new file gets 0o666 less the umask, as `open` creates it
+        else:
+            if not stat.S_IMODE(before.st_mode) & stat.S_IWUSR or not os.access(name, os.W_OK, dir_fd=dir_fd):
+                raise DraftError(f"{name} is read-only; nothing was changed.")
+            try:
+                old_text = old.decode("utf-8")
+            except UnicodeDecodeError:
+                raise DraftError(f"{name}: not UTF-8.") from None
+            old_doc = _load(old_text)
+            if not isinstance(old_doc, dict):
+                raise DraftError(f"{name}: not a valid questions file; fix it before adding a question.")
+            text = _appended(old_text, old_doc, entry)
+            mode = stat.S_IMODE(before.st_mode)
+        data = text.encode("utf-8")
+        if len(data) > q.MAX_FILE_BYTES:
+            raise DraftError(f"{name} would be larger than {q.MAX_FILE_BYTES} bytes.")
         try:
-            old_text = old.decode("utf-8")
-        except UnicodeDecodeError:
-            raise DraftError(f"{path.name}: not UTF-8.") from None
-        old_doc = _load(old_text)
-        if not isinstance(old_doc, dict):
-            raise DraftError(f"{path.name}: not a valid questions file; fix it before adding a question.")
-        text = _appended(old_text, old_doc, entry)
-        mode = stat.S_IMODE(path.stat().st_mode)
-    data = text.encode("utf-8")
-    if len(data) > q.MAX_FILE_BYTES:
-        raise DraftError(f"{path.name} would be larger than {q.MAX_FILE_BYTES} bytes.")
-    try:
-        q.parse_questions(_load(text), source=path.name, issue_repo=issue_repo)
-    except q.QuestionsError as exc:
-        raise DraftError(str(exc)) from None
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+            q.parse_questions(_load(text), source=name, issue_repo=issue_repo)
+        except q.QuestionsError as exc:
+            raise DraftError(f"{name} would be {problem(exc, prefix='')}") from None
+        _replace(dir_fd, name, data, mode, old, before)
+    finally:
+        os.close(dir_fd)
+
+
+def _replace(dir_fd: int, name: str, data: bytes, mode: int | None, old: bytes | None,
+             before: os.stat_result | None) -> None:
+    """Write `data` to a new temporary file in the directory, then rename it over `name`, unless `name` no longer holds
+    `old` (as `before` described it)."""
+    tmp = f".{name}.{secrets.token_hex(8)}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o666, dir_fd=dir_fd)
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
             handle.flush()
+            if mode is not None:
+                os.fchmod(handle.fileno(), mode)
             os.fsync(handle.fileno())
-        os.chmod(tmp, mode)
-        os.replace(tmp, path)
+        now, after = _read_at(dir_fd, name)
+        if now != old or _identity(after) != _identity(before):
+            raise DraftError(f"{name} changed while the entry was being added; nothing was changed, run it again.")
+        os.replace(tmp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
     except BaseException:
         with contextlib.suppress(FileNotFoundError):
-            os.unlink(tmp)
+            os.unlink(tmp, dir_fd=dir_fd)
         raise
+    with contextlib.suppress(OSError):
+        os.fsync(dir_fd)

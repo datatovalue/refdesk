@@ -122,6 +122,17 @@ class QuestionsError(ValueError):
         self.code = code
 
 
+_WHERE_PART = re.compile(r"[a-z_]{1,40}|[0-9]{1,6}|\(root\)")
+_REASON_CODE = re.compile(r"[A-Za-z_]{1,40}")
+
+
+def error_location(exc: QuestionsError) -> tuple[str, str]:
+    """`exc.where` and `exc.code` as they can be shown without quoting the document: schema field names, indices and
+    a word code. Any other path part becomes `?`, any other code `invalid`."""
+    where = "/".join(part if _WHERE_PART.fullmatch(part) else "?" for part in str(exc.where).split("/"))
+    return where, exc.code if _REASON_CODE.fullmatch(str(exc.code)) else "invalid"
+
+
 def _copy(value: Any) -> Any:
     """A deep copy of JSON data, so a rendered result never shares a list or mapping with the loaded config."""
     return json.loads(json.dumps(value))

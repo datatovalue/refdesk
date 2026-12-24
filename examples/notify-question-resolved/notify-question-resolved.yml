@@ -10,6 +10,8 @@ on:
 permissions: {}
 
 # No concurrency group: each push notifies for its own before..head range, so no run may replace or cancel another.
+# Nothing records what was sent, so re-running a run DMs the same people again: a re-run attempt is refused unless
+# the repository variable REFDESK_NOTIFY_ALLOW_RERUN is "true".
 
 jobs:
   notify:
@@ -22,7 +24,18 @@ jobs:
       CONFIG: gateway.yaml
       BASE: ${{ github.event.before }}
       HEAD: ${{ github.sha }}
+      RUN_ATTEMPT: ${{ github.run_attempt }}
+      ALLOW_RERUN: ${{ vars.REFDESK_NOTIFY_ALLOW_RERUN }}
     steps:
+      # First, before any checkout or credential: a re-run attempt would send every DM of this range again.
+      - name: Refuse a re-run attempt
+        run: |
+          if [[ "$RUN_ATTEMPT" != "1" && "$ALLOW_RERUN" != "true" ]]; then
+            echo "Run attempt $RUN_ATTEMPT would DM everyone in this range again; set the repository variable" \
+              "REFDESK_NOTIFY_ALLOW_RERUN to true to send again on purpose." >&2
+            exit 1
+          fi
+
       # Full history: the command reads questions.yaml at BASE and HEAD from git objects and refuses a base it
       # cannot find, so a shallow clone would fail rather than notify for the wrong questions.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -40,8 +53,9 @@ jobs:
           workload_identity_provider: projects/123456789012/locations/global/workloadIdentityPools/github/providers/commerce-estate
           service_account: refdesk-notify@acme-analytics-mcp.iam.gserviceaccount.com
 
-      # Exact PyPI release. For a strict lock, commit a requirements file holding refdesk==0.3.3 --hash=sha256:<digest>
-      # and every dependency with its hash, and install it with --require-hashes.
+      # Exact PyPI release; notify-question-resolved first ships in refdesk 0.5.0. For a strict lock, commit a
+      # requirements file holding refdesk==0.3.3 --hash=sha256:<digest> and every dependency with its hash, and
+      # install it with --require-hashes.
       - name: Install refdesk 0.3.3
         run: |
           python -m venv "$RUNNER_TEMP/refdesk"
