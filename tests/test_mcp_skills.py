@@ -45,6 +45,7 @@ from test_server_and_triage import OBS_CONFIG, ROOT, FakeBQClient
 from refdesk import semantic as semantic_module
 from refdesk.config import ConceptSpec, MetricSpec, PolicyRule, TableSpec, load_gateway_config
 from refdesk.policy import PolicyEngine
+from refdesk.question_app import QUESTIONS_APP_URI
 from refdesk.semantic import (
     SKILL_REFERENCE_MAX_BYTES,
     SemanticEngine,
@@ -171,7 +172,7 @@ def test_resources_list_shows_each_skill_file_once_beside_the_other_resources():
             listed = wire.result("resources/list", params)
             uris = [resource["uri"] for resource in listed["resources"]]
             assert "nextCursor" not in listed
-            assert sorted(uris) == sorted({"guide://agent-skill", SKILL, *REFS.values()})
+            assert sorted(uris) == sorted({QUESTIONS_APP_URI, "guide://agent-skill", SKILL, *REFS.values()})
             assert len(uris) == len(set(uris))
         assert [t["uriTemplate"] for t in wire.result("resources/templates/list")["resourceTemplates"]] == [
             "metric://{name}", "concept://{name}",
@@ -400,7 +401,7 @@ def test_a_failing_skill_build_serves_no_skill_and_leaves_resources_list_working
         with gateway() as gw:
             monkeypatch.setattr(gw.rt.semantic, "build_skill_bundle", broken)
             wire = Wire(gw.client, version)
-            assert [r["uri"] for r in wire.result("resources/list")["resources"]] == ["guide://agent-skill"]
+            assert [r["uri"] for r in wire.result("resources/list")["resources"]] == [QUESTIONS_APP_URI, "guide://agent-skill"]
             assert wire.result("skills/list")["skills"] == []
             assert "Agent Skill" in wire.result("resources/read", {"uri": "guide://agent-skill"})["contents"][0]["text"]
             assert _error(wire.send("resources/read", {"uri": SKILL}))["code"] == -32602

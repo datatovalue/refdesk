@@ -479,7 +479,8 @@ class QuestionsConfig:
     - `read_cache_s`: how long one read of the answers summary (`v_question_answers_public`) serves every caller.
     - `dataset` and `read_dataset`: the private answers dataset the log sink writes, and the dataset holding the one
       authorized view the gateway reads, both in the billing project. Neither may be in `allowed_datasets`.
-    - `mcp_app_global_entrypoint` is reserved for the questions app."""
+    - `mcp_app_global_entrypoint` also marks `list_questions` as a Claude global entry point to the bundled
+      questions app (`refdesk.question_app`)."""
 
     requester_identity: Literal["none", "hashed", "email"] = "hashed"  # as `feedback.requester_identity`
     rate_limit_per_hour: int = 30

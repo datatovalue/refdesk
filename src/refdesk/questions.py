@@ -48,6 +48,8 @@ EVIDENCE_GUIDANCE = (
 )
 # The longest evidence_status get_question can add, for the authored budget.
 _LONGEST_EVIDENCE_STATUS = "skipped_by_selector"
+# The longest per-caller fields get_question adds beside every question, for the authored budget.
+_LONGEST_CALLER_FIELDS = {"can_answer": False, "caller_identity_basis": "shared_key", "records_email": False}
 
 
 @dataclass(frozen=True)
@@ -455,8 +457,11 @@ def render_question(entry: QuestionEntry, issue_repo: str = "") -> dict[str, Any
 
 
 def authored_bytes(entry: QuestionEntry, issue_repo: str = "") -> int:
-    """Bytes `entry` takes as a get_question result with no live metric fields (`render_question`)."""
-    rendered = {**render_question(entry, issue_repo), "evidence_status": _LONGEST_EVIDENCE_STATUS}
+    """Bytes `entry` takes as a get_question result with no live metric fields (`render_question`), with the longest
+    per-caller fields and evidence status any caller gets."""
+    rendered = {
+        **render_question(entry, issue_repo), **_LONGEST_CALLER_FIELDS, "evidence_status": _LONGEST_EVIDENCE_STATUS,
+    }
     return estimate_tool_result_bytes(rendered, stamp_reserve=AUTHORED_STAMP_RESERVE)
 
 

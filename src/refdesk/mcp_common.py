@@ -19,8 +19,8 @@ the listing by `binding_digest`. Triage lists page over frozen rows kept in a `S
 The gateway narrows its surface per request with selectors (`parse_selectors`: `?read_only=`, `?toolsets=` and the
 `X-MCP-Readonly` / `X-MCP-Toolsets` headers), which `refdesk.auth` resolves into `current_visible_tools`. The
 middleware reads that set on every channel: `tools/*` always, and with a `Scoping` also the instructions of
-`initialize` and `server/discover`, `prompts/*` and `resources/*`, so nothing a caller sees depends on a tool it
-cannot call.
+`initialize` and `server/discover` (with the extensions they advertise), `prompts/*` and `resources/*`, so nothing a
+caller sees depends on a tool it cannot call.
 """
 
 import base64
@@ -444,11 +444,14 @@ class Scoping:
     `instructions(visible)` gives the `initialize` and `server/discover` instructions for a narrowed tool set.
     `prompts` maps a prompt name, and `resources` a resource URI or URI template, to the tools it needs; a prompt or
     resource needing a hidden tool is left out of its list and answered as one the server does not have.
+    `extensions` maps an extension identifier to the tools it needs; one needing a hidden tool is left out of the
+    `capabilities.extensions` that `initialize` and `server/discover` advertise.
     """
 
     instructions: Callable[[frozenset[str]], str]
     prompts: Mapping[str, Collection[str]] = dataclasses.field(default_factory=dict)
     resources: Mapping[str, Collection[str]] = dataclasses.field(default_factory=dict)
+    extensions: Mapping[str, Collection[str]] = dataclasses.field(default_factory=dict)
 
 
 def _resource_key(server: MCPServer, uri: str) -> str | None:
@@ -526,6 +529,12 @@ def contract_middleware(
         result = _as_dict(await call_next(ctx))
         if ctx.method in ("initialize", "server/discover"):
             result["instructions"] = scoping.instructions(shown)
+            capabilities = result.get("capabilities")
+            if isinstance(capabilities, Mapping) and isinstance(advertised := capabilities.get("extensions"), Mapping):
+                result["capabilities"] = {**capabilities, "extensions": {
+                    identifier: settings for identifier, settings in advertised.items()
+                    if allowed(scoping.extensions, identifier)
+                }}
         for method, entries, field in (
             ("prompts/list", "prompts", "name"),
             ("resources/list", "resources", "uri"),
@@ -599,9 +608,9 @@ def apply_contract(
 
     `oversize_hints` maps a tool to the recovery sentence its oversized results end with; `scoping` narrows the
     other channels with the tools. Raises ValueError for a hint naming no registered tool, for a scoping requirement
-    naming no registered tool, prompt or resource, and when the server's `serverInfo` stamp would leave a 2026-07-28
-    error result no room for one character and the truncation mark: its name or version is too long to keep in a
-    bounded error.
+    naming no registered tool, prompt, resource or extension, and when the server's `serverInfo` stamp would leave a
+    2026-07-28 error result no room for one character and the truncation mark: its name or version is too long to keep
+    in a bounded error.
     """
     stamp = server._lowlevel_server.server_info_stamp
     if _text_room({"resultType": "complete", "_meta": {SERVER_INFO_META_KEY: stamp}}) < _MIN_TEXT_ROOM:
@@ -630,7 +639,11 @@ def _check_scoping(server: MCPServer, scoping: Scoping, names: Collection[str]) 
     prompts = {prompt.name for prompt in server._prompt_manager.list_prompts()}
     resources = {str(resource.uri) for resource in server._resource_manager.list_resources()}
     resources |= {template.uri_template for template in server._resource_manager.list_templates()}
-    for label, requirements, registered in (("prompt", scoping.prompts, prompts), ("resource", scoping.resources, resources)):
+    extensions = set(server.extensions)
+    for label, requirements, registered in (
+        ("prompt", scoping.prompts, prompts), ("resource", scoping.resources, resources),
+        ("extension", scoping.extensions, extensions),
+    ):
         if unknown := sorted(set(requirements) - registered):
             raise ValueError(f"Scoping names unregistered {label}s: {', '.join(unknown)}.")
         if unknown := sorted({tool for needed in requirements.values() for tool in needed} - set(names)):

@@ -268,6 +268,15 @@ def identity_basis(requester_identity: str, actor_id: str) -> str:
     return "oauth" if actor_id else "shared_key"
 
 
+def records_email(requester_identity: str, actor_id: str, requester_email: str) -> bool:
+    """Whether an answer from this caller records its sign-in email: only an OAuth caller under
+    `questions.requester_identity: email` whose request carries a valid verified email (what build_answer writes)."""
+    return (
+        identity_basis(requester_identity, actor_id) == "oauth" and requester_identity == "email"
+        and is_valid_requester_email(requester_email)
+    )
+
+
 def owner_token(salt: str, question_id: str, actor_id: str) -> str:
     """`ot_` and 24 hex of HMAC-SHA-256(salt, `question_owner|<question_id>|<actor_id>`): one caller's token for one
     question, which no other question's token reveals. Refused without a real salt (REFDESK_ACTOR_HASH_SALT); rotating
@@ -353,7 +362,7 @@ def build_answer(
     token = owner_token(config.telemetry.actor_hash_salt, question.id, actor_id) if basis == "oauth" else ""
     if basis != "oauth":
         actor_id = requester_email = ""
-    elif settings.requester_identity != "email" or not is_valid_requester_email(requester_email):
+    elif not records_email(settings.requester_identity, actor_id, requester_email):
         requester_email = ""
     if basis == "anonymous":
         rid = trace_id = name = ""
