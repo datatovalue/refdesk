@@ -58,6 +58,11 @@ mutations:
     about: utm_campaign is allowlisted, so its cluster would tier as A.
     killers:
       - {scenario: E30, probe: utm_stays_tier_b}
+  - id: M13
+    about: answer_question accepts any revision, so an answer to a question that changed since it was read is recorded.
+    killers:
+      - {scenario: E46, probe: guessed_revision}
+      - {scenario: E47, probe: stale_revision}
   - id: HM1
     about: Harness - table metadata reports a fresh last-modified time.
     killers:

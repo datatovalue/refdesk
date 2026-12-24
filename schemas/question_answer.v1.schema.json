@@ -63,7 +63,7 @@
           "maxLength": 120
         },
         "explanation": {
-          "description": "The respondent's reasoning: 10 to 2,000 characters, at most 24 KiB as escaped JSON, with no control, bidi or tag characters, email address, secret or pasted table.",
+          "description": "The respondent's reasoning: 10 to 2,000 characters taking at most 24 KiB in a tool result, which carries it twice (an emoji counts 24 bytes, other non-ASCII characters 12, ASCII 2), with no control, bidi or tag characters, email address, secret or pasted table.",
           "type": "string",
           "minLength": 10,
           "maxLength": 2000

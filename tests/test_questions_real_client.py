@@ -1,4 +1,4 @@
-"""get_question's evidence deadline with the real google-cloud-bigquery client, over a local stub of the BigQuery REST
+"""get_question's evidence and answers deadlines with the real google-cloud-bigquery client, over a local stub of the BigQuery REST
 API. The fakes elsewhere replace `Client.query`, so they never run the library's own resubmission loop (`job_retry`,
 ten minutes by default) that a failing dry run would otherwise sit in, long past the deadline."""
 from __future__ import annotations
@@ -70,6 +70,7 @@ def stub(request):
 @pytest.mark.parametrize("stub", ["unavailable", "stall"], indirect=True)
 def test_a_failing_dry_run_stops_at_the_deadline_with_the_real_client(tmp_path, stub, monkeypatch):
     monkeypatch.setattr(refdesk.server, "QUESTION_EVIDENCE_DEADLINE_S", 1.0)
+    monkeypatch.setattr(refdesk.server, "ANSWERS_READ_TIMEOUT_S", 1.0)  # the answers read fails here first, as fast
     client = bigquery.Client(
         project="acme-analytics-mcp", credentials=AnonymousCredentials(), location="EU",
         client_options=ClientOptions(api_endpoint=f"http://127.0.0.1:{stub.server_port}"),
@@ -88,4 +89,5 @@ def test_a_failing_dry_run_stops_at_the_deadline_with_the_real_client(tmp_path, 
     assert not caller.is_alive(), f"still resubmitting the dry run after 10 s ({stub.inserts} sent)"
     assert time.monotonic() - started < 4.0
     assert statuses(outcome["result"]) == [("unavailable", "deadline"), ("unavailable", "deadline")]
+    assert outcome["result"]["runtime_state"] == "answers_unavailable"  # never resubmitted past its own deadline
     assert stub.inserts >= 1

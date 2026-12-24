@@ -1,4 +1,5 @@
-"""Answers to data-team questions (`answer_question`): validation, the answer record and its stdout emitter.
+"""Answers to data-team questions: `answer_question`'s validation, the answer record and its stdout emitter, and the
+two fixed reads list_questions and get_question make of the answers.
 
 The gateway holds no BigQuery write permission anywhere. An accepted answer is one flattened JSON line that
 `emit_answer_line` writes straight to the process's stdout under a lock, never through `logging` (whose handlers
@@ -15,6 +16,15 @@ Who answered is one of three `identity_basis` values, never more than the deploy
 - `shared_key`: a static key a whole team may share. A typed `respondent_name` is required, and every answer stays
   (append-only): nobody on the key can replace a colleague's answer.
 - `anonymous`: `questions.requester_identity: none`. Only `client` and `actor_groups` are kept; a name is refused.
+
+Reading answers back, both reads of `v_question_answers_public`, parameterized and capped:
+
+- Query 1 (`summary_sql`), the impersonal summary: every answer to every configured question, without the
+  explanation (the SQL never names it). One read serves every caller for `questions.read_cache_s`; each caller then
+  sees only the questions it may see (`answer_state`, `prior_answers`). The owner token is matched in memory to set
+  `caller_has_answered` and never returned. A read that fails reads as `answers_unavailable`, never as zero answers.
+- Query 2 (`own_answer_sql`), never cached and only for an OAuth caller: its newest answer, the explanation masked in
+  SQL to its own owner token (`caller_latest_answer`), however many colleagues answered since.
 
 Nothing here imports the MCP SDK, so the CLI and the config loader can use it.
 """
@@ -52,8 +62,9 @@ OTHER_CHOICE = "__other__"
 OTHER_LABEL = "Other"
 MIN_EXPLANATION_CHARS = 10
 MAX_EXPLANATION_CHARS = 2000
-# An explanation's size as escaped JSON (12 bytes per astral character), so the caller's own answer always fits a
-# get_question result beside the question's 24 KiB authored part.
+# What an explanation may add to a tool result (`explanation_wire_bytes`: both copies a result carries), measured as
+# the question's authored budget is, so the caller's own answer and the authored part together take at most 48 KiB
+# of get_question's 64 KiB and metric rows always have room.
 MAX_EXPLANATION_WIRE_BYTES = 24 * 1024
 MAX_RESPONDENT_NAME_CHARS = 60
 MAX_MARKS_PER_BASE = 2
@@ -147,8 +158,10 @@ def normalize_respondent_name(raw: str) -> str:
 
 
 def explanation_wire_bytes(text: str) -> int:
-    """Bytes `text` takes as an escaped JSON string (ASCII escapes, the largest any transport writes)."""
-    return len(json.dumps(text, ensure_ascii=True))
+    """Bytes `text` adds to a tool result with ASCII escapes (the largest any transport writes): once as a JSON string
+    in structuredContent and once inside the escaped JSON text block, where its quotes are escaped again. An emoji
+    takes 24 bytes, other non-ASCII text 12, ASCII 2."""
+    return len(json.dumps(text, ensure_ascii=True)) + len(json.dumps(json.dumps(text, ensure_ascii=False))) - 2
 
 
 def _screened(text: str) -> str:
@@ -160,7 +173,7 @@ def _screened(text: str) -> str:
 def clean_explanation(raw: str) -> str:
     """`raw` as an answer records it: control, bidi and tag characters removed, NFC, white space folded to single
     spaces. Refused when it looks like a pasted table (4 or more tabs or pipes, counted before folding), takes more
-    than MAX_EXPLANATION_WIRE_BYTES as JSON, is longer than MAX_EXPLANATION_CHARS, has fewer than
+    than MAX_EXPLANATION_WIRE_BYTES in a tool result, is longer than MAX_EXPLANATION_CHARS, has fewer than
     MIN_EXPLANATION_CHARS visible characters, or holds a secret or an email address (both checked after folding and
     after removing invisible characters)."""
     if not isinstance(raw, str):
@@ -172,8 +185,8 @@ def clean_explanation(raw: str) -> str:
     text = _WHITESPACE_RUN.sub(" ", unicodedata.normalize("NFC", sanitize_control_and_bidi(raw))).strip()
     if explanation_wire_bytes(text) > MAX_EXPLANATION_WIRE_BYTES:
         raise AnswerRejected(
-            f"`explanation` takes more than {MAX_EXPLANATION_WIRE_BYTES} bytes as JSON; shorten it (emoji and "
-            "non-Latin text count up to 12 bytes per character)."
+            f"`explanation` takes more than {MAX_EXPLANATION_WIRE_BYTES} bytes in a tool result; shorten it (an "
+            "emoji counts 24 bytes, other non-ASCII characters 12, ASCII 2)."
         )
     if len(text) > MAX_EXPLANATION_CHARS:
         raise AnswerRejected(f"`explanation` exceeds {MAX_EXPLANATION_CHARS} characters.")
@@ -372,3 +385,167 @@ def emit_schema_init(config: GatewayConfig) -> bool:
         return False
     emit_answer_line(schema_init_record(config))
     return True
+
+
+# --- Reading answers back -------------------------------------------------------------------------------------------
+#
+# The gateway reads answers only from `<billing>.<questions.read_dataset>.v_question_answers_public`, with two fixed
+# queries. The summary (query 1) is the same for every caller: it names no explanation, is cached for
+# `questions.read_cache_s`, and is filtered to the caller's visible questions afterwards; owner tokens are matched
+# here and never returned. The own-answer read (query 2) runs uncached for an OAuth caller alone and returns its own
+# explanation, masked in SQL by its owner token.
+
+PUBLIC_VIEW = "v_question_answers_public"
+PRIOR_ANSWERS_LIMIT = 20
+SUMMARY_MAX_ROWS = 10_000  # the newest answers across every configured question
+_OWNER_TOKEN = re.compile(r"ot_[0-9a-f]{24}")
+_ANSWER_ID = re.compile(r"ans_[0-9a-f]{24}")
+_REVISION = re.compile(REVISION_PATTERN.strip("^$"))
+_CHOICE = re.compile(CHOICE_ID_PATTERN.strip("^$"))
+
+
+def public_view(config: GatewayConfig) -> str:
+    """`project.dataset.v_question_answers_public`, the only answers table the gateway reads."""
+    return f"{config.billing_project}.{config.questions_config.read_dataset}.{PUBLIC_VIEW}"
+
+
+def summary_sql(config: GatewayConfig) -> str:
+    """Query 1: every caller's impersonal answer summary for `@question_ids`. It never names `explanation`."""
+    return (
+        "SELECT timestamp, answer_id, question_id, question_revision, choice_id, self_reported_name, identity_basis, "
+        f"owner_token\nFROM `{public_view(config)}`\nWHERE question_id IN UNNEST(@question_ids)\n"
+        f"ORDER BY timestamp DESC, answer_id DESC\nLIMIT {SUMMARY_MAX_ROWS}"
+    )
+
+
+def own_answer_sql(config: GatewayConfig) -> str:
+    """Query 2: one OAuth caller's newest answer to `@question_id`, explanation included only under its own token."""
+    return (
+        "SELECT answer_id, question_revision, choice_id, self_reported_name, timestamp, "
+        "IF(owner_token = @owner_token, explanation, NULL) AS explanation\n"
+        f"FROM `{public_view(config)}`\nWHERE question_id = @question_id AND owner_token = @owner_token\n"
+        "ORDER BY timestamp DESC, answer_id DESC\nLIMIT 1"
+    )
+
+
+def _utc_iso(value: Any) -> str | None:
+    if isinstance(value, dt.datetime):
+        moment = value if value.tzinfo else value.replace(tzinfo=dt.timezone.utc)
+        return moment.astimezone(dt.timezone.utc).isoformat().replace("+00:00", "Z")
+    if isinstance(value, str):
+        try:
+            return _utc_iso(dt.datetime.fromisoformat(value.replace("Z", "+00:00")))
+        except ValueError:
+            return None
+    return None
+
+
+def _shown_name(value: Any) -> str:
+    """A respondent name as returned: names were checked when written, but the warehouse is not trusted to keep them
+    so, so controls and invisible characters are removed and the length is capped again."""
+    if not isinstance(value, str):
+        return ""
+    return INVISIBLE_CHARACTERS.sub("", sanitize_control_and_bidi(value)).strip()[:MAX_RESPONDENT_NAME_CHARS]
+
+
+@dataclass(frozen=True)
+class AnswerRow:
+    """One row of query 1. `owner_token` stays inside the gateway: it is matched, never returned."""
+
+    answered_at_utc: str
+    answer_id: str
+    question_id: str
+    revision: str
+    choice_id: str
+    respondent_name: str
+    identity_basis: str
+    owner_token: str
+
+
+def parse_answer_rows(rows: list[Mapping[str, Any]], question_ids: set[str]) -> list[AnswerRow]:
+    """Query 1's rows for configured questions, newest first; a row of any other shape is skipped."""
+    parsed = []
+    for row in rows:
+        answered_at = _utc_iso(row.get("timestamp"))
+        answer_id, question_id = row.get("answer_id"), row.get("question_id")
+        revision, choice_id, basis = row.get("question_revision"), row.get("choice_id"), row.get("identity_basis")
+        if (
+            answered_at is None or question_id not in question_ids or basis not in IDENTITY_BASES
+            or not isinstance(answer_id, str) or not _ANSWER_ID.fullmatch(answer_id)
+            or not isinstance(revision, str) or not _REVISION.fullmatch(revision)
+            or not isinstance(choice_id, str) or not _CHOICE.fullmatch(choice_id)
+        ):
+            continue
+        token = row.get("owner_token")
+        parsed.append(AnswerRow(
+            answered_at, answer_id, question_id, revision, choice_id, _shown_name(row.get("self_reported_name")),
+            basis, token if basis == "oauth" and isinstance(token, str) and _OWNER_TOKEN.fullmatch(token) else "",
+        ))
+    parsed.sort(key=lambda r: (r.answered_at_utc, r.answer_id), reverse=True)
+    return parsed
+
+
+def caller_owner_token(config: GatewayConfig, question_id: str, actor_id: str) -> str:
+    """The caller's owner token for `question_id` when its answers are `oauth` ones and a salt is configured; else
+    "" (a shared key or an anonymous caller never has one, so it never reads an explanation back)."""
+    if identity_basis(config.questions_config.requester_identity, actor_id) != "oauth":
+        return ""
+    try:
+        return owner_token(config.telemetry.actor_hash_salt, question_id, actor_id)
+    except OwnerTokenUnavailable:
+        return ""
+
+
+def answer_state(question: QuestionEntry, rows: list[AnswerRow] | None, token: str) -> dict[str, Any]:
+    """The live answer fields of one question for one caller. `rows` are this question's rows of query 1, or None
+    when the summary could not be read: then the state is `answers_unavailable`, never a count of zero."""
+    closed = question.status != "open"
+    if rows is None:
+        return {"answers_status": "unavailable", "runtime_state": question.status if closed else "answers_unavailable"}
+    current = [row for row in rows if row.revision == question.revision]
+    state = question.status if closed else (
+        "answered" if current else "needs_reconfirmation" if rows else "awaiting_answer"
+    )
+    return {
+        "answers_status": "ok", "runtime_state": state, "answer_count": len(current),
+        "caller_has_answered": bool(token) and any(row.owner_token == token for row in rows),
+    }
+
+
+def prior_answers(question: QuestionEntry, rows: list[AnswerRow]) -> list[dict[str, Any]]:
+    """This question's answers as get_question previews them, newest first: no explanation, no owner token."""
+    shown = []
+    for row in rows[:PRIOR_ANSWERS_LIMIT]:
+        item: dict[str, Any] = {"answer_id": row.answer_id, "choice_id": row.choice_id}
+        if row.respondent_name:
+            item["self_reported_name"] = row.respondent_name
+        item.update(
+            identity_basis=row.identity_basis, question_revision=row.revision, answered_at_utc=row.answered_at_utc,
+            stale_for_current_revision=row.revision != question.revision,
+        )
+        shown.append(item)
+    return shown
+
+
+def own_answer(question: QuestionEntry, row: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Query 2's row as `caller_latest_answer`, or None when it is not a well-formed answer. The explanation is cleaned
+    again and left out if it no longer fits its 24 KiB budget."""
+    answered_at = _utc_iso(row.get("timestamp"))
+    answer_id, revision, choice_id = row.get("answer_id"), row.get("question_revision"), row.get("choice_id")
+    if (
+        answered_at is None or not isinstance(answer_id, str) or not _ANSWER_ID.fullmatch(answer_id)
+        or not isinstance(revision, str) or not _REVISION.fullmatch(revision)
+        or not isinstance(choice_id, str) or not _CHOICE.fullmatch(choice_id)
+    ):
+        return None
+    out: dict[str, Any] = {"answer_id": answer_id, "choice_id": choice_id}
+    if name := _shown_name(row.get("self_reported_name")):
+        out["self_reported_name"] = name
+    out.update(question_revision=revision, answered_at_utc=answered_at,
+               stale_for_current_revision=revision != question.revision)
+    explanation = row.get("explanation")
+    if isinstance(explanation, str):
+        text = sanitize_control_and_bidi(explanation)
+        if explanation_wire_bytes(text) <= MAX_EXPLANATION_WIRE_BYTES:
+            out["explanation"] = text
+    return out

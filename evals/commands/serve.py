@@ -72,6 +72,7 @@ def _in_sink_scope(app: Any, client: Any) -> Any:
 def eval_gateway(groups: list[str], now_utc: dt.datetime | None = None) -> Iterator[tuple[object, str, object]]:
     """(ASGI app, bearer key, LocalBigQueryClient) for the eval estate; real BigQuery clients are refused meanwhile."""
     import refdesk.server
+    from evals.warehouse import sink
     from evals.warehouse.catalog import materialize_estate
     from evals.warehouse.client import LocalBigQueryClient
     from refdesk.config import load_gateway_config
@@ -83,6 +84,7 @@ def eval_gateway(groups: list[str], now_utc: dt.datetime | None = None) -> Itera
         tempfile.TemporaryDirectory(prefix="refdesk-eval-") as tmp,
         mock.patch.object(bigquery, "Client", _no_real_bigquery),
         mock.patch.object(refdesk.server, "datetime", _frozen_datetime(now)),
+        sink.answer_lines_to_sink(),
     ):
         config = load_gateway_config(materialize_estate(Path(tmp) / "estate", now))
         client = LocalBigQueryClient(now_utc=now)

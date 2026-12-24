@@ -6,13 +6,15 @@ warehouse cannot follow breaks the eval tests instead of silently diverging.
 """
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import datetime as dt
 import json
 import logging
 import re
+import sys
 import threading
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -349,6 +351,47 @@ class SinkHandler(logging.Handler):
             timestamp, insert_id = self._next_row()
             insert_event(self._con, self._billing, dataset, timestamp=timestamp, insert_id=insert_id,
                          payload=payload, call_id=self._call_id())
+
+
+class _StdoutLines:
+    """`sys.stdout` as `refdesk.question_answers` writes to it in the harness: each line (an answer to a data-team
+    question, or the startup schema record, never sent through `logging`) is logged on the `refdesk` logger, so the
+    sink handlers file it as Cloud Logging files a Cloud Run container's stdout and trial recorders see it. Nothing
+    reaches the real stdout. Writes arrive under `question_answers`' own lock, one whole line at a time."""
+
+    def __init__(self) -> None:
+        self._pending = ""
+
+    def write(self, text: str) -> int:
+        *lines, self._pending = (self._pending + text).split("\n")
+        for line in lines:
+            if line:
+                logging.getLogger(LOGGER_NAME).info(line)
+        return len(text)
+
+    def flush(self) -> None:
+        pass
+
+
+class _SysWithStdout:
+    """`sys`, with `stdout` replaced."""
+
+    def __init__(self, stdout: _StdoutLines) -> None:
+        self.stdout = stdout
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(sys, name)
+
+
+@contextlib.contextmanager
+def answer_lines_to_sink() -> Iterator[None]:
+    """Route the gateway's direct stdout lines into the log sinks while the block runs (see `_StdoutLines`)."""
+    from unittest import mock
+
+    from refdesk import question_answers
+
+    with mock.patch.object(question_answers, "sys", _SysWithStdout(_StdoutLines())):
+        yield
 
 
 @dataclass(frozen=True)

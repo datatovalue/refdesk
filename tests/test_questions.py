@@ -74,6 +74,8 @@ RESOLUTION = {
     "changed_refs": ["contracts/commerce/orders_daily.odcs.yaml"],
 }
 SUMMARY_FIELDS = {"id", "status", "revision", "created_at", "prompt", "who_can_answer", "issue", "issue_url"}
+ANSWER_FIELDS = {"answers_status", "runtime_state", "answer_count", "caller_has_answered"}  # the live answer state
+ANSWERS_VIEW = "v_question_answers_public"  # the read-back view every answers read names
 THIRD_METRIC = {
     "id": "zz_weekly_revenue", "title": "Weekly net revenue for country ZZ", "metric": "net_revenue",
     "start_date": "2026-09-28", "end_date": "2026-10-11", "date_grain": "week",
@@ -346,6 +348,7 @@ class Scripted:
         self.dry_kwargs: list[dict[str, Any]] = []
         self.metadata_kwargs: list[dict[str, Any]] = []
         self.jobs: list[SimpleNamespace] = []
+        self.answer_reads: list[str] = []
         self.lock = threading.Lock()
 
     def query(self, sql, job_config=None, **kwargs):
@@ -355,6 +358,9 @@ class Scripted:
             _slow_call(self.dry_delay, kwargs.get("timeout"))
             dry = self.inner.query(sql, job_config=job_config)
             return dry if self.scanned is None else _Proxy(dry, total_bytes_processed=self.scanned)
+        if ANSWERS_VIEW in sql:  # the answers read-back is its own capped job, outside the evidence script
+            self.answer_reads.append(sql)
+            return self.inner.query(sql, job_config=job_config)
         with self.lock:
             index = len(self.jobs)
             record = SimpleNamespace(sql=sql, config=job_config, kwargs=kwargs, start=time.monotonic(), end=None,
@@ -429,7 +435,9 @@ class _ShortFirstPage(Scripted):
 
     def query(self, sql, job_config=None, **kwargs):
         job = super().query(sql, job_config=job_config, **kwargs)
-        return job if job_config is not None and job_config.dry_run else _ShortFirstPageJob(job, self.client)
+        if (job_config is not None and job_config.dry_run) or ANSWERS_VIEW in sql:
+            return job
+        return _ShortFirstPageJob(job, self.client)
 
 
 def statuses(result: dict[str, Any]) -> list[tuple[str, str | None]]:
@@ -731,7 +739,7 @@ def test_list_questions_filters_by_status_and_the_resolved_window(tmp_path, froz
         assert [s["id"] for s in rt.list_questions("all")] == [QID, "q_recent", "q_dropped"]
         assert rt.get_question("q_old", run_evidence=False)["resolution"] == {**RESOLUTION, "decided_at": "2026-08-01"}
         open_summary = rt.list_questions()[0]
-        assert set(open_summary) == SUMMARY_FIELDS  # no answer counts
+        assert set(open_summary) == SUMMARY_FIELDS | ANSWER_FIELDS
         assert open_summary["issue_url"] == f"https://github.com/{ISSUE_REPO}/issues/112"
         with pytest.raises(ToolError):
             rt.list_questions("closed")
@@ -758,7 +766,7 @@ def test_list_questions_pages_with_a_cursor_bound_to_status_and_caller(tmp_path,
             reply = wire.call("list_questions", {"cursor": cursor} if cursor else {})
             content = structured(reply)
             assert result_bytes(reply.message["result"]) <= MAX_RESULT_BYTES
-            assert all(set(item) <= SUMMARY_FIELDS for item in content["questions"])  # no answer counts
+            assert all(set(item) <= SUMMARY_FIELDS | ANSWER_FIELDS for item in content["questions"])
             seen += [item["id"] for item in content["questions"]]
             pages += 1
             cursor = content.get("next_cursor") or ""
@@ -952,7 +960,7 @@ def test_selectors_scope_the_question_tools(version):
         assert content["evidence_status"] == "skipped_by_selector"
         assert [m["id"] for m in content["evidence"]["metrics"]] == ["zz_daily_revenue", "total_daily_revenue"]
         assert all("status" not in m for m in content["evidence"]["metrics"])
-        assert bq.job_configs == [] and bq.executed_sql == []
+        assert [sql for _, sql in bq.executed_sql if ANSWERS_VIEW not in sql] == []  # no metric ran
         assert [item["id"] for item in structured(scoped.call("list_questions"))["questions"]] == [QID]
 
 

@@ -331,6 +331,21 @@ Proves the [deny-only views](#deny-only-curated-flat-views) above hold for the i
 
 An integer-range partitioned view (no range follows from the contract), an undeclared or ambiguous `--view`, no view at all, a `--forbid-table` that is not a fully qualified name and a BigQuery client it cannot build are `INDETERMINATE` findings too. Errors appear as their type and BigQuery reason code, never their message. An empty `--groups` is a usage error. Exit `0` only when every check passed, `2` on any `FAIL`, `1` otherwise.
 
+
+With entries in `questions.yaml`, or with `--check-questions`, it also checks the answers storage of [data-team questions](/docs/feedback-and-triage/#storage-two-datasets-and-two-terraform-stages), as `questions` checks. Run it after Stage 2 (`create_question_views`):
+
+| Outcome | Result |
+| --- | --- |
+| neither `questions.dataset` nor `questions.read_dataset` of the billing project is in `allowed_datasets` or `authorized_view_upstream_datasets` | `PASS` `questions_datasets_unserved` |
+| one of them is | `FAIL` `questions_dataset_served` |
+| `v_question_answers_public` read in both phases | `PASS` `answers_view_readable` |
+| `v_question_answers_public` denied in either phase | `FAIL` `answers_view_unreadable`: answers read back as unavailable |
+| the sink table `run_googleapis_com_stdout`, `v_question_answers_latest` or `v_question_respondents` denied in both phases | `PASS` `answers_table_denied` |
+| any of those three read in either phase | `FAIL` `answers_table_readable`: the gateway could read explanations, emails or actor ids |
+| any other error | `INDETERMINATE` `probe_error` |
+
+All four also go through the gateway's gates as `gateway` checks, which must refuse them. When the dry run finds no `v_question_answers_public`, Stage 2 is pending: that is a warning, never a check.
+
 Then, for each dataset in `bigquery.authorized_view_upstream_datasets`, it checks whether the same identity can read the metadata `run_query` and `run_metric` need for `data_as_of_utc`: `tables.get` on each base table found behind a view in that dataset, or `datasets.get` when this run found none there. Both are read-only metadata calls that bill nothing, and none is made when no upstream dataset is configured. A denial does not break isolation, so it is a warning, never a check, and the exit code stays as above. A refused `tables.get` names the table: without `roles/bigquery.metadataViewer` there, `data_as_of_utc` is null for views over it:
 
 ```text

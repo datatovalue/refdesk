@@ -22,7 +22,9 @@ TYPES = frozenset({"DATE", "STRING", "INT64", "NUMERIC", "FLOAT64", "BOOL", "TIM
 _FIXED_WIDTH = {"DATE": 8, "INT64": 8, "FLOAT64": 8, "TIMESTAMP": 8, "NUMERIC": 16, "BOOL": 1}
 _DEFAULT_STRING_WIDTH = 12
 # What the gateway reads from a materialised estate; warehouse, seed, history and registry files stay behind.
-_GATEWAY_PARTS = ("gateway.yaml", "stringline.yaml", "CODEOWNERS", "org", "contracts", "semantic", "context", "policies")
+_GATEWAY_PARTS = (
+    "gateway.yaml", "stringline.yaml", "questions.yaml", "CODEOWNERS", "org", "contracts", "semantic", "context", "policies",
+)
 
 
 @dataclass(frozen=True)

@@ -113,7 +113,10 @@ def test_absent_shipped_yaml_leaves_list_tables_and_its_description_unchanged(fr
     cfg = load_gateway_config(tmp_path / "estate" / "gateway.yaml")
     assert cfg.shipped == ()
     with _caller(groups=MARKETING):
-        assert set(GatewayRuntime(cfg, bq_client=FakeBQClient()).list_tables()) == {"estate_notes", "tables"}
+        # open_questions is the example's open question (questions.yaml), not a shipped change
+        assert set(GatewayRuntime(cfg, bq_client=FakeBQClient()).list_tables()) == {
+            "estate_notes", "tables", "open_questions",
+        }
     mcp, _ = create_mcp_server(cfg, bq_client=FakeBQClient())
     description = {t.name: t.description for t in mcp._tool_manager.list_tools()}["list_tables"]
     assert "whats_new" not in description

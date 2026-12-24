@@ -28,6 +28,7 @@ from evals.harness.clock import freeze
 from evals.harness.recorder import RecorderMiddleware, TrialRecorder
 from evals.harness.trace import Trace, Turn
 from evals.warehouse.catalog import ESTATE_DIR, materialize_estate
+from evals.warehouse import sink
 from evals.warehouse.client import HarnessFault, LocalBigQueryClient
 from evals.warehouse.transpile import parse_bigquery
 from refdesk.config import load_gateway_config
@@ -231,6 +232,7 @@ class World:
             self.baseline_config = self.config
             self.bq = LocalBigQueryClient(now_utc=self.now_utc, estate_dir=self.estate_dir, fault_sink=self._fault)
             stack.callback(self.bq.close)
+            stack.enter_context(sink.answer_lines_to_sink())
             self._startup_canary()
             self._reset()
             self.bq.attach_logging()

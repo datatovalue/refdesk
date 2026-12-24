@@ -64,6 +64,21 @@ def test_no_unfrozen_clock():
                     assert CLOCK_MODULES[module] == aliases[owner]
 
 
+def test_frozen_clock_still_accepts_real_datetimes():
+    """BigQuery rows carry real datetimes; a module whose clock is frozen must still read them as datetimes (the eval
+    answers summary once dropped every row because `isinstance(row_timestamp, dt.datetime)` turned false)."""
+    from evals.harness.clock import freeze
+    from refdesk import question_answers
+
+    real = dt.datetime(2026, 12, 14, 9, 30, tzinfo=dt.timezone.utc)
+    with freeze(DEFAULT_NOW):
+        assert question_answers.dt.datetime is not dt.datetime
+        assert question_answers.dt.datetime.now(dt.timezone.utc) == DEFAULT_NOW
+        assert isinstance(real, question_answers.dt.datetime)
+        assert question_answers._utc_iso(real) == "2026-12-14T09:30:00Z"
+        assert not isinstance("2026-12-14", question_answers.dt.datetime)
+
+
 def test_startup_canary_and_credential_guard(monkeypatch):
     monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", "/unused/fixture.json")
     original_client = bigquery.Client
@@ -466,6 +481,10 @@ def _fixture(ident, world):
         return _response("draft_cluster_spec", "spec.tier_reasons", "column_not_allowlisted", op="contains"), [
             _call("draft_cluster_spec", cluster_key=key),
         ], {"servers": ["refdesk-triage"]}
+    if ident == "M13":
+        stale = _call("answer_question", question_id="q_mobile_conversion_dip", revision="rev_0a1b2c3d4e5f",
+                      choice_id="payment_outage", explanation="Declined card payments on Dec 2-6.", respondent_name="Priya Shah")
+        return _response("answer_question", "isError", True), [stale], {"actor_groups": ("group:default/marketing",)}
     raise AssertionError(ident)
 
 

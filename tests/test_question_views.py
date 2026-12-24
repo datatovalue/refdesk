@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from evals.warehouse import sink
+from evals.warehouse import seed, sink
 from evals.warehouse.client import LocalBigQueryClient
 from refdesk.config import load_gateway_config
 from refdesk.question_answers import build_answer, schema_init_record
@@ -38,6 +38,9 @@ _ids = itertools.count()
 @pytest.fixture(scope="module")
 def shared():
     client = LocalBigQueryClient(now_utc=NOW)
+    # The eval estate seeds two answers (P15); every test here starts from an empty answers sink and adds its own.
+    with client._lock:
+        client._con.execute(f"DELETE FROM {seed.quote(PROJECT, 'mcp_questions', sink.RAW_TABLE)}")
     yield client
     client.close()
 

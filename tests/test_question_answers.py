@@ -366,9 +366,15 @@ def test_names_refuse_anything_else(raw, message):
 
 # --- Explanations ---------------------------------------------------------------------------------------------------
 
-def test_an_explanation_of_2000_emoji_fits_its_24_kib_wire_cap(capsys):
-    text = EMOJI * 2000
-    assert len(json.dumps(text)) == 24_002 <= 24 * 1024
+def wire_bytes(text: str) -> int:
+    """What `text` adds to a tool result, spelled out: once as escaped JSON in structuredContent, once inside the
+    text block's escaped JSON, where its own two quotes take 2 bytes each."""
+    return len(json.dumps(text)) + len(json.dumps(text)) - 2 + 4
+
+
+def test_an_explanation_of_1023_emoji_fits_its_24_kib_wire_cap(capsys):
+    text = EMOJI * 1023  # 24 bytes each: 12 in structuredContent, 12 in the text block
+    assert wire_bytes(text) == 24 * 1023 + 6 == 24_558 <= 24 * 1024
     with caller():
         answer(runtime(), explanation=text, respondent_name="Web Ops")
     assert answers_in(capsys.readouterr().out)[0]["explanation"] == text
@@ -377,7 +383,9 @@ def test_an_explanation_of_2000_emoji_fits_its_24_kib_wire_cap(capsys):
 def test_the_wire_cap_and_the_length_cap_each_refuse(capsys):
     rt = runtime()
     with caller():
-        refused(rt, r"takes more than 24576 bytes as JSON", explanation=EMOJI * 2049, respondent_name="Web Ops")
+        assert wire_bytes(EMOJI * 1024) == 24_582 > 24 * 1024
+        refused(rt, r"takes more than 24576 bytes in a tool result", explanation=EMOJI * 1024,
+                respondent_name="Web Ops")
         refused(rt, r"exceeds 2000 characters", explanation=CJK * 2001, respondent_name="Web Ops")
         refused(rt, r"exceeds 2000 characters", explanation="a" * 2001, respondent_name="Web Ops")
         answer(rt, explanation=CJK * 2000, respondent_name="Web Ops")

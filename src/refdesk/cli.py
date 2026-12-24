@@ -22,6 +22,7 @@ from refdesk.evidence import (
     list_demand_clusters,
     list_feedback_inbox,
     probe_target_column,
+    query_rows,
     synthesize_from_inbox,
     synthesize_spec,
     synthesize_with_metadata,
@@ -387,6 +388,38 @@ def cmd_demand(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_questions(args: argparse.Namespace) -> int:
+    """questions.yaml with every answer that counts (read as a triage viewer), or with --share a data-free nudge."""
+    from google.api_core.exceptions import NotFound
+
+    from refdesk import question_report
+
+    cfg = _load_config(args, allow_invalid_metrics=True)
+    if not cfg.questions:
+        print("refdesk questions: no questions are configured (questions.yaml next to gateway.yaml).", file=sys.stderr)
+        return 1
+    if args.share:  # authored text only: no BigQuery read, so nothing an answer said can leak into the nudge
+        for note in question_report.share_notes(cfg):
+            print(f"Note: {note}", file=sys.stderr)
+        sys.stdout.write(question_report.render_share(cfg))
+        return 0
+    ids = sorted(question.id for question in cfg.questions)
+    try:
+        rows = query_rows(
+            _bq(cfg), cfg, question_report.latest_answers_sql(cfg),
+            [bigquery.ArrayQueryParameter("question_ids", "STRING", ids)],
+        )
+    except NotFound:
+        print(f"refdesk questions: {question_report.missing_view_message(cfg)}", file=sys.stderr)
+        return 1
+    report = question_report.build_report(cfg, rows, args.status)
+    if args.format == "json":
+        print(json.dumps(jsonable(report), indent=2, ensure_ascii=False))
+    else:
+        sys.stdout.write(question_report.render_table(report))
+    return 0
+
+
 def cmd_spec(args: argparse.Namespace) -> int:
     from refdesk import issues
 
@@ -568,7 +601,8 @@ def cmd_verify_isolation(args: argparse.Namespace) -> int:
     """Read-only: prove each declared view is readable while the physical tables behind it (found from the view's
     own dry run and job, so a snapshot swap is followed) are refused by BigQuery IAM and by the gateway's guard, for
     every group the estate names and each `--groups` group. Then warn, without changing the exit code, about each
-    `authorized_view_upstream_datasets` entry whose metadata it cannot read (no `data_as_of_utc` for those views)."""
+    `authorized_view_upstream_datasets` entry whose metadata it cannot read (no `data_as_of_utc` for those views).
+    With questions configured, or --check-questions, also prove the answers storage isolated (`question_checks`)."""
     from refdesk import verify_isolation
 
     cfg = _load_config(args)
@@ -583,6 +617,10 @@ def cmd_verify_isolation(args: argparse.Namespace) -> int:
             bq, cfg, views=args.view, forbid_tables=args.forbid_table, groups=extra,
         )
         warnings = verify_isolation.upstream_metadata_warnings(bq, cfg, checks)
+        if cfg.questions or args.check_questions:
+            answers_checks, answers_warnings = verify_isolation.question_checks(bq, cfg)
+            checks += answers_checks
+            warnings += answers_warnings
     code, report = verify_isolation.summarize(checks, verify_isolation.phase3_groups(cfg, extra), warnings)
     if args.json:
         for warning in warnings:  # the text report prints them itself
@@ -687,6 +725,23 @@ def main(argv: list[str] | None = None) -> None:
     p_demand.add_argument("--format", choices=["table", "json"], default="table")
     p_demand.set_defaults(func=cmd_demand)
 
+    p_q = sub.add_parser(
+        "questions", help="Show data-team questions with every answer that counts (run as a triage viewer), or a "
+        "data-free nudge with --share",
+    )
+    p_q.add_argument("--config", required=True)
+    p_q.add_argument(
+        "--status", choices=("open", "answered", "resolved", "dismissed", "all"), default="all",
+        help="Questions to show (answered: open with an answer to its current revision; default all)",
+    )
+    p_q.add_argument("--format", choices=("table", "json"), default="table")
+    p_q.add_argument(
+        "--share", action="store_true",
+        help="Print a ready-to-paste Slack or email nudge listing the open questions (ids, prompts, who can answer); "
+        "reads no answers",
+    )
+    p_q.set_defaults(func=cmd_questions)
+
     p_spec = sub.add_parser("spec", help="Build the spec v1 of a demand cluster or a feedback report")
     p_spec.add_argument("--config", required=True)
     spec_source = p_spec.add_mutually_exclusive_group(required=True)
@@ -786,6 +841,11 @@ def main(argv: list[str] | None = None) -> None:
         help="Comma-separated actor groups the guard also checks, besides every group the estate names (default "
              "groups, policy principals and unless groups)",
     )
+    p_vi.add_argument(
+        "--check-questions", action="store_true",
+        help="Also check the answers storage of data-team questions when no questions are configured yet (always "
+        "checked when they are)",
+    )
     p_vi.add_argument("--json", action="store_true", help="Print the report as JSON")
     p_vi.set_defaults(func=cmd_verify_isolation)
 
@@ -820,7 +880,7 @@ def main(argv: list[str] | None = None) -> None:
     p_srv.add_argument("--port", type=int, default=8765)
     p_srv.set_defaults(func=cmd_serve)
 
-    for p_bq in (p_ins, p_chk, p_triage, p_triage_mcp, p_demand, p_spec, p_sc, p_ns, p_tk, p_vt, p_vi, p_views):
+    for p_bq in (p_ins, p_chk, p_triage, p_triage_mcp, p_demand, p_q, p_spec, p_sc, p_ns, p_tk, p_vt, p_vi, p_views):
         p_bq.add_argument(
             "--billing-project",
             type=_billing_project_id,
