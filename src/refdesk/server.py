@@ -62,8 +62,15 @@ from refdesk.config import (
     load_gateway_config,
     physical_key,
 )
-from refdesk.feedback import RELATED_TABLE_INPUT_PATTERN, FeedbackRejected, RateLimiter, build_feedback_event
+from refdesk.feedback import (
+    FOLLOWS_UP_INPUT_PATTERN,
+    RELATED_TABLE_INPUT_PATTERN,
+    FeedbackRejected,
+    RateLimiter,
+    build_feedback_event,
+)
 from refdesk.mcp_common import (
+    CURSOR_MAX_CHARS,
     GATEWAY_TOOLSETS,
     MAX_ERROR_BYTES,
     MAX_RESULT_BYTES,
@@ -126,6 +133,7 @@ from refdesk.query_guard import (
     pin_current_date,
     sql_fingerprint,
 )
+from refdesk.gaps import GapEntry, active_gaps, gap_visible, matching_gaps, render_gap
 from refdesk.semantic import MAX_LOOKUP_QUERY_CHARS, SemanticEngine
 from refdesk.shipped import ShippedEntry, entry_table_key, entry_visible, render_entry_summary, visible_entries
 from refdesk.telemetry import (
@@ -535,6 +543,53 @@ def _with_cursor(result: dict[str, Any], next_cursor: str | None) -> dict[str, A
     return result
 
 
+def _fitting_gaps(
+    measured: dict[str, Any], gaps: list[dict[str, Any]], *, stamp_reserve: int, extra: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """The longest leading run of `gaps` for which `measured` with that run as `known_gaps` (and `extra` beside it)
+    stays within MAX_RESULT_BYTES as a tool result; empty when not even one gap fits. Gaps are optional context, so a
+    schema-valid gaps.yaml can trim them but never make a result too large."""
+    for count in range(len(gaps), 0, -1):
+        candidate = {**measured, "known_gaps": gaps[:count], **(extra or {})}
+        if estimate_tool_result_bytes(candidate, stamp_reserve=stamp_reserve) <= MAX_RESULT_BYTES:
+            return gaps[:count]
+    return []
+
+
+def _catalog_page_builder(
+    listing: dict[str, Any], *, stamp_reserve: int,
+) -> Callable[[list[dict[str, Any]], str | None], dict[str, Any]]:
+    """`page`'s builder for `list_tables`. After the resume offset is known (`prepare`), each page fits the longest
+    leading run of the listing's `known_gaps` beside that page's actual first table and the longest cursor, and reuses
+    that run for both empty sizing probes and the final payload so every remaining table that fits stays on the page.
+    The listing revision covers the full gap list, so a cursor stays valid when pages show different runs."""
+    gaps = listing.get("known_gaps") or []
+    base = {name: value for name, value in listing.items() if name != "known_gaps"}
+    page_gaps: list[dict[str, Any]] | None = None
+
+    def prepare(items: Sequence[dict[str, Any]], start: int) -> None:
+        nonlocal page_gaps
+        if not gaps:
+            page_gaps = []
+            return
+        first_table = [items[start]] if start < len(items) else []
+        page_gaps = _fitting_gaps(
+            {**base, "tables": first_table, "next_cursor": "x" * CURSOR_MAX_CHARS}, gaps, stamp_reserve=stamp_reserve,
+        )
+
+    def build(tables: list[dict[str, Any]], next_cursor: str | None) -> dict[str, Any]:
+        fitted = page_gaps if page_gaps is not None else _fitting_gaps(
+            {**base, "tables": tables[:1], "next_cursor": "x" * CURSOR_MAX_CHARS}, gaps, stamp_reserve=stamp_reserve,
+        )
+        result = {**base, "tables": tables}
+        if fitted:
+            result["known_gaps"] = fitted
+        return _with_cursor(result, next_cursor)
+
+    build.prepare = prepare  # type: ignore[attr-defined]
+    return build
+
+
 class _LazyEntries(Sequence):
     """Listing entries each built on first read, once: a `list_tables` page reads live BigQuery metadata only for the
     tables it measures, never for the unread rest of the catalog."""
@@ -565,10 +620,17 @@ class _Output(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+KNOWN_GAPS_DESCRIPTION = (
+    "Data gaps the data team already tracks (gaps.yaml): id, status, tables, and optionally entity, issue, issue_url "
+    "and remaining. Tell the user a gap is already tracked instead of filing it again."
+)
+
+
 class ListTablesOutput(_Output):
     estate_notes: str
     tables: list[dict[str, Any]]
     whats_new: list[dict[str, Any]] | None = None
+    known_gaps: list[dict[str, Any]] | None = Field(default=None, description=KNOWN_GAPS_DESCRIPTION)
     hint: str | None = None
     next_cursor: str | None = None
 
@@ -729,6 +791,8 @@ class ReportFeedbackOutput(_Output):
     feedback_id: str
     sovereignty_mode: str
     message: str
+    known_gaps: list[dict[str, Any]] | None = Field(default=None, description=KNOWN_GAPS_DESCRIPTION)
+    known_gaps_note: str | None = None  # only with known_gaps
 
 
 class GatewayRuntime:
@@ -1085,6 +1149,9 @@ class GatewayRuntime:
             listing["whats_new"] = whats_new
         if not builders:
             listing["hint"] = self._empty_catalog_hint(discovery_failed)
+        known_gaps = self._known_gaps(groups)  # every visible gap; each list_tables page shows the run that fits
+        if known_gaps:
+            listing["known_gaps"] = known_gaps
         return listing, _LazyEntries(builders)
 
     def _declared_catalog_entry(self, spec: TableSpec, groups: tuple[str, ...]) -> dict[str, Any]:
@@ -1154,7 +1221,7 @@ class GatewayRuntime:
     def _whats_new(self, groups: tuple[str, ...]) -> list[dict[str, Any]]:
         if not self.config.shipped:
             return []
-        visible_fq = {t.fq_name.lower() for t in self.policy.visible_tables(groups)}
+        visible_fq = self._visible_fq(groups)
         entries = visible_entries(
             self.config.shipped,
             today=datetime.now(timezone.utc).date(),
@@ -1171,6 +1238,23 @@ class GatewayRuntime:
             }
             for entry in entries
         ]
+
+    def _gap_visible(self, entry: GapEntry, groups: tuple[str, ...], visible_fq: set[str]) -> bool:
+        return gap_visible(
+            self.config, entry, groups, visible_fq, self.policy,
+            lambda metric: self.semantic.is_metric_visible(metric, groups),
+        )
+
+    def _visible_fq(self, groups: tuple[str, ...]) -> set[str]:
+        return {t.fq_name.lower() for t in self.policy.visible_tables(groups)}
+
+    def _known_gaps(self, groups: tuple[str, ...]) -> list[dict[str, Any]]:
+        """`gaps.yaml` entries not yet shipped whose every table this caller may read, at most 20."""
+        if not self.config.gaps:
+            return []
+        visible_fq = self._visible_fq(groups)
+        entries = active_gaps(self.config.gaps, lambda entry: self._gap_visible(entry, groups, visible_fq))
+        return [render_gap(entry, self.config.demand.issue_repo) for entry in entries]
 
     def describe_table(self, table: str) -> dict[str, Any]:
         groups = self._groups()
@@ -2235,6 +2319,7 @@ class GatewayRuntime:
         related_tables: list[str] | None = None,
         related_job_id: str = "",
         suggested_grain: str = "",
+        follows_up: str = "",
     ) -> dict[str, Any]:
         groups = self._groups()
         mode = self.config.feedback.requester_identity
@@ -2260,13 +2345,14 @@ class GatewayRuntime:
                 related_tables=related_tables,
                 related_job_id=related_job_id,
                 suggested_grain=suggested_grain,
+                follows_up=follows_up,
             )
         except FeedbackRejected as exc:
             raise ToolError(f"Feedback rejected: {exc}") from exc
 
         # Under `none` the ambient rid, trace and session ids must not be put back onto the record.
         self._log(lambda: payload.log_record, attach_context=mode != "none")
-        return {
+        result: dict[str, Any] = {
             "status": "submitted_to_client_gcp",
             "feedback_id": payload.feedback_id,
             "sovereignty_mode": self.config.feedback.sovereignty_mode,
@@ -2275,6 +2361,26 @@ class GatewayRuntime:
                 f"as {payload.feedback_id}. Delivery to BigQuery typically takes 1-2 minutes."
             ),
         }
+        if self.config.gaps:
+            data = payload.cloudevent["data"]  # the recorded, normalized values
+            visible_fq = self._visible_fq(groups)
+            matches = matching_gaps(
+                self.config, self.config.gaps, related_tables=data.get("related_tables", ()),
+                missing_entity=data.get("missing_entity", ""), stuck_metric=data.get("stuck_metric", ""),
+                is_visible=lambda entry: self._gap_visible(entry, groups, visible_fq), visible_fq=visible_fq,
+            )
+            note = {"known_gaps_note": (
+                "The data team may already track this (see known_gaps): check its tables and status with the user. "
+                "Their report was recorded either way and adds to the demand."
+            )}
+            # The report is already recorded: the receipt must always fit, so the gaps are trimmed, or left out.
+            fitted = _fitting_gaps(
+                result, [render_gap(entry, self.config.demand.issue_repo) for entry in matches],
+                stamp_reserve=self.stamp_reserve, extra=note,
+            )
+            if fitted:
+                result.update(known_gaps=fitted, **note)
+        return result
 
 
 def create_mcp_server(config: GatewayConfig, bq_client: Any | None = None, *, cursor_signer: CursorSigner | None = None):
@@ -2325,6 +2431,8 @@ def create_mcp_server(config: GatewayConfig, bq_client: Any | None = None, *, cu
                 tool=tool, params=params,
             )
             start = resume_offset(keys, decode_cursor(signer, cursor, tool=tool, binding=binding), str) if cursor else 0
+            if hasattr(build, "prepare"):
+                build.prepare(items, start)
             return tool_result(page(
                 items, start, build, stamp_reserve=reserve,
                 make_cursor=lambda end: encode_cursor(
@@ -2349,9 +2457,13 @@ def create_mcp_server(config: GatewayConfig, bq_client: Any | None = None, *, cu
             "List the tables this caller may query, with descriptions, freshness and estate notes. Start here; call "
             "describe_table before writing SQL."
             + (
+                " Mention `whats_new` items once, briefly; `known_gaps` are already tracked: say so, do not file them."
+                if config.shipped and config.gaps else
                 " When the result has `whats_new` (recently shipped data changes), mention those items to the user "
                 "once, briefly."
-                if config.shipped else ""
+                if config.shipped else
+                " When the result has `known_gaps`, tell the user those gaps are already tracked; do not file them again."
+                if config.gaps else ""
             )
         ),
     )
@@ -2363,7 +2475,7 @@ def create_mcp_server(config: GatewayConfig, bq_client: Any | None = None, *, cu
             header = {name: value for name, value in listing.items() if name != "tables"}
             return (  # keyed by the exact name: `curated.Orders` and `curated.orders` are two tables
                 entries, entries.keys, listing_revision([visible, header]),
-                lambda tables, next_cursor: _with_cursor({**listing, "tables": tables}, next_cursor),
+                _catalog_page_builder(listing, stamp_reserve=reserve),
             )
 
         return listing_page("list_tables", cursor, {}, discover)
@@ -2638,6 +2750,17 @@ def create_mcp_server(config: GatewayConfig, bq_client: Any | None = None, *, cu
             suggested_grain: Annotated[
                 str, Field(max_length=120, description="Grain the user needs, e.g. daily by country.")
             ] = "",
+            follows_up: Annotated[
+                str,
+                Field(
+                    max_length=64,
+                    pattern=FOLLOWS_UP_INPUT_PATTERN,
+                    description=(
+                        "Only when this adds to a request already filed: the first report's feedback_id (as "
+                        "report_feedback returned it), so all of them count as one request."
+                    ),
+                ),
+            ] = "",
         ) -> Annotated[CallToolResult, ReportFeedbackOutput]:
             return tool_result(rt.report_feedback(
                 kind=kind,
@@ -2651,6 +2774,7 @@ def create_mcp_server(config: GatewayConfig, bq_client: Any | None = None, *, cu
                 related_tables=related_tables,
                 related_job_id=related_job_id,
                 suggested_grain=suggested_grain,
+                follows_up=follows_up,
             ))
 
     @mcp.resource("guide://agent-skill")

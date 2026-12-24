@@ -37,6 +37,7 @@ from test_server_and_triage import ROOT, FakeBQClient
 import refdesk.server as server_module
 from refdesk import evidence, issues
 from refdesk.config import ColumnSpec, GatewayConfig, TableSpec, load_gateway_config
+from refdesk.gaps import GapEntry
 from refdesk.mcp_common import (
     MAX_ERROR_BYTES,
     StrictArgModelBase,
@@ -64,6 +65,11 @@ GATEWAY_PROFILES = {
     "feedback_off": replace(ACME, shipped=(), feedback=replace(ACME.feedback, enabled=False)),
     "email_identity": replace(ACME, shipped=(), feedback=replace(ACME.feedback, requester_identity="email")),
     "shipped": ACME,
+    # gaps.yaml with shipped.yaml: list_tables carries `known_gaps` beside `whats_new`.
+    "gaps": replace(ACME, gaps=(
+        GapEntry(id="weekly-net-revenue", status="partly_shipped", tables=("curated_mart.orders_daily",),
+                 entity="net_revenue", issue=8, remaining="Weekly grain by marketing channel is still missing."),
+    )),
     # No run_query; net_revenue runs through run_metric.
     "metrics_only": replace(
         ACME, shipped=(), disable_run_query=True,

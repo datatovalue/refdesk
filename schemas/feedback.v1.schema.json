@@ -49,6 +49,11 @@
         },
         "related_job_id": { "type": "string", "maxLength": 128 },
         "suggested_grain": { "type": "string", "maxLength": 120 },
+        "follows_up": {
+          "description": "The feedback_id of an earlier report this one follows up on; demand counts the linked reports as one request.",
+          "type": "string",
+          "pattern": "^fb_[0-9a-f]{12,32}$"
+        },
         "requester_email": {
           "description": "Verified email of an OAuth requester; present only under feedback.requester_identity: email.",
           "type": "string",

@@ -355,7 +355,7 @@ def calendar_predicate_sql(cond: exp.Expression, column: str) -> str:
     reject_inexact_numerics(probe, typed)
     where = rewrite_for_duckdb(probe, numeric_divisions(typed)).args["where"].this
     try:
-        return where.sql(dialect="duckdb", unsupported_level=ErrorLevel.RAISE)
+        return where.sql(dialect="duckdb", unsupported_level=ErrorLevel.RAISE, comments=False)
     except SqlglotError as exc:
         raise HarnessUnsupportedSQL(f"cannot write partition predicate for DuckDB: {exc}"[:500]) from exc
 
@@ -636,7 +636,9 @@ def to_duckdb(tree: exp.Expression, sources: Sequence[Source], numeric: frozense
     _order_recursive_ctes(duck)
     _name_anonymous_columns(duck)
     try:
-        return duck.sql(dialect="duckdb", unsupported_level=ErrorLevel.RAISE)
+        # No comments: DuckDB 2.0 misreads a non-ASCII string literal after a /* */ comment with an odd number of
+        # apostrophes, so `-- a report's key` before a TRIM would silently change what it removes.
+        return duck.sql(dialect="duckdb", unsupported_level=ErrorLevel.RAISE, comments=False)
     except SqlglotError as exc:
         raise HarnessUnsupportedSQL(f"sqlglot cannot write this query for DuckDB: {exc}"[:500]) from exc
 

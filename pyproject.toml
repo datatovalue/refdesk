@@ -56,6 +56,7 @@ refdesk = "refdesk.cli:main"
 path = "src/refdesk/__init__.py"
 
 [tool.hatch.build.targets.wheel]
+# Ships src/refdesk/_views/*.sql too: refdesk.views reads them from the installed package.
 packages = ["src/refdesk"]
 
 [tool.hatch.build.targets.wheel.force-include]

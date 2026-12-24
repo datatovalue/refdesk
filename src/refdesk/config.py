@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any
 import yaml
 
 if TYPE_CHECKING:
+    from refdesk.gaps import GapEntry
     from refdesk.shipped import ShippedEntry
 
 
@@ -351,8 +352,9 @@ class FeedbackConfig:
     """`requester_identity` decides who a feedback record names:
 
     - `hashed` (default): the pseudonymous `actor_id`, `rid` and `trace_id`, as for every other event.
-    - `none`: the feedback record carries no `actor_id`, `rid`, `trace_id`, `mcp_session_id` or `related_job_id`,
-      so it cannot be joined to request or query telemetry by key. `client` and `actor_groups` stay. The
+    - `none`: the feedback record carries no `actor_id`, `rid`, `trace_id`, `mcp_session_id`, `related_job_id` or
+      `follows_up`, so it cannot be joined to request or query telemetry by key, nor through an earlier identified
+      report it follows up. `client` and `actor_groups` stay. The
       `request` event of the same call still carries the actor and its time, so a time-based join remains.
     - `email`: as `hashed`, plus the verified email of an OAuth caller whose JWT carries `email_verified: true`.
       Static-key callers never have one. The email goes only into the feedback record.
@@ -500,6 +502,9 @@ class GatewayConfig:
     # never a way to serve one: SemanticEngine (so GatewayRuntime and `refdesk serve`) and spec-check run
     # `query_guard.check_executable_metrics` whatever this says. Not part of `config_digest`.
     allow_invalid_metrics: bool = False
+    # 0.4: `gaps.yaml` next to gateway.yaml, the gaps the data team already tracks; empty when absent. Always last, so
+    # no positional constructor call shifts.
+    gaps: tuple[GapEntry, ...] = ()
 
     def __post_init__(self) -> None:
         normalize_project_map(self.project_map, "bigquery.project_map")  # the loader's rules, for direct callers too
@@ -778,19 +783,28 @@ class _ProjectMapper:
         return rule if resource_id == rule.resource_id else dataclasses.replace(rule, resource_id=resource_id)
 
 
-def map_shipped_entries(entries: Iterable[ShippedEntry], project_map: dict[str, str]) -> tuple[ShippedEntry, ...]:
-    """`shipped.yaml` entries with each `project.dataset.table` in its mapped project, so they name the tables of a
-    config loaded with `project_map`; ValueError on one that already names a mapped target project. The loader, the
-    What's New notice, `notify-shipped` and `spec-check` all read entries through it."""
+def map_shipped_entries(
+    entries: Iterable[Any], project_map: dict[str, str], *, source: str = "shipped.yaml",
+) -> tuple[Any, ...]:
+    """`shipped.yaml` (or `gaps.yaml`) entries with each `project.dataset.table` in its mapped project, so they name
+    the tables of a config loaded with `project_map`; ValueError on one that already names a mapped target project.
+    A gap's `project.dataset.table.column` entity follows its table the same way.
+    The loader, the What's New notice, `notify-shipped` and `spec-check` all read entries through it."""
     if not project_map:
         return tuple(entries)
     mapper = _ProjectMapper(project_map)
-    return tuple(
-        dataclasses.replace(entry, tables=tuple(
-            mapper.table_ref(ref, f"shipped.yaml entry `{entry.id}` table") for ref in entry.tables
-        ))
-        for entry in entries
-    )
+
+    def mapped(entry: Any) -> Any:
+        changes: dict[str, Any] = {"tables": tuple(
+            mapper.table_ref(ref, f"{source} entry `{entry.id}` table") for ref in entry.tables
+        )}
+        entity = getattr(entry, "entity", "")
+        if entity.count(".") == 3:
+            table, column = entity.rsplit(".", 1)
+            changes["entity"] = f"{mapper.table_ref(table, f'{source} entry `{entry.id}` entity')}.{column}"
+        return dataclasses.replace(entry, **changes)
+
+    return tuple(mapped(entry) for entry in entries)
 
 
 def yaml_text(value: Any) -> str:
@@ -1180,7 +1194,7 @@ class ConfigLoadFacts:
 
 
 def load_gateway_config(config_path: str | Path, *, allow_invalid_metrics: bool = False) -> GatewayConfig:
-    """Load gateway.yaml, optionally merging a Stringline estate and the `shipped.yaml` next to it.
+    """Load gateway.yaml, optionally merging a Stringline estate and the `shipped.yaml` and `gaps.yaml` next to it.
 
     Fails closed on an executable metric `run_metric` cannot run, unless `allow_invalid_metrics` (for offline and triage
     commands, which list the invalid ones with `query_guard.validate_executable_metrics`; see
@@ -1192,6 +1206,7 @@ def load_gateway_config_with_meta(
     config_path: str | Path, *, allow_invalid_metrics: bool = False
 ) -> tuple[GatewayConfig, ConfigLoadFacts]:
     """`load_gateway_config`, plus facts about the same read of the files, so a caller never reads them twice."""
+    from refdesk.gaps import load_gaps
     from refdesk.shipped import load_shipped_with_status
     from refdesk.stringline_loader import PolicyParseError, load_stringline_estate
 
@@ -1345,6 +1360,7 @@ def load_gateway_config_with_meta(
     # Absent (or a dangling link) is valid and leaves What's New empty; a ledger that exists but cannot be validated
     # (a missing `shipped.v1` schema included) fails the load.
     shipped, shipped_missing = load_shipped_with_status(base_dir / "shipped.yaml")
+    gaps = load_gaps(base_dir / "gaps.yaml", missing_ok=True)
 
     if project_map:
         # Before any access check: every table, metric source, policy and shipped entry names its mapped project.
@@ -1357,6 +1373,7 @@ def load_gateway_config_with_meta(
         ]
         policies = [mapper.policy(rule) for rule in policies]
         shipped = map_shipped_entries(shipped, project_map)
+        gaps = map_shipped_entries(gaps, project_map, source="gaps.yaml")
 
     facts = ConfigLoadFacts(whats_new_configured="whats_new" in raw, shipped_missing=shipped_missing)
     return GatewayConfig(
@@ -1390,4 +1407,5 @@ def load_gateway_config_with_meta(
         shipped=shipped,
         project_map=project_map,
         allow_invalid_metrics=allow_invalid_metrics,
+        gaps=gaps,
     ), facts

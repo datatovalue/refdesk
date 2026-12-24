@@ -4,9 +4,9 @@ New entries are the `shipped.yaml` ids at the head commit that are absent at the
 objects (never the working tree). Visibility is judged against the gateway config and estate of that same head
 commit, extracted from git, so a checkout with other policies cannot widen what an announcement names. Messages
 come from `shipped.render_entry_summary` over validated identifiers; an entry whose tables are not visible to
-`default_groups` gets a generic sentence instead. Requester DMs re-derive every row's cluster key from the feedback
-itself and drop rows that do not match the entry, so a feedback id copied into `shipped.yaml` cannot route a
-message to an unrelated requester. Output and errors are counts, field paths and reason codes, never addresses or
+`default_groups` gets a generic sentence instead. Requester DMs use the cluster key `v_feedback_requesters` resolves
+for each report from the stored feedback (a follow-up by its root report) and drop rows that do not match the entry,
+so a feedback id copied into `shipped.yaml` cannot route a message to an unrelated requester. Output and errors are counts, field paths and reason codes, never addresses or
 file contents.
 """
 from __future__ import annotations
@@ -378,21 +378,15 @@ class _LookupFailed(Exception):
 
 
 def requester_recipients(entry: ShippedEntry, rows: list[dict[str, Any]], counts: Counter) -> list[str]:
-    """Valid addresses of `rows` whose feedback belongs to `entry`: the id is listed on the entry AND the cluster key
-    re-derived from the row's own feedback fields equals `entry.id`. Everything else is dropped and counted."""
+    """Valid addresses of `rows` whose feedback belongs to `entry`: the id is listed on the entry AND the row's
+    `cluster_key` equals `entry.id`. `v_feedback_requesters` resolves that key over every stored report as
+    `v_demand_clusters` does, so a follow-up counts under its root report even when the entry lists only the follow-up,
+    and never under its own key when its stored root is in another cluster. Everything else is dropped and counted."""
     listed = set(entry.feedback_ids)
     recipients: dict[str, str] = {}
     for row in rows:
         counts["requester_rows"] += 1
-        feedback_id = row.get("feedback_id")
-        try:
-            key = spec_mod.cluster_key(spec_mod.natural_key(
-                feedback_id=feedback_id, missing_entity=row.get("missing_entity"), stuck_metric=row.get("stuck_metric"),
-                related_tables=row.get("related_tables"),
-            ))
-        except (ValueError, AttributeError, TypeError):
-            key = None
-        if feedback_id not in listed or key != entry.id:
+        if row.get("feedback_id") not in listed or row.get("cluster_key") != entry.id:
             counts["dropped_cluster_mismatch"] += 1
             continue
         email = row.get("requester_email")
