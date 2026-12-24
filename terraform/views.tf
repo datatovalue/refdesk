@@ -591,3 +591,173 @@ resource "google_bigquery_table" "v_demand_clusters" {
     google_bigquery_table.v_recurring_queries,
   ]
 }
+
+# Data-team question answers (enable_questions && create_question_views): `refdesk views --print
+# --include-questions` serves the same SQL. Only v_question_answers_public, in mcp_questions_read, is authorized
+# on mcp_questions and readable by the gateway (questions.tf).
+
+locals {
+  question_views_sql = {
+    v_question_answers = <<-SQL
+      -- Every accepted answer the log sink exported, in every partition (answers to an open question never age out).
+      -- Export duplicates stay; v_question_answers_latest removes them. The startup __schema_init__ record is left out.
+      SELECT
+        timestamp,
+        JSON_VALUE(j, '$.answer_id') AS answer_id,
+        JSON_VALUE(j, '$.question_id') AS question_id,
+        JSON_VALUE(j, '$.question_revision') AS question_revision,
+        JSON_VALUE(j, '$.question_digest_at_submit') AS question_digest_at_submit,
+        JSON_VALUE(j, '$.choice_id') AS choice_id,
+        JSON_VALUE(j, '$.choice_label_snapshot') AS choice_label_snapshot,
+        JSON_VALUE(j, '$.explanation') AS explanation,
+        NULLIF(JSON_VALUE(j, '$.self_reported_name'), '') AS self_reported_name,
+        JSON_VALUE(j, '$.identity_basis') AS identity_basis,
+        NULLIF(JSON_VALUE(j, '$.owner_token'), '') AS owner_token,
+        NULLIF(JSON_VALUE(j, '$.requester_email'), '') AS requester_email,
+        JSON_VALUE(j, '$.client') AS client,
+        NULLIF(JSON_VALUE(j, '$.actor_id'), '') AS actor_id,
+        JSON_VALUE_ARRAY(j, '$.actor_groups') AS actor_groups,
+        NULLIF(JSON_VALUE(j, '$.rid'), '') AS rid,
+        NULLIF(JSON_VALUE(j, '$.trace_id'), '') AS trace_id
+      FROM (
+        SELECT timestamp, TO_JSON_STRING(jsonPayload) AS j
+        FROM `${var.billing_project_id}.mcp_questions.run_googleapis_com_stdout`
+      )
+      WHERE JSON_VALUE(j, '$.event') = 'question_answer'
+        AND JSON_VALUE(j, '$.answer_id') != '__schema_init__'
+    SQL
+
+    v_question_answers_latest = <<-SQL
+      -- The answers that count: one row per answer_id (export duplicates removed), then an OAuth caller's newest answer
+      -- per question replaces its earlier ones (latest timestamp, then answer_id). Shared-key and anonymous answers are
+      -- append-only: every one stays, so nobody on a shared key can replace a colleague's answer.
+      SELECT *
+      FROM (
+        SELECT *
+        FROM `${var.billing_project_id}.mcp_questions.v_question_answers`
+        QUALIFY ROW_NUMBER() OVER (PARTITION BY answer_id ORDER BY timestamp DESC) = 1
+      )
+      QUALIFY ROW_NUMBER() OVER (
+        PARTITION BY question_id, IF(identity_basis = 'oauth' AND actor_id IS NOT NULL, actor_id, answer_id)
+        ORDER BY timestamp DESC, answer_id DESC
+      ) = 1
+    SQL
+
+    v_question_respondents = <<-SQL
+      -- Maintainers only: the verified email of each respondent who has one (questions.requester_identity: email), with
+      -- their latest answer per question, for telling them how the question was resolved.
+      SELECT
+        timestamp,
+        question_id,
+        requester_email,
+        answer_id,
+        question_revision,
+        choice_id,
+        identity_basis
+      FROM `${var.billing_project_id}.mcp_questions.v_question_answers_latest`
+      WHERE requester_email IS NOT NULL AND requester_email != ''
+      QUALIFY ROW_NUMBER() OVER (PARTITION BY question_id, requester_email ORDER BY timestamp DESC, answer_id DESC) = 1
+    SQL
+
+    v_question_answers_public = <<-SQL
+      -- The one view the gateway reads, authorized on the private answers dataset. It reads the raw sink table directly
+      -- (one authorization hop), leaves out __schema_init__, keeps one row per answer_id and an OAuth caller's newest
+      -- answer per question (keyed by its per-question owner_token), and keeps every shared-key and anonymous answer. It
+      -- projects no email, actor or group column, and only OAuth answers keep their explanation: the
+      -- gateway returns that to its author alone.
+      SELECT
+        timestamp,
+        answer_id,
+        question_id,
+        question_revision,
+        question_digest_at_submit,
+        choice_id,
+        choice_label_snapshot,
+        self_reported_name,
+        identity_basis,
+        owner_token,
+        IF(identity_basis = 'oauth', explanation, NULL) AS explanation
+      FROM (
+        SELECT
+          timestamp,
+          JSON_VALUE(j, '$.answer_id') AS answer_id,
+          JSON_VALUE(j, '$.question_id') AS question_id,
+          JSON_VALUE(j, '$.question_revision') AS question_revision,
+          JSON_VALUE(j, '$.question_digest_at_submit') AS question_digest_at_submit,
+          JSON_VALUE(j, '$.choice_id') AS choice_id,
+          JSON_VALUE(j, '$.choice_label_snapshot') AS choice_label_snapshot,
+          JSON_VALUE(j, '$.explanation') AS explanation,
+          NULLIF(JSON_VALUE(j, '$.self_reported_name'), '') AS self_reported_name,
+          JSON_VALUE(j, '$.identity_basis') AS identity_basis,
+          NULLIF(JSON_VALUE(j, '$.owner_token'), '') AS owner_token
+        FROM (
+          SELECT timestamp, TO_JSON_STRING(jsonPayload) AS j
+          FROM `${var.billing_project_id}.mcp_questions.run_googleapis_com_stdout`
+        )
+        WHERE JSON_VALUE(j, '$.event') = 'question_answer'
+          AND JSON_VALUE(j, '$.answer_id') != '__schema_init__'
+        QUALIFY ROW_NUMBER() OVER (PARTITION BY JSON_VALUE(j, '$.answer_id') ORDER BY timestamp DESC) = 1
+      )
+      QUALIFY ROW_NUMBER() OVER (
+        PARTITION BY question_id, IF(identity_basis = 'oauth' AND owner_token IS NOT NULL, owner_token, answer_id)
+        ORDER BY timestamp DESC, answer_id DESC
+      ) = 1
+    SQL
+  }
+}
+
+resource "google_bigquery_table" "v_question_answers" {
+  count               = local.question_views_enabled ? 1 : 0
+  project             = var.billing_project_id
+  dataset_id          = google_bigquery_dataset.mcp_questions[0].dataset_id
+  table_id            = "v_question_answers"
+  deletion_protection = false
+
+  view {
+    query          = local.question_views_sql.v_question_answers
+    use_legacy_sql = false
+  }
+}
+
+resource "google_bigquery_table" "v_question_answers_latest" {
+  count               = local.question_views_enabled ? 1 : 0
+  project             = var.billing_project_id
+  dataset_id          = google_bigquery_dataset.mcp_questions[0].dataset_id
+  table_id            = "v_question_answers_latest"
+  deletion_protection = false
+
+  view {
+    query          = local.question_views_sql.v_question_answers_latest
+    use_legacy_sql = false
+  }
+
+  depends_on = [google_bigquery_table.v_question_answers]
+}
+
+resource "google_bigquery_table" "v_question_respondents" {
+  count               = local.question_views_enabled ? 1 : 0
+  project             = var.billing_project_id
+  dataset_id          = google_bigquery_dataset.mcp_questions[0].dataset_id
+  table_id            = "v_question_respondents"
+  deletion_protection = false
+
+  view {
+    query          = local.question_views_sql.v_question_respondents
+    use_legacy_sql = false
+  }
+
+  depends_on = [google_bigquery_table.v_question_answers_latest]
+}
+
+resource "google_bigquery_table" "v_question_answers_public" {
+  count               = local.question_views_enabled ? 1 : 0
+  project             = var.billing_project_id
+  dataset_id          = google_bigquery_dataset.mcp_questions_read[0].dataset_id
+  table_id            = "v_question_answers_public"
+  deletion_protection = false
+
+  view {
+    query          = local.question_views_sql.v_question_answers_public
+    use_legacy_sql = false
+  }
+}

@@ -592,13 +592,21 @@ def cmd_verify_isolation(args: argparse.Namespace) -> int:
 
 
 def cmd_views(args: argparse.Namespace) -> int:
-    billing_project = args.billing_project or load_gateway_config(
-        args.config, allow_invalid_metrics=True
-    ).billing_project
+    # The config is read for the billing project, and with --include-questions for questions.dataset/read_dataset.
+    config = (
+        load_gateway_config(args.config, allow_invalid_metrics=True)
+        if args.config and (not args.billing_project or args.include_questions) else None
+    )
+    billing_project = args.billing_project or config.billing_project
+    questions = config.questions_config if config else None
     try:
         sql = views_mod.create_view_statements(
             billing_project, telemetry_dataset=args.telemetry_dataset, feedback_dataset=args.feedback_dataset,
-            views=args.view or (),
+            views=args.view or (), include_questions=args.include_questions,
+            questions_dataset=args.questions_dataset or (questions.dataset if questions else
+                                                         views_mod.DEFAULT_QUESTIONS_DATASET),
+            questions_read_dataset=args.questions_read_dataset or (questions.read_dataset if questions else
+                                                                   views_mod.DEFAULT_QUESTIONS_READ_DATASET),
         )
     except ValueError as exc:
         print(f"refdesk views: {exc}", file=sys.stderr)
@@ -782,15 +790,27 @@ def main(argv: list[str] | None = None) -> None:
     p_vi.set_defaults(func=cmd_verify_isolation)
 
     p_views = sub.add_parser(
-        "views", help="Print CREATE OR REPLACE VIEW SQL for the telemetry and feedback views (what Terraform Stage 3 installs)"
+        "views", help="Print CREATE OR REPLACE VIEW SQL for the telemetry and feedback views (what Terraform Stage 3 "
+        "installs), and with --include-questions the four answers views"
     )
     p_views.add_argument("--config", help="gateway.yaml to read bigquery.billing_project from")
     p_views.add_argument("--print", action="store_true", help="Print the SQL to stdout (the default and only output)")
     p_views.add_argument("--telemetry-dataset", default=views_mod.DEFAULT_TELEMETRY_DATASET)
     p_views.add_argument("--feedback-dataset", default=views_mod.DEFAULT_FEEDBACK_DATASET)
     p_views.add_argument(
-        "--view", action="append", choices=views_mod.VIEW_NAMES, metavar="NAME",
-        help=f"Only this view (repeatable; printed in dependency order): {', '.join(views_mod.VIEW_NAMES)}",
+        "--include-questions", action="store_true",
+        help="Also print the answers views of data-team questions (Terraform create_question_views) and the grants a "
+        "deployment without Terraform must add by hand",
+    )
+    p_views.add_argument("--questions-dataset", help="Answers dataset (default: questions.dataset, or mcp_questions)")
+    p_views.add_argument(
+        "--questions-read-dataset", help="Dataset of v_question_answers_public (default: questions.read_dataset, or "
+        "mcp_questions_read)",
+    )
+    p_views.add_argument(
+        "--view", action="append", choices=views_mod.VIEW_NAMES + views_mod.QUESTION_VIEW_NAMES, metavar="NAME",
+        help=f"Only this view (repeatable; printed in dependency order): {', '.join(views_mod.VIEW_NAMES)}; with "
+        f"--include-questions also {', '.join(views_mod.QUESTION_VIEW_NAMES)}",
     )
     p_views.set_defaults(func=cmd_views)
 
