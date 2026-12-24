@@ -704,7 +704,7 @@ def test_undeclared_gap_tables_name_an_ambiguous_short_name_and_stay_quiet_witho
         f"gaps.yaml entry `gift-wrap` names table `{ORDERS}`, which matches 2 declared tables, so list_tables and "
         "report_feedback never show the gap. Name it as `project.dataset.table`."
     ]
-    assert undeclared_table_warnings(replace(cfg, tables=())) == []
+    assert undeclared_table_warnings(replace(cfg, tables=(), metrics=())) == []
 
 
 def test_a_gap_on_a_table_a_gateway_yaml_overlay_supersedes_is_shown_and_not_flagged(estate):
