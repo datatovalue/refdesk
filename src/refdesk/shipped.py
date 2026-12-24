@@ -10,14 +10,14 @@ import os
 import tempfile
 import threading
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
 import jsonschema
 import yaml
 
-from refdesk.config import GatewayConfig, MetricSpec, TableSpec, WhatsNewConfig, load_schema
+from refdesk.config import TIER_A_CHANGE_TYPES, GatewayConfig, MetricSpec, TableSpec, WhatsNewConfig, load_schema
 from refdesk.policy import PolicyEngine
 
 SHIPPED_VERSION = 1
@@ -26,9 +26,15 @@ _WINDOWS_WRITE_LOCK = threading.Lock()
 _SUMMARY = {
     "expose_existing_column": "Column {column} is now available on {tables}.",
     "add_canonical_metric": "The canonical metric {metric} is now available for {tables}.",
+    "add_table": "A new table is available: {tables}.",
+    "change_definition": (
+        "The definition of {tables} changed on {shipped}. Read its description before you compare with older figures."
+    ),
     "materialize_recurring_query": "A new pre-computed table is available: {tables}.",
     "other": "A requested data change shipped for {tables}.",
 }
+# Change types a person picks for a human-reviewed spec (`shipped-add --change-type`); entries of these name tables only.
+REVIEWED_CHANGE_TYPES = tuple(kind for kind in _SUMMARY if kind not in TIER_A_CHANGE_TYPES)
 
 
 @dataclass(frozen=True)
@@ -138,12 +144,31 @@ def load_shipped(path: str | Path, *, missing_ok: bool = False) -> tuple[Shipped
     """Entries of the shipped file at `path`; `()` when it is absent and `missing_ok`. Anything invalid raises."""
     path = Path(path)
     try:
-        with path.open("rb") as handle:
-            data = handle.read(MAX_FILE_BYTES + 1)
+        handle = path.open("rb")
     except FileNotFoundError:
         if missing_ok:
             return ()
         raise
+    with handle:
+        data = handle.read(MAX_FILE_BYTES + 1)
+    return _parse_shipped_bytes(data, path)
+
+
+def load_shipped_with_status(path: str | Path) -> tuple[tuple[ShippedEntry, ...], bool]:
+    """`(entries, missing)` for the shipped file at `path`: `((), True)` only when opening the file itself finds
+    nothing (absent, or a dangling link). Every later failure raises, a missing `shipped.v1` schema included, so an
+    existing ledger is never read as an absent one."""
+    path = Path(path)
+    try:
+        handle = path.open("rb")
+    except FileNotFoundError:
+        return (), True
+    with handle:
+        data = handle.read(MAX_FILE_BYTES + 1)
+    return _parse_shipped_bytes(data, path), False
+
+
+def _parse_shipped_bytes(data: bytes, path: Path) -> tuple[ShippedEntry, ...]:
     if len(data) > MAX_FILE_BYTES:
         raise ValueError(f"{path.name}: larger than {MAX_FILE_BYTES} bytes.")
     try:
@@ -231,8 +256,36 @@ def add_entry(
 
 
 def render_entry_summary(entry: ShippedEntry) -> str:
-    """The display sentence for an entry, from a fixed template over its validated identifiers."""
-    return _SUMMARY[entry.change_type].format(column=entry.column, metric=entry.metric, tables=", ".join(entry.tables))
+    """The display sentence for an entry, from a fixed template over its validated identifiers and date."""
+    return _SUMMARY[entry.change_type].format(
+        column=entry.column, metric=entry.metric, tables=", ".join(entry.tables), shipped=entry.shipped.isoformat(),
+    )
+
+
+def _announcement_key(entry: ShippedEntry, table_key: Callable[[str], str]) -> str:
+    """What an entry tells a caller: its sentence over its tables (each as `table_key` names it, in sorted order) and
+    its column in lower case, as BigQuery compares column names, so two entries announcing the same change on the
+    same tables count once however each names them."""
+    tables = tuple(sorted({table_key(name) for name in entry.tables}))
+    return render_entry_summary(replace(entry, tables=tables, column=entry.column.lower()))
+
+
+def _entry_table(config: GatewayConfig, name: str) -> TableSpec | None:
+    """The one declared table an entry's `name` (fq or short) resolves to, case aside; None when none or several."""
+    key = name.lower()
+    matches = [t for t in config.tables if key in (t.fq_name.lower(), t.short_name.lower())]
+    return matches[0] if len(matches) == 1 else None
+
+
+def entry_table_key(config: GatewayConfig) -> Callable[[str], str]:
+    """A `visible_entries` table key: the declared table's fq name for a name that resolves (so `dataset.table` and
+    `project.dataset.table` are one table), else the name itself; lower case either way."""
+
+    def key(name: str) -> str:
+        table = _entry_table(config, name)
+        return (table.fq_name if table else name).lower()
+
+    return key
 
 
 def entry_visible(
@@ -246,11 +299,10 @@ def entry_visible(
     """Require every table to resolve uniquely and every named table, column and metric to be visible."""
     specs: list[TableSpec] = []
     for name in entry.tables:
-        key = name.lower()
-        matches = [t for t in config.tables if key in (t.fq_name.lower(), t.short_name.lower())]
-        if len(matches) != 1 or matches[0].fq_name.lower() not in visible_fq:
+        table = _entry_table(config, name)
+        if table is None or table.fq_name.lower() not in visible_fq:
             return False
-        specs.append(matches[0])
+        specs.append(table)
     if not specs:
         return False
     if entry.column:
@@ -271,18 +323,25 @@ def visible_entries(
     today: dt.date,
     cfg: WhatsNewConfig,
     is_visible: Callable[[ShippedEntry], bool],
+    table_key: Callable[[str], str] = str.lower,
 ) -> list[ShippedEntry]:
     """Entries shipped within `cfg.max_age_days` of `today` (none from the future) that `is_visible` accepts,
-    newest first (a later file position wins a tie), at most `cfg.max_entries`."""
+    newest first (a later file position wins a tie), at most `cfg.max_entries`. An entry announcing what a newer
+    shown entry already announces (`_announcement_key` under `table_key`, e.g. `entry_table_key`) is left out before
+    the cap, so it takes no slot."""
     fresh = [
         (entry.shipped, position, entry)
         for position, entry in enumerate(entries)
         if 0 <= (today - entry.shipped).days <= cfg.max_age_days
     ]
     out: list[ShippedEntry] = []
+    shown: set[str] = set()
     for _, _, entry in sorted(fresh, key=lambda item: item[:2], reverse=True):
         if len(out) >= cfg.max_entries:
             break
-        if is_visible(entry):
+        key = _announcement_key(entry, table_key)
+        # Only a shown entry suppresses its duplicates: one hidden from this caller never hides a visible one.
+        if key not in shown and is_visible(entry):
             out.append(entry)
+            shown.add(key)
     return out

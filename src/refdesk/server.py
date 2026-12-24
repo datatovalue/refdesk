@@ -127,7 +127,7 @@ from refdesk.query_guard import (
     sql_fingerprint,
 )
 from refdesk.semantic import MAX_LOOKUP_QUERY_CHARS, SemanticEngine
-from refdesk.shipped import ShippedEntry, entry_visible, render_entry_summary, visible_entries
+from refdesk.shipped import ShippedEntry, entry_table_key, entry_visible, render_entry_summary, visible_entries
 from refdesk.telemetry import (
     RequestLog,
     configure_logging,
@@ -1160,6 +1160,7 @@ class GatewayRuntime:
             today=datetime.now(timezone.utc).date(),
             cfg=self.config.whats_new,
             is_visible=lambda entry: self._shipped_entry_visible(entry, groups, visible_fq),
+            table_key=entry_table_key(self.config),
         )
         return [
             {

@@ -56,6 +56,18 @@ def _inline_code(text: str) -> str:
     return f"`{_markdown_line(str(text).replace('`', ''))}`"
 
 
+# Zero-width and other invisible format characters: in a title they hide text, and alone they make an empty one.
+_INVISIBLE = re.compile("[\u00ad\u180e\u200b-\u200d\u2060-\u2064\ufeff]")
+
+
+def _code_span_text(text: str) -> str:
+    """Untrusted `text` for the inside of a title's code span: one line, without backticks, controls, escapes, bidi
+    or invisible characters, a mention-like `@` broken. Not entity-escaped: Markdown renders no HTML, entity or link
+    inside a code span, and a `gh issue create --title` is plain text, so `R&D` and `> 100` stay as written."""
+    text = " ".join(_INVISIBLE.sub("", sanitize_control_and_bidi(text)).replace("`", "").split())
+    return re.sub(r"(?<![A-Za-z0-9])@(?=[A-Za-z0-9])|@(?=(?:channel|here|everyone)\b)", "@\u200b", text, flags=re.I)
+
+
 @dataclass(frozen=True)
 class FeedbackInput:
     feedback_id: str
@@ -128,7 +140,13 @@ class SynthesizedTicket:
         }
 
     def markdown_title(self) -> str:
-        return _markdown_line(self.title)
+        """The title on one line for a Markdown H1 and `gh issue create --title`: text outside code spans escaped,
+        text inside them only cleaned (`_code_span_text`). Every title template puts what it quotes in `_code`, which
+        drops backticks, so the spans pair up; if they ever do not, all of it is escaped."""
+        parts = self.title.split("`")
+        if len(parts) % 2 == 0:
+            return _markdown_line(self.title)
+        return "".join(f"`{_code_span_text(part)}`" if i % 2 else _markdown_line(part) for i, part in enumerate(parts))
 
     def to_markdown(self) -> str:
         feedback_ids = ", ".join(_inline_code(fid) for fid in self.feedback_ids)
@@ -155,6 +173,8 @@ class SynthesizedTicket:
         for key, label in (("impact", "Impact"), ("goal", "Goal"), ("suggested_grain", "Suggested grain")):
             if value := self.demand_evidence.get(key):
                 lines.append(f"- **{label}:** {_markdown_line(value)}")
+        if related := self.demand_evidence.get("related_tables"):
+            lines.append(f"- **Related tables:** {', '.join(_inline_code(name) for name in related)}")
         for quote in self.demand_evidence.get("summary_quotes", []):
             lines.append("")
             lines.extend(f"> {line}" for line in sanitize_untrusted_text(quote).split("\n"))
@@ -164,9 +184,10 @@ class SynthesizedTicket:
         probe_note = _probe_note(
             not self.warehouse_reality.get("probe_skipped", False),
             self.warehouse_reality.get("probe_truncated", False),
+            self.warehouse_reality.get("probe_note", ""),
         )
         if probe_note:
-            lines.append(f"\n_{probe_note}_")
+            lines.append(f"\n_{_markdown_line(probe_note)}_")
         matches = self.warehouse_reality.get("matches", [])
         if matches:
             lines.extend(
@@ -205,8 +226,10 @@ class SynthesizedTicket:
                 _neutralize_untrusted_text(self.acceptance_sql).rstrip(),
                 "```",
             ])
-        else:
+        elif probe_note:  # skipped, refused, failed or truncated
             lines.append("Pending a complete warehouse metadata check.")
+        else:
+            lines.append("Pending a concrete target column or metric once the gap is scoped.")
         return "\n".join(lines).rstrip() + "\n"
 
 
@@ -246,28 +269,188 @@ def extract_search_tokens(fb: FeedbackInput) -> list[str]:
     return list(dict.fromkeys(tokens))[:8]
 
 
+_PROBE_MATCHES = 50
+_METADATA_VIEWER = "roles/bigquery.metadataViewer"
+_JOB_USER = "roles/bigquery.jobUser"
+_DATASET_ID = re.compile(r"[A-Za-z0-9_]{1,1024}")
+# BigQuery's reason codes (`accessDenied`, `quotaExceeded`): anything else, such as a proxy's `user:<address>`, is
+# dropped whole rather than trimmed, so no identity can come through.
+_REASON_CODE = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,31}")
+_COLUMNS_SELECT = """
+        SELECT table_catalog, table_schema, table_name, column_name, data_type
+        FROM `{view}`
+        WHERE EXISTS (SELECT 1 FROM UNNEST(@patterns) AS pat WHERE LOWER(column_name) LIKE pat)
+        ORDER BY table_schema, table_name, column_name
+        LIMIT {limit}
+    """
+
+
+def _error_tag(exc: BaseException) -> str:
+    """`exc`'s class and API reason codes, e.g. `Forbidden (accessDenied)`. Never its message, which can name
+    identities, projects or jobs that do not belong in a ticket."""
+    reasons = [
+        str(err["reason"])
+        for err in (getattr(exc, "errors", None) or ())[:5]
+        if isinstance(err, dict) and isinstance(err.get("reason"), str) and _REASON_CODE.fullmatch(err["reason"])
+    ]
+    tag = ", ".join(dict.fromkeys(reasons))
+    return f"{type(exc).__name__} ({tag})" if tag else type(exc).__name__
+
+
+class _SubmitRefused(Exception):
+    """BigQuery refused (403) to create a probe's query job, so it read nothing. `cause` tells a permission refusal
+    (the caller may not run jobs in the billing project) from a project-wide quota or billing limit; either way every
+    later job in that project would be refused too."""
+
+    def __init__(self, cause: BaseException):
+        super().__init__(type(cause).__name__)
+        self.cause = cause
+
+
+@dataclass
+class _Fallback:
+    """What the per-dataset fallback did with each allowed dataset."""
+    probed: list[str] = field(default_factory=list)
+    refused: list[str] = field(default_factory=list)        # 403 while reading the dataset's metadata
+    job_refused: list[str] = field(default_factory=list)    # 403 (access denied) at job submission
+    limited: list[str] = field(default_factory=list)        # 403 (quota or billing) at job submission
+    failed: list[str] = field(default_factory=list)
+    stop_reason: str = ""                                   # why the remaining datasets were not probed
+
+    def considered(self) -> int:
+        return len(self.probed) + len(self.refused) + len(self.job_refused) + len(self.limited) + len(self.failed)
+
+
+def _dataset_probe_note(config: GatewayConfig, region_view: str, region_job_refused: bool, done: _Fallback,
+                        unprobed: int) -> str:
+    """Why a probe that fell back to the allowed datasets is incomplete, naming each dataset it could not read. A
+    403 at job submission and a 403 on the metadata itself call for different grants, so each is named only when
+    observed; a quota or billing refusal calls for none."""
+    billing, data = _code(config.billing_project), _code(config.data_project)
+    if region_job_refused:
+        note = (
+            f"The region-wide metadata probe ({_code(region_view)}) was refused (403) when its query job was submitted: "
+            f"the caller may lack {_JOB_USER} (bigquery.jobs.create) on {billing}."
+        )
+    else:
+        note = (
+            f"The region-wide metadata probe ({_code(region_view)}) was refused (403): the caller may lack "
+            f"{_METADATA_VIEWER} on {data}."
+        )
+    if done.probed:
+        note += (
+            f" Only the allowed datasets were probed ({', '.join(map(_code, done.probed))}); columns in other datasets, "
+            "such as upstream staging or raw sources, were not checked."
+        )
+    if done.refused:
+        note += f" Refused (403, needs {_METADATA_VIEWER} on the dataset or project): {', '.join(map(_code, done.refused))}."
+    if done.job_refused:
+        note += (
+            f" Refused at job submission (403, needs {_JOB_USER} on {billing}): {', '.join(map(_code, done.job_refused))}."
+        )
+    if done.limited:
+        note += f" Refused at job submission by a quota or billing limit: {', '.join(done.limited)}."
+    if done.failed:
+        note += f" Could not be read: {', '.join(done.failed)}."
+    if unprobed:
+        note += f" {unprobed} more allowed dataset(s) were not probed{done.stop_reason}."
+    if not done.probed:
+        metadata_refused = not region_job_refused or bool(done.refused)  # a metadata read was refused
+        job_refused = region_job_refused or bool(done.job_refused)       # a job was refused before any read
+        if metadata_refused and job_refused:
+            note += (
+                f" No column metadata was read: check bigquery.jobs.create ({_JOB_USER}) on {billing}, and "
+                f"{_METADATA_VIEWER} on {data} or its datasets."
+            )
+        elif job_refused:
+            note += f" No column metadata was read: check bigquery.jobs.create ({_JOB_USER}) on {billing}."
+        else:
+            note += f" No column metadata was read: grant {_METADATA_VIEWER} on {data} or its datasets."
+    return note
+
+
 def probe_bigquery_columns_live(
     bq_client: Any,
     config: GatewayConfig,
     tokens: list[str],
-) -> tuple[list[ColumnLocation], bool]:
-    """Metadata-only BigQuery probe against region INFORMATION_SCHEMA.COLUMNS (zero table rows read)."""
-    from refdesk.evidence import like_patterns, query_rows
+) -> tuple[list[ColumnLocation], bool, str]:
+    """Metadata-only BigQuery probe of INFORMATION_SCHEMA.COLUMNS (zero table rows read): `(matches, truncated,
+    note)`, where a non-empty `note` says why the probe is incomplete.
 
+    The region-wide view comes first. When BigQuery refuses it (403, access denied), each allowed dataset's own view is
+    probed instead, in order, until more than 50 matches are in. A refused or failed read is never raised: it becomes
+    the note, so a ticket is still built and never claims the warehouse lacks a column it could not check. A transport
+    or auth failure, or a job submission refused for permission, quota or billing, ends the fallback: every later
+    dataset would meet it too."""
+    from google.api_core.exceptions import Forbidden, GoogleAPIError
+    from google.auth.exceptions import GoogleAuthError
+
+    from refdesk.evidence import _PROJECT_ID, _is_access_denied, like_patterns, start_query
+
+    # OSError covers transport failures: requests.RequestException and TimeoutError both derive from it.
+    transport = (GoogleAuthError, OSError)
+    errors = (GoogleAPIError, *transport)
     patterns = like_patterns(tokens)
     if not patterns.values:
-        return [], False
-    region = f"region-{config.location.lower()}"
-    sql = f"""
-        SELECT table_catalog, table_schema, table_name, column_name, data_type
-        FROM `{config.data_project}.{region}.INFORMATION_SCHEMA.COLUMNS`
-        WHERE EXISTS (SELECT 1 FROM UNNEST(@patterns) AS pat WHERE LOWER(column_name) LIKE pat)
-        ORDER BY table_schema, table_name, column_name
-        LIMIT 51
-    """
-    rows = query_rows(bq_client, config, sql, [patterns])
+        return [], False, ""
+
+    def read(view: str, limit: int) -> list[dict[str, Any]]:
+        try:
+            job = start_query(bq_client, config, _COLUMNS_SELECT.format(view=view, limit=limit), [patterns])
+        except Forbidden as exc:  # every 403 at submission keeps its phase, whatever its reason
+            raise _SubmitRefused(exc) from exc
+        return [dict(row.items()) for row in job.result(timeout=30)]
+
+    region_view = f"{config.data_project}.region-{config.location.lower()}.INFORMATION_SCHEMA.COLUMNS"
+    note = ""
+    try:
+        rows = read(region_view, _PROBE_MATCHES + 1)
+    except (Forbidden, _SubmitRefused) as exc:
+        region_job_refused = isinstance(exc, _SubmitRefused)
+        cause = exc.cause if isinstance(exc, _SubmitRefused) else exc
+        if not _is_access_denied(cause):
+            # A quota or billing 403 refuses the per-dataset views just the same.
+            return [], False, f"The warehouse metadata probe was refused ({_error_tag(cause)}): no column metadata was read."
+        rows, done = [], _Fallback()
+        datasets = list(config.allowed_datasets)
+        for project, dataset in datasets:
+            if len(rows) > _PROBE_MATCHES:
+                done.stop_reason = f": the probe already holds more than {_PROBE_MATCHES} matches"
+                break
+            name = f"{project}.{dataset}"
+            if not (_PROJECT_ID.fullmatch(project) and _DATASET_ID.fullmatch(dataset)):
+                done.failed.append(f"{_code(name[:100])} (not a valid dataset reference)")  # never spliced into SQL
+                continue
+            try:
+                rows.extend(read(f"{name}.INFORMATION_SCHEMA.COLUMNS", _PROBE_MATCHES + 1 - len(rows)))
+            except _SubmitRefused as refusal:
+                if _is_access_denied(refusal.cause):
+                    done.job_refused.append(name)
+                    done.stop_reason = " after BigQuery refused to start a query job"
+                else:  # project-wide: every later job would hit the same limit, and no grant lifts it
+                    done.limited.append(f"{_code(name)} ({_error_tag(refusal.cause)})")
+                    done.stop_reason = " after a quota or billing refusal at job submission"
+                break
+            except Forbidden as dataset_exc:
+                if _is_access_denied(dataset_exc):
+                    done.refused.append(name)
+                else:
+                    done.failed.append(f"{_code(name)} ({_error_tag(dataset_exc)})")
+                continue
+            except transport as dataset_exc:
+                done.failed.append(f"{_code(name)} ({_error_tag(dataset_exc)})")
+                done.stop_reason = " after that transport or authentication failure"
+                break
+            except GoogleAPIError as dataset_exc:
+                done.failed.append(f"{_code(name)} ({_error_tag(dataset_exc)})")
+                continue
+            done.probed.append(name)
+        rows.sort(key=lambda row: tuple(str(row[k]) for k in ("table_schema", "table_name", "column_name", "table_catalog")))
+        note = _dataset_probe_note(config, region_view, region_job_refused, done, len(datasets) - done.considered())
+    except errors as exc:
+        return [], False, f"The warehouse metadata probe failed ({_error_tag(exc)}): no column metadata was read."
     matches: list[ColumnLocation] = []
-    for row in rows[:50]:
+    for row in rows[:_PROBE_MATCHES]:
         proj = str(row["table_catalog"])
         ds = str(row["table_schema"])
         tbl = str(row["table_name"])
@@ -290,15 +473,17 @@ def probe_bigquery_columns_live(
                 labelled=bool(label),
             )
         )
-    return matches, len(rows) > 50
+    return matches, len(rows) > _PROBE_MATCHES, note
 
 
-def _probe_note(executed: bool, truncated: bool) -> str:
+def _probe_note(executed: bool, truncated: bool, note: str = "") -> str:
+    """Why the metadata probe cannot establish absence: skipped, refused or failed (`note`), or truncated."""
     if not executed:
         return "The warehouse metadata probe was skipped."
     if truncated:
-        return "The warehouse metadata probe was truncated to 50 matches."
-    return ""
+        truncation = f"The warehouse metadata probe was truncated to {_PROBE_MATCHES} matches."
+        return f"{note} {truncation}" if note else truncation
+    return note
 
 
 def _resolve_owner(config: GatewayConfig, related_tables: tuple[str, ...]) -> str:
@@ -408,6 +593,103 @@ def _where(*conditions: str) -> str:
     return f"WHERE {' AND '.join(present)}\n" if present else ""
 
 
+_TITLE_SENTENCE_CHARS = 100
+_MAX_RELATED_TABLES = 10   # what report_feedback accepts
+_PLACEHOLDER_CAUSES = ("unknown", "missing_source_data")
+_TRAILING_PUNCTUATION = " .!?;:,-"
+# A `.!?` run before whitespace, or a line break, may end a sentence; `_first_sentence` skips the full stop of an
+# abbreviation: dotted letters (`U.S.`, `e.g.`, `i.e.`), the words below, and `No.`/`Nr.` before a number. A single
+# letter (`table X.`) still ends a sentence.
+_SENTENCE_BREAK = re.compile(r"[.!?]+(?=\s)|[\n\u2028\u2029]")
+_INITIALS = re.compile(r"(?:[a-z]\.)+[a-z]")
+_ABBREVIATIONS = frozenset({"vs", "approx", "cf", "ca", "incl", "excl", "resp", "mr", "mrs", "ms", "dr"})
+_NUMBER_ABBREVIATIONS = frozenset({"no", "nr"})
+
+
+def _plain_line(text: str, limit: int) -> str:
+    """Untrusted `text` on one line without control, bidi or tag characters, at most `limit` characters. Markdown
+    escaping is left to rendering, so it is never applied twice."""
+    line = " ".join(sanitize_control_and_bidi(text).split())
+    return line if len(line) <= limit else line[:limit - 1].rstrip() + "…"
+
+
+def _is_abbreviation(text: str, stop: re.Match[str]) -> bool:
+    """Whether the full stop `stop` matched in `text` ends an abbreviation rather than a sentence."""
+    if stop.group() != ".":
+        return False
+    words = text[:stop.start()].split()
+    word = words[-1].lstrip("([{\"'").lower() if words else ""
+    if _INITIALS.fullmatch(word) or word in _ABBREVIATIONS:
+        return True
+    return word in _NUMBER_ABBREVIATIONS and text[stop.end():].lstrip()[:1].isdigit()
+
+
+def _first_sentence(summary: str) -> str:
+    """The first sentence of an untrusted summary for a title: one line, without backticks, invisible characters or
+    trailing punctuation, at most 100 characters (cut at a word unless that leaves under half). Empty when the
+    summary holds no letter or digit, so a title never shows an empty or invisible span."""
+    text = _INVISIBLE.sub("", sanitize_control_and_bidi(summary)).replace("`", "").strip()
+    end = next((m.start() for m in _SENTENCE_BREAK.finditer(text) if not _is_abbreviation(text, m)), len(text))
+    first = " ".join(text[:end].split()).rstrip(_TRAILING_PUNCTUATION)
+    if not any(ch.isalnum() for ch in first):
+        return ""
+    if len(first) > _TITLE_SENTENCE_CHARS:
+        head = first[:_TITLE_SENTENCE_CHARS + 1]
+        cut = head.rsplit(" ", 1)[0].rstrip(_TRAILING_PUNCTUATION) if " " in head else ""
+        if len(cut) < _TITLE_SENTENCE_CHARS // 2:
+            cut = first[:_TITLE_SENTENCE_CHARS].rstrip()
+        first = cut + "…"
+    return first
+
+
+def _kind_label(kind: str) -> str:
+    """`data_gap` as `Data gap`; anything outside `[a-z_]` dropped."""
+    return re.sub(r"[^a-z_]", "", kind.lower()).replace("_", " ").strip().capitalize() or "Feedback"
+
+
+def _data_gap_change(feedback: FeedbackInput, target: TableSpec | None, tokens: list[str], probe_note: str,
+                     stringline: bool) -> dict[str, str]:
+    """The proposed change for a data gap reported in words, with no column named or found: what is missing, where
+    it could come from and when it is done. User text stays labelled as such, on single bounded lines. The new
+    columns are declared where the gateway reads the table: its ODCS contract, or its `gateway.yaml` entry for a
+    table declared there (standalone, or an overlay of a Stringline estate)."""
+    missing = [f"  Report (user text): {_plain_line(feedback.summary, 500)}"]
+    if feedback.goal.strip():
+        missing.append(f"  Goal (user text): {_plain_line(feedback.goal, 300)}")
+    if feedback.suggested_grain.strip():
+        missing.append(f"  Suggested grain (user text): {_plain_line(feedback.suggested_grain, 120)}")
+    related = [_plain_line(name, 256) for name in feedback.related_tables[:_MAX_RELATED_TABLES] if name.strip()]
+    sources = [
+        f"  Tables the report names (user text): {', '.join(related)}" if related else
+        "  The report names no table: check the upstream staging and raw datasets for a source of this data."
+    ]
+    if probe_note:
+        sources.append(f"  {probe_note}")
+    elif tokens:
+        sources.append(f"  Column names searched in INFORMATION_SCHEMA.COLUMNS without a match: {', '.join(tokens)}.")
+    table = target.short_name if target else "A curated table or view"
+    if target is not None and target.contract_file:
+        file = target.contract_file
+        label = f"{file} lists each new column with a reviewed personalData label (customProperties)."
+    elif target is not None or not stringline:
+        file = "gateway.yaml"
+        entry = f"the `tables[]` entry of {target.short_name}" if target else "a `tables[]` entry for the table"
+        label = f"gateway.yaml lists each new column under {entry} (`columns[]`) with a reviewed personal_data label."
+    else:
+        file = "contracts/<domain>/<table>.odcs.yaml"
+        label = "Its ODCS contract lists each new column with a reviewed personalData label (customProperties)."
+    done = [
+        f"  1. {table} (or a new curated table or view) carries the data at the requested grain.",
+        f"  2. {label}",
+        "  3. A query through the Refdesk gateway returns it to the requester's groups.",
+    ]
+    return {
+        "file": file,
+        "action": "Close the reported data gap: what is missing, where it could come from, done when",
+        "snippet": "\n".join(["What is missing", *missing, "", "Where it could come from", *sources, "", "Done when", *done]),
+    }
+
+
 def _compute_priority(fb: FeedbackInput, tel: TelemetryEvidence) -> str:
     if fb.urgency == "high" or fb.impact == "blocked" or tel.unique_actors >= 3 or tel.related_events_30d >= 10:
         return "P1"
@@ -425,8 +707,10 @@ def synthesize_ticket(
     probe_executed: bool = True,
     probe_truncated: bool = False,
     actor_provenance: str = "",
+    probe_note: str = "",
 ) -> SynthesizedTicket:
-    """Core deterministic engine tying feedback + telemetry + BQ metadata + Stringline into a ticket."""
+    """Core deterministic engine tying feedback + telemetry + BQ metadata + Stringline into a ticket. A non-empty
+    `probe_note` (from `probe_bigquery_columns_live`) marks the metadata probe as refused or partial."""
     from refdesk.policy import PolicyEngine
 
     tokens = extract_search_tokens(feedback)
@@ -436,7 +720,8 @@ def synthesize_ticket(
 
     table_lookup = config.table_lookup()
     requested_tables = [name.strip().strip("`").lower() for name in feedback.related_tables]
-    target_spec = next((table_lookup[rt] for rt in requested_tables if rt in table_lookup), None)
+    requested_spec = next((table_lookup[rt] for rt in requested_tables if rt in table_lookup), None)
+    target_spec = requested_spec
     if target_spec is None and config.tables:
         target_spec = config.tables[0]
 
@@ -445,7 +730,8 @@ def synthesize_ticket(
     }
     actor_groups = feedback.actor_groups or config.default_groups
     actor_provenance = actor_provenance or telemetry.actor_provenance
-    probe_note = _probe_note(probe_executed, probe_truncated)
+    refusal_note = probe_note.strip()
+    probe_note = _probe_note(probe_executed, probe_truncated, refusal_note)
 
     exposed_to_caller: list[ColumnLocation] = []
     unexposed_elsewhere: list[ColumnLocation] = []
@@ -519,6 +805,17 @@ def synthesize_ticket(
     semantic_file = (config.metrics[0].semantic_file if config.metrics and config.metrics[0].semantic_file else "semantic/<domain>.ossie.yaml")
     target_table_fq = target_spec.fq_name if target_spec else f"{config.data_project}.{config.default_dataset}.<table>"
     target_table_short = target_spec.short_name if target_spec else f"{config.default_dataset}.<table>"
+    # A report naming no column or metric, with no warehouse match, is titled by its own words, marked as user text,
+    # never by a placeholder field name or by a summary word the probe merely searched for, whatever its root cause:
+    # the classification and remediation below stay as they are.
+    named = feedback.missing_entity.strip() or feedback.stuck_metric.strip()
+    user_sentence = _first_sentence(feedback.summary) if not warehouse_matches and not named else ""
+    # With nothing named or searched for, remediation text says so instead of quoting the placeholder.
+    unnamed = not named and not tokens
+    data_gap_in_words = (
+        root_cause in _PLACEHOLDER_CAUSES and not warehouse_matches and feedback.kind == "data_gap"
+        and not feedback.missing_entity.strip()
+    )
 
     if root_cause == "unexposed_existing_column" and uncontracted_on_target:
         src, target = uncontracted_on_target[0]
@@ -587,7 +884,9 @@ def synthesize_ticket(
         )
 
     elif root_cause == "missing_metric_definition":
-        metric_slug = re.sub(r"[^a-z0-9_]+", "_", (feedback.stuck_metric or entity_label).lower()).strip("_") or "metric_value"
+        metric_slug = "<metric_name>" if unnamed else (
+            re.sub(r"[^a-z0-9_]+", "_", (feedback.stuck_metric or entity_label).lower()).strip("_") or "metric_value"
+        )
         title = f"Add canonical metric {_code(metric_slug)} to semantic layer"
         proposed.append(
             {
@@ -617,7 +916,8 @@ def synthesize_ticket(
             }
         )
         # Cannot pass before the metric exists: the placeholders do not parse until the canonical SQL replaces them.
-        acceptance_sql = (
+        # With no metric named, there is nothing to check yet.
+        acceptance_sql = "" if unnamed else (
             f"{_partition_note(target_spec, config)}"
             f"-- 1. get_metric(\"{metric_slug}\") returns the canonical definition (not found until it is declared).\n"
             f"-- 2. Replace the expression with its canonical_sql and compare the result with the expected value.\n"
@@ -667,7 +967,11 @@ def synthesize_ticket(
             proposed.append(
                 {
                     "file": "policies/*.cedar",
-                    "action": (f"Review access policy {_code(rule_ref)} separately: " if labelling else "") + (
+                    # The rule is named here too, since a report in words takes the title from its summary.
+                    "action": (
+                        f"Review access policy {_code(rule_ref)}{' separately' if labelling else ''}: " if other_rules
+                        else ""
+                    ) + (
                         "DO NOT relax personalData forbid blindly — either create a privacy-safe aggregate view or add "
                         "group permit after DPO review"
                     ),
@@ -700,6 +1004,14 @@ def synthesize_ticket(
             f"LIMIT 10"
         )
 
+    elif data_gap_in_words:
+        title = (
+            f"Investigate ingestion for missing source field {_code(entity_label)}" if root_cause == "missing_source_data"
+            else f"Verify warehouse availability of {_code(entity_label)}"
+        )
+        proposed.append(_data_gap_change(feedback, requested_spec, tokens, probe_note, bool(config.stringline_root)))
+        acceptance_sql = ""  # no column or metric to query yet: section 4 says so, the change says when it is done
+
     elif root_cause == "unknown":
         title = f"Verify warehouse availability of {_code(entity_label)}"
         proposed.append({
@@ -711,22 +1023,23 @@ def synthesize_ticket(
 
     else:  # missing_source_data
         title = f"Investigate ingestion for missing source field {_code(entity_label)}"
+        field_ref = "the reported field" if unnamed else _code(entity_label)
         proposed.append(
             {
                 "file": "events/ & ingestion pipeline (dlt / sGTM / collector)",
-                "action": f"Capture {_code(entity_label)} upstream after checking the field name and source",
+                "action": f"Capture {field_ref} upstream after checking the field name and source",
                 "snippet": (
                     f"# Not found in `{config.data_project}` INFORMATION_SCHEMA.COLUMNS for tokens: {tokens}\n"
-                    f"# 1. Add `{entity_label}` to Stringline event schema (`events/...schema.yaml`)\n"
+                    f"# 1. Add {field_ref} to Stringline event schema (`events/...schema.yaml`)\n"
                     f"# 2. Update collector / ingestion pipeline to land field in staging\n"
                     f"# 3. Expose in `{target_table_short}` + ODCS contract"
                 ),
             }
         )
         # A single plain name is quoted, so a reserved word (`group`) parses; a dotted or free-text label is left
-        # for the engineer to turn into a column reference.
+        # for the engineer to turn into a column reference. With no name at all, nothing can be selected yet.
         field_sql = _ident(entity_label) if _PLAIN_IDENTIFIER.fullmatch(entity_label) else entity_label
-        acceptance_sql = (
+        acceptance_sql = "" if unnamed else (
             f"{_partition_note(target_spec, config)}"
             f"SELECT {field_sql}\n"
             f"FROM `{target_table_fq}`\n"
@@ -734,10 +1047,14 @@ def synthesize_ticket(
             f"LIMIT 10"
         )
 
+    if user_sentence:
+        title = f"{_kind_label(feedback.kind)} (user report): {_code(user_sentence)}"
+
     digest = hashlib.sha256(f"{feedback.feedback_id}:{root_cause}:{entity_label}".encode("utf-8")).hexdigest()[:8]
     ticket_id = f"TKT-{digest.upper()}"
 
     job_ids = list(dict.fromkeys(([feedback.related_job_id] if feedback.related_job_id else []) + list(telemetry.related_job_ids)))
+    related_tables = [name[:256] for name in feedback.related_tables[:_MAX_RELATED_TABLES] if name.strip()]
 
     return SynthesizedTicket(
         ticket_id=ticket_id,
@@ -747,7 +1064,9 @@ def synthesize_ticket(
         priority=priority,
         owner=owner,
         demand_evidence={
-            "unique_actors": telemetry.unique_actors,
+            # Telemetry may hold no event of the reporter's (a static key, or one outside the window), yet the report
+            # itself is one affected actor.
+            "unique_actors": max(telemetry.unique_actors, 1),
             "related_events_30d": telemetry.related_events_30d,
             "failed_query_count": telemetry.failed_query_count,
             "error_classes": list(telemetry.error_classes),
@@ -757,12 +1076,14 @@ def synthesize_ticket(
             **({"impact": feedback.impact} if feedback.impact else {}),
             **({"goal": feedback.goal} if feedback.goal else {}),
             **({"suggested_grain": feedback.suggested_grain} if feedback.suggested_grain else {}),
+            **({"related_tables": related_tables} if related_tables else {}),
             **({"actor_provenance": actor_provenance} if actor_provenance else {}),
         },
         warehouse_reality={
             "searched_tokens": tokens,
             "probe_truncated": probe_truncated,
             "probe_skipped": not probe_executed,
+            **({"probe_note": refusal_note} if refusal_note else {}),
             "matches": [
                 {
                     "project": m.project,

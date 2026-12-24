@@ -444,7 +444,7 @@ MAX_WHATS_NEW_ENTRIES = 50
 @dataclass(frozen=True)
 class WhatsNewConfig:
     max_age_days: int = 14
-    max_entries: int = 5
+    max_entries: int = 10
 
     def __post_init__(self) -> None:
         if not _is_int(self.max_age_days) or not 1 <= self.max_age_days <= 365:
@@ -1171,13 +1171,28 @@ class _GatewayYamlLoader(yaml.SafeLoader):
         return super().construct_document(node)
 
 
+@dataclass(frozen=True)
+class ConfigLoadFacts:
+    """What one `load_gateway_config_with_meta` pass found in the files it read, for `refdesk inspect`."""
+
+    whats_new_configured: bool   # gateway.yaml sets `whats_new` itself (values, `{}` or null)
+    shipped_missing: bool        # no `shipped.yaml` beside the resolved gateway.yaml
+
+
 def load_gateway_config(config_path: str | Path, *, allow_invalid_metrics: bool = False) -> GatewayConfig:
     """Load gateway.yaml, optionally merging a Stringline estate and the `shipped.yaml` next to it.
 
     Fails closed on an executable metric `run_metric` cannot run, unless `allow_invalid_metrics` (for offline and triage
     commands, which list the invalid ones with `query_guard.validate_executable_metrics`; see
     `GatewayConfig.allow_invalid_metrics`)."""
-    from refdesk.shipped import load_shipped
+    return load_gateway_config_with_meta(config_path, allow_invalid_metrics=allow_invalid_metrics)[0]
+
+
+def load_gateway_config_with_meta(
+    config_path: str | Path, *, allow_invalid_metrics: bool = False
+) -> tuple[GatewayConfig, ConfigLoadFacts]:
+    """`load_gateway_config`, plus facts about the same read of the files, so a caller never reads them twice."""
+    from refdesk.shipped import load_shipped_with_status
     from refdesk.stringline_loader import PolicyParseError, load_stringline_estate
 
     path = Path(config_path).resolve()
@@ -1327,7 +1342,9 @@ def load_gateway_config(config_path: str | Path, *, allow_invalid_metrics: bool 
     triage = _load_triage(raw.get("triage"))
     demand = _load_demand(raw)
     whats_new = _load_whats_new(raw)
-    shipped = load_shipped(base_dir / "shipped.yaml", missing_ok=True)
+    # Absent (or a dangling link) is valid and leaves What's New empty; a ledger that exists but cannot be validated
+    # (a missing `shipped.v1` schema included) fails the load.
+    shipped, shipped_missing = load_shipped_with_status(base_dir / "shipped.yaml")
 
     if project_map:
         # Before any access check: every table, metric source, policy and shipped entry names its mapped project.
@@ -1341,6 +1358,7 @@ def load_gateway_config(config_path: str | Path, *, allow_invalid_metrics: bool 
         policies = [mapper.policy(rule) for rule in policies]
         shipped = map_shipped_entries(shipped, project_map)
 
+    facts = ConfigLoadFacts(whats_new_configured="whats_new" in raw, shipped_missing=shipped_missing)
     return GatewayConfig(
         server_name=srv_cfg.get("name", f"BigQuery {data_project} - governed"),
         billing_project=billing_project,
@@ -1372,4 +1390,4 @@ def load_gateway_config(config_path: str | Path, *, allow_invalid_metrics: bool 
         shipped=shipped,
         project_map=project_map,
         allow_invalid_metrics=allow_invalid_metrics,
-    )
+    ), facts

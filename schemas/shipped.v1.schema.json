@@ -29,7 +29,15 @@
         "id": { "description": "The demand cluster key.", "type": "string", "pattern": "^dc_[0-9a-f]{16}$" },
         "shipped": { "type": "string", "format": "date", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
         "change_type": {
-          "enum": ["expose_existing_column", "add_canonical_metric", "materialize_recurring_query", "other"]
+          "description": "Tier A changes (expose_existing_column, add_canonical_metric) name their column or metric; the human-reviewed ones (add_table, change_definition, materialize_recurring_query, other) name tables only.",
+          "enum": [
+            "expose_existing_column",
+            "add_canonical_metric",
+            "add_table",
+            "change_definition",
+            "materialize_recurring_query",
+            "other"
+          ]
         },
         "tables": {
           "type": "array",
@@ -58,7 +66,11 @@
           "then": { "required": ["metric"], "not": { "required": ["column"] } }
         },
         {
-          "if": { "properties": { "change_type": { "enum": ["materialize_recurring_query", "other"] } } },
+          "if": {
+            "properties": {
+              "change_type": { "enum": ["add_table", "change_definition", "materialize_recurring_query", "other"] }
+            }
+          },
           "then": { "not": { "anyOf": [{ "required": ["column"] }, { "required": ["metric"] }] } }
         }
       ]
