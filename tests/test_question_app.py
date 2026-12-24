@@ -22,7 +22,6 @@ from typing import Any
 
 import pytest
 from mcp.server.mcpserver import MCPServer
-from mcp.server.mcpserver.exceptions import ToolError
 from test_mcp_scoping import ACME, ALL_TOOLS, KEYS, MODERN, MODERN_META, VERSIONS, Reply, Wire, gateway
 from test_question_readback import salted
 from test_questions import MARKETING, NOW, QID, RESOLUTION, as_caller, entry, load
@@ -31,7 +30,13 @@ from test_server_and_triage import ROOT
 import refdesk.server
 from evals.warehouse.client import LocalBigQueryClient
 from refdesk.mcp_common import Scoping, apply_contract
-from refdesk.question_answers import AnswerDeliveryUncertain, AnswerNotRecorded, explanation_wire_bytes
+from refdesk.question_answers import (
+    SYNC_NOTE,
+    SYNC_STATUS,
+    AnswerDeliveryUncertain,
+    AnswerNotRecorded,
+    explanation_wire_bytes,
+)
 from refdesk.question_app import questions_app_html
 from refdesk.server import GatewayRuntime
 from refdesk.wire import result_bytes
@@ -414,9 +419,8 @@ def answered(question: dict[str, Any]) -> dict[str, Any]:
 
 EXPLANATION = "The ZZ orders come from a GeoIP lookup failure at the edge."
 ANSWER_ID = "ans_0123456789abcdef01234567"
-RECEIPT = {"answer_id": ANSWER_ID, "sync_status": "submitted_pending_warehouse_sync",
-           "submitted_at_utc": "2026-10-16T12:00:00Z"}
 UNCONFIRMED = "We could not confirm whether your answer was saved."
+SDK = "Error executing tool answer_question: "  # how the MCP SDK opens every error the gateway raises
 EMAIL_NOTE = "Your verified sign-in email will be recorded with this answer."
 DISPLAY_ONLY = ("This host shows results only, so live actions (filtering, opening a question, answering) are "
                 "unavailable here.")
@@ -501,38 +505,70 @@ def titles(snapshot: dict[str, Any]) -> list[str]:
     return [circle["title"] for circle in snapshot["chart"]["circles"]]
 
 
-@pytest.fixture(scope="module")
-def words(live) -> dict[str, str]:
-    """answer_question's stale-revision refusal, its not-recorded refusal and its uncertain delivery, worded by the
-    gateway itself, so the app is tested against what the server really says."""
-    question = live["question"]
-    arguments = {"question_id": QID, "revision": question["revision"], "choice_id": question["choices"][0]["id"],
-                 "explanation": EXPLANATION, "respondent_name": "Ana"}
-    warehouse = LocalBigQueryClient(now_utc=NOW)
+def receipt_for(question: dict[str, Any], choice: str = "", **fields: Any) -> dict[str, Any]:
+    """A complete answer_question receipt for `choice` (default the first) on `question`, in the gateway's shape
+    (`test_the_gateway_s_own_receipt_is_accepted` pins the keys to a real one)."""
+    return {"answer_id": ANSWER_ID, "question_id": question["id"], "revision": question["revision"],
+            "choice_id": choice or question["choices"][0]["id"],
+            "identity_basis": question.get("caller_identity_basis") or "shared_key",
+            "submitted_at_utc": "2026-10-16T12:00:00Z", "sync_status": SYNC_STATUS, "note": SYNC_NOTE, **fields}
 
-    def refusal(**overrides: Any) -> str:
-        with as_caller(MARKETING), pytest.raises(ToolError) as caught:
-            rt.answer_question(**{**arguments, **overrides})
-        return str(caught.value)
+
+@pytest.fixture(scope="module")
+def words(tmp_path_factory) -> dict[str, Any]:
+    """What answer_question really sends back over HTTP, so the app is tested against the gateway's own words: each
+    definite refusal (stale revision, closed question, unknown question, argument errors, the tool hidden by
+    read-only, a rejected explanation, a write that saved nothing), the uncertain delivery, and a real receipt with
+    the open question it answers."""
+    cfg = _three_states(tmp_path_factory.mktemp("words"))
 
     def failing(error: Exception):
         def emit(_record: Any) -> None:
             raise error
         return emit
 
-    try:
-        rt = GatewayRuntime(ACME, bq_client=warehouse)
-        found = {"stale": refusal(revision="rev_000000000000")}
+    with gateway(cfg) as gw:
+        def read(question_id: str) -> dict[str, Any]:
+            reply = Wire(gw.client, MODERN).call("get_question", {"question_id": question_id, "run_evidence": False})
+            return reply.message["result"]["structuredContent"]
+
+        def text(arguments: dict[str, Any], query: str = "") -> str:
+            message = Wire(gw.client, MODERN, query=query).call("answer_question", arguments).message
+            if "error" in message:  # the SDK refuses a hidden tool at the JSON-RPC layer; a host may relay it as text
+                return message["error"]["message"]
+            assert message["result"].get("isError") is True, message
+            (block,) = message["result"]["content"]
+            return block["text"]
+
+        question, dismissed = read(QID), read("q_dismissed")
+        base = {"question_id": QID, "revision": question["revision"], "choice_id": question["choices"][0]["id"],
+                "explanation": EXPLANATION, "respondent_name": "Ana"}
+        found: dict[str, Any] = {
+            "stale": text({**base, "revision": "rev_000000000000"}),
+            "closed": text({**base, "question_id": "q_dismissed", "revision": dismissed["revision"],
+                            "choice_id": dismissed["choices"][0]["id"]}),
+            "unknown_question": text({**base, "question_id": "q_nope"}),
+            "invalid": text({"question_id": QID}),
+            "unknown_tool": text(base, "?read_only=true"),
+            "rejected": text({**base, "explanation": "Ask zoe@acme.example for the backfill, it is broken."}),
+        }
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(refdesk.server, "emit_answer_line", failing(AnswerNotRecorded("disk full")))
-            found["not_recorded"] = refusal()
+            found["not_recorded"] = text(base)
             patch.setattr(refdesk.server, "emit_answer_line", failing(AnswerDeliveryUncertain("flush failed")))
-            found["uncertain"] = refusal()
-    finally:
-        warehouse.close()
-    assert found["stale"].startswith("Answer refused: Stale revision: ")
-    assert found["not_recorded"] == "The answer could not be recorded, so nothing was saved; try again in a minute."
-    assert re.search(r"Saving answer ans_[0-9a-f]{24} may have failed part-way", found["uncertain"])
+            found["uncertain"] = text(base)
+            patch.setattr(refdesk.server, "emit_answer_line", lambda _record: None)
+            accepted = Wire(gw.client, MODERN).call("answer_question", base).message["result"]
+    assert not accepted.get("isError"), accepted
+    found.update(receipt=accepted["structuredContent"], question=question)
+    assert found["stale"].startswith(SDK + "Answer refused: Stale revision: ")
+    assert found["closed"].startswith(SDK + "Answer refused: Question `q_dismissed` is dismissed and no longer takes")
+    assert found["unknown_question"] == SDK + "Unknown question."
+    assert found["invalid"].startswith("Invalid arguments for answer_question: ")  # the SDK's own, unprefixed
+    assert found["unknown_tool"] == "Unknown tool: answer_question"
+    assert found["rejected"].startswith(SDK + "Answer refused: `explanation` appears to contain an email address")
+    assert found["not_recorded"] == SDK + "The answer could not be recorded, so nothing was saved; try again in a minute."
+    assert re.match(SDK + r"Saving answer ans_[0-9a-f]{24} may have failed part-way", found["uncertain"])
     return found
 
 
@@ -659,7 +695,8 @@ def test_hostile_strings_in_every_field_render_as_text(live):
         "--font-sans": "url(javascript:alert(1))", "--color-text-primary": "expression(alert(1))",
     }}}
     explanation, name = "  " + bad() + " because the GeoIP lookup failed.  ", bad()
-    receipt = {"answer_id": bad(), "sync_status": bad(), "submitted_at_utc": bad(), "note": bad()}
+    receipt = receipt_for(question, question["choices"][0]["id"], identity_basis=bad(), sync_status=bad(),
+                          submitted_at_utc=bad(), note=bad())
     error_text = bad()
     got = session([
         host_result(listing), snap("list"),
@@ -709,14 +746,13 @@ def test_answering_takes_a_review_and_one_confirmation(live, identity, name, sen
     question = dict(live["question"], caller_identity_basis=identity)
     choice = question["choices"][1]
     explanation = "  The ZZ orders come from a GeoIP lookup failure at the edge.  "
-    receipt = {"answer_id": "ans_0123456789abcdef", "sync_status": "submitted_pending_warehouse_sync",
-               "submitted_at_utc": "2026-10-16T12:00:00Z"}
+    receipt = receipt_for(question, choice["id"])
     got = run_app("confirm", {"question": question, "choiceId": choice["id"], "explanation": explanation,
                               "name": name, "receipt": receipt})
     invalid = got["invalid"]["text"]
     assert "Choose one of the options." in invalid and "Explanation too short" in invalid
     assert ("Enter the name to record" in invalid) is (identity == "shared_key")
-    assert got["counter"].startswith(f"{len(explanation)} / 2,000 characters \u00b7 ")
+    assert got["counter"].startswith(f"{len(' '.join(explanation.split()))} / 2,000 characters \u00b7 ")
     assert got["nameField"] == (None if identity == "anonymous" else
                                 {"required": identity == "shared_key", "maxlength": "60"})
     review = got["review"]["text"]
@@ -733,7 +769,7 @@ def test_answering_takes_a_review_and_one_confirmation(live, identity, name, sen
     }}
     receipt_text = got["receipt"]["text"]
     assert "Answer accepted" in receipt_text and receipt["answer_id"] in receipt_text
-    assert "visible to all viewers in 1\u20132 minutes" in receipt_text
+    assert SYNC_NOTE in receipt_text
     for key in ("blank", "invalid", "review", "submitting", "receipt"):
         clean(got[key])
 
@@ -883,32 +919,11 @@ def test_extreme_magnitudes_scale_without_overflow(live):
 
 # --- Answer outcomes: saved, refused, or not confirmed ------------------------------------------------------------
 
-def test_the_app_reads_outcomes_in_the_gateway_s_own_words(words):
-    script = _script()
-    assert '"may or may not have been recorded"' in script and "may or may not have been recorded" in words["uncertain"]
-    assert '"Stale revision:"' in script and "Stale revision:" in words["stale"]
-
-
-@pytest.mark.parametrize("kind", ["rejected", "not_recorded"])
-def test_a_definite_refusal_shows_the_gateway_s_words_and_keeps_confirm(live, words, kind):
-    refusal = "Answer refused: `explanation` holds an email address." if kind == "rejected" else words["not_recorded"]
-    question = oauth(live)
-    got = session([host_result(question), *drafted(question), click("confirm"), tool_error(refusal), snap("refused"),
-                   click("confirm"), snap("again")])
-    refused = got["snaps"]["refused"]
-    clean(refused)
-    assert refusal in refused["texts"]  # verbatim, with no prefix of the app's own
-    assert "The answer was not recorded" not in refused["text"] and UNCONFIRMED not in refused["text"]
-    assert "confirm" in refused["actions"] and "confirm" not in refused["disabledActions"]
-    assert "reload" not in refused["actions"] and refused["live"] == refusal
-    assert len(answer_calls(got)) == 2
-
-
 def test_a_lost_host_is_unconfirmed_and_resubmitting_takes_an_extra_step(live):
     question = oauth(live)
     got = session([host_result(question), *drafted(question), click("confirm"), rpc_error("Host is offline."),
-                   snap("uncertain"), click("submit-anyway"), snap("review"), click("confirm"), reply(RECEIPT),
-                   snap("done")])
+                   snap("uncertain"), click("submit-anyway"), snap("review"), click("confirm"),
+                   reply(receipt_for(question)), snap("done")])
     uncertain = got["snaps"]["uncertain"]
     clean(uncertain)
     assert UNCONFIRMED in uncertain["texts"] and "Host is offline." in uncertain["texts"]
@@ -924,7 +939,7 @@ def test_a_timed_out_answer_still_takes_its_late_reply(live, late):
     question = oauth(live)
     refusal = "Answer refused: `explanation` holds an email address."
     got = session([host_result(question), *drafted(question), click("confirm"), advance(120_000), snap("timeout"),
-                   reply(RECEIPT) if late == "receipt" else tool_error(refusal), snap("late")])
+                   reply(receipt_for(question)) if late == "receipt" else tool_error(refusal), snap("late")])
     timeout, after = got["snaps"]["timeout"], got["snaps"]["late"]
     assert UNCONFIRMED in timeout["texts"] and "The host did not answer tools/call in time." in timeout["texts"]
     assert "confirm" not in timeout["actions"]
@@ -945,7 +960,8 @@ def test_a_malformed_receipt_is_unconfirmed(live, raw):
     got = session([host_result(question), *drafted(question), click("confirm"), reply(raw=raw), snap("uncertain")])
     uncertain = got["snaps"]["uncertain"]
     assert UNCONFIRMED in uncertain["texts"] and "Answer accepted" not in uncertain["text"]
-    assert "The answer's receipt was malformed, so it is not known whether the answer was saved." in uncertain["texts"]
+    assert ("The answer's receipt was incomplete or did not match this answer, so it is not known whether the answer "
+            "was saved.") in uncertain["texts"]
     assert "confirm" not in uncertain["actions"]
 
 
@@ -961,12 +977,13 @@ def test_a_delivery_the_gateway_cannot_vouch_for_can_be_checked(live, words):
                    snap("uncertain"), click("check"), snap("checking"), reply(question), snap("missing"),
                    click("check"), reply(recorded), snap("found")])
     uncertain, missing, found = (got["snaps"][key] for key in ("uncertain", "missing", "found"))
-    assert UNCONFIRMED in uncertain["texts"] and words["uncertain"] in uncertain["texts"]
+    assert UNCONFIRMED in uncertain["texts"] and words["uncertain"].removeprefix(SDK) in uncertain["texts"]
     assert answer_id in uncertain["texts"]  # the ID to look for stays on screen
     assert "confirm" not in uncertain["actions"]
     assert "check" in got["snaps"]["checking"]["disabledActions"]
     assert got["calls"][1:] == [{"name": "get_question", "arguments": {"question_id": QID}}] * 2
-    assert "Not found among the recorded answers yet." in missing["text"] and UNCONFIRMED in missing["texts"]
+    assert f"Answer {answer_id} is not among the recorded answers yet." in missing["text"]
+    assert UNCONFIRMED in missing["texts"]
     assert "confirm" not in missing["actions"]
     assert "Answer accepted" in found["text"] and answer_id in found["texts"]
     assert "found_in_recorded_answers" in found["texts"] and "Your latest answer" in found["texts"]
@@ -999,7 +1016,7 @@ def test_a_stale_revision_reloads_the_question_and_keeps_the_draft(live, words, 
         steps += [click("review"), click("confirm")]
     got = session(steps)
     stale, reloaded = got["snaps"]["stale"], got["snaps"]["reloaded"]
-    assert words["stale"] in stale["texts"] and "reload" in stale["actions"] and "confirm" not in stale["actions"]
+    assert words["stale"].removeprefix(SDK) in stale["texts"] and "reload" in stale["actions"] and "confirm" not in stale["actions"]
     assert got["calls"][1] == {"name": "get_question", "arguments": {"question_id": QID}}
     assert current["prompt"] in reloaded["texts"] and reloaded["fields"]["explanation"] == EXPLANATION
     assert reloaded["checked"] == ([choice] if kept else [])
@@ -1055,7 +1072,7 @@ def test_a_failed_list_offers_retry_and_never_claims_it_is_empty(live):
 def test_after_an_answer_back_refreshes_the_list_and_the_older_answer_says_so(live):
     question = dict(answered(live["question"]), caller_identity_basis="oauth")
     got = session([host_result(live["list"]), click("open"), reply(question), *drafted(question), click("confirm"),
-                   reply(RECEIPT), snap("done"), click("back"), snap("back")])
+                   reply(receipt_for(question)), snap("done"), click("back"), snap("back")])
     done = got["snaps"]["done"]
     assert "Your earlier answer (before this submission)" in done["texts"] and "Your latest answer" not in done["texts"]
     assert [call["name"] for call in got["calls"]] == ["get_question", "answer_question", "list_questions"]
@@ -1070,7 +1087,8 @@ def test_a_replayed_host_result_never_replaces_a_draft_or_a_receipt(live):
         {"op": "input", "arguments": {"question_id": QID}}, host_result(question),
         {"op": "choose", "value": choice}, {"op": "type", "id": "explanation", "value": EXPLANATION},
         {"op": "input", "arguments": {"question_id": "q_other"}}, host_result(replayed), snap("draft"),
-        click("review"), click("confirm"), reply(RECEIPT), host_result(replayed), snap("receipt"),
+        click("review"), click("confirm"), reply(receipt_for(question, choice)), host_result(replayed),
+        snap("receipt"),
     ])
     draft, receipt = got["snaps"]["draft"], got["snaps"]["receipt"]
     assert draft["fields"]["explanation"] == EXPLANATION and draft["checked"] == [choice]
@@ -1165,3 +1183,263 @@ def test_status_messages_go_to_a_dedicated_live_region(live):
     count = len(live["list"]["questions"])
     assert snapshot["live"] == f"{count} {'question' if count == 1 else 'questions'} shown."
     assert not [name for tag, name, _ in snapshot["attributes"] if tag == "main" and name == "aria-live"]
+
+
+# --- R2: receipts, refusals, checking, attempts, negotiation ------------------------------------------------------
+
+def test_the_gateway_s_own_receipt_is_accepted(words):
+    question = words["question"]  # the open question as a static key reads it: a name is required
+    got = session([host_result(question), *drafted(question, name="Ana"), click("confirm"), reply(words["receipt"]),
+                   snap("done")])
+    done = got["snaps"]["done"]
+    assert "Answer accepted" in done["text"] and words["receipt"]["answer_id"] in done["texts"]
+    assert set(receipt_for(question)) == set(words["receipt"])  # the test receipts have the gateway's exact shape
+    clean(done)
+
+
+@pytest.mark.parametrize("change", [
+    {"answer_id": "pending"}, {"answer_id": "ANS_0123456789ABCDEF01234567"}, {"answer_id": ANSWER_ID + "0"},
+    {"question_id": "q_other"}, {"revision": "rev_000000000000"}, {"choice_id": "keep_zz_privacy_change"},
+    {"identity_basis": ""}, {"submitted_at_utc": None}, {"sync_status": ""}, {"note": 7}, "only_id",
+])
+def test_only_a_complete_matching_receipt_counts_as_saved(live, change):
+    question = oauth(live)
+    receipt = {"answer_id": "pending"} if change == "only_id" else receipt_for(question, **change)
+    got = session([host_result(question), *drafted(question), click("confirm"), reply(receipt), snap("uncertain")])
+    uncertain = got["snaps"]["uncertain"]
+    assert UNCONFIRMED in uncertain["texts"] and "Answer accepted" not in uncertain["text"]
+    assert ("The answer's receipt was incomplete or did not match this answer, so it is not known whether the answer "
+            "was saved.") in uncertain["texts"]
+    assert "confirm" not in uncertain["actions"] and {"check", "submit-anyway"} <= set(uncertain["actions"])
+
+
+DEFINITE = ("stale", "closed", "unknown_question", "invalid", "unknown_tool", "rejected", "not_recorded")
+
+
+def test_the_refusal_allowlist_is_the_gateway_s_own_wording(words):
+    assert f'var SDK_PREFIX = "{SDK}";' in _script()
+    (listed,) = re.findall(r"var REFUSED_PREFIXES = \[([^\]]*)\]", _script())
+    prefixes = re.findall(r'"([^"]+)"', listed)
+    real = [words[key].removeprefix(SDK) for key in DEFINITE]
+    for prefix in prefixes:  # every entry is how a real refusal starts (a stale one also after "Answer refused: ")
+        assert any(text.startswith(prefix) or text.startswith("Answer refused: " + prefix) for text in real), prefix
+    assert '"so nothing was saved"' in _script() and "so nothing was saved" in words["not_recorded"]
+    assert '"may or may not have been recorded"' in _script() and "may or may not have been recorded" in words["uncertain"]
+
+
+@pytest.mark.parametrize("kind", DEFINITE)
+def test_a_definite_refusal_shows_the_gateway_s_words(live, words, kind):
+    question = oauth(live)
+    got = session([host_result(question), *drafted(question), click("confirm"), tool_error(words[kind]),
+                   snap("refused")])
+    refused = got["snaps"]["refused"]
+    clean(refused)
+    said = words[kind].removeprefix(SDK)
+    assert said in refused["texts"] and "Error executing tool" not in refused["text"]  # the gateway's sentence alone
+    assert UNCONFIRMED not in refused["text"] and "The answer was not recorded" not in refused["text"]
+    reload = kind in ("stale", "closed")  # confirming again cannot help: the question must be read first
+    assert ("reload" in refused["actions"]) is reload and ("confirm" in refused["actions"]) is not reload
+    assert "check" not in refused["actions"] and refused["live"] == said
+    if not reload:
+        assert "confirm" not in refused["disabledActions"]
+
+
+@pytest.mark.parametrize("text", [
+    "Upstream timed out.", "MCP error -32001: Request timed out", "", "   ",
+    "Error executing tool answer_question",  # what the SDK says when the tool failed unexpectedly
+    SDK + "Internal error.", "Tool call failed: Answer refused: wrapped",  # not the gateway's own opening
+    "Tool call failed: " + SDK + "Answer refused: wrapped",  # a host's wrapper around the SDK's text
+])
+def test_an_unrecognised_error_result_is_unconfirmed(live, text):
+    question = oauth(live)
+    got = session([host_result(question), *drafted(question), click("confirm"), tool_error(text), snap("uncertain")])
+    uncertain = got["snaps"]["uncertain"]
+    assert UNCONFIRMED in uncertain["texts"]
+    assert (text.strip().removeprefix(SDK) or "The host reported an error without saying what happened.") in uncertain["texts"]
+    assert "confirm" not in uncertain["actions"] and {"check", "submit-anyway"} <= set(uncertain["actions"])
+
+
+def _recorded(question: dict[str, Any], **fields: Any) -> dict[str, Any]:
+    """One recorded answer as get_question shows it, on `question`'s revision and first choice."""
+    return {"answer_id": "ans_" + "f" * 24, "choice_id": question["choices"][0]["id"], "identity_basis": "oauth",
+            "question_revision": question["revision"], "answered_at_utc": "2026-10-16T12:01:00Z",
+            "stale_for_current_revision": False, **fields}
+
+
+@pytest.mark.parametrize("case", ["oauth_match", "shared_key_match", "unreadable", "own_unreadable", "other_choice",
+                                  "other_explanation", "other_name", "other_basis", "other_revision", "nothing"])
+def test_checking_without_an_answer_id_never_says_not_found(live, case):
+    identity = "shared_key" if case in ("shared_key_match", "other_name", "other_basis") else "oauth"
+    question = oauth(live, caller_identity_basis=identity)
+    refreshed = copy.deepcopy(question)
+    other = question["choices"][1]["id"]
+    if case in ("oauth_match", "other_choice", "other_explanation", "other_revision"):
+        refreshed["caller_latest_answer"] = _recorded(
+            question, explanation=("The ZZ orders come from a partner referral link change." if case == "other_explanation"
+                                   else "  The ZZ orders   come from a GeoIP lookup failure at the edge. "),
+            **({"choice_id": other} if case == "other_choice" else {}),
+            **({"question_revision": "rev_000000000000"} if case == "other_revision" else {}))
+    if case in ("shared_key_match", "other_name", "other_basis"):
+        refreshed["prior_answers"] = [_recorded(question, identity_basis="oauth" if case == "other_basis" else "shared_key",
+                                                self_reported_name="Bo" if case == "other_name" else "Ana")]
+    if case == "unreadable":
+        refreshed.update(answers_status="unavailable", runtime_state="answers_unavailable")
+    if case == "own_unreadable":
+        refreshed["caller_answer_status"] = "unavailable"
+    name = "Ana" if identity == "shared_key" else None
+    got = session([host_result(question), *drafted(question, name=name), click("confirm"),
+                   rpc_error("Host is offline."), click("check"), reply(refreshed), snap("checked")])
+    checked = got["snaps"]["checked"]
+    expected = {
+        "oauth_match": "An answer matching yours is already recorded below.",
+        "shared_key_match": "A matching answer is recorded below; review it before submitting again.",
+        "unreadable": "The recorded answers could not be read right now, so this app cannot tell whether your "
+                      "answer arrived. Check again in a minute before you submit again.",
+    }
+    expected["own_unreadable"] = expected["unreadable"]
+    no_match = ("Without a receipt ID, this app cannot confirm whether your submission arrived. Review the answers "
+                "recorded so far, shown above, before you decide whether to submit again.")
+    assert expected.get(case, no_match) in checked["texts"]
+    assert "Not found" not in checked["text"] and "not among" not in checked["text"]
+    assert UNCONFIRMED in checked["texts"] and "Answer accepted" not in checked["text"]  # a match is never "saved"
+    assert "confirm" not in checked["actions"] and {"check", "submit-anyway"} <= set(checked["actions"])
+    assert ("2026-10-16T12:01:00Z" in checked["texts"]) is case.endswith("_match")  # the match is shown below
+    clean(checked)
+
+
+def test_a_known_id_that_is_not_visible_yet_says_so(live, words):
+    question = oauth(live)
+    (answer_id,) = re.findall(r"ans_[0-9a-f]{24}", words["uncertain"])
+    got = session([host_result(question), *drafted(question), click("confirm"), tool_error(words["uncertain"]),
+                   click("check"), reply(question), snap("missing")])
+    assert (f"Answer {answer_id} is not among the recorded answers yet. New answers take 1\u20132 minutes to show up, "
+            "so check again before you submit again.") in got["snaps"]["missing"]["texts"]
+
+
+def test_a_late_receipt_during_a_check_is_never_contradicted(live):
+    question = oauth(live)
+    got = session([host_result(question), *drafted(question), click("confirm"), advance(120_000), click("check"),
+                   reply(receipt_for(question), call=0), snap("saved"), reply(question), snap("after")])
+    for key in ("saved", "after"):
+        snapshot = got["snaps"][key]
+        assert "Answer accepted" in snapshot["text"] and UNCONFIRMED not in snapshot["text"]
+        assert snapshot["live"] == "Answer accepted."
+    assert "not among" not in got["snaps"]["after"]["text"] and "Without a receipt ID" not in got["snaps"]["after"]["text"]
+
+
+@pytest.mark.parametrize("change", ["reworded", "choice_removed", "closed"])
+def test_a_question_that_changed_during_a_check_needs_a_fresh_review(live, change):
+    question = oauth(live)
+    choice = question["choices"][1]["id"]
+    current = copy.deepcopy(question)
+    if change == "closed":
+        current.update(status="dismissed", can_answer=False, dismissal_reason="Duplicate of the GeoIP review.")
+    else:
+        current.update(revision="rev_000000000002", prompt="Is the ZZ spike a GeoIP failure (reworded)?")
+    if change == "choice_removed":
+        current["choices"] = [option for option in current["choices"] if option["id"] != choice]
+    steps = [host_result(question), *drafted(question, choice), click("confirm"), rpc_error("Host is offline."),
+             click("check"), reply(current), snap("changed")]
+    if change == "reworded":
+        steps += [click("review"), click("confirm")]
+    got = session(steps)
+    changed = got["snaps"]["changed"]
+    clean(changed)
+    lead = "Your earlier submission may still have been recorded against the version you reviewed. "
+    notice = {
+        "reworded": "This question changed since you opened it. Check the prompt and choices, then review and confirm again.",
+        "choice_removed": "This question changed and your choice is no longer offered. Choose again, then review and confirm.",
+        "closed": "This question is now dismissed and no longer takes answers.",
+    }[change]
+    assert lead + notice in changed["texts"]
+    assert not {"confirm", "submit-anyway", "check"} & set(changed["actions"])
+    if change == "closed":
+        assert "Answering is closed for this question." in changed["texts"] and "review" not in changed["actions"]
+    else:
+        assert current["prompt"] in changed["texts"] and changed["fields"]["explanation"] == EXPLANATION
+        assert changed["checked"] == ([choice] if change == "reworded" else []) and "review" in changed["actions"]
+    if change == "reworded":
+        first, again = answer_calls(got)
+        assert first["revision"] == question["revision"]
+        assert again["revision"] == "rev_000000000002" and again["choice_id"] == choice
+    else:
+        assert len(answer_calls(got)) == 1
+
+
+def test_a_late_receipt_from_an_older_attempt_never_settles_the_newer_one(live):
+    question = oauth(live)
+    first_id = "ans_" + "1" * 24
+    got = session([host_result(question), *drafted(question), click("confirm"), advance(120_000),
+                   click("submit-anyway"), click("confirm"), snap("retrying"),
+                   reply(receipt_for(question, answer_id=first_id), call=0), snap("between"),
+                   rpc_error("Host is offline.", call=1), snap("after")])
+    between, after = got["snaps"]["between"], got["snaps"]["after"]
+    earlier = f"Earlier attempt also recorded ({first_id})."
+    assert "Submitting\u2026" in between["text"] and "Answer accepted" not in between["text"]
+    assert earlier in between["texts"] and {"back", "confirm"} <= set(between["disabledActions"])
+    assert earlier in after["texts"] and UNCONFIRMED in after["texts"] and "Answer accepted" not in after["text"]
+    assert {"check", "submit-anyway"} <= set(after["actions"]) and "confirm" not in after["actions"]
+    assert len(answer_calls(got)) == 2
+
+
+def test_a_late_receipt_while_on_the_list_is_shown_and_refreshes_it(live):
+    question = oauth(live)
+    got = session([host_result(live["list"]), click("open"), reply(question), *drafted(question), click("confirm"),
+                   advance(120_000), click("back"), reply(live["list"]), snap("list"),
+                   reply(receipt_for(question), call=1), snap("late")])
+    late = got["snaps"]["late"]
+    assert f"Your earlier answer was saved after all (answer ID {ANSWER_ID})." in late["texts"]  # visible, not only read out
+    assert [call["name"] for call in got["calls"]] == ["get_question", "answer_question", "list_questions", "list_questions"]
+    assert late["busy"] == "true"
+
+
+def test_a_failed_negotiation_closes_the_bridge(live):
+    init = {**INIT, "protocolVersion": "2025-11-21"}
+    got = session([advance(5000), host_result(oauth(live)), {"op": "input", "arguments": {}}, advance(120_000),
+                   snap("fatal")], initResult=init)
+    fatal = got["snaps"]["fatal"]
+    assert "The host did not start this app: it speaks MCP Apps protocol 2025-11-21, and this app needs 2026-01-26." in fatal["texts"]
+    assert "Answers so far" not in fatal["text"] and fatal["actions"] == []
+    assert got["calls"] == [] and len(got["messages"]) == 1  # only the ui/initialize request was ever sent
+
+
+@pytest.mark.parametrize("caps", ["omitted", None, {}, {"serverTools": None}])
+def test_without_an_advertised_tool_proxy_the_view_is_display_only(live, caps):
+    init = {key: value for key, value in INIT.items() if key != "hostCapabilities"}
+    if caps != "omitted":
+        init["hostCapabilities"] = caps
+    got = session([advance(120_000), snap("idle"), host_result(oauth(live)), snap("detail"), advance(120_000)],
+                  initResult=init)
+    for key in ("idle", "detail"):
+        assert DISPLAY_ONLY in got["snaps"][key]["texts"]
+        assert not {"status", "open", "review", "back"} & set(got["snaps"][key]["actions"])
+    assert got["calls"] == []
+
+
+def test_a_closed_question_refusal_offers_a_reload(live, words):
+    question = oauth(live)
+    closed = dict(copy.deepcopy(question), status="dismissed", can_answer=False)
+    got = session([host_result(question), *drafted(question), click("confirm"), tool_error(words["closed"]),
+                   snap("refused"), click("reload"), reply(closed), snap("reloaded")])
+    refused, reloaded = got["snaps"]["refused"], got["snaps"]["reloaded"]
+    assert "reload" in refused["actions"] and "confirm" not in refused["actions"]
+    assert "This question is now dismissed and no longer takes answers." in reloaded["texts"]
+    assert "Answering is closed for this question." in reloaded["texts"] and "confirm" not in reloaded["actions"]
+
+
+def test_the_explanation_limit_counts_folded_white_space_as_the_gateway_does(live):
+    question = oauth(live)
+    spaced = "  ".join(["abcd"] * 400) + "   "  # 2,401 characters typed, 1,999 once white space is folded
+    exact = "a" * 2000 + "   "
+    got = session([host_result(question), {"op": "choose", "value": question["choices"][0]["id"]},
+                   {"op": "type", "id": "explanation", "value": spaced}, snap("spaced"), click("review"),
+                   snap("review"), click("back-to-edit"), {"op": "type", "id": "explanation", "value": exact},
+                   click("review"), click("confirm")])
+    assert "1,999 / 2,000 characters" in got["snaps"]["spaced"]["text"]
+    assert "too long" not in got["snaps"]["spaced"]["text"] and "confirm" in got["snaps"]["review"]["actions"]
+    assert answer_calls(got)[0]["explanation"] == "a" * 2000
+
+
+def test_one_missing_date_reads_in_the_singular(live):
+    snapshot = shown(with_metrics(live, series(("2026-10-01", "5"), ("2026-10-03", "6"), missing_dates="not_loaded")))
+    assert "1 missing date is left as a gap." in snapshot["texts"]

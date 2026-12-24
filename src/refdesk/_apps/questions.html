@@ -228,10 +228,21 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
   var UNCONFIRMED = "We could not confirm whether your answer was saved.";
   var DISPLAY_ONLY = "This host shows results only, so live actions (filtering, opening a question, answering) are " +
     "unavailable here.";
-  /* Gateway wording (refdesk.server answer_question) that marks a delivery it cannot vouch for, and a stale revision. */
+  /* Gateway wording (refdesk.server answer_question and the MCP SDK under it). Only these error results are definite
+     refusals, where nothing was written; any other error result may or may not have been recorded. The SDK opens
+     every refusal the gateway raises with SDK_PREFIX; an unexpected failure is that prefix's bare form, with no
+     reason, and stays uncertain. */
+  var SDK_PREFIX = "Error executing tool answer_question: ";
   var UNCERTAIN_TEXT = "may or may not have been recorded";
+  var REFUSED_PREFIXES = ["Answer refused:", "Stale revision:", "Unknown question.", "Unknown tool",
+    "Invalid arguments for answer_question:"];
+  var NOT_SAVED_TEXT = "so nothing was saved";
   var STALE_TEXT = "Stale revision:";
+  var CLOSED_TEXT = /\bis (?:resolved|dismissed)\b|no longer takes answers/;
   var ANSWER_ID = /\bans_[0-9a-f]{24}\b/;
+  var ANSWER_ID_EXACT = /^ans_[0-9a-f]{24}$/;
+  var CHANGED_NOTICE = "This question changed since you opened it. Check the prompt and choices, then review and confirm again.";
+  var REMOVED_NOTICE = "This question changed and your choice is no longer offered. Choose again, then review and confirm.";
   var SAFE_ATTR = new RegExp(
     "^(?:class|id|type|name|value|for|role|tabindex|title|rows|maxlength|scope|disabled|checked|required|open|" +
     "autocomplete|spellcheck|aria-[a-z]+|data-[a-z-]+|viewBox|x|y|x1|x2|y1|y2|cx|cy|r|points|width|height|" +
@@ -249,6 +260,7 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
   var timers = [];
   var observer = null;
   var tornDown = false;
+  var bridgeClosed = false;
   var lastSize = "";
   var uid = 0;
   var focusKeys = Object.create(null);
@@ -261,6 +273,7 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
     initialized: false,
     rendered: false,
     toolCallView: false,
+    toolsReady: false,
     displayOnly: false,
     initialTimer: null,
     hostResult: false,
@@ -403,6 +416,7 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
     if (typeof value === "object") { return JSON.stringify(value); }
     return String(value);
   }
+  function foldSpace(value) { return str(value).replace(/\s+/g, " ").trim(); }
   function isNumeric(value) { return typeof value === "number" || numberValue(value) !== null; }
   function dayKey(value) {
     return typeof value === "string" && /^\d{4}-\d{2}-\d{2}/.test(value) ? value.slice(0, 10) : null;
@@ -434,12 +448,13 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
   /* ---------- host bridge (JSON-RPC 2.0 over postMessage) ---------- */
 
   function post(message) {
-    if (tornDown) { return; }
+    if (tornDown || bridgeClosed) { return; }
     host.postMessage(message, "*");
   }
   /* `onLate`: keep listening after the timeout and hand a late reply to it (result, error), so a call that may have
      taken effect (answer_question) never loses its outcome. Without it a late reply is dropped. */
   function request(method, params, timeoutMs, onLate) {
+    if (bridgeClosed || tornDown) { return Promise.reject(new Error("The connection to the host is closed.")); }
     var id = nextId;
     nextId += 1;
     return new Promise(function (resolve, reject) {
@@ -464,7 +479,7 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
   function validId(id) { return (typeof id === "number" && isFinite(id)) || (typeof id === "string" && id.length <= 128); }
 
   function onMessage(event) {
-    if (!event || event.source !== host || tornDown) { return; }
+    if (!event || event.source !== host || tornDown || bridgeClosed) { return; }
     var message = event.data;
     if (!isObject(message) || message.jsonrpc !== "2.0") { return; }
     if (has(message, "method")) {
@@ -513,6 +528,18 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
     tornDown = true;
     timers.forEach(function (id) { clearTimeout(id); });
     timers = [];
+    Object.keys(pending).forEach(function (id) { delete pending[id]; });
+    window.removeEventListener("message", onMessage);
+    if (observer) { observer.disconnect(); observer = null; }
+  }
+  /* A host that failed negotiation is never heard again: nothing it sends afterwards can replace the error view or
+     reach a tool call. */
+  function closeBridge() {
+    bridgeClosed = true;
+    state.toolsReady = false;
+    timers.forEach(function (id) { clearTimeout(id); });
+    timers = [];
+    state.initialTimer = null;
     Object.keys(pending).forEach(function (id) { delete pending[id]; });
     window.removeEventListener("message", onMessage);
     if (observer) { observer.disconnect(); observer = null; }
@@ -578,7 +605,8 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
     if (isObject(parsed)) { return parsed; }
     throw new Error("The tool result had no data this app can show.");
   }
-  function canCall() { return !state.displayOnly; }
+  /* Tool calls only after a successful ui/initialize whose host advertised serverTools (its tool proxy). */
+  function canCall() { return state.toolsReady && !bridgeClosed; }
   function callTool(name, args) {
     return request("tools/call", { name: name, arguments: args }, CALL_TIMEOUT_MS).then(payloadOf);
   }
@@ -715,8 +743,8 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
   }
   function newForm() {
     return {
-      choice: "", explanation: "", name: "", step: "edit", errors: [], sending: null, receipt: null, also: [],
-      outcome: null, attempt: 0, notice: "", busy: ""
+      choice: "", explanation: "", name: "", step: "edit", errors: [], sending: null, receipt: null, earlier: [],
+      outcome: null, attempt: 0, notice: "", busy: "", checked: "", match: null
     };
   }
   function showQuestion(question) {
@@ -843,7 +871,7 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
     ]);
     if (state.displayOnly) {
       view.appendChild(text("p", "notice info", DISPLAY_ONLY));
-    } else {
+    } else if (canCall()) {
       var tabs = renderTabs();
       view.appendChild(tabs.el);
       if (state.focus === "list") { focusTarget.el = tabs.tabs[Math.max(0, STATUSES.indexOf(list.status))]; }
@@ -1284,7 +1312,7 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
     if (truncated) { notes.push("The result was cut, so the chart ends at its last returned date."); }
     else if (useGrid && missing > 0) {
       notes.push(fillZero ? missing + " missing " + plural(missing, "date is", "dates are") + " drawn as 0."
-        : missing + " missing " + plural(missing, "date is", "dates are") + " left as gaps.");
+        : missing + " missing " + plural(missing, "date is left as a gap.", "dates are left as gaps."));
     }
     notes.forEach(function (note) { figure.appendChild(text("p", "meta", note)); });
     if (markers.length) {
@@ -1370,9 +1398,16 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
     var own = renderOwnAnswer(question);
     if (own) { area.appendChild(own); }
     var form = state.form;
+    if (form.earlier.length) {
+      /* A late receipt from an attempt the user already retried: recorded, beside whatever the newest attempt says. */
+      area.appendChild(h("p", { "class": "notice info", role: "status", id: "earlier-attempt" },
+        "Earlier attempt also recorded (" + form.earlier.join(", ") + ")."));
+    }
     /* A submission's outcome stays on screen even if the question was reloaded meanwhile. */
     if (form.step === "done") { area.appendChild(renderReceipt(form, focusTarget)); return area; }
     if (form.step === "uncertain") { area.appendChild(renderUncertain(question, focusTarget)); return area; }
+    var formShown = question.status === "open" && question.can_answer === true && canCall();
+    if (form.notice && !formShown) { area.appendChild(h("p", { "class": "notice info", role: "status" }, form.notice)); }
     if (question.status !== "open") {
       area.appendChild(text("p", "notice", "Answering is closed for this question."));
       return area;
@@ -1436,9 +1471,10 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
     textarea.value = form.explanation;
     function update() {
       form.explanation = textarea.value;
+      var folded = foldSpace(form.explanation);
       var problem = explanationProblem(form.explanation);
-      var length = codePoints(form.explanation);
-      var kib = (explanationWireBytes(form.explanation) / 1024).toFixed(1);
+      var length = codePoints(folded);
+      var kib = (explanationWireBytes(folded) / 1024).toFixed(1);
       counter.textContent = length.toLocaleString("en-US") + " / 2,000 characters \u00b7 " + kib + " of 24 KiB" +
         (problem ? " \u00b7 " + problem : "");
       counter.setAttribute("class", problem && form.explanation.length ? "counter warn" : "counter");
@@ -1474,11 +1510,12 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
     return section;
   }
 
+  /* Measured as the gateway measures it (clean_explanation): white space folded to single spaces, ends trimmed. */
   function explanationProblem(value) {
-    var trimmed = value.trim();
-    if (codePoints(trimmed) < MIN_EXPLANATION) { return "too short: write at least 10 characters."; }
-    if (codePoints(value) > MAX_EXPLANATION) { return "too long: at most 2,000 characters."; }
-    if (explanationWireBytes(value) > MAX_EXPLANATION_BYTES) { return "too large: shorten it (emoji and non-Latin text take more room)."; }
+    var folded = foldSpace(value);
+    if (codePoints(folded) < MIN_EXPLANATION) { return "too short: write at least 10 characters."; }
+    if (codePoints(folded) > MAX_EXPLANATION) { return "too long: at most 2,000 characters."; }
+    if (explanationWireBytes(folded) > MAX_EXPLANATION_BYTES) { return "too large: shorten it (emoji and non-Latin text take more room)."; }
     return "";
   }
 
@@ -1498,7 +1535,11 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
       render();
       return;
     }
-    form.sending = { choice_id: form.choice, explanation: form.explanation.trim(), respondent_name: name };
+    /* The exact answer reviewed, against the revision reviewed: this is what is sent, and what a receipt must match. */
+    form.sending = {
+      question_id: str(question.id), revision: str(question.revision), identity: identity,
+      choice_id: form.choice, explanation: form.explanation.trim(), respondent_name: name
+    };
     form.step = "review";
     form.outcome = null;
     form.notice = "";
@@ -1538,8 +1579,9 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
     }
     section.appendChild(rows);
     var actions = h("div", { "class": "actions" });
-    var stale = Boolean(outcome && outcome.kind === "refused" && outcome.stale);
-    if (stale) {
+    /* A stale revision or a closed question cannot be fixed by confirming again: read the question first. */
+    var reload = Boolean(outcome && outcome.kind === "refused" && outcome.reload);
+    if (reload) {
       actions.appendChild(button(form.busy === "reload" ? "Reloading\u2026" : "Reload question", "btn primary", "reload",
         function () { reloadQuestion(question); }, { disabled: form.busy === "reload" }));
     }
@@ -1550,7 +1592,7 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
       state.focus = "explanation";
       render();
     }, { disabled: busy || Boolean(form.busy) }));
-    if (!stale) {
+    if (!reload) {
       actions.appendChild(button(busy ? "Submitting\u2026" : "Confirm & submit answer", "btn primary", "confirm",
         function () { submit(question); }, { disabled: busy, "aria-busy": busy ? "true" : "false" }));
     }
@@ -1562,26 +1604,46 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
     var match = ANSWER_ID.exec(str(value));
     return match ? match[0] : "";
   }
-  /* What one answer_question reply says: saved (a receipt), refused (the gateway's own refusal, nothing saved), or
-     uncertain (anything else, including the gateway saying it may or may not have been recorded). */
-  function answerOutcome(result) {
+  /* An error result's own words: its text without the SDK's opening, so the user reads the gateway's sentence. */
+  function gatewayWords(raw) {
+    var message = raw.trim();
+    return message.indexOf(SDK_PREFIX) === 0 ? message.slice(SDK_PREFIX.length).trim() : message;
+  }
+  /* An error result the gateway (or the MCP SDK under it) gives only before anything is written. */
+  function definiteRefusal(message) {
+    if (!message || message.indexOf(UNCERTAIN_TEXT) >= 0) { return false; }
+    return REFUSED_PREFIXES.some(function (prefix) { return message.indexOf(prefix) === 0; }) ||
+      message.indexOf(NOT_SAVED_TEXT) >= 0;
+  }
+  /* The whole answer_question receipt, for exactly the answer sent. */
+  function validReceipt(payload, sent) {
+    return isObject(payload) && typeof payload.answer_id === "string" && ANSWER_ID_EXACT.test(payload.answer_id) &&
+      payload.question_id === sent.question_id && payload.revision === sent.revision && payload.choice_id === sent.choice_id &&
+      ["identity_basis", "submitted_at_utc", "sync_status", "note"].every(function (key) {
+        return typeof payload[key] === "string" && payload[key].length > 0;
+      });
+  }
+  /* What one answer_question reply says about the answer `sent`: saved (a complete, matching receipt), refused (one of
+     the gateway's definite refusals, so nothing was saved), or uncertain (anything else). */
+  function answerOutcome(result, sent) {
     if (!isObject(result)) {
       return { kind: "uncertain", message: "The host returned no result for the answer.", answerId: "" };
     }
     var raw = resultText(result);
     if (result.isError === true) {
-      var message = clip(raw || "The gateway refused the answer.", 600);
-      if (raw.indexOf(UNCERTAIN_TEXT) >= 0) { return { kind: "uncertain", message: message, answerId: answerIdIn(raw) }; }
-      return { kind: "refused", message: message, stale: raw.indexOf(STALE_TEXT) >= 0 };
+      var words = gatewayWords(raw);
+      var message = clip(words || "The host reported an error without saying what happened.", 600);
+      if (definiteRefusal(words)) {
+        return { kind: "refused", message: message, reload: raw.indexOf(STALE_TEXT) >= 0 || CLOSED_TEXT.test(raw) };
+      }
+      return { kind: "uncertain", message: message, answerId: answerIdIn(raw) };
     }
     var payload = null;
     try { payload = payloadOf(result); } catch (e) { payload = null; }
-    if (isObject(payload) && typeof payload.answer_id === "string" && payload.answer_id) {
-      return { kind: "done", receipt: payload };
-    }
+    if (validReceipt(payload, sent)) { return { kind: "done", receipt: payload }; }
     return {
       kind: "uncertain", answerId: answerIdIn(isObject(payload) ? payload.answer_id : "") || answerIdIn(raw),
-      message: "The answer's receipt was malformed, so it is not known whether the answer was saved."
+      message: "The answer's receipt was incomplete or did not match this answer, so it is not known whether the answer was saved."
     };
   }
 
@@ -1592,18 +1654,20 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
     var sending = form.sending;
     form.step = "submitting";
     form.outcome = null;
+    form.checked = "";
+    form.match = null;
     form.attempt += 1;
     var attempt = form.attempt;
     announce("Submitting your answer\u2026");
     render();
     function settle(result, error) {
-      settleAnswer(form, attempt, error ? { kind: "uncertain", message: error.message, answerId: "" } : answerOutcome(result));
+      settleAnswer(form, attempt, error ? { kind: "uncertain", message: error.message, answerId: "" } : answerOutcome(result, sending));
     }
     request("tools/call", {
       name: "answer_question",
       arguments: {
-        question_id: question.id,
-        revision: question.revision,
+        question_id: sending.question_id,
+        revision: sending.revision,
         choice_id: sending.choice_id,
         explanation: sending.explanation,
         respondent_name: sending.respondent_name
@@ -1612,24 +1676,22 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
   }
 
   function settleAnswer(form, attempt, outcome) {
-    if (state.form !== form) {
-      /* Only reachable once the submission stopped showing as in flight (not confirmed, then the user moved on). */
-      if (outcome.kind === "done") {
-        showBanner("info", "Your earlier answer was saved after all (answer ID " + str(outcome.receipt.answer_id) + ").");
-      } else if (outcome.kind === "refused") {
-        showBanner("error", "Your earlier answer was refused: " + outcome.message);
-      }
-      return;
-    }
-    if (form.step === "done") {
-      if (outcome.kind === "done" && outcome.receipt.answer_id !== form.receipt.answer_id) {
-        form.also.push(str(outcome.receipt.answer_id));
+    state.list.stale = true;
+    if (state.form !== form || state.view !== "detail") { settleElsewhere(outcome); return; }
+    if (attempt !== form.attempt) {
+      /* An older attempt never settles the newer one the user explicitly sent; its receipt is shown beside it. */
+      var id = outcome.kind === "done" ? str(outcome.receipt.answer_id) : "";
+      if (id && form.earlier.indexOf(id) < 0) {
+        form.earlier.push(id);
+        announce("Earlier attempt also recorded (" + id + ").");
         render();
       }
       return;
     }
-    if (outcome.kind !== "done" && attempt !== form.attempt) { return; } /* a newer submission's state wins */
-    state.list.stale = true;
+    if (form.step === "done") { return; }
+    form.busy = "";
+    form.checked = "";
+    form.match = null;
     if (outcome.kind === "done") {
       form.step = "done";
       form.receipt = outcome.receipt;
@@ -1644,11 +1706,21 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
     } else {
       form.step = "uncertain";
       form.outcome = outcome;
-      form.checked = "";
       state.focus = "uncertain";
       announce(UNCONFIRMED);
     }
     render();
+  }
+  /* An outcome for an answer whose screen the user has left: say so where they are, and refresh a list it changes. */
+  function settleElsewhere(outcome) {
+    var message = outcome.kind === "done"
+      ? "Your earlier answer was saved after all (answer ID " + str(outcome.receipt.answer_id) + ")."
+      : outcome.kind === "refused" ? "Your earlier answer was refused: " + outcome.message
+      : "We could not confirm whether your earlier answer was saved: " + outcome.message;
+    if (state.view === "list" && outcome.kind !== "refused" && canCall() && !state.list.loading) {
+      loadList(state.list.status, false);
+    }
+    showBanner(outcome.kind === "refused" ? "error" : "info", message);
   }
 
   function renderUncertain(question, focusTarget) {
@@ -1665,7 +1737,8 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
     }
     section.appendChild(text("p", "", "Check whether it arrived before you submit again: another confirmation records " +
       "another answer. Answers can take a minute or two to show up."));
-    if (form.checked) { section.appendChild(h("p", { "class": "notice info", role: "status" }, form.checked)); }
+    if (form.checked) { section.appendChild(h("p", { "class": "notice info", role: "status", id: "check-result" }, form.checked)); }
+    if (form.match) { section.appendChild(renderMatch(question, form.match)); }
     var checking = form.busy === "check";
     section.appendChild(h("div", { "class": "actions" }, [
       canCall() ? button(checking ? "Checking\u2026" : "Check my answer", "btn primary", "check",
@@ -1681,46 +1754,98 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
     ]));
     return section;
   }
+  function renderMatch(question, answer) {
+    var rows = h("dl", { "class": "summary", id: "matching-answer", "aria-label": "Recorded answer" });
+    var shown = [["Choice", choiceLabel(question, answer.choice_id)], ["Answered", str(answer.answered_at_utc)],
+      ["Name", answer.self_reported_name ? str(answer.self_reported_name) : "No name given"]];
+    if (typeof answer.explanation === "string") { shown.push(["Explanation", answer.explanation]); }
+    shown.forEach(function (row) {
+      rows.appendChild(text("dt", "", row[0]));
+      rows.appendChild(text("dd", "", row[1]));
+    });
+    return rows;
+  }
 
-  /* Reads the question again for an unconfirmed answer: a known answer ID found among the caller's recorded answers
-     settles it as saved; otherwise the answers shown are fresh and resubmitting still takes the explicit step. */
+  function sameName(a, b) {
+    function folded(value) { return str(value).normalize("NFC").replace(/\u2019/g, "'").trim(); }
+    return folded(a) === folded(b);
+  }
+  /* Whether a freshly read question (same revision, still open) shows the unconfirmed answer: by its answer ID when
+     one is known; without one, only an answer on the reviewed revision with the same choice and the same explanation
+     (signed in) or name (shared key) counts as a match, and a match is shown for review, never settled as saved. */
+  function findSubmission(question, form) {
+    var sent = form.sending;
+    var id = form.outcome && form.outcome.answerId;
+    var own = isObject(question.caller_latest_answer) ? question.caller_latest_answer : null;
+    var prior = Array.isArray(question.prior_answers) ? question.prior_answers.filter(isObject) : [];
+    if (question.answers_status !== "ok" || (sent.identity === "oauth" && question.caller_answer_status === "unavailable")) {
+      return { message: "The recorded answers could not be read right now, so this app cannot tell whether your answer " +
+        "arrived. Check again in a minute before you submit again." };
+    }
+    if (id) {
+      var found = (own ? [own] : []).concat(prior).some(function (answer) { return answer.answer_id === id; });
+      return found ? { saved: id } : { message: "Answer " + id + " is not among the recorded answers yet. New answers " +
+        "take 1\u20132 minutes to show up, so check again before you submit again." };
+    }
+    function sameReviewedChoice(answer) { return answer.question_revision === sent.revision && answer.choice_id === sent.choice_id; }
+    if (own && sameReviewedChoice(own) && typeof own.explanation === "string" &&
+        foldSpace(own.explanation.normalize("NFC")) === foldSpace(sent.explanation.normalize("NFC"))) {
+      return { message: "An answer matching yours is already recorded below.", match: own };
+    }
+    if (sent.identity === "shared_key") {
+      var named = prior.filter(function (answer) {
+        return sameReviewedChoice(answer) && answer.identity_basis === "shared_key" && sameName(answer.self_reported_name, sent.respondent_name);
+      })[0];
+      if (named) { return { message: "A matching answer is recorded below; review it before submitting again.", match: named }; }
+    }
+    return { message: "Without a receipt ID, this app cannot confirm whether your submission arrived. Review the answers " +
+      "recorded so far, shown above, before you decide whether to submit again." };
+  }
+
+  /* Reads the question again for an unconfirmed answer. A known answer ID among the recorded answers settles it as
+     saved; a changed or closed question restarts the form as a reload does; otherwise the answers shown are fresh and
+     resubmitting still takes the explicit step. */
   function checkAnswer(question) {
     var form = state.form;
     if (!form || form.step !== "uncertain" || form.busy || !canCall()) { return; }
     var seq = state.nav;
     form.busy = "check";
     render();
-    callTool("get_question", { question_id: question.id }).then(function (payload) {
-      if (seq !== state.nav || state.form !== form) { return; }
+    callTool("get_question", { question_id: form.sending.question_id }).then(function (payload) {
+      /* Settled meanwhile (a late receipt or refusal), or the user moved on: this read has nothing left to say. */
+      if (seq !== state.nav || state.form !== form || form.step !== "uncertain") { return; }
       if (kindOf(payload) !== "question") { throw new Error("get_question returned an unexpected result."); }
       form.busy = "";
+      if (payload.id !== form.sending.question_id || payload.revision !== form.sending.revision || payload.status !== "open") {
+        restartForm(form, payload, "Your earlier submission may still have been recorded against the version you reviewed. ");
+        return;
+      }
       state.question = payload;
-      var id = form.outcome && form.outcome.answerId;
-      var recorded = [payload.caller_latest_answer].concat(Array.isArray(payload.prior_answers) ? payload.prior_answers : [])
-        .some(function (answer) { return isObject(answer) && id && answer.answer_id === id; });
-      if (recorded && form.step === "uncertain") {
+      var found = findSubmission(payload, form);
+      if (found.saved) {
         form.step = "done";
-        form.receipt = { answer_id: id, sync_status: "found_in_recorded_answers",
+        form.receipt = { answer_id: found.saved, sync_status: "found_in_recorded_answers",
           note: "Found among the recorded answers, so nothing more is needed." };
         form.outcome = null;
         state.focus = "receipt";
         announce("Your answer is recorded.");
       } else {
-        form.checked = "Not found among the recorded answers yet. Check again in a minute before submitting again.";
+        form.checked = found.message;
+        form.match = found.match || null;
         announce(form.checked);
       }
       render();
     }).catch(function (error) {
-      if (seq !== state.nav || state.form !== form) { return; }
+      if (seq !== state.nav || state.form !== form || form.step !== "uncertain") { return; }
       form.busy = "";
       form.checked = "The question could not be read again: " + error.message;
+      form.match = null;
       announce(form.checked);
       render();
     });
   }
 
-  /* After a stale-revision refusal: read the current question and keep the draft (the choice only if it is still
-     offered), then ask for a fresh review. */
+  /* After a stale-revision or closed refusal: read the current question and restart the form from it. */
   function reloadQuestion(question) {
     var form = state.form;
     if (!form || form.busy || !canCall()) { return; }
@@ -1730,25 +1855,31 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
     callTool("get_question", { question_id: question.id }).then(function (payload) {
       if (seq !== state.nav || state.form !== form) { return; }
       if (kindOf(payload) !== "question") { throw new Error("get_question returned an unexpected result."); }
-      var next = newForm();
-      next.explanation = form.explanation;
-      next.name = form.name;
-      next.choice = choiceValid(payload, form.choice) ? form.choice : "";
-      next.notice = next.choice
-        ? "This question changed since you opened it. Check the prompt and choices, then review and confirm again."
-        : "This question changed and your choice is no longer offered. Choose again, then review and confirm.";
-      state.question = payload;
-      state.form = next;
-      state.focus = "title";
-      announce(next.notice);
-      render();
+      restartForm(form, payload, "");
     }).catch(function (error) {
       if (seq !== state.nav || state.form !== form) { return; }
       form.busy = "";
-      form.outcome = { kind: "refused", stale: true, message: "The question could not be read again: " + error.message };
+      form.outcome = { kind: "refused", reload: true, message: "The question could not be read again: " + error.message };
       state.focus = "outcome";
       render();
     });
+  }
+  /* The one path for a question that changed under a draft: show the current question, keep the explanation and name,
+     keep the choice only while it is offered, drop what was reviewed, and ask for a fresh review. */
+  function restartForm(form, payload, lead) {
+    var next = newForm();
+    var open = payload.status === "open";
+    next.explanation = form.explanation;
+    next.name = form.name;
+    next.choice = open && choiceValid(payload, form.choice) ? form.choice : "";
+    next.notice = str(lead) + (!open ? "This question is now " + str(payload.status) + " and no longer takes answers."
+      : next.choice ? CHANGED_NOTICE : REMOVED_NOTICE);
+    state.question = payload;
+    state.form = next;
+    state.list.stale = true;
+    state.focus = "title";
+    announce(next.notice);
+    render();
   }
 
   function renderReceipt(form, focusTarget) {
@@ -1763,10 +1894,6 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
     if (receipt.submitted_at_utc) {
       rows.appendChild(text("dt", "", "Submitted"));
       rows.appendChild(text("dd", "", receipt.submitted_at_utc));
-    }
-    if (form.also.length) {
-      rows.appendChild(text("dt", "", "Also recorded"));
-      rows.appendChild(text("dd", "mono", form.also.join(", ")));
     }
     return h("section", { "class": "answer receipt", role: "status", "aria-labelledby": "receipt-title" }, [
       heading,
@@ -1796,16 +1923,20 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
         }
         var context = isObject(result.hostContext) ? result.hostContext : {};
         var caps = result.hostCapabilities;
-        /* A host that says it cannot proxy tool calls gets a display-only view: no call is ever sent. */
-        state.displayOnly = isObject(caps) && !caps.serverTools;
+        /* Only a host that advertises its tool proxy gets live actions; any other gets a display-only view that
+           never sends a call. */
+        state.toolsReady = isObject(caps) && isObject(caps.serverTools);
+        state.displayOnly = !state.toolsReady;
         applyHostContext(context);
         state.toolCallView = isObject(context.toolInfo);
         notify("ui/notifications/initialized", {});
         state.initialized = true;
         observeSize();
         state.initialTimer = later(initialFallback, state.toolCallView ? TOOL_RESULT_WAIT_MS : STANDALONE_DELAY_MS);
+        if (state.rendered) { render(); } /* a result shown before negotiation gains its actions now */
       })
       .catch(function (error) {
+        closeBridge();
         state.view = "fatal";
         state.banner = { kind: "error", text: "The host did not start this app: " + clip(error.message, 400) };
         announce(state.banner.text);
