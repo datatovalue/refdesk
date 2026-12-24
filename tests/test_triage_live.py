@@ -987,7 +987,7 @@ def test_an_invalid_allowed_dataset_is_never_spliced_into_sql():
 def test_synth_ticket_live_bq_without_metadata_viewer_exits_zero_with_the_permission_note(
     source, monkeypatch, capsys, tmp_path,
 ):
-    monkeypatch.setattr("refdesk.cli.load_gateway_config", lambda _: FALLBACK_CONFIG)
+    monkeypatch.setattr("refdesk.cli.load_gateway_config", lambda _, **__: FALLBACK_CONFIG)
     probe = [_refused(), _refused("Dataset data-project:curated"), _refused("Dataset data-project:staging_area")]
     if source == "latest":
         args = ["--latest"]
@@ -1502,7 +1502,7 @@ def test_markdown_title_escapes_text_outside_code_spans_and_cleans_inside():
 def test_gh_issue_create_gets_the_readable_title(monkeypatch, tmp_path, acme):
     import subprocess
 
-    monkeypatch.setattr("refdesk.cli.load_gateway_config", lambda _: acme)
+    monkeypatch.setattr("refdesk.cli.load_gateway_config", lambda _, **__: acme)
     feedback = tmp_path / "feedback.json"
     feedback.write_text(json.dumps({"kind": "data_gap", "summary": AMPERSAND_GAP.summary}))
     calls = []
@@ -1568,7 +1568,7 @@ def test_a_data_gap_in_words_neutralizes_links_markup_fences_and_mentions(acme):
 
 
 def test_synth_ticket_cli_renders_a_data_gap_reported_in_words(monkeypatch, capsys, tmp_path, acme):
-    monkeypatch.setattr("refdesk.cli.load_gateway_config", lambda _: acme)
+    monkeypatch.setattr("refdesk.cli.load_gateway_config", lambda _, **__: acme)
     feedback = tmp_path / "feedback.json"
     feedback.write_text(json.dumps({
         "kind": "data_gap", "summary": WORDS_GAP.summary, "goal": WORDS_GAP.goal,

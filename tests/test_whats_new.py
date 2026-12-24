@@ -858,7 +858,7 @@ def test_inspect_warns_from_the_load_it_reports_never_a_second_read(tmp_path, ca
     cfg = load_gateway_config(gateway)
     for facts, warned in ((ConfigLoadFacts(True, True), True), (ConfigLoadFacts(True, False), False),
                           (ConfigLoadFacts(False, True), False)):
-        monkeypatch.setattr(cli, "load_gateway_config_with_meta", lambda _path, facts=facts: (cfg, facts))
+        monkeypatch.setattr(cli, "load_gateway_config_with_meta", lambda _path, facts=facts, **__: (cfg, facts))
         gone = tmp_path / "gone" / "gateway.yaml"  # never opened
         payload, err = _inspect(gone, capsys)
         assert payload["warnings"] == ([MISSING_SHIPPED] if warned else [])
