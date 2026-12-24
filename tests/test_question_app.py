@@ -971,7 +971,8 @@ def test_a_delivery_the_gateway_cannot_vouch_for_can_be_checked(live, words):
     recorded = copy.deepcopy(question)
     recorded["caller_latest_answer"] = {
         "answer_id": answer_id, "choice_id": question["choices"][0]["id"], "explanation": EXPLANATION,
-        "self_reported_name": "", "answered_at_utc": "2026-10-16T12:00:00Z", "stale_for_current_revision": False,
+        "self_reported_name": "", "question_revision": question["revision"], "answered_at_utc": "2026-10-16T12:00:00Z",
+        "stale_for_current_revision": False,
     }
     got = session([host_result(question), *drafted(question), click("confirm"), tool_error(words["uncertain"]),
                    snap("uncertain"), click("check"), snap("checking"), reply(question), snap("missing"),
@@ -1223,7 +1224,7 @@ def test_the_refusal_allowlist_is_the_gateway_s_own_wording(words):
     real = [words[key].removeprefix(SDK) for key in DEFINITE]
     for prefix in prefixes:  # every entry is how a real refusal starts (a stale one also after "Answer refused: ")
         assert any(text.startswith(prefix) or text.startswith("Answer refused: " + prefix) for text in real), prefix
-    assert '"so nothing was saved"' in _script() and "so nothing was saved" in words["not_recorded"]
+    assert f'var NOT_SAVED_TEXT = "{words["not_recorded"].removeprefix(SDK)}";' in _script()  # the whole sentence
     assert '"may or may not have been recorded"' in _script() and "may or may not have been recorded" in words["uncertain"]
 
 
@@ -1249,6 +1250,7 @@ def test_a_definite_refusal_shows_the_gateway_s_words(live, words, kind):
     "Error executing tool answer_question",  # what the SDK says when the tool failed unexpectedly
     SDK + "Internal error.", "Tool call failed: Answer refused: wrapped",  # not the gateway's own opening
     "Tool call failed: " + SDK + "Answer refused: wrapped",  # a host's wrapper around the SDK's text
+    "Request timed out, so nothing was saved locally.",  # says nothing about the gateway's own append
 ])
 def test_an_unrecognised_error_result_is_unconfirmed(live, text):
     question = oauth(live)
@@ -1443,3 +1445,67 @@ def test_the_explanation_limit_counts_folded_white_space_as_the_gateway_does(liv
 def test_one_missing_date_reads_in_the_singular(live):
     snapshot = shown(with_metrics(live, series(("2026-10-01", "5"), ("2026-10-03", "6"), missing_dates="not_loaded")))
     assert "1 missing date is left as a gap." in snapshot["texts"]
+
+
+@pytest.mark.parametrize("case", ["foreign_receipt", "peer_row", "other_choice_row", "other_revision_row", "own_row"])
+def test_check_settles_only_on_the_submission_s_own_row(live, words, case):
+    """An answer ID settles a check only on this submission's own row, on the reviewed revision and choice: never the ID
+    of a receipt for another choice, and for a signed-in caller never a colleague's row that carries the ID."""
+    identity = "oauth" if case in ("foreign_receipt", "peer_row") else "shared_key"
+    question = oauth(live, caller_identity_basis=identity)
+    first, second = (choice["id"] for choice in question["choices"][:2])
+    (gateway_id,) = re.findall(r"ans_[0-9a-f]{24}", words["uncertain"])
+    answer_id = ANSWER_ID if case == "foreign_receipt" else gateway_id
+    row = _recorded(question, answer_id=answer_id, identity_basis="shared_key",
+                    self_reported_name="Bo" if identity == "oauth" else "Ana",
+                    **({"choice_id": second} if case in ("foreign_receipt", "other_choice_row") else {}),
+                    **({"question_revision": "rev_000000000000"} if case == "other_revision_row" else {}))
+    refreshed = dict(copy.deepcopy(question), prior_answers=[row])
+    outcome = reply(receipt_for(question, second)) if case == "foreign_receipt" else tool_error(words["uncertain"])
+    got = session([host_result(question), *drafted(question, first, name="Ana" if identity == "shared_key" else None),
+                   click("confirm"), outcome, snap("uncertain"), click("check"), reply(refreshed), snap("checked")])
+    uncertain, checked = got["snaps"]["uncertain"], got["snaps"]["checked"]
+    assert UNCONFIRMED in uncertain["texts"]
+    assert (answer_id in uncertain["texts"]) is (case != "foreign_receipt")  # a foreign receipt's ID is dropped
+    if case == "own_row":
+        assert "Answer accepted" in checked["text"] and answer_id in checked["texts"]
+        return
+    assert "Answer accepted" not in checked["text"] and UNCONFIRMED in checked["texts"]
+    assert "confirm" not in checked["actions"] and {"check", "submit-anyway"} <= set(checked["actions"])
+    expected = (f"Answer {answer_id} appears among the recorded answers, but not as the answer you reviewed, so this app "
+                "cannot confirm it. Review the answers shown above before you submit again.")
+    if case == "foreign_receipt":
+        expected = ("Without a receipt ID, this app cannot confirm whether your submission arrived. Review the answers "
+                    "recorded so far, shown above, before you decide whether to submit again.")
+    assert expected in checked["texts"]
+
+
+def test_a_late_receipt_supersedes_a_list_read_in_flight(live):
+    question = oauth(live)
+    banner = f"Your earlier answer was saved after all (answer ID {ANSWER_ID})."
+    got = session([host_result(live["list"]), click("open"), reply(question), *drafted(question), click("confirm"),
+                   advance(120_000), click("back"), reply(receipt_for(question), call=1), snap("late"),
+                   reply(live["list"], call=2), snap("old_read"), reply(live["list"], call=3), snap("fresh")])
+    assert [call["name"] for call in got["calls"]] == ["get_question", "answer_question", "list_questions", "list_questions"]
+    late, old_read, fresh = (got["snaps"][key] for key in ("late", "old_read", "fresh"))
+    assert all(banner in snapshot["texts"] for snapshot in (late, old_read, fresh))
+    assert old_read["busy"] == "true"  # the read that predates the receipt settles nothing
+    assert fresh["busy"] != "true"
+
+
+def test_the_folded_explanation_is_sent_and_the_gateway_accepts_it(tmp_path):
+    spaced = "  ".join(["abcd"] * 400) + "   "  # 2,401 characters typed, 1,999 once white space is folded
+    with gateway(_three_states(tmp_path)) as gw:
+        read = Wire(gw.client, MODERN).call("get_question", {"question_id": QID, "run_evidence": False})
+        question = read.message["result"]["structuredContent"]
+        got = session([host_result(question), {"op": "choose", "value": question["choices"][0]["id"]},
+                       {"op": "type", "id": "explanation", "value": spaced},
+                       {"op": "type", "id": "respondent-name", "value": "Ana"}, click("review"), click("confirm")])
+        (sent,) = answer_calls(got)
+        assert sent["explanation"] == " ".join(["abcd"] * 400)  # within the tool's 2,000-character input limit
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(refdesk.server, "emit_answer_line", lambda _record: None)
+            result = Wire(gw.client, MODERN).call("answer_question", sent).message["result"]
+    assert not result.get("isError"), result
+    assert {key: result["structuredContent"][key] for key in ("question_id", "revision", "choice_id")} == {
+        "question_id": QID, "revision": question["revision"], "choice_id": question["choices"][0]["id"]}

@@ -236,7 +236,7 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
   var UNCERTAIN_TEXT = "may or may not have been recorded";
   var REFUSED_PREFIXES = ["Answer refused:", "Stale revision:", "Unknown question.", "Unknown tool",
     "Invalid arguments for answer_question:"];
-  var NOT_SAVED_TEXT = "so nothing was saved";
+  var NOT_SAVED_TEXT = "The answer could not be recorded, so nothing was saved; try again in a minute.";
   var STALE_TEXT = "Stale revision:";
   var CLOSED_TEXT = /\bis (?:resolved|dismissed)\b|no longer takes answers/;
   var ANSWER_ID = /\bans_[0-9a-f]{24}\b/;
@@ -1538,7 +1538,7 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
     /* The exact answer reviewed, against the revision reviewed: this is what is sent, and what a receipt must match. */
     form.sending = {
       question_id: str(question.id), revision: str(question.revision), identity: identity,
-      choice_id: form.choice, explanation: form.explanation.trim(), respondent_name: name
+      choice_id: form.choice, explanation: foldSpace(form.explanation), respondent_name: name
     };
     form.step = "review";
     form.outcome = null;
@@ -1613,7 +1613,7 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
   function definiteRefusal(message) {
     if (!message || message.indexOf(UNCERTAIN_TEXT) >= 0) { return false; }
     return REFUSED_PREFIXES.some(function (prefix) { return message.indexOf(prefix) === 0; }) ||
-      message.indexOf(NOT_SAVED_TEXT) >= 0;
+      message === NOT_SAVED_TEXT;
   }
   /* The whole answer_question receipt, for exactly the answer sent. */
   function validReceipt(payload, sent) {
@@ -1641,8 +1641,13 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
     var payload = null;
     try { payload = payloadOf(result); } catch (e) { payload = null; }
     if (validReceipt(payload, sent)) { return { kind: "done", receipt: payload }; }
+    /* A receipt naming another question, revision or choice is not this answer's: its ID is never looked for. */
+    var foreign = isObject(payload) && ["question_id", "revision", "choice_id"].some(function (key) {
+      return payload[key] !== undefined && payload[key] !== null && payload[key] !== sent[key];
+    });
     return {
-      kind: "uncertain", answerId: answerIdIn(isObject(payload) ? payload.answer_id : "") || answerIdIn(raw),
+      kind: "uncertain",
+      answerId: foreign ? "" : (answerIdIn(isObject(payload) ? payload.answer_id : "") || answerIdIn(raw)),
       message: "The answer's receipt was incomplete or did not match this answer, so it is not known whether the answer was saved."
     };
   }
@@ -1717,7 +1722,8 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
       ? "Your earlier answer was saved after all (answer ID " + str(outcome.receipt.answer_id) + ")."
       : outcome.kind === "refused" ? "Your earlier answer was refused: " + outcome.message
       : "We could not confirm whether your earlier answer was saved: " + outcome.message;
-    if (state.view === "list" && outcome.kind !== "refused" && canCall() && !state.list.loading) {
+    /* A list read already in flight may predate this outcome: a fresh read supersedes it. */
+    if (state.view === "list" && outcome.kind !== "refused" && canCall()) {
       loadList(state.list.status, false);
     }
     showBanner(outcome.kind === "refused" ? "error" : "info", message);
@@ -1782,12 +1788,19 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
       return { message: "The recorded answers could not be read right now, so this app cannot tell whether your answer " +
         "arrived. Check again in a minute before you submit again." };
     }
-    if (id) {
-      var found = (own ? [own] : []).concat(prior).some(function (answer) { return answer.answer_id === id; });
-      return found ? { saved: id } : { message: "Answer " + id + " is not among the recorded answers yet. New answers " +
-        "take 1\u20132 minutes to show up, so check again before you submit again." };
-    }
     function sameReviewedChoice(answer) { return answer.question_revision === sent.revision && answer.choice_id === sent.choice_id; }
+    if (id) {
+      /* Only this submission's own row settles it: the caller's latest answer when signed in (never a colleague's row),
+         otherwise a recorded answer, and either way on the reviewed revision and choice. */
+      var mine = sent.identity === "oauth" ? (own ? [own] : []) : prior;
+      if (mine.some(function (answer) { return answer.answer_id === id && sameReviewedChoice(answer); })) { return { saved: id }; }
+      var seen = (own ? [own] : []).concat(prior).some(function (answer) { return answer.answer_id === id; });
+      return { message: seen
+        ? "Answer " + id + " appears among the recorded answers, but not as the answer you reviewed, so this app cannot " +
+          "confirm it. Review the answers shown above before you submit again."
+        : "Answer " + id + " is not among the recorded answers yet. New answers take 1\u20132 minutes to show up, so " +
+          "check again before you submit again." };
+    }
     if (own && sameReviewedChoice(own) && typeof own.explanation === "string" &&
         foldSpace(own.explanation.normalize("NFC")) === foldSpace(sent.explanation.normalize("NFC"))) {
       return { message: "An answer matching yours is already recorded below.", match: own };
