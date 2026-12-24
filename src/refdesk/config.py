@@ -1250,7 +1250,7 @@ def load_gateway_config_with_meta(
 ) -> tuple[GatewayConfig, ConfigLoadFacts]:
     """`load_gateway_config`, plus facts about the same read of the files, so a caller never reads them twice."""
     from refdesk.gaps import load_gaps
-    from refdesk.questions import load_questions
+    from refdesk.questions import check_authored_budget, load_questions
     from refdesk.shipped import load_shipped_with_status
     from refdesk.stringline_loader import PolicyParseError, load_stringline_estate
 
@@ -1421,6 +1421,7 @@ def load_gateway_config_with_meta(
         shipped = map_shipped_entries(shipped, project_map)
         gaps = map_shipped_entries(gaps, project_map, source="gaps.yaml")
         questions = map_shipped_entries(questions, project_map, source="questions.yaml")
+        check_authored_budget(questions, source="questions.yaml", issue_repo=demand.issue_repo)  # names grew
 
     facts = ConfigLoadFacts(whats_new_configured="whats_new" in raw, shipped_missing=shipped_missing)
     return GatewayConfig(

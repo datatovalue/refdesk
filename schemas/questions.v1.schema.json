@@ -65,7 +65,7 @@
         "date_grain": { "enum": ["day", "week", "month"] },
         "max_rows": { "type": "integer", "minimum": 1, "maximum": 100, "default": 25 },
         "missing_dates": {
-          "description": "How a chart should read a date with no row: zero (no activity) or not_loaded (unknown). The gateway never invents rows.",
+          "description": "How a chart should read a date with no row: zero (no activity) or not_loaded (unknown). The gateway never invents rows. It does not apply when the result is truncated by max_rows.",
           "enum": ["zero", "not_loaded"]
         },
         "markers": {

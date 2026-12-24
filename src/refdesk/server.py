@@ -142,6 +142,7 @@ from refdesk.questions import (
     question_visible,
     render_question,
     render_summary,
+    served_tables,
     within_resolved_window,
 )
 from refdesk.semantic import MAX_LOOKUP_QUERY_CHARS, SemanticEngine
@@ -251,6 +252,32 @@ UNKNOWN_QUESTION = "Unknown question."
 # (`limits.max_bytes_billed`), as one request against the caller's rate limit.
 QUESTION_EVIDENCE_DEADLINE_S = 45.0
 _EVIDENCE_UNAVAILABLE = {"timeout": "deadline", "bytes_cap": "byte_budget"}  # by QueryToolError.error_class
+# What get_question adds to an evidence metric's authored query (and `run_at_utc`) once it runs.
+_EVIDENCE_LIVE_FIELDS = frozenset(
+    ("status", "reason", "data_as_of_utc", "columns", "rows", "total_rows", "truncated", "value", "note", "stale")
+)
+
+
+@dataclass
+class ByteAllowance:
+    """The bytes one get_question call may still bill, across all of its evidence jobs (`_run_sql` charges each job
+    it submits, whether or not the job answers)."""
+
+    remaining: int
+
+    def charge_job(self, job: Any, dry_run_bytes: int, job_cap: int) -> None:
+        """Charge one submitted job (`job` is None when the submission itself failed): the bytes BigQuery reports it
+        billed; nothing for a cache hit that reports none; otherwise (it failed, timed out or reported nothing) its
+        dry-run estimate, at least BigQuery's per-job minimum and at most the job's own `maximum_bytes_billed`. A job
+        that may have billed is never free, so a later job cannot spend those bytes again."""
+        billed = getattr(job, "total_bytes_billed", None) if job is not None else None
+        if billed is not None:
+            charge = int(billed)
+        elif job is not None and getattr(job, "cache_hit", None) is True:
+            charge = 0
+        else:
+            charge = min(job_cap, max(dry_run_bytes, BQ_MIN_BYTES_BILLED))
+        self.remaining = max(0, self.remaining - charge)
 ISO_DATE_PATTERN = r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"  # ASCII digits only: `\d` matches any Unicode digit
 _ISO_DATE = re.compile(ISO_DATE_PATTERN)
 # Response fields that differ between callers of one shared query result, so they are left out when the shared rows
@@ -1063,19 +1090,35 @@ class GatewayRuntime:
 
     def _live_table_meta(
         self, fq_name: str, *, log_failure: bool = True, fresh: bool = False, required: bool = False,
+        deadline_monotonic: float | None = None,
     ) -> dict[str, Any] | None:
         """Live BigQuery metadata for `fq_name`, or None when it is missing or unreadable. `log_failure=False` keeps an
         unreadable table out of telemetry, for a caller that logs its own single event for the call; `fresh` reads
         BigQuery even when a cached copy is still within its TTL. `required` is for a read the call cannot do without:
         a missing table, API, credential or deadline error propagates to the caller's classified error handling
-        instead of degrading to contract-only metadata, and a timeout as `MetadataTimeout`."""
+        instead of degrading to contract-only metadata, and a timeout as `MetadataTimeout`. `deadline_monotonic` (a
+        `time.monotonic()` instant) shortens the read's timeout and retry deadline to the time left before it; once it
+        has passed, the read is a timeout without a BigQuery call."""
         now = time.monotonic()
         with self._lock:  # never held across the BigQuery call below
             cached = self._table_meta_cache.get(fq_name)
         if cached and not fresh and (now - cached[0]) < self._metadata_ttl_s:
             return cached[1]
+        timeout_s, retry = TABLE_METADATA_TIMEOUT_S, _TABLE_METADATA_RETRY
+        if deadline_monotonic is not None and deadline_monotonic - now < timeout_s:
+            timeout_s = deadline_monotonic - now
+            retry = bigquery.DEFAULT_RETRY.with_deadline(max(timeout_s, 0.0))
         try:
-            t = self.bq.get_table(fq_name, retry=_TABLE_METADATA_RETRY, timeout=TABLE_METADATA_TIMEOUT_S)
+            if timeout_s <= 0:
+                raise TimeoutError(f"No time left to read the metadata of {fq_name}.")
+            try:
+                t = self.bq.get_table(fq_name, retry=retry, timeout=timeout_s)
+            except (gexc.NotFound, TimeoutError):
+                raise
+            except Exception as exc:  # a transport read timeout or retry deadline at the caller's deadline
+                if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                    raise TimeoutError from exc
+                raise
         except gexc.NotFound:
             if required:
                 raise
@@ -1130,21 +1173,23 @@ class GatewayRuntime:
         return meta
 
     def _freshness(
-        self, dry_facts: DryRunFacts, ast_facts: AstFacts, tool: str = "run_query",
+        self, dry_facts: DryRunFacts, ast_facts: AstFacts, tool: str = "run_query", *,
+        deadline_monotonic: float | None = None,
     ) -> tuple[dict[str, Any], datetime | None, int | None]:
         """Freshness fields for a result, plus the oldest refresh time and strictest SLA seconds behind them.
 
         `data_as_of_utc` is the oldest refresh time among the physical base tables (the dry run's referenced
         tables, else the query's own), since a join is only as fresh as its stalest input; it is None, with a
         note, when any base table's refresh time is unknown (a view, missing metadata permission, no timestamp).
-        `freshness_sla` is the strictest SLA among the contracted tables the query reads.
+        `freshness_sla` is the strictest SLA among the contracted tables the query reads. Each metadata read waits at
+        most until `deadline_monotonic`, when given (an unknown refresh time then, never a lost answer).
         """
         base_tables = dry_facts.referenced_tables or list(ast_facts.direct_tables)
         names = list(dict.fromkeys(f"{p}.{d}.{t}" for p, d, t in base_tables))
         refreshed: list[datetime] = []
         for name in names:
             try:
-                meta = self._live_table_meta(name)
+                meta = self._live_table_meta(name, deadline_monotonic=deadline_monotonic)
             except Exception as exc:  # the job already ran and was billed: an unknown refresh time must not lose it
                 self._log(
                     lambda exc=exc, name=name: {
@@ -1706,7 +1751,7 @@ class GatewayRuntime:
         masks: tuple[MetricFilterMask, ...] = (),
         fingerprint_sql: str | None = None,
         deadline_monotonic: float | None = None,
-        max_bytes_billed_override: int | None = None,
+        byte_allowance: ByteAllowance | None = None,
         question_id: str = "",
     ) -> dict[str, Any]:
         """The guarded executor behind run_query and run_metric (see `run_query`).
@@ -1725,14 +1770,17 @@ class GatewayRuntime:
         max_rows cut the rows or a bitmask is missing). Telemetry fingerprints `fingerprint_sql` instead of `sql` when
         given: the query without its bitmasks, so the length of a filter's list never splits one recurring query.
 
-        `deadline_monotonic` (a `time.monotonic()` instant) and `max_bytes_billed_override` hold this one request to the
-        time and bytes its caller has left: the job's timeout and `maximum_bytes_billed` shrink to them, and a dry run
-        over the allowance is refused before any job. Such a request never leads or joins an identical in-flight query
-        (singleflight would hold one caller to another's limits); a fresh L3 entry still answers it. `question_id`
-        stamps every telemetry event of the call.
+        `deadline_monotonic` (a `time.monotonic()` instant) and `byte_allowance` hold this one request to the time and
+        bytes its caller has left. Every BigQuery call it makes (the strict profile's schema reads, the dry run, the job,
+        its rows and the freshness reads) waits, retries included, only for the time left, and a call that fails once
+        the deadline has passed is a timeout, its job cancelled. The job's `maximum_bytes_billed` shrinks to the
+        allowance, a dry run over it is refused before any job, and a submitted job is charged to it once it ends
+        (`ByteAllowance.charge_job`). Such a request never leads or joins an identical in-flight query (singleflight
+        would hold one caller to another's limits); a fresh L3 entry still answers it. `question_id` stamps every
+        telemetry event of the call.
         """
         columnar = row_format == "columns"
-        isolated = deadline_monotonic is not None or max_bytes_billed_override is not None
+        isolated = deadline_monotonic is not None or byte_allowance is not None
         if parameters and metric is None:
             raise ValueError("Only a compiled metric query takes query parameters.")
         query_parameters = [
@@ -1758,6 +1806,8 @@ class GatewayRuntime:
         log_sql = self.config.telemetry.log_refused_sql
         job = None
         joined = False  # this request waits on an identical query another request started
+        submitted = False  # an execution job was requested, so BigQuery may bill it
+        dry_bytes = job_cap = 0  # the submitted job's dry-run estimate and `maximum_bytes_billed`
 
         def time_left_s() -> float:
             """The seconds this request may still wait on BigQuery: `limits.query_timeout_s`, less near its deadline.
@@ -1769,6 +1819,26 @@ class GatewayRuntime:
             if left <= 0:
                 raise TimeoutError
             return min(timeout_s, left)
+
+        def waits(**extra: Any) -> dict[str, Any]:
+            """`timeout` and `retry` for one BigQuery call of a deadline-held request, both the time left now (plus
+            `extra`); the client's defaults for any other request."""
+            if deadline_monotonic is None:
+                return {}
+            left = time_left_s()
+            return {"timeout": left, "retry": bigquery.DEFAULT_RETRY.with_deadline(left), **extra}
+
+        def bounded(call: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+            """`call`, where any failure once this request's deadline has passed (a transport read timeout, a retry
+            deadline, ...) is a TimeoutError, answered and cancelled as one."""
+            try:
+                return call(*args, **kwargs)
+            except TimeoutError:
+                raise
+            except Exception as exc:
+                if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                    raise TimeoutError from exc
+                raise
 
         def log_query(
             response: dict[str, Any], delivered: dict[str, Any], ast_facts: AstFacts, query_ms: int, **job_stats: int,
@@ -1841,11 +1911,11 @@ class GatewayRuntime:
             """Run the job; return the entry any caller can be served from, and `deliver()` for this caller's own
             response, fitted to its envelope and logged. Call `deliver()` only once the entry is shared, so a field
             only this caller has can never cost another caller a row or an answer."""
-            nonlocal job
-            time_left_s()  # no dry run once the deadline has passed
-            # Layer 4: BigQuery Dry-Run validation
+            nonlocal job, submitted, dry_bytes, job_cap
+            # Layer 4: BigQuery Dry-Run validation (none once the deadline has passed: `waits` raises TimeoutError)
             default_ds = bigquery.DatasetReference(self.config.data_project, self.config.default_dataset)
-            dry = self.bq.query(
+            dry = bounded(
+                self.bq.query,
                 exec_sql,
                 job_config=bigquery.QueryJobConfig(
                     dry_run=True,
@@ -1853,6 +1923,7 @@ class GatewayRuntime:
                     default_dataset=default_ds,
                     **bound,
                 ),
+                **waits(),
             )
             stats = (getattr(dry, "_properties", None) or {}).get("statistics", {}).get("query", {})
             dry_facts = DryRunFacts(
@@ -1864,14 +1935,15 @@ class GatewayRuntime:
             )
             check_dry_run(dry_facts, self.config, ast_facts=ast_facts)
             max_billed = self.config.limits.max_bytes_billed  # >= 10 MiB, enforced at config load
-            if max_bytes_billed_override is not None:
-                if dry_facts.bytes_processed > max_bytes_billed_override:
+            if byte_allowance is not None:
+                left = byte_allowance.remaining
+                if dry_facts.bytes_processed > left:
                     raise QueryRejected(
                         f"This query would scan {format_bytes(dry_facts.bytes_processed)}, more than the "
-                        f"{format_bytes(max_bytes_billed_override)} left in this call's byte budget.",
+                        f"{format_bytes(left)} left in this call's byte budget.",
                         error_class="bytes_cap", policy_rule="questions.evidence_byte_budget",
                     )
-                max_billed = min(max_billed, max_bytes_billed_override)
+                max_billed = min(max_billed, left)
             timeout_s = time_left_s()
 
             # Execute with hard cost, row, and timeout caps + billing labels
@@ -1883,7 +1955,9 @@ class GatewayRuntime:
                 labels["actor"] = label_value(actor_id)
 
             t0 = time.monotonic()
-            job = self.bq.query(
+            submitted, dry_bytes, job_cap = True, dry_facts.bytes_processed, max_billed
+            job = bounded(
+                self.bq.query,
                 exec_sql,
                 job_config=bigquery.QueryJobConfig(
                     default_dataset=default_ds,
@@ -1895,8 +1969,11 @@ class GatewayRuntime:
                     **({"use_query_cache": False} if self.config.strict_flat_schema else {}),
                     **bound,
                 ),
+                # A deadline-held job is never resubmitted by the client (`job_retry`): its deadline would not hold.
+                **waits(job_retry=None),
             )
-            result = job.result(timeout=timeout_s, max_results=limit)
+            # The time left is read again once the job is in: submitting it took some of it.
+            result = bounded(job.result, max_results=limit, **(waits(job_retry=None) or {"timeout": timeout_s}))
             query_ms = int((time.monotonic() - t0) * 1000)
             if self.config.strict_flat_schema:
                 # The job's own schema, before any row is read: a view or table changed since the dry run can return
@@ -1915,7 +1992,9 @@ class GatewayRuntime:
             total_rows = int(result.total_rows or len(rows))
             truncated_reason = "row_cap" if total_rows > len(rows) else None
             bq_cache_hit = bool(getattr(job, "cache_hit", False))
-            freshness, data_as_of, sla_seconds = self._freshness(dry_facts, ast_facts, tool)
+            freshness, data_as_of, sla_seconds = self._freshness(
+                dry_facts, ast_facts, tool, deadline_monotonic=deadline_monotonic,
+            )
             folded = None
             if masks:  # read and removed before any fit: a bitmask never costs a row, and is never returned
                 folded = _fold_masks(masks, rows) if truncated_reason is None else None
@@ -2013,7 +2092,7 @@ class GatewayRuntime:
             # before any shared result can be reached.
             policy_facts = check_ast_and_policies(ast_facts, self.config, self.policy, groups, now_utc=now_utc)
             if self.config.strict_flat_schema:
-                self._check_live_input_types(policy_facts)
+                self._check_live_input_types(policy_facts, deadline_monotonic=deadline_monotonic)
 
             # BigQuery resolves 2-part `dataset.table` names against billing_project, not default_dataset.project.
             exec_sql = (
@@ -2144,17 +2223,22 @@ class GatewayRuntime:
             raise ToolError("Internal query execution error.") from exc
 
         finally:
+            if byte_allowance is not None and submitted:
+                byte_allowance.charge_job(job, dry_bytes, job_cap)
             if question_token is not None:
                 _current_question_id.reset(question_token)
 
-    def _check_live_input_types(self, facts: PolicyFacts) -> None:
+    def _check_live_input_types(self, facts: PolicyFacts, *, deadline_monotonic: float | None = None) -> None:
         """`bigquery.strict_flat_schema`: every column the query reads is one flat scalar in the live table too, not only
         in its contract, so a contracted STRING the warehouse holds as a RECORD cannot leave through a scalar
         expression such as TO_JSON_STRING(...). The tables and columns are those Layer 3 resolved (`PolicyFacts`): the
-        physical tables the SQL reads and the names it reads on each. Each schema is read fresh; a missing table or a
-        provider error propagates to the classified error handling."""
+        physical tables the SQL reads and the names it reads on each. Each schema is read fresh, within
+        `deadline_monotonic` when given; a missing table or a provider error propagates to the classified error
+        handling."""
         for key, spec in facts.specs.items():
-            live = self._live_table_meta(spec.fq_name, fresh=True, required=True) or {}
+            live = self._live_table_meta(
+                spec.fq_name, fresh=True, required=True, deadline_monotonic=deadline_monotonic,
+            ) or {}
             present = {c["name"].lower() for c in live.get("bq_columns", [])}
             containers = live.get("bq_container_columns", frozenset())
             contract = spec.column_map()
@@ -2247,7 +2331,7 @@ class GatewayRuntime:
         max_rows: int | None = None,
         *,
         deadline_monotonic: float | None = None,
-        max_bytes_billed_override: int | None = None,
+        byte_allowance: ByteAllowance | None = None,
         question_id: str = "",
         skip_throttle: bool = False,
     ) -> dict[str, Any]:
@@ -2262,7 +2346,7 @@ class GatewayRuntime:
         (default `limits.default_rows`).
 
         get_question runs its evidence through the keyword arguments: `deadline_monotonic` and
-        `max_bytes_billed_override` as in `_run_sql`, `question_id` on every telemetry event of the call, and
+        `byte_allowance` as in `_run_sql`, `question_id` on every telemetry event of the call, and
         `skip_throttle` because it counted the whole call against the caller's rate limit once."""
         groups = self._groups()
         actor_id = current_actor_id.get()
@@ -2443,8 +2527,7 @@ class GatewayRuntime:
             return fitted({})
 
         limits = {
-            "deadline_monotonic": deadline_monotonic, "max_bytes_billed_override": max_bytes_billed_override,
-            "question_id": question_id,
+            "deadline_monotonic": deadline_monotonic, "byte_allowance": byte_allowance, "question_id": question_id,
         }
         if not request.grouped:
             return self._run_sql(
@@ -2547,8 +2630,10 @@ class GatewayRuntime:
                 result.update(known_gaps=fitted, **note)
         return result
 
-    def _question_visible(self, entry: QuestionEntry, groups: tuple[str, ...], visible_fq: set[str]) -> bool:
-        return question_visible(entry, self.config, self.policy, groups, self.semantic, visible_fq)
+    def _question_visible(self, entry: QuestionEntry, groups: tuple[str, ...], served: set[str]) -> bool:
+        """`question_visible`, with `served` this caller's `served_tables` (the strict profile serves only contracted
+        tables, so a question on any other is unknown to every caller there)."""
+        return question_visible(entry, self.config, self.policy, groups, self.semantic, served)
 
     def list_questions(self, status: str = "open") -> list[dict[str, Any]]:
         """The questions.yaml entries this caller may see with `status` (`all`: any), in file order, as list_questions
@@ -2557,7 +2642,7 @@ class GatewayRuntime:
         if status not in ("open", "resolved", "dismissed", "all"):  # the tool's schema refuses it first
             raise ToolError('status must be "open", "resolved", "dismissed" or "all".')
         groups = self._groups()
-        visible_fq = self._visible_fq(groups)
+        served = served_tables(self.config, self.policy, groups)
         today = datetime.now(timezone.utc).date()
         window = self.config.questions_config.resolved_window_days
         return [
@@ -2565,7 +2650,7 @@ class GatewayRuntime:
             for entry in self.config.questions
             if status in ("all", entry.status)
             and (entry.status != "resolved" or within_resolved_window(entry, today, window))
-            and self._question_visible(entry, groups, visible_fq)
+            and self._question_visible(entry, groups, served)
         ]
 
     def get_question(self, question_id: str, run_evidence: bool = True) -> dict[str, Any]:
@@ -2575,11 +2660,13 @@ class GatewayRuntime:
         With `run_evidence` and run_metric visible to the caller, each evidence metric runs in turn through run_metric,
         all of them inside one QUESTION_EVIDENCE_DEADLINE_S deadline and one `limits.max_bytes_billed` allowance,
         counted once against the caller's rate limit, never sharing an in-flight job, and with `question_id` on every
-        telemetry event. A metric that runs out of time, bytes or luck is `unavailable` with its reason; the others
-        still answer. Metric rows are then cut, evenly across metrics, until the result fits 64 KiB."""
+        telemetry event. Every job a metric submits is charged to the allowance, answered or not (`ByteAllowance`). A
+        metric that runs out of time, bytes or luck is `unavailable` with its reason; the others still answer. An
+        answered metric carries run_metric's `note` and `stale` when it has them. The result is then fitted to 64 KiB
+        (`_fit_evidence`)."""
         groups = self._groups()
         entry = next((q for q in self.config.questions if q.id == question_id), None)
-        if entry is None or not self._question_visible(entry, groups, self._visible_fq(groups)):
+        if entry is None or not self._question_visible(entry, groups, served_tables(self.config, self.policy, groups)):
             raise ToolError(UNKNOWN_QUESTION)
         result = render_question(entry, self.config.demand.issue_repo)
         if not entry.evidence_metrics:
@@ -2591,14 +2678,14 @@ class GatewayRuntime:
         self._throttle("kpi_lookup", None, {"tool": "get_question", "question_id": entry.id})
         limits = self.config.limits
         deadline = time.monotonic() + QUESTION_EVIDENCE_DEADLINE_S
-        allowance = limits.max_bytes_billed
+        allowance = ByteAllowance(limits.max_bytes_billed)
         metrics: list[dict[str, Any]] = []
         for spec, shown in zip(entry.evidence_metrics, result["evidence"]["metrics"]):
             shown["run_at_utc"] = datetime.now(timezone.utc).isoformat()
             if time.monotonic() >= deadline:
                 metrics.append({**shown, "status": "unavailable", "reason": "deadline"})
                 continue
-            if allowance < BQ_MIN_BYTES_BILLED:  # BigQuery bills at least this much for any job it runs
+            if allowance.remaining < BQ_MIN_BYTES_BILLED:  # BigQuery bills at least this much for any job it runs
                 metrics.append({**shown, "status": "unavailable", "reason": "byte_budget"})
                 continue
             try:
@@ -2606,14 +2693,13 @@ class GatewayRuntime:
                     spec.metric, spec.start_date, spec.end_date,
                     filters=[dict(item) for item in spec.filters] or None, group_by=list(spec.group_by) or None,
                     date_grain=spec.date_grain or None, max_rows=min(spec.max_rows, limits.max_rows),
-                    deadline_monotonic=deadline, max_bytes_billed_override=allowance, question_id=entry.id,
+                    deadline_monotonic=deadline, byte_allowance=allowance, question_id=entry.id,
                     skip_throttle=True,
                 )
             except ToolError as exc:
                 reason = _EVIDENCE_UNAVAILABLE.get(getattr(exc, "error_class", ""), "error")
                 metrics.append({**shown, "status": "unavailable", "reason": reason})
                 continue
-            allowance -= int(answer.get("bytes_billed") or 0)
             live: dict[str, Any] = {"status": "ok", "data_as_of_utc": answer.get("data_as_of_utc")}
             if "rows" in answer:
                 live.update(
@@ -2622,29 +2708,45 @@ class GatewayRuntime:
                 )
             else:
                 live.update(value=answer["value"], truncated=False)
+            live.update({key: answer[key] for key in ("note", "stale") if key in answer})
             metrics.append({**shown, **live})
         result["evidence"]["metrics"] = metrics
-        return self._fit_evidence_rows({**result, "evidence_status": "ran"})
+        return self._fit_evidence({**result, "evidence_status": "ran"})
 
-    def _fit_evidence_rows(self, result: dict[str, Any]) -> dict[str, Any]:
-        """`result` with each evidence metric's rows cut to the largest count, the same for every metric, that fits
-        the result in 64 KiB; a metric that loses rows is marked `truncated`. The authored part (at most 24 KiB,
-        checked at load) is never cut."""
-        metrics = result["evidence"]["metrics"]
-
-        def capped(keep: int) -> dict[str, Any]:
-            cut = [
-                {**m, "rows": m["rows"][:keep], "truncated": True} if len(m.get("rows", ())) > keep else m
-                for m in metrics
-            ]
-            return {**result, "evidence": {**result["evidence"], "metrics": cut}}
+    def _fit_evidence(self, result: dict[str, Any]) -> dict[str, Any]:
+        """`result` fitted to 64 KiB on every protocol version. While not even zero rows per metric fit (a wide scalar
+        value, say), the largest answered metric becomes `unavailable` with reason `response_size_cap`, keeping its
+        authored query and `run_at_utc`. Then each metric's rows are cut to the largest count, the same for every
+        metric, that fits; a metric that loses rows is marked `truncated`. The authored part (at most 24 KiB, checked
+        at load) is never cut."""
 
         def fits(candidate: dict[str, Any]) -> bool:
             return estimate_tool_result_bytes(candidate, stamp_reserve=self.stamp_reserve) <= MAX_RESULT_BYTES
 
+        def with_metrics(metrics: list[dict[str, Any]]) -> dict[str, Any]:
+            return {**result, "evidence": {**result["evidence"], "metrics": metrics}}
+
+        def capped(keep: int) -> dict[str, Any]:
+            return with_metrics([
+                {**m, "rows": m["rows"][:keep], "truncated": True} if len(m.get("rows", ())) > keep else m
+                for m in metrics
+            ])
+
+        metrics = list(result["evidence"]["metrics"])
         if fits(result):
             return result
-        low, high = 0, max(len(m.get("rows", ())) for m in metrics)  # capped(low) fits; capped(high) does not
+        while not fits(capped(0)):
+            answered = [i for i, m in enumerate(metrics) if m["status"] == "ok"]
+            if not answered:  # unreachable: the authored part alone fits, checked at load
+                break
+            largest = max(answered, key=lambda i: len(json.dumps(metrics[i], default=str)))
+            metrics[largest] = {
+                **{key: value for key, value in metrics[largest].items() if key not in _EVIDENCE_LIVE_FIELDS},
+                "status": "unavailable", "reason": "response_size_cap",
+            }
+        low, high = 0, max((len(m.get("rows", ())) for m in metrics), default=0)  # capped(low) fits
+        if fits(capped(high)):
+            return capped(high)
         while high - low > 1:
             middle = (low + high) // 2
             low, high = (middle, high) if fits(capped(middle)) else (low, middle)

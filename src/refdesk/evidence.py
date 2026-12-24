@@ -421,6 +421,7 @@ def fetch_telemetry_evidence(
         WHERE timestamp >= TIMESTAMP_SUB(@fb_time, INTERVAL @window_days DAY)
           AND timestamp <= TIMESTAMP_ADD(@fb_time, INTERVAL 2 HOUR)
           AND event NOT IN ('request', 'request_received')
+          AND question_id IS NULL  -- get_question evidence is not demand; an older v_events without it names the refresh
           AND (
             {where_match}
           )

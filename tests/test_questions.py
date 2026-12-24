@@ -32,7 +32,10 @@ from typing import Any
 
 import jsonschema
 import pytest
+import requests
 import yaml
+from google.api_core import exceptions as gexc
+from google.api_core.exceptions import BadRequest
 from mcp.server.mcpserver.exceptions import ToolError
 from test_mcp_scoping import ORDERS_REF, VERSIONS, Wire
 from test_mcp_scoping import gateway as http_gateway
@@ -41,10 +44,12 @@ from test_server_and_triage import FakeBQClient
 import refdesk.server
 from evals.warehouse import sink
 from evals.warehouse.client import LocalBigQueryClient
-from refdesk import cli, telemetry
+from refdesk import cli, evidence, telemetry, triage
+from refdesk import spec as spec_mod
 from refdesk.config import MetricSpec, PolicyRule, load_gateway_config
 from refdesk.mcp_common import CURSOR_ERROR, MAX_RESULT_BYTES, result_bytes
 from refdesk.server import GatewayRuntime
+from refdesk.triage import FeedbackInput
 from refdesk.telemetry import current_actor_groups, current_actor_id
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -250,9 +255,14 @@ class _Proxy:
         return getattr(self._inner, name)
 
 
+UNREPORTED = object()  # a scripted job that reports no billed bytes, as a failed or unfinished BigQuery job can
+
+
 class _ScriptedJob:
-    def __init__(self, inner: Any, record: SimpleNamespace, delay: float, billed: int | None):
+    def __init__(self, inner: Any, record: SimpleNamespace, delay: float, billed: Any, error: Exception | None,
+                 cache_hit: bool | None):
         self._inner, self._record, self._delay, self._billed = inner, record, delay, billed
+        self._error, self._cache_hit = error, cache_hit
 
     def result(self, timeout=None, max_results=None, **kwargs):
         self._record.timeout = timeout
@@ -261,6 +271,8 @@ class _ScriptedJob:
                 time.sleep(timeout)
                 raise concurrent.futures.TimeoutError  # as google-cloud-bigquery's QueryJob.result does
             time.sleep(self._delay)
+            if self._error is not None:
+                raise self._error
             return self._inner.result(timeout=timeout, max_results=max_results, **kwargs)
         finally:
             self._record.end = time.monotonic()
@@ -271,41 +283,67 @@ class _ScriptedJob:
 
     @property
     def total_bytes_billed(self):
+        if self._billed is UNREPORTED:
+            return None
         return self._billed if self._billed is not None else self._inner.total_bytes_billed
+
+    @property
+    def cache_hit(self):
+        return self._inner.cache_hit if self._cache_hit is None else self._cache_hit
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
 
 
-class Scripted:
-    """The eval warehouse with each job's delay and billed bytes scripted (by job order), every dry run's scanned
-    bytes overridden by `scanned`, and table metadata failing when `broken_metadata`. Records each dry run and each
-    job's SQL, config, timeout and start and end instants."""
+def _slow_call(delay: float, timeout: float | None) -> None:
+    """A transport call that takes `delay` seconds, cut off at `timeout` as requests' read timeout would."""
+    if timeout is not None and delay > timeout:
+        time.sleep(max(timeout, 0.0) + 0.02)  # a read timeout fires just after its timeout
+        raise requests.exceptions.ReadTimeout("read timed out")
+    time.sleep(delay)
 
-    def __init__(self, inner, *, delays=(), billed=(), scanned: int | None = None, broken_metadata: bool = False):
+
+class Scripted:
+    """The eval warehouse with each job's delay, billed bytes (`UNREPORTED`: none) and row-fetch error scripted (by
+    job order), every job's `cache_hit` when given, every dry run's scanned bytes overridden by `scanned`, table
+    metadata failing when `broken_metadata`, and each dry run and metadata read taking `dry_delay` and
+    `metadata_delay` seconds (cut off at its `timeout`). Records each dry run and each job's SQL, config, keyword
+    arguments, timeout and start and end instants, and each metadata read's keyword arguments."""
+
+    def __init__(self, inner, *, delays=(), billed=(), errors=(), cache_hit: bool | None = None,
+                 scanned: int | None = None, broken_metadata: bool = False, dry_delay: float = 0.0,
+                 metadata_delay: float = 0.0):
         self.inner, self.delays, self.billed, self.scanned = inner, list(delays), list(billed), scanned
-        self.broken_metadata = broken_metadata
+        self.errors, self.cache_hit = list(errors), cache_hit
+        self.broken_metadata, self.dry_delay, self.metadata_delay = broken_metadata, dry_delay, metadata_delay
         self.dry_runs: list[str] = []
+        self.dry_kwargs: list[dict[str, Any]] = []
+        self.metadata_kwargs: list[dict[str, Any]] = []
         self.jobs: list[SimpleNamespace] = []
         self.lock = threading.Lock()
 
-    def query(self, sql, job_config=None):
+    def query(self, sql, job_config=None, **kwargs):
         if job_config is not None and job_config.dry_run:
             self.dry_runs.append(sql)
+            self.dry_kwargs.append(kwargs)
+            _slow_call(self.dry_delay, kwargs.get("timeout"))
             dry = self.inner.query(sql, job_config=job_config)
             return dry if self.scanned is None else _Proxy(dry, total_bytes_processed=self.scanned)
         with self.lock:
             index = len(self.jobs)
-            record = SimpleNamespace(sql=sql, config=job_config, start=time.monotonic(), end=None, timeout=None,
-                                     cancelled=False)
+            record = SimpleNamespace(sql=sql, config=job_config, kwargs=kwargs, start=time.monotonic(), end=None,
+                                     timeout=None, cancelled=False)
             self.jobs.append(record)
         delay = self.delays[index] if index < len(self.delays) else 0.0
         billed = self.billed[index] if index < len(self.billed) else None
-        return _ScriptedJob(self.inner.query(sql, job_config=job_config), record, delay, billed)
+        error = self.errors[index] if index < len(self.errors) else None
+        return _ScriptedJob(self.inner.query(sql, job_config=job_config), record, delay, billed, error, self.cache_hit)
 
     def get_table(self, *args, **kwargs):
+        self.metadata_kwargs.append(kwargs)
         if self.broken_metadata:
             raise RuntimeError("metadata service unavailable")
+        _slow_call(self.metadata_delay, kwargs.get("timeout"))
         return self.inner.get_table(*args, **kwargs)
 
     def __getattr__(self, name: str) -> Any:
@@ -896,7 +934,7 @@ def test_evidence_events_are_not_demand_in_the_views(wh):
 
 def test_inspect_warns_about_questions_no_caller_can_use(tmp_path, capsys):
     long_span = {**example()["evidence"]["metrics"][1], "id": "long_span", "start_date": "2026-06-01",
-                 "end_date": "2026-09-28", "max_rows": 100}
+                 "end_date": "2026-09-28", "max_rows": 100, "date_grain": "week"}
     del long_span["missing_dates"]
     by_channel = {**example()["evidence"]["metrics"][1], "id": "by_channel",
                   "filters": [{"column": "channel", "value": "email"}]}
@@ -977,3 +1015,323 @@ def test_get_question_on_the_eval_warehouse(wh):
                           f"{TELEMETRY}.v_events` WHERE question_id = '{QID}')")
     assert recurring == [{"runs_28d": 2, "actors_28d": 2}]  # the four evidence runs are not counted
     assert wh.faults == []
+
+
+# --- Review fixes (v0.5 PR 1, round 1) ----------------------------------------------------------------------------
+
+class _ViewsBeforeQuestionId:
+    """BigQuery over a `v_events` older than `question_id`: a query naming the column is refused as BigQuery refuses
+    it; any other query answers no rows."""
+
+    def query(self, sql, job_config=None, **_):
+        if "question_id" in sql:
+            raise BadRequest("Unrecognized name: question_id at [6:15]; reason: invalidQuery, location: query")
+        return SimpleNamespace(result=lambda *args, **kwargs: iter(()))
+
+
+def test_telemetry_evidence_on_views_without_question_id_names_the_refresh(tmp_path):
+    fb = FeedbackInput(feedback_id="fb_0123456789abcdef", kind="question", urgency="low",
+                       summary="Net revenue for ZZ looks off.", stuck_metric="net_revenue")
+    with pytest.raises(evidence.EvidenceUnavailable, match=r"older Refdesk version \(missing column `question_id`\)"):
+        evidence.fetch_telemetry_evidence(_ViewsBeforeQuestionId(), load(tmp_path), fb, NOW)
+
+
+def test_failed_evidence_runs_never_raise_a_ticket_priority(tmp_path, wh, events):
+    cfg = load(tmp_path)
+    rt = GatewayRuntime(cfg, bq_client=Scripted(wh, scanned=6 * GIB))  # over the 5 GiB cap: every run is refused
+    for n in range(5):
+        with as_caller(MARKETING, actor=f"actor-evidence-{n}"):
+            assert statuses(rt.get_question(QID)) == [("unavailable", "byte_budget")] * 2
+    with as_caller(MARKETING, actor="actor-plain"), pytest.raises(ToolError, match="Query rejected"):
+        rt.run_metric("net_revenue", "2026-10-01", "2026-10-07")
+    refused = [e for e in events if e["event"] == "query_rejected"]
+    assert len(refused) == 11 and sum(e.get("question_id") == QID for e in refused) == 10
+    for n, event in enumerate(refused):
+        _insert(wh, 900 + n, event, question=False)  # each event as the gateway logged it
+    fb = FeedbackInput(feedback_id="fb_0123456789abcdef", kind="question", urgency="low",
+                       summary="Net revenue for ZZ looks off.", stuck_metric="net_revenue")
+    tel = evidence.fetch_telemetry_evidence(wh, cfg, fb, NOW)
+    # Only the plain run_metric counts: five refused evidence runs would otherwise make this a P1 (>= 3 actors)
+    assert (tel.unique_actors, tel.related_events_30d, tel.failed_query_count) == (1, 1, 1)
+    assert triage._compute_priority(fb, tel) == "P3"
+
+
+def test_a_failed_or_unreported_job_still_spends_the_allowance(tmp_path, wh):
+    cfg = load(tmp_path, three_metrics())
+    allowance = cfg.limits.max_bytes_billed
+    assert allowance == 5 * GIB
+    # The first job fails reading its rows and the second reports no billed bytes: each is charged its 2 GiB dry-run
+    # estimate, so the third's 2 GiB dry run is over the 1 GiB left and starts no job.
+    bq = Scripted(wh, scanned=2 * GIB, billed=[UNREPORTED, UNREPORTED],
+                  errors=[gexc.InternalServerError("Backend error reading the result.")])
+    with as_caller(MARKETING):
+        result = GatewayRuntime(cfg, bq_client=bq).get_question(QID)
+    assert statuses(result) == [("unavailable", "error"), ("ok", None), ("unavailable", "byte_budget")]
+    assert [job.config.maximum_bytes_billed for job in bq.jobs] == [allowance, allowance - 2 * GIB]
+    assert len(bq.dry_runs) == 3
+    # A job that timed out is charged its estimate too, after BigQuery's 10 MiB per-job minimum.
+    bq = Scripted(wh, scanned=0, delays=[30.0], billed=[UNREPORTED])
+    with as_caller(MARKETING):
+        rt = GatewayRuntime(cfg, bq_client=bq)
+        allowance_left = refdesk.server.ByteAllowance(allowance)
+        with pytest.raises(ToolError, match="did not finish in the time left"):
+            rt.run_metric("net_revenue", "2026-10-01", "2026-10-07", deadline_monotonic=time.monotonic() + 0.3,
+                          byte_allowance=allowance_left, skip_throttle=True)
+    assert bq.jobs[0].cancelled and allowance_left.remaining == allowance - 10 * MIB
+
+
+def test_refusals_and_cache_hits_spend_nothing(tmp_path, wh):
+    cfg = load(tmp_path, three_metrics())
+    allowance = cfg.limits.max_bytes_billed
+    # A BigQuery cache hit that reports no billed bytes is free: each job may still bill the whole allowance.
+    bq = Scripted(wh, scanned=2 * GIB, billed=[UNREPORTED] * 3, cache_hit=True)
+    with as_caller(MARKETING):
+        assert statuses(GatewayRuntime(cfg, bq_client=bq).get_question(QID)) == [("ok", None)] * 3
+    assert [job.config.maximum_bytes_billed for job in bq.jobs] == [allowance] * 3
+    # A dry run refused before any job spends nothing either: the next metric still has the whole allowance.
+    bq = Scripted(wh, scanned=6 * GIB)
+    with as_caller(MARKETING):
+        assert statuses(GatewayRuntime(cfg, bq_client=bq).get_question(QID)) == [("unavailable", "byte_budget")] * 3
+    assert bq.jobs == [] and len(bq.dry_runs) == 3
+
+
+def test_a_slow_dry_run_waits_only_for_the_time_left(tmp_path, wh, monkeypatch, events):
+    monkeypatch.setattr(refdesk.server, "QUESTION_EVIDENCE_DEADLINE_S", 1.0)
+    bq = Scripted(wh, dry_delay=5.0)
+    rt = GatewayRuntime(load(tmp_path), bq_client=bq)
+    started = time.monotonic()
+    with as_caller(MARKETING):
+        result = rt.get_question(QID)
+    assert time.monotonic() - started < 2.5  # not the 5 s the dry run would take
+    assert statuses(result) == [("unavailable", "deadline")] * 2
+    assert bq.jobs == [] and len(bq.dry_runs) == 1  # the second starts nothing once the deadline has passed
+    (asked,) = bq.dry_kwargs
+    assert 0 < asked["timeout"] <= 1.0 and 0 < asked["retry"].timeout <= 1.0
+    (timeout,) = [e for e in events if e["event"] == "query_error"]
+    assert timeout["error_class"] == "timeout" and timeout["question_id"] == QID
+
+
+def test_a_slow_freshness_read_waits_only_for_the_time_left(tmp_path, wh, monkeypatch):
+    monkeypatch.setattr(refdesk.server, "QUESTION_EVIDENCE_DEADLINE_S", 1.0)
+    bq = Scripted(wh, metadata_delay=5.0)
+    rt = GatewayRuntime(load(tmp_path), bq_client=bq)
+    started = time.monotonic()
+    with as_caller(MARKETING):
+        result = rt.get_question(QID)
+    assert time.monotonic() - started < 2.5  # not the 5 s the metadata read would take
+    # The job had answered: its refresh time is unknown, the answer kept; the second metric found no time left.
+    assert statuses(result) == [("ok", None), ("unavailable", "deadline")]
+    first = result["evidence"]["metrics"][0]
+    assert first["rows"] and first["data_as_of_utc"] is None
+    assert bq.metadata_kwargs and all(
+        0 < asked["timeout"] <= 1.0 and 0 < asked["retry"].timeout <= 1.0 for asked in bq.metadata_kwargs
+    )
+    # Without a deadline a read keeps TABLE_METADATA_TIMEOUT_S
+    bq = Scripted(wh)
+    with as_caller(MARKETING):
+        GatewayRuntime(load(tmp_path / "plain"), bq_client=bq).run_metric("net_revenue", "2026-10-01", "2026-10-07")
+    assert [asked["timeout"] for asked in bq.metadata_kwargs] == [refdesk.server.TABLE_METADATA_TIMEOUT_S]
+
+
+def test_strict_profile_hides_questions_on_tables_without_a_column_contract(tmp_path, wh):
+    sessions = entry(id="q_sessions", tables=["curated_mart.web_sessions_daily"], metrics=None, evidence=None)
+    cfg = load(tmp_path, entry(), sessions)
+    uncontracted = tuple(
+        dataclasses.replace(t, columns=()) if t.table == "web_sessions_daily" else t for t in cfg.tables
+    )
+    assert uncontracted != cfg.tables
+    loose = dataclasses.replace(cfg, tables=uncontracted)
+    strict = dataclasses.replace(
+        loose, strict_flat_schema=True, limits=dataclasses.replace(cfg.limits, result_cache_s=0),
+    )
+    rt = GatewayRuntime(loose, bq_client=Scripted(wh))
+    with as_caller(MARKETING):
+        assert [s["id"] for s in rt.list_questions()] == [QID, "q_sessions"]
+        assert rt.get_question("q_sessions")["evidence_status"] == "none_declared"
+    rt = GatewayRuntime(strict, bq_client=Scripted(wh))
+    with as_caller(MARKETING):
+        assert [s["id"] for s in rt.list_questions()] == [QID]  # the strict profile never serves that table
+        unknown(rt, "q_sessions")
+        assert rt.get_question(QID, run_evidence=False)["id"] == QID  # a contracted table's question stays
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_wide_scalar_evidence_becomes_unavailable_until_the_result_fits(tmp_path, version):
+    scalars = [
+        {"id": f"total_{n}", "title": f"Net revenue, part {n}", "metric": "metric:commerce/net_revenue",
+         "start_date": f"2026-10-0{1 + n}", "end_date": "2026-10-14"}
+        for n in range(3)
+    ]
+    item = entry()
+    item["evidence"]["metrics"] = scalars
+    wide = [{"metric_value": "x" * 15_000, "_refdesk_matched_rows": 3}]
+    bq = FakeBQClient(rows=wide, referenced_tables=[ORDERS_REF])
+    with http_gateway(load(tmp_path, item), bq) as gw:
+        reply = Wire(gw.client, version).call("get_question", {"question_id": QID})
+        content = structured(reply)
+    assert result_bytes(reply.message["result"]) <= MAX_RESULT_BYTES
+    metrics = content["evidence"]["metrics"]
+    assert [m["id"] for m in metrics] == [s["id"] for s in scalars]  # authored content is never dropped
+    assert content["prompt"] == item["prompt"] and content["evidence"]["facts"] == item["evidence"]["facts"]
+    answered = [m for m in metrics if m["status"] == "ok"]
+    capped = [m for m in metrics if m["status"] == "unavailable"]
+    assert answered and capped and all(m["value"] == "x" * 15_000 for m in answered)
+    for m, authored in zip(metrics, scalars):
+        assert {k: m[k] for k in authored} == authored and m["run_at_utc"]
+        if m["status"] == "unavailable":
+            assert m["reason"] == "response_size_cap" and "value" not in m and "data_as_of_utc" not in m
+
+
+@pytest.mark.parametrize("field,value", [
+    ("audience_groups", ["group:default/marketing", "ghp_" + "a" * 36]),
+    ("owner", "Bearer " + "a" * 24),
+])
+def test_group_names_are_screened_for_secrets(field, value):
+    with pytest.raises(ValueError, match=rf"invalid at entries/0/{field}.*appears to contain a secret or token"):
+        _q().parse_questions(doc(entry(**{field: value})))
+
+
+def test_group_names_may_be_group_addresses():
+    address = "marketing-team@acme.example"
+    (question,) = _q().parse_questions(doc(entry(owner=address, audience_groups=[address, MARKETING])))
+    assert question.owner == address and question.audience_groups == (address, MARKETING)
+    with pytest.raises(ValueError, match=r"invalid at entries/0/who_can_answer: it appears to contain an email"):
+        _q().parse_questions(doc(entry(who_can_answer=address)))
+
+
+@pytest.mark.parametrize("hidden", [
+    "jan\u200b@acme.example",   # a zero-width space before the @
+    "jan\u00ad@acme.example",   # a soft hyphen
+    "jan\uff20acme.example",    # a fullwidth @
+    "\uff4a\uff41\uff4e@acme.example",  # fullwidth letters
+])
+def test_an_email_cannot_hide_behind_invisible_or_fullwidth_characters(hidden):
+    with pytest.raises(ValueError, match=r"invalid at entries/0/who_can_answer: it appears to contain an email"):
+        _q().parse_questions(doc(entry(who_can_answer=f"Ask {hidden}")))
+
+
+def test_evidence_carries_run_metrics_note_and_stale(tmp_path, wh):
+    no_match = {"id": "qq_total", "title": "Net revenue for country QQ", "metric": "metric:commerce/net_revenue",
+                "start_date": "2026-10-01", "end_date": "2026-10-14", "filters": [{"column": "country", "value": "QQ"}]}
+    item = entry(evidence={"metrics": [example()["evidence"]["metrics"][1], no_match]})
+    cfg = load(tmp_path, item)
+    # an hourly SLA on orders_daily, so run_metric decides `stale` (the eval warehouse reports its refresh time)
+    hourly = tuple(dataclasses.replace(t, freshness="1h") if t.table == "orders_daily" else t for t in cfg.tables)
+    assert hourly != cfg.tables
+    rt = GatewayRuntime(dataclasses.replace(cfg, tables=hourly), bq_client=Scripted(wh))
+    with as_caller(MARKETING):
+        result = rt.get_question(QID)
+        plain = rt.run_metric("metric:commerce/net_revenue", "2026-10-01", "2026-10-14",
+                              filters=[{"column": "country", "value": "QQ"}])
+    assert statuses(result) == [("ok", None), ("ok", None)]
+    shown = result["evidence"]["metrics"][1]
+    assert shown["note"] == plain["note"] == refdesk.server.METRIC_NO_MATCH_NOTE and shown["value"] is None
+    for key in ("note", "stale"):
+        assert (key in shown) == (key in plain) and shown.get(key) == plain.get(key)
+    assert isinstance(plain["stale"], bool)  # decided, and passed on with the evidence
+
+
+def test_inspect_warns_about_a_dated_series_cut_by_max_rows(tmp_path, capsys):
+    def series(metric_id, grain, start, end, max_rows, **extra):
+        return {"id": metric_id, "title": f"Net revenue by {grain}", "metric": "metric:commerce/net_revenue",
+                "start_date": start, "end_date": end, "date_grain": grain, "max_rows": max_rows, **extra}
+
+    cut = [
+        series("daily_75", "day", "2026-08-01", "2026-10-14", 50),          # 75 days
+        series("weekly_10", "week", "2026-08-05", "2026-10-11", 9),         # Wed Aug 5 .. Sun Oct 11: 10 ISO weeks
+        series("monthly_3", "month", "2026-08-31", "2026-10-01", 2),        # Aug, Sep, Oct
+    ]
+    whole = [
+        series("weekly_fits", "week", "2026-08-03", "2026-10-11", 10),      # Mon Aug 3 .. Sun Oct 11: 10 weeks
+        series("grouped", "day", "2026-08-01", "2026-10-14", 5, group_by=["country"]),  # groups: not a series count
+        series("daily_fits", "day", "2026-10-01", "2026-10-14", 14),
+    ]
+    path = estate(tmp_path, entry(evidence={"metrics": cut}), entry(id="q_whole", evidence={"metrics": whole}))
+    with pytest.raises(SystemExit):
+        cli.main(["inspect", "--config", str(path)])
+    warnings = [w for w in json.loads(capsys.readouterr().out)["warnings"] if w.startswith("questions.yaml")]
+    assert warnings == [
+        f"questions.yaml entry `{QID}` evidence metric `{metric_id}` covers {buckets} {grain} buckets but returns at "
+        f"most {cap} rows, so its series is cut (`truncated`) whenever more of them hold data; raise `max_rows` (and "
+        "`bigquery.limits.max_rows`) or shorten the range."
+        for metric_id, buckets, grain, cap in (("daily_75", 75, "day", 50), ("weekly_10", 10, "week", 9),
+                                               ("monthly_3", 3, "month", 2))
+    ]
+
+
+@pytest.mark.parametrize("written,shown", [
+    ("10:30", "`10:30` is the number 630"),
+    ("12:30:45", "`12:30:45` is the number 45045"),
+    ("010", "`010` is the number 8"),
+    ("0x1F", "`0x1F` is the number 31"),
+    ("0b101", "`0b101` is the number 5"),
+    ("1_000", "`1_000` is the number 1000"),
+    ("1_0.5", "`1_0.5` is the number 10.5"),
+])
+def test_yaml_11_number_forms_must_be_quoted(tmp_path, written, shown):
+    item = entry()
+    item["evidence"]["tables"][0]["rows"][0][1] = "PLACEHOLDER_CELL"
+    text = yaml.safe_dump(json.loads(json.dumps(doc(item))), allow_unicode=True, sort_keys=False)
+    assert text.count("PLACEHOLDER_CELL") == 1
+    with pytest.raises(ValueError, match=rf"^questions\.yaml: line \d+, column \d+: {re.escape(shown)} in YAML 1\.1, "
+                                         r"not the text written; quote this value, or write the number in plain "
+                                         r"decimal\.$"):
+        load(tmp_path / "cell", text=text.replace("PLACEHOLDER_CELL", written))
+    # quoted, it is the text written
+    (question,) = load(tmp_path / "quoted", text=text.replace("PLACEHOLDER_CELL", f'"{written}"')).questions
+    assert question.evidence_tables[0]["rows"][0][1] == written
+
+
+def test_an_octal_issue_number_is_refused(tmp_path):
+    text = yaml.safe_dump(json.loads(json.dumps(doc(entry()))), allow_unicode=True, sort_keys=False)
+    assert text.count("issue: 112\n") == 1
+    with pytest.raises(ValueError, match=r"`0112` is the number 74 in YAML 1\.1.*quote this value"):
+        load(tmp_path / "octal", text=text.replace("issue: 112\n", "issue: 0112\n"))
+    assert load(tmp_path / "decimal", text=text).questions[0].issue == 112  # plain decimal and floats still load
+
+
+def test_a_changed_questions_yaml_is_a_config_change_for_spec_check(tmp_path):
+    base = load(tmp_path)
+    assert spec_mod._semantic_diff({}, base, dataclasses.replace(base, questions=()), None) == ["changed:questions"]
+    window = dataclasses.replace(base.questions_config, resolved_window_days=7)
+    head = dataclasses.replace(base, questions_config=window)
+    assert spec_mod._semantic_diff({}, base, head, None) == ["changed:questions_config"]
+
+
+def test_project_map_cannot_take_a_question_past_the_budget(tmp_path, monkeypatch):
+    q = _q()
+    mapped = {"bigquery": {"project_map": {"acme-analytics": "acme-analytics-staging-eu1"}}}  # 12 characters longer
+
+    def budget_entry(text: str) -> dict[str, Any]:
+        return entry(tables=["acme-analytics.curated_mart.orders_daily"], prompt=CJK * 300,
+                     evidence={"facts": facts_of(text)})
+
+    def size(item: dict[str, Any]) -> int:
+        with monkeypatch.context() as patch:
+            patch.setattr(q, "MAX_AUTHORED_BYTES", 10**9)
+            (question,) = q.parse_questions(doc(item), issue_repo=ISSUE_REPO)
+        return q.authored_bytes(question, ISSUE_REPO)
+
+    low, high = 0, 1920  # the most CJK that fits, then ASCII up to the last byte
+    while high - low > 1:
+        middle = (low + high) // 2
+        low, high = (middle, high) if size(budget_entry(CJK * middle)) <= AUTHORED_LIMIT else (low, middle)
+    fitting = CJK * low + "a" * ((AUTHORED_LIMIT - size(budget_entry(CJK * low))) // 2)
+    assert AUTHORED_LIMIT - 2 < size(budget_entry(fitting)) <= AUTHORED_LIMIT  # it loads as written
+    assert load(tmp_path / "plain", budget_entry(fitting)).questions
+    with pytest.raises(ValueError, match=r"question `q_orders_zz_country_spike` takes \d+ bytes .* 24 bytes per "
+                                         r"character"):
+        load(tmp_path / "mapped", budget_entry(fitting), gateway=mapped)
+
+
+def test_a_decision_dated_tomorrow_in_utc_is_listed(tmp_path, frozen):
+    tomorrow = (NOW.date() + dt.timedelta(days=1)).isoformat()
+    item = entry(status="resolved", resolution={**RESOLUTION, "decided_at": tomorrow})
+    rt = GatewayRuntime(load(tmp_path, item), bq_client=FakeBQClient(rows=[]))
+    with as_caller(MARKETING):
+        assert [s["id"] for s in rt.list_questions("resolved")] == [QID]
+        assert [s["id"] for s in rt.list_questions("all")] == [QID]
+    q = _q()
+    (question,) = rt.config.questions
+    assert q.within_resolved_window(question, NOW.date(), 30)
+    assert not q.within_resolved_window(question, NOW.date() + dt.timedelta(days=31), 30)

@@ -56,8 +56,8 @@ class FakeBQClient:
 
     `live_columns` become the live table schema; `result_error` is raised by `job.result()` after
     `result_delay` seconds and `cancel_error` by `job.cancel()`. `modified`, `table_types` and `forbidden`
-    shape `get_table` per fully qualified name. Executed job configs, cancelled job ids and each `get_table` call's
-    `retry` and `timeout` are recorded.
+    shape `get_table` per fully qualified name. Executed job configs, each query call's keyword arguments, cancelled
+    job ids and each `get_table` call's `retry` and `timeout` are recorded.
     """
 
     def __init__(
@@ -78,6 +78,7 @@ class FakeBQClient:
         self._table_types = dict(table_types or {})
         self._forbidden = frozenset(forbidden)
         self.job_configs = []
+        self.query_kwargs = []
         self.executed_sql = []
         self.result_calls = []
         self.cancelled = []
@@ -98,9 +99,10 @@ class FakeBQClient:
             schema=[SimpleNamespace(name=n, field_type="STRING", description="") for n in self._live_columns],
         )
 
-    def query(self, sql: str, job_config=None):
+    def query(self, sql: str, job_config=None, **kwargs):  # timeout, retry, job_retry: a deadline-held call's
         is_dry = bool(job_config and getattr(job_config, "dry_run", False))
         self.executed_sql.append((is_dry, sql))
+        self.query_kwargs.append(kwargs)
         if is_dry:
             return SimpleNamespace(
                 statement_type="SELECT",
@@ -111,8 +113,8 @@ class FakeBQClient:
         self.job_configs.append(job_config)
         job_id = "bquxjob_fake_123"
 
-        def result(timeout=None, max_results=None):
-            self.result_calls.append({"timeout": timeout, "max_results": max_results})
+        def result(timeout=None, max_results=None, **kwargs):
+            self.result_calls.append({"timeout": timeout, "max_results": max_results, **kwargs})
             if self._result_delay:
                 time.sleep(self._result_delay)
             if self._result_error is not None:

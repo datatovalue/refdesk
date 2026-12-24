@@ -22,6 +22,9 @@ _ANSI_ESCAPE = re.compile(
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 _BIDI_CONTROL = re.compile("[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 _TAG_CHARACTER = re.compile("[\U000e0000-\U000e007f]")
+# Zero-width and other invisible format characters, which sanitize_control_and_bidi keeps: in a title they hide text,
+# alone they make an empty one, and inside an address they hide it from a pattern.
+INVISIBLE_CHARACTERS = re.compile("[\u00ad\u180e\u200b-\u200d\u2060-\u2064\ufeff]")
 
 
 def sanitize_control_and_bidi(text: str) -> str:

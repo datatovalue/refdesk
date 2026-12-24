@@ -1,10 +1,11 @@
 """`questions.yaml`: questions the data team asks business groups, with live metric evidence and dated facts.
 
 Entries are reviewed in Git (`schemas/questions.v1.schema.json`). Text is Unicode, so a question can be asked in any
-language, but no string may hold control, bidi or tag characters, an email address or a secret. A caller sees a
-question only when it is in the question's `audience_groups` or is its `owner`, may read every table and metric it
-declares, and may run every evidence metric with its date field, filters and `group_by` dimensions
-(`question_visible`). Any other caller is told the question does not exist.
+language, but no string may hold control, bidi or tag characters or a secret, and none but the group names (`owner`,
+`audience_groups`) an email address. A caller sees a question only when it is in the question's `audience_groups` or
+is its `owner`, is served every table and may read every metric it declares, and may run every evidence metric with
+its date field, filters and `group_by` dimensions (`question_visible`). Any other caller is told the question does
+not exist.
 
 Each entry gets two derived hashes: `revision` covers what a respondent answers (prompt, choices, allow_other), and
 `question_digest` everything shown with it except its lifecycle (status, resolution, dismissal_reason).
@@ -15,6 +16,8 @@ import datetime as dt
 import hashlib
 import json
 import math
+import re
+import unicodedata
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -28,7 +31,7 @@ from refdesk.feedback import _EMAIL_RE, _SECRET_RE
 from refdesk.gaps import _unique_table
 from refdesk.policy import PolicyEngine
 from refdesk.shipped import _StrictLoader
-from refdesk.wire import estimate_tool_result_bytes, sanitize_control_and_bidi
+from refdesk.wire import INVISIBLE_CHARACTERS, estimate_tool_result_bytes, sanitize_control_and_bidi
 
 QUESTIONS_VERSION = 1
 MAX_FILE_BYTES = 256 * 1024
@@ -162,9 +165,23 @@ def _dates_as_text(value: Any) -> Any:
     return value.isoformat() if type(value) is dt.date else value
 
 
+def _group_name(path: tuple[Any, ...]) -> bool:
+    """Whether `path` is an entry's `owner` or one of its `audience_groups`: a group name, which may be an
+    email-shaped group address."""
+    if len(path) < 3 or path[0] != "entries":
+        return False
+    return (len(path) == 3 and path[2] == "owner") or (len(path) == 4 and path[2] == "audience_groups")
+
+
+def _screened(value: str) -> str:
+    """`value` as the email and secret checks read it: NFKC-folded, so a fullwidth `＠` or letter is the ASCII one,
+    and without invisible format characters (a zero-width space, a soft hyphen), so neither can hide an address."""
+    return INVISIBLE_CHARACTERS.sub("", unicodedata.normalize("NFKC", value))
+
+
 def _check_text(value: Any, path: tuple[Any, ...], source: str) -> None:
-    """Every key and string is free of control, bidi and tag characters, and every authored string (all but the
-    audience group names, which may be group addresses) holds no email address or secret."""
+    """Every key and string is free of control, bidi and tag characters and of secrets, and every string but the
+    group names (`owner` and `audience_groups`, which may be group addresses) holds no email address."""
     if isinstance(value, dict):
         for key, item in value.items():
             _check_text(key, path, source)
@@ -175,11 +192,11 @@ def _check_text(value: Any, path: tuple[Any, ...], source: str) -> None:
     elif isinstance(value, str):
         if sanitize_control_and_bidi(value) != value:
             raise ValueError(f"{source}: invalid at {_where(path)}: remove control, bidi or tag characters.")
-        if "audience_groups" not in path:
-            if _SECRET_RE.search(value):
-                raise ValueError(f"{source}: invalid at {_where(path)}: it appears to contain a secret or token.")
-            if _EMAIL_RE.search(value):
-                raise ValueError(f"{source}: invalid at {_where(path)}: it appears to contain an email address.")
+        screened = _screened(value)
+        if _SECRET_RE.search(value) or _SECRET_RE.search(screened):
+            raise ValueError(f"{source}: invalid at {_where(path)}: it appears to contain a secret or token.")
+        if not _group_name(path) and _EMAIL_RE.search(screened):
+            raise ValueError(f"{source}: invalid at {_where(path)}: it appears to contain an email address.")
 
 
 def _day(text: str, where: str, source: str) -> dt.date:
@@ -294,16 +311,59 @@ def parse_questions(doc: Any, *, source: str = "questions.yaml", issue_repo: str
     ids = [entry.id for entry in entries]
     if len(set(ids)) != len(ids):
         raise ValueError(f"{source}: entry ids must be unique.")
+    check_authored_budget(entries, source=source, issue_repo=issue_repo)
+    return entries
+
+
+def check_authored_budget(entries: Iterable[QuestionEntry], *, source: str = "questions.yaml", issue_repo: str = "") -> None:
+    """ValueError for the first entry that takes more than MAX_AUTHORED_BYTES as get_question returns it without live
+    rows. The loader checks again once `bigquery.project_map` has rewritten the table names, which can lengthen them."""
     for entry in entries:
         size = authored_bytes(entry, issue_repo)
         if size > MAX_AUTHORED_BYTES:
             raise ValueError(
                 f"{source}: question `{entry.id}` takes {size} bytes as get_question returns it before any metric "
                 f"rows; the limit is {MAX_AUTHORED_BYTES} (24 KiB), so live rows always fit. Shorten its prompt, "
-                "glossary, facts, static tables, choices or resolution (non-ASCII text counts up to 12 bytes per "
+                "glossary, facts, static tables, choices or resolution (non-ASCII text counts up to 24 bytes per "
                 "character)."
             )
-    return entries
+
+
+class _AmbiguousNumber(yaml.constructor.ConstructorError):
+    """A plain scalar YAML 1.1 reads as a number its author likely did not mean (`_QuestionsLoader`)."""
+
+
+# The only plain number forms questions.yaml takes: decimal integers and floats, and .inf and .nan (refused later
+# where a finite number is needed).
+_DECIMAL_INT = re.compile(r"[-+]?(?:0|[1-9][0-9]*)")
+_DECIMAL_FLOAT = re.compile(r"[-+]?(?:[0-9]+\.[0-9]*|\.[0-9]+)(?:[eE][-+]?[0-9]+)?|[-+]?\.(?:inf|Inf|INF)|\.(?:nan|NaN|NAN)")
+
+
+class _QuestionsLoader(_StrictLoader):
+    """`_StrictLoader` that also refuses the plain scalars YAML 1.1 turns into surprising numbers: octal (`010` is 8,
+    an `issue: 0112` is 74), sexagesimal (`10:30` is 630, `12:30:45` is 45045), hex (`0x1F`), binary (`0b101`) and
+    underscored numbers (`1_000`). Quote such a value, or write the number in plain decimal."""
+
+    def _decimal_only(self, node: yaml.ScalarNode, plain: re.Pattern[str], construct: Any) -> Any:
+        value = construct(self, node)
+        if not plain.fullmatch(node.value):
+            raise _AmbiguousNumber(
+                None, None,
+                f"`{node.value}` is the number {value} in YAML 1.1, not the text written; quote this value, or write "
+                "the number in plain decimal",
+                node.start_mark,
+            )
+        return value
+
+
+_QuestionsLoader.add_constructor(
+    "tag:yaml.org,2002:int",
+    lambda loader, node: loader._decimal_only(node, _DECIMAL_INT, yaml.SafeLoader.construct_yaml_int),
+)
+_QuestionsLoader.add_constructor(
+    "tag:yaml.org,2002:float",
+    lambda loader, node: loader._decimal_only(node, _DECIMAL_FLOAT, yaml.SafeLoader.construct_yaml_float),
+)
 
 
 def load_questions(path: str | Path, *, missing_ok: bool = True, issue_repo: str = "") -> tuple[QuestionEntry, ...]:
@@ -320,7 +380,10 @@ def load_questions(path: str | Path, *, missing_ok: bool = True, issue_repo: str
     if len(data) > MAX_FILE_BYTES:
         raise ValueError(f"{path.name}: larger than {MAX_FILE_BYTES} bytes.")
     try:
-        doc = yaml.load(data.decode("utf-8"), Loader=_StrictLoader)  # a SafeLoader subclass
+        doc = yaml.load(data.decode("utf-8"), Loader=_QuestionsLoader)  # a SafeLoader subclass
+    except _AmbiguousNumber as exc:
+        mark = exc.problem_mark
+        raise ValueError(f"{path.name}: line {mark.line + 1}, column {mark.column + 1}: {exc.problem}.") from None
     except (UnicodeDecodeError, yaml.YAMLError) as exc:
         raise ValueError(f"{path.name}: not valid UTF-8 YAML ({str(exc)[:300]}).") from None
     return parse_questions(doc, source=path.name, issue_repo=issue_repo)
@@ -396,6 +459,13 @@ def authored_bytes(entry: QuestionEntry, issue_repo: str = "") -> int:
 
 # --- Visibility -----------------------------------------------------------------------------------------------------
 
+def served_tables(config: GatewayConfig, policy: PolicyEngine, groups: tuple[str, ...]) -> set[str]:
+    """The declared tables a caller with `groups` may read and is served, fully qualified and lowercased: under
+    `bigquery.strict_flat_schema` only those with a column contract, the only tables that profile lists or queries."""
+    strict = config.strict_flat_schema
+    return {t.fq_name.lower() for t in policy.visible_tables(groups) if t.columns or not strict}
+
+
 def question_visible(
     question: QuestionEntry,
     config: GatewayConfig,
@@ -405,14 +475,14 @@ def question_visible(
     visible_fq: set[str] | None = None,
 ) -> bool:
     """Whether a caller with `groups` may see `question`: it is in `audience_groups` or is the `owner`; every table
-    resolves to exactly one declared table it may read (`visible_fq`, fully qualified and lowercased, computed when not
-    given); every declared metric names exactly one metric visible to it; and every evidence metric is one run_metric
+    resolves to exactly one declared table it is served (`visible_fq`: `served_tables`, computed when not given); every
+    declared metric names exactly one metric visible to it; and every evidence metric is one run_metric
     would run for it (executable, its source table and date field readable) with every filter and group_by column one
     of the dimensions it may use. `semantic` is the runtime's SemanticEngine."""
     if not set(groups) & {*question.audience_groups, question.owner}:
         return False
     if visible_fq is None:
-        visible_fq = {t.fq_name.lower() for t in policy.visible_tables(groups)}
+        visible_fq = served_tables(config, policy, groups)
     for name in question.tables:
         table = _unique_table(config, name)
         if table is None or table.fq_name.lower() not in visible_fq:
@@ -433,18 +503,29 @@ def question_visible(
 
 
 def within_resolved_window(entry: QuestionEntry, today: dt.date, window_days: int) -> bool:
-    """A resolved question decided within the last `window_days` UTC days, today included (none from the future)."""
+    """A resolved question decided within the last `window_days` UTC days, today included. A decision dated after
+    today (written where the date is already tomorrow in UTC terms) is recent too, never hidden."""
     if entry.resolution is None:
         return False
-    return 0 <= (today - dt.date.fromisoformat(entry.resolution["decided_at"])).days < window_days
+    return dt.date.fromisoformat(entry.resolution["decided_at"]) > today - dt.timedelta(days=window_days)
 
 
 # --- inspect --------------------------------------------------------------------------------------------------------
 
+def _date_buckets(start: dt.date, end: dt.date, grain: str) -> int:
+    """How many `grain` buckets (day, ISO week from Monday, calendar month) start..end touches."""
+    if grain == "week":
+        return ((end - dt.timedelta(days=end.weekday())) - (start - dt.timedelta(days=start.weekday()))).days // 7 + 1
+    if grain == "month":
+        return (end.year * 12 + end.month) - (start.year * 12 + start.month) + 1
+    return (end - start).days + 1
+
+
 def question_warnings(config: GatewayConfig, valid_metrics: Mapping[str, Any], policy: PolicyEngine) -> list[str]:
     """`refdesk inspect` warnings for questions.yaml: unknown tables, metrics and gaps; evidence metrics run_metric
-    cannot run as written (`valid_metrics`: the valid executable metrics by metric_id); and a resolved question still
-    linked to an open gap. Each makes the question invisible, its evidence unavailable, or its record stale."""
+    cannot run as written (`valid_metrics`: the valid executable metrics by metric_id); a resolved question still
+    linked to an open gap; and a dated series with more buckets than rows it may return. Each makes the question
+    invisible, its evidence unavailable or cut, or its record stale."""
     from refdesk.query_guard import MetricRequestError, metric_dimensions, metric_request
 
     warnings: list[str] = []
@@ -475,11 +556,19 @@ def question_warnings(config: GatewayConfig, valid_metrics: Mapping[str, Any], p
             if compiled is None:
                 warnings.append(f"{where} names `{spec.metric}`, which is not a valid executable metric.{hidden}")
                 continue
-            days = (dt.date.fromisoformat(spec.end_date) - dt.date.fromisoformat(spec.start_date)).days + 1
+            start, end = dt.date.fromisoformat(spec.start_date), dt.date.fromisoformat(spec.end_date)
+            days = (end - start).days + 1
             if span is not None and days > span:
                 warnings.append(
                     f"{where} spans {days} days; `bigquery.limits.max_partition_span_days` is {span}, so it will "
                     "always be unavailable."
+                )
+            cap = min(spec.max_rows, config.limits.max_rows)
+            if spec.date_grain and not spec.group_by and (buckets := _date_buckets(start, end, spec.date_grain)) > cap:
+                warnings.append(
+                    f"{where} covers {buckets} {spec.date_grain} buckets but returns at most {cap} rows, so its series "
+                    "is cut (`truncated`) whenever more of them hold data; raise `max_rows` (and "
+                    "`bigquery.limits.max_rows`) or shorten the range."
                 )
             dimensions = tuple(
                 c for c in metric_dimensions(compiled.table) if policy.unconditional_denial(compiled.table, c) is None
