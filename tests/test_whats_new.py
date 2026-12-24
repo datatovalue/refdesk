@@ -17,6 +17,7 @@ import jsonschema
 import pytest
 import yaml
 from test_server_and_triage import ROOT, SCHEMAS_DIR, FakeBQClient, _caller, _freeze_now
+from test_spec import sessions_overlay
 
 from refdesk import shipped as shipped_module
 from refdesk.config import MetricSpec, WhatsNewConfig, load_gateway_config, load_schema
@@ -487,6 +488,28 @@ def test_an_ambiguous_short_name_hides_the_entry(estate, frozen):
     twin = replace(orders, project="acme-other", dataset_id="dataset:other/orders_daily")
     ambiguous = replace(cfg, tables=(*cfg.tables, twin), allowed_datasets=(*cfg.allowed_datasets, ("acme-other", "curated_mart")))
     assert _whats_new(cfg) and not _whats_new(ambiguous)
+
+
+def test_entries_on_a_table_a_gateway_yaml_overlay_supersedes_follow_the_overlay(estate, frozen):
+    gateway = estate.root / "gateway.yaml"
+    gateway.write_text(gateway.read_text() + sessions_overlay("checkout_completes"))
+    cfg = estate(
+        _entry(1, change_type="expose_existing_column", column="checkout_completes", tables=[SESSIONS]),
+        _entry(2, days_ago=1, tables=[f"acme-analytics.{SESSIONS}", ORDERS]),
+    )
+    assert len(cfg.tables) == len(cfg.physical_tables()) + 1  # the contract and the overlay that supersedes it
+    # checkout_completes is on the overlay only: the served declaration, not the superseded contract, decides.
+    assert [entry["summary"] for entry in _whats_new(cfg)] == [
+        f"Column checkout_completes is now available on {SESSIONS}.",
+        f"A requested data change shipped for acme-analytics.{SESSIONS}, {ORDERS}.",
+    ]
+    # Another project's table of the same short name makes the short name ambiguous; the full name still resolves.
+    overlay = cfg.find_physical("acme-analytics", "curated_mart", "web_sessions_daily")
+    twin = replace(overlay, project="acme-other", dataset_id="dataset:other/web_sessions_daily")
+    ambiguous = replace(cfg, tables=(*cfg.tables, twin), allowed_datasets=(*cfg.allowed_datasets, ("acme-other", "curated_mart")))
+    assert [entry["summary"] for entry in _whats_new(ambiguous)] == [
+        f"A requested data change shipped for acme-analytics.{SESSIONS}, {ORDERS}."
+    ]
 
 
 @pytest.mark.parametrize(("column", "groups", "shown"), [

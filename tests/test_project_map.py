@@ -173,9 +173,15 @@ def standalone(tmp_path: Path, *, bigquery: dict | None = None, tables=None, pol
     return path
 
 
+CONFIG_ENV = (
+    "REFDESK_BILLING_PROJECT", "REFDESK_DATA_PROJECT", "REFDESK_LOCATION", "REFDESK_DEFAULT_DATASET",
+    "REFDESK_ACTOR_HASH_SALT", "REFDESK_ALLOWED_HOSTS", "REFDESK_PROJECT_MAP",
+)
+
+
 @pytest.fixture(autouse=True)
 def _no_environment_overrides(monkeypatch):
-    for name in spec_mod._CONFIG_ENV:
+    for name in CONFIG_ENV:
         monkeypatch.delenv(name, raising=False)
 
 
@@ -765,11 +771,10 @@ def test_project_map_is_trailing_digested_and_reviewed_by_spec_check(tmp_path, m
     head = load_gateway_config(head_path)
     assert "project_map" in spec_mod._CONFIG_FIELDS
     assert "changed:project_map" in spec_mod._semantic_diff({}, base, head, None)
-    # spec-check compares the committed files: an environment map would rewrite base and head alike.
+    # spec-check compares the committed files (`env={}`): an environment map would rewrite base and head alike.
     monkeypatch.setenv("REFDESK_PROJECT_MAP", json.dumps({"acme-prod": "acme-test"}))
-    with spec_mod._without_config_env():
-        assert "REFDESK_PROJECT_MAP" not in os.environ
-        assert load_gateway_config(head_path).project_map == MAP
+    assert load_gateway_config(head_path, env={}).project_map == MAP
+    assert load_gateway_config(head_path).project_map == {"acme-prod": "acme-test"}  # the default reads os.environ
     assert os.environ["REFDESK_PROJECT_MAP"] == '{"acme-prod": "acme-test"}'
 
 

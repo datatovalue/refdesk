@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
+import threading
 import urllib.parse
 
 import pytest
@@ -10,7 +12,7 @@ import pytest
 from refdesk import notify
 from refdesk import spec as S
 from refdesk.shipped import add_entry
-from test_spec import ACME, CONTRACT, NEW_COLUMN, Estate, _git
+from test_spec import ACME, CONTRACT, NEW_COLUMN, Estate, _git, sessions_overlay
 from test_triage_live import FakeBigQuery
 
 KEY = S.cluster_key("column:curated_mart.web_sessions_daily.checkout_completes")
@@ -386,6 +388,103 @@ def test_dm_client_and_requester_view_use_the_head_config(estate, monkeypatch, c
     assert json.loads(capsys.readouterr().out)["dm"]["recipients"] == 1
     assert "acme-analytics-mcp.mcp_feedback.v_feedback_requesters" in bq.calls[0][0]
     assert clients == [{"project": "acme-analytics-mcp", "location": "EU"}]
+
+
+def test_the_committed_head_config_wins_over_ambient_refdesk_settings(estate, monkeypatch, capsys):
+    from refdesk import cli
+
+    head = _ship(estate, feedback_ids=[FB_OK], tables=["acme-analytics.curated_mart.web_sessions_daily"])
+    # Settings a runner may carry for other commands: none may steer the head config this command reads.
+    monkeypatch.setenv("REFDESK_BILLING_PROJECT", "acme-ambient-billing")
+    monkeypatch.setenv("REFDESK_LOCATION", "asia-northeast1")
+    monkeypatch.setenv("REFDESK_PROJECT_MAP", json.dumps({"acme-analytics": "acme-ambient-dev"}))
+    clients: list[dict] = []
+    reads: list[FakeBigQuery] = []
+
+    def client(**kwargs):
+        clients.append(kwargs)
+        reads.append(FakeBigQuery(_requester_rows()[:1]))
+        return reads[-1]
+
+    monkeypatch.setattr(notify.bigquery, "Client", client)
+    results = [_run(estate, head=head, dm=True, dry_run=True),
+               _run(estate, head=head, dm=True, dry_run=True, billing_project="acme-flag-billing")]
+    for argv in ([], ["--billing-project", "acme-cli-billing"]):
+        with pytest.raises(SystemExit) as exc:
+            cli.main(["notify-shipped", "--config", str(estate.gateway), "--base", estate.base, "--head", head,
+                      "--dm-requesters", "--dry-run", *argv])
+        out, err = capsys.readouterr()
+        assert exc.value.code == 0, err
+        results.append(json.loads(out))
+    projects = ["acme-analytics-mcp", "acme-flag-billing", "acme-analytics-mcp", "acme-cli-billing"]
+    assert clients == [{"project": project, "location": "EU"} for project in projects]
+    for project, read in zip(projects, reads):
+        assert f"`{project}.mcp_feedback.v_feedback_requesters`" in read.calls[0][0]
+    for result in results:  # the committed project_map (none), not the ambient one, names the table
+        assert result["messages"] == [
+            "Shipped: Column checkout_completes is now available on acme-analytics.curated_mart.web_sessions_daily."
+        ]
+        assert result["visible_to_default_groups"] == 1 and result["dm"]["recipients"] == 1
+    assert os.environ["REFDESK_BILLING_PROJECT"] == "acme-ambient-billing"  # the environment is left as it was
+    assert json.loads(os.environ["REFDESK_PROJECT_MAP"]) == {"acme-analytics": "acme-ambient-dev"}
+
+
+def test_concurrent_head_config_reads_never_touch_the_environment(estate, monkeypatch):
+    """Two reads in one process at once: neither sees the ambient REFDESK_* settings, and neither changes them for the
+    other (popping and restoring os.environ would expose one read's environment to the other)."""
+    head = _ship(estate)
+    monkeypatch.setenv("REFDESK_BILLING_PROJECT", "acme-ambient-billing")
+    real_load = notify.load_gateway_config
+    both_loading = threading.Barrier(2, timeout=10)
+    first_done = threading.Event()
+    ambient: dict[str, str | None] = {}
+    billing: dict[str, str] = {}
+
+    def load(*args, **kwargs):
+        name = threading.current_thread().name
+        both_loading.wait()  # both reads are inside config_at_commit, past anything it does before loading
+        ambient[name] = os.environ.get("REFDESK_BILLING_PROJECT")
+        if name == "second":
+            first_done.wait(10)  # the first read has finished and put back anything it changed
+        return real_load(*args, **kwargs)
+
+    def read():
+        name = threading.current_thread().name
+        try:
+            with notify.config_at_commit(estate.gateway, head) as config:
+                billing[name] = config.billing_project
+        finally:
+            if name == "first":
+                first_done.set()
+
+    monkeypatch.setattr(notify, "load_gateway_config", load)
+    threads = [threading.Thread(target=read, name=name) for name in ("first", "second")]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(30)
+    assert billing == {"first": "acme-analytics-mcp", "second": "acme-analytics-mcp"}
+    assert ambient == {"first": "acme-ambient-billing", "second": "acme-ambient-billing"}  # never removed meanwhile
+    assert os.environ["REFDESK_BILLING_PROJECT"] == "acme-ambient-billing"
+
+
+@pytest.mark.parametrize("project_map", [None, {"acme-analytics": "acme-dev"}])
+def test_an_entry_on_a_table_a_gateway_yaml_overlay_supersedes_is_announced(estate, project_map):
+    """The overlay and the contract it supersedes are one table, judged by the overlay the gateway serves."""
+    project = "acme-dev" if project_map else "acme-analytics"
+    estate.edit("gateway.yaml", lambda text: text + sessions_overlay("checkout_completes"))
+    if project_map:
+        estate.edit("gateway.yaml", lambda text: text.replace(
+            '  default_dataset: "curated_mart"\n',
+            f'  default_dataset: "curated_mart"\n  project_map: {json.dumps(project_map)}\n',
+        ))
+    # Only the overlay declares checkout_completes: the contract is not edited.
+    head = _ship(estate, contract=False, tables=["acme-analytics.curated_mart.web_sessions_daily"])
+    result = _run(estate, head=head, dry_run=True)
+    assert result["visible_to_default_groups"] == 1
+    assert result["messages"] == [
+        f"Shipped: Column checkout_completes is now available on {project}.curated_mart.web_sessions_daily."
+    ]
 
 
 @pytest.mark.parametrize("stringline", [False, True])

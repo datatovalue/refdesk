@@ -934,6 +934,9 @@ def main(argv: list[str] | None = None) -> None:
     p_ns.add_argument("--dm-requesters", action="store_true", help="DM each entry's requesters through Slack")
     p_ns.add_argument("--slack-token-env", metavar="ENV", help="Env var holding the Slack bot token for DMs")
     p_ns.add_argument("--dry-run", action="store_true", help="Show what would be sent; send nothing")
+    p_ns.add_argument("--billing-project", type=_billing_project_id,
+                      help="Read requesters in this project instead of the head commit's bigquery.billing_project "
+                           "(REFDESK_BILLING_PROJECT is not read)")
     p_ns.set_defaults(func=cmd_notify_shipped)
 
     p_nq = sub.add_parser(
@@ -1049,8 +1052,7 @@ def main(argv: list[str] | None = None) -> None:
     p_srv.add_argument("--port", type=int, default=8765)
     p_srv.set_defaults(func=cmd_serve)
 
-    for p_bq in (p_ins, p_chk, p_triage, p_triage_mcp, p_demand, p_q, p_spec, p_sc, p_ns, p_tk, p_vt, p_vi,
-                 p_views):
+    for p_bq in (p_ins, p_chk, p_triage, p_triage_mcp, p_demand, p_q, p_spec, p_sc, p_tk, p_vt, p_vi, p_views):
         p_bq.add_argument(
             "--billing-project",
             type=_billing_project_id,
