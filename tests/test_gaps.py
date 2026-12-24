@@ -29,6 +29,7 @@ from refdesk.gaps import (
     parse_gaps,
     render_gap,
     stale_gap_warnings,
+    undeclared_table_warnings,
 )
 from refdesk.mcp_common import MAX_RESULT_BYTES
 from refdesk.server import GatewayRuntime, _fitting_gaps, create_mcp_server
@@ -656,6 +657,62 @@ def test_inspect_warns_about_an_active_gap_that_shipped_yaml_lists(estate, capsy
     ]
     for warning in warnings:
         assert f"Warning: {warning}" in captured.err
+
+
+def _undeclared(gap_id: str, name: str) -> str:
+    return (
+        f"gaps.yaml entry `{gap_id}` names table `{name}`, which is not a declared table, so list_tables and "
+        "report_feedback never show the gap. Name a declared table (`dataset.table` or `project.dataset.table`) or "
+        "remove the entry."
+    )
+
+
+def test_inspect_warns_about_an_active_gap_naming_an_undeclared_table(estate, capsys):
+    estate(
+        _gap("short", tables=[ORDERS.upper()]),                                   # declared, any case
+        _gap("qualified", tables=[f"acme-analytics.{SESSIONS}"]),                 # declared, 3-part
+        _gap("typo", tables=[ORDERS, "curated_mart.order_daily"]),                # one of two tables undeclared
+        _gap("other-project", tables=[f"acme-elsewhere.{ORDERS}"]),
+        _gap("closed", status="shipped", tables=["curated_mart.returns_daily"]),  # shipped gaps are never shown
+    )
+    with pytest.raises(SystemExit) as exit_info:
+        cli.main(["inspect", "--config", str(estate.root / "gateway.yaml")])
+    assert exit_info.value.code == 0
+    captured = capsys.readouterr()
+    warnings = [w for w in json.loads(captured.out)["warnings"] if "gaps.yaml" in w]
+    assert warnings == [
+        _undeclared("typo", "curated_mart.order_daily"),
+        _undeclared("other-project", f"acme-elsewhere.{ORDERS}"),
+    ]
+    for warning in warnings:
+        assert f"Warning: {warning}" in captured.err
+
+
+def test_undeclared_gap_tables_follow_the_project_map(estate, monkeypatch):
+    monkeypatch.setenv("REFDESK_PROJECT_MAP", json.dumps({"acme-analytics": "acme-analytics-dev"}))
+    cfg = estate(_gap("mapped", tables=[f"acme-analytics.{ORDERS}"]), _gap("missing", tables=["acme-analytics.x.y"]))
+    assert [t.fq_name for t in cfg.tables][0] == f"acme-analytics-dev.{ORDERS}"
+    assert undeclared_table_warnings(cfg) == [_undeclared("missing", "acme-analytics-dev.x.y")]
+    assert [gap["id"] for gap in _known(cfg)] == ["mapped"]
+
+
+def test_undeclared_gap_tables_name_an_ambiguous_short_name_and_stay_quiet_without_tables(estate):
+    cfg = estate(_gap())
+    orders = next(t for t in cfg.tables if t.short_name == ORDERS)
+    twin = replace(orders, project="acme-elsewhere", dataset_id=f"acme-elsewhere.{ORDERS}")
+    assert undeclared_table_warnings(replace(cfg, tables=(*cfg.tables, twin))) == [
+        f"gaps.yaml entry `gift-wrap` names table `{ORDERS}`, which matches 2 declared tables, so list_tables and "
+        "report_feedback never show the gap. Name it as `project.dataset.table`."
+    ]
+    assert undeclared_table_warnings(replace(cfg, tables=(), metrics=())) == []
+
+
+def test_a_gap_on_a_table_a_gateway_yaml_overlay_supersedes_is_shown_and_not_flagged(estate):
+    cfg = estate(_gap())
+    orders = next(t for t in cfg.tables if t.short_name == ORDERS)
+    overlaid = replace(cfg, tables=(*cfg.tables, replace(orders, description="Overlay of the daily orders contract.")))
+    assert [gap["id"] for gap in _known(overlaid)] == ["gift-wrap"]
+    assert undeclared_table_warnings(overlaid) == []
 
 
 def test_stale_gap_warnings_names_both_reasons():

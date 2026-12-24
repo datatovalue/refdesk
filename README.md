@@ -35,19 +35,19 @@ acme-analytics · one day · example data
 
 ## Install
 
-Install from PyPI with [uv](https://docs.astral.sh/uv/) (or `pip install refdesk==0.3.3`):
+Install from PyPI with [uv](https://docs.astral.sh/uv/) (or `pip install refdesk==0.4.0`):
 
 ```bash
-uv tool install refdesk==0.3.3
+uv tool install refdesk==0.4.0
 refdesk --version
 # or run once without installing:
-uvx refdesk@0.3.3 --help
+uvx refdesk@0.4.0 --help
 ```
 
 <details>
 <summary>Production hash-lock &amp; source-tag install</summary>
 
-For a strict production lock, install from a fully hashed requirements file (`refdesk==0.3.3 --hash=sha256:<digest>` and every dependency, e.g. from `uv pip compile --generate-hashes`):
+For a strict production lock, install from a fully hashed requirements file (`refdesk==0.4.0 --hash=sha256:<digest>` and every dependency, e.g. from `uv pip compile --generate-hashes`):
 
 ```bash
 pip install --require-hashes -r requirements.txt
@@ -56,7 +56,7 @@ pip install --require-hashes -r requirements.txt
 To install directly from the signed Git tag:
 
 ```bash
-uv tool install --from git+https://github.com/datatovalue/refdesk@v0.3.3 refdesk
+uv tool install --from git+https://github.com/datatovalue/refdesk@v0.4.0 refdesk
 ```
 
 </details>
@@ -66,7 +66,7 @@ uv tool install --from git+https://github.com/datatovalue/refdesk@v0.3.3 refdesk
 Run the real gateway against the seeded Acme Commerce warehouse, synthetic data in a local DuckDB. No GCP account, credentials or BigQuery:
 
 ```bash
-git clone --branch v0.3.3 https://github.com/datatovalue/refdesk && cd refdesk
+git clone --branch v0.4.0 https://github.com/datatovalue/refdesk && cd refdesk
 uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python -e ".[dev,eval]"
 .venv/bin/python -m evals serve --groups group:default/marketing
 ```
@@ -78,7 +78,7 @@ It prints a loopback MCP URL (`http://127.0.0.1:8765/mcp`) and a generated beare
 Clone the release tag to run the bundled examples, offline SQL policy checks, and smoke test:
 
 ```bash
-git clone --branch v0.3.3 https://github.com/datatovalue/refdesk && cd refdesk
+git clone --branch v0.4.0 https://github.com/datatovalue/refdesk && cd refdesk
 uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python -e ".[dev,eval]"
 .venv/bin/pytest -q

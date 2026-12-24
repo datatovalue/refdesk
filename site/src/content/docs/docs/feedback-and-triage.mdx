@@ -50,7 +50,7 @@ entries:
 - A caller sees a gap only when it may read every table the gap names, and the column or metric it names when that is already declared. A qualified `entity` (`dataset.table.column` or `project.dataset.table.column`) must name one of the gap's own `tables`, or the gap is hidden.
 - Under `bigquery.project_map`, project-qualified `tables` and `entity` values are mapped to the target project; one that already names a target project fails the load.
 - Every field is an identifier except `remaining`: at most 160 printable ASCII characters, without `<`, `>`, backticks, `@`, `//` or `](`. `issue_url` comes from `demand.issue_repo`, never from the file. The schema is [`gaps.v1`](/docs/schemas/#6-gapsv1schemajson).
-- `refdesk inspect` warns when a gap that is not `shipped` has the same `id` or `issue` as a `shipped.yaml` entry: set it to `shipped` or remove it.
+- `refdesk inspect` warns when a gap that is not `shipped` has the same `id` or `issue` as a `shipped.yaml` entry: set it to `shipped` or remove it. It also warns when such a gap names a table that matches no declared table, or more than one, since no caller ever sees that gap. Warnings never change the exit code.
 
 ## Questions from the data team: `questions.yaml`
 

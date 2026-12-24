@@ -1295,7 +1295,7 @@ def test_related_tables_reach_the_feedback_normalizer_through_tools_call(monkeyp
         _success(_call(wire, "report_feedback", {**arguments, "related_tables": list(RELATED_TABLES_ACCEPTED)}))
         for sent in RELATED_TABLES_REJECTED:
             reply = _call(wire, "report_feedback", {**arguments, "related_tables": ["curated_mart.orders_daily", sent]})
-            assert _tool_error(reply).startswith("Invalid arguments for report_feedback: related_tables.1: "), repr(sent)
+            assert _tool_error(reply).startswith("Invalid arguments for report_feedback: related_tables.1 must be a table name"), repr(sent)
         tools = {tool["name"]: tool for tool in _listed_tools(wire)}
     # A client that checks the advertised schema before calling agrees with the server on every case.
     item = jsonschema.Draft202012Validator(tools["report_feedback"]["inputSchema"]["properties"]["related_tables"]["items"])
