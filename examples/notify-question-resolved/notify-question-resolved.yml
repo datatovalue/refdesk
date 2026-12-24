@@ -54,12 +54,12 @@ jobs:
           service_account: refdesk-notify@acme-analytics-mcp.iam.gserviceaccount.com
 
       # Exact PyPI release; notify-question-resolved first ships in refdesk 0.5.0. For a strict lock, commit a
-      # requirements file holding refdesk==0.3.3 --hash=sha256:<digest> and every dependency with its hash, and
+      # requirements file holding refdesk==0.4.0 --hash=sha256:<digest> and every dependency with its hash, and
       # install it with --require-hashes.
-      - name: Install refdesk 0.3.3
+      - name: Install refdesk 0.4.0
         run: |
           python -m venv "$RUNNER_TEMP/refdesk"
-          "$RUNNER_TEMP/refdesk/bin/pip" install --disable-pip-version-check "refdesk==0.3.3"
+          "$RUNNER_TEMP/refdesk/bin/pip" install --disable-pip-version-check "refdesk==0.4.0"
 
       - name: DM respondents
         env:
