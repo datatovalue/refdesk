@@ -18,6 +18,13 @@ BigQuery's cache off and every real job capped at `bigquery.limits.max_bytes_bil
    `gateway_allowed_underlying`. Past 12 such groups only none, each alone and all together are asked: refused for
    all of them is INDETERMINATE `gateway_group_search_incomplete`, never PASS.
 
+Then, for each `bigquery.authorized_view_upstream_datasets` entry, a non-fatal metadata check
+(`upstream_metadata_warnings`): `tables.get` on each base table found behind a view in that dataset, or `datasets.get`
+when this run found none there. Both are read-only metadata calls that bill nothing. A refusal is a warning, never a
+check: isolation holds without `roles/bigquery.metadataViewer`, but `run_query` and `run_metric` cannot report
+`data_as_of_utc` for views over a table whose metadata is refused. `datasets.get` reads the dataset's metadata only,
+so its refusal says table freshness could not be verified, not that it will be missing.
+
 No row value and no provider message is ever reported. Refdesk never changes a view, a table or an IAM binding.
 """
 from __future__ import annotations
@@ -30,7 +37,7 @@ from typing import Any
 
 from sqlglot import exp
 
-from refdesk.config import GatewayConfig, TableSpec
+from refdesk.config import GatewayConfig, TableSpec, dataset_key
 from refdesk.policy import PolicyEngine
 from refdesk.query_guard import (
     DryRunFacts,
@@ -43,7 +50,17 @@ from refdesk.query_guard import (
 )
 from refdesk.spec import estate_groups
 from refdesk.triage import _partition_filter, _partition_type
-from refdesk.verify_tags import DENIED, OK, Phases, _error_detail, phase_text, probe
+from refdesk.verify_tags import (
+    _METADATA_RETRY,
+    DENIED,
+    METADATA_TIMEOUT_S,
+    OK,
+    Phases,
+    _denied,
+    _error_detail,
+    phase_text,
+    probe,
+)
 
 PASS, INDETERMINATE, FAIL = "PASS", "INDETERMINATE", "FAIL"
 STATUSES = (PASS, INDETERMINATE, FAIL)
@@ -54,6 +71,20 @@ TableKey = tuple[str, str, str]
 # BigQuery's job statistics list at most this many referenced tables; a query reading more gets an incomplete list.
 REFERENCED_TABLES_LIMIT = 50
 _ALL_COMBINATIONS_UP_TO = 12  # Phase 3 asks about every combination of up to 12 groups: 4,096 group sets
+UPSTREAM_TABLE_METADATA_DENIED = (
+    "Cannot read metadata on upstream table {table} (403); run_query and run_metric will omit data_as_of_utc for "
+    "authorized views. Grant roles/bigquery.metadataViewer on {name} (no row-read permission) to enable freshness "
+    "timestamps."
+)
+UPSTREAM_DATASET_METADATA_DENIED = (
+    "Dataset metadata on upstream {name} was denied (403). No base table behind a view was found there in this run, so "
+    "table freshness (data_as_of_utc) could not be verified. Grant roles/bigquery.metadataViewer on {name} (no row-read "
+    "permission) if run_query and run_metric should report freshness timestamps for views over it."
+)
+UPSTREAM_METADATA_UNCHECKED = (
+    "Could not check metadata access on upstream {name} ({detail}); if it is not readable, run_query and run_metric "
+    "omit data_as_of_utc for authorized views."
+)
 
 
 @dataclass(frozen=True)
@@ -315,8 +346,54 @@ def verify_isolation(
     return checks
 
 
-def summarize(checks: list[Check], groups: tuple[str, ...]) -> tuple[int, dict[str, Any]]:
-    """(exit code, report). Exit 0 only when every check passed; 2 on any FAIL; 1 otherwise (some INDETERMINATE)."""
+def upstream_metadata_warnings(bq: Any, config: GatewayConfig, checks: Sequence[Check]) -> list[str]:
+    """One warning per `authorized_view_upstream_datasets` entry whose metadata the gateway's identity cannot read, in
+    configuration order; none, and no call, when there are no upstream datasets.
+
+    The tables read are the base tables `checks` found behind a view (its "direct" checks naming a view; never a
+    `--forbid-table`) in that dataset, each with `tables.get` as `run_query` reads them for `data_as_of_utc`; with none
+    found there in this run, the dataset itself with `datasets.get`. A table's denial names that table; a dataset's
+    says only that table freshness could not be verified. Any other error, even one no client library documents, is a
+    warning that access could not be checked, naming only the error type and BigQuery reason code, never its message:
+    the check is advisory, so it never costs the finished isolation report. A warning never changes a check or the exit
+    code."""
+    upstream = config.authorized_view_upstream_datasets
+    if not upstream:
+        return []
+    behind: dict[tuple[str, str], list[str]] = {}
+    for check in checks:
+        if check.kind == "direct" and check.view:
+            project, dataset, _ = check.table.rsplit(".", 2)  # a domain-scoped project ID has dots of its own
+            tables = behind.setdefault(dataset_key(project, dataset), [])
+            if check.table not in tables:
+                tables.append(check.table)
+    warnings: list[str] = []
+    for project, dataset in upstream:
+        name = f"{project}.{dataset}"
+        tables = behind.get(dataset_key(project, dataset))
+        reads = [(bq.get_table, table) for table in tables] if tables else [(bq.get_dataset, name)]
+        denied, detail = "", ""
+        for read, ref in reads:
+            try:
+                read(ref, retry=_METADATA_RETRY, timeout=METADATA_TIMEOUT_S)
+            except Exception as exc:  # advisory: no error here may cost the isolation report already computed
+                if _denied(exc):
+                    denied = ref
+                    break
+                detail = detail or _error_detail(exc)
+        if denied:
+            template = UPSTREAM_TABLE_METADATA_DENIED if tables else UPSTREAM_DATASET_METADATA_DENIED
+            warnings.append(template.format(table=denied, name=name))
+        elif detail:
+            warnings.append(UPSTREAM_METADATA_UNCHECKED.format(name=name, detail=detail))
+    return warnings
+
+
+def summarize(
+    checks: list[Check], groups: tuple[str, ...], warnings: Sequence[str] = (),
+) -> tuple[int, dict[str, Any]]:
+    """(exit code, report). Exit 0 only when every check passed; 2 on any FAIL; 1 otherwise (some INDETERMINATE).
+    `warnings` (`upstream_metadata_warnings`) are reported, always as a list, and never change the exit code."""
     counts = {status: sum(c.status == status for c in checks) for status in STATUSES}
     if counts[FAIL]:
         code, status = 2, "fail"
@@ -324,7 +401,10 @@ def summarize(checks: list[Check], groups: tuple[str, ...]) -> tuple[int, dict[s
         code, status = 1, "indeterminate"
     else:
         code, status = 0, "pass"
-    return code, {"status": status, "groups": list(groups), "counts": counts, "checks": [c.to_dict() for c in checks]}
+    return code, {
+        "status": status, "groups": list(groups), "counts": counts, "checks": [c.to_dict() for c in checks],
+        "warnings": list(warnings),
+    }
 
 
 def render_text(report: dict[str, Any]) -> str:
@@ -335,6 +415,7 @@ def render_text(report: dict[str, Any]) -> str:
             if (value := check.get(key)) and not (key == "view" and value == check["table"])
         ]
         lines.append(f"{check['status']:<14}{check['kind']:<9}{check['table']:<64}{check['reason']}  {' '.join(extra)}".rstrip())
+    lines.extend(f"Warning: {warning}" for warning in report["warnings"])
     counts = ", ".join(f"{n} {status}" for status, n in report["counts"].items())
     lines.append(f"verify-isolation: {report['status']} ({counts}) as groups {', '.join(report['groups']) or '(none)'}")
     return "\n".join(lines) + "\n"

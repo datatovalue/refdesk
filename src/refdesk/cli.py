@@ -564,11 +564,13 @@ def cmd_verify_tags(args: argparse.Namespace) -> int:
 def cmd_verify_isolation(args: argparse.Namespace) -> int:
     """Read-only: prove each declared view is readable while the physical tables behind it (found from the view's
     own dry run and job, so a snapshot swap is followed) are refused by BigQuery IAM and by the gateway's guard, for
-    every group the estate names and each `--groups` group."""
+    every group the estate names and each `--groups` group. Then warn, without changing the exit code, about each
+    `authorized_view_upstream_datasets` entry whose metadata it cannot read (no `data_as_of_utc` for those views)."""
     from refdesk import verify_isolation
 
     cfg = _load_config(args)
     extra = tuple(g.strip() for g in (args.groups or "").split(",") if g.strip())
+    warnings: list[str] = []
     try:
         bq = bigquery.Client(project=cfg.billing_project, location=cfg.location)
     except Exception as exc:  # no ADC, a bad project: an INDETERMINATE report, never a traceback
@@ -577,7 +579,11 @@ def cmd_verify_isolation(args: argparse.Namespace) -> int:
         checks = verify_isolation.verify_isolation(
             bq, cfg, views=args.view, forbid_tables=args.forbid_table, groups=extra,
         )
-    code, report = verify_isolation.summarize(checks, verify_isolation.phase3_groups(cfg, extra))
+        warnings = verify_isolation.upstream_metadata_warnings(bq, cfg, checks)
+    code, report = verify_isolation.summarize(checks, verify_isolation.phase3_groups(cfg, extra), warnings)
+    if args.json:
+        for warning in warnings:  # the text report prints them itself
+            print(f"Warning: {warning}", file=sys.stderr)
     sys.stdout.write(json.dumps(report, indent=2) + "\n" if args.json else verify_isolation.render_text(report))
     return code
 

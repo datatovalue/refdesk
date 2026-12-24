@@ -46,7 +46,7 @@ If approved views in `curated_mart` read tables in `staging`, also list `"acme-a
 
 - `min_instances` (default `0`, range `0`–`10`): set `1` to keep a warm instance for shared Claude Data dashboards.
 - `max_instances` (default `3`, range `1`–`50`): at or above `min_instances`.
-- `grant_upstream_metadata_viewer` (default `false`): lets `run_query` read upstream modification times for `data_as_of_utc` on authorized views. It adds only `roles/bigquery.metadataViewer` on the datasets in `authorized_dataset_grants` and keeps their view grants.
+- `grant_upstream_metadata_viewer` (default `false`): lets `run_query` read upstream modification times for `data_as_of_utc` on authorized views. It adds only `roles/bigquery.metadataViewer` on the datasets in `authorized_dataset_grants` and keeps their view grants. Without it, `refdesk verify-isolation` warns about each upstream dataset whose metadata the service account cannot read; the warning never changes its exit code (see [Stage 2](#stage-2--image-cloud-run-and-the-first-log-events)).
 - `secret_replica_locations` (default `[]`, automatic replication): Secret Manager replica locations such as `["europe-west4"]`, for an organization policy on `constraints/gcp.resourceLocations` that rejects automatic replication. Changing it on an existing deployment replaces both secrets and destroys their versions: follow [Upgrading to 0.3.3](#upgrading-to-033) to export them first.
 - `project_map` (default `{}`): serves an estate written for another project, such as `{ "acme-prod" = "acme-dev" }`, by setting `REFDESK_PROJECT_MAP`. HCL keeps the last of two identical keys without an error, unlike `REFDESK_PROJECT_MAP` and `gateway.yaml`, so list each source once. See [One estate in several environments](/docs/semantic-layer/#one-estate-in-several-environments).
 
@@ -120,6 +120,8 @@ REFDESK_KEY="<smoke-test-key>" ../scripts/smoke_test.py --forbid-table acme-anal
 ```
 
 Re-run both after every publication that swaps the physical table behind a view, such as a SQLMesh snapshot: `verify-isolation` reads the current base tables from each view's dry run and job, so it needs no snapshot name. The smoke test cannot tell a table that does not exist in an inaccessible dataset from a real one, so the base tables `verify-isolation` discovers behind each view are the primary proof.
+
+`verify-isolation` also reads the metadata of each dataset in `bigquery.authorized_view_upstream_datasets` (read-only, billing nothing). When the reader cannot, it prints `Warning: Cannot read metadata on upstream table <project>.<dataset>.<table> (403); ...` and still exits `0` if every isolation check passed: isolation holds, but `run_query` and `run_metric` return `data_as_of_utc: null` for views over that table. When this run found no base table in a dataset, it checks the dataset's metadata only, and a refusal warns that table freshness could not be verified ([details](/docs/security-and-limits/#refdesk-verify-isolation)). Set `grant_upstream_metadata_viewer = true` (above; it covers the datasets in `authorized_dataset_grants`), or grant `roles/bigquery.metadataViewer` on that dataset yourself, to get freshness timestamps without any row-read permission.
 
 ### Stage 3 — BigQuery views
 
@@ -253,5 +255,5 @@ Refused SQL text is also no longer logged by default; set `telemetry.log_refused
 ## Connect Claude for Teams
 
 1. **Endpoint:** add a custom MCP connector pointing to `terraform output -raw mcp_endpoint_url` (`https://<service>-<project-number>.<region>.run.app/mcp`), or to the Cloudflare Worker URL for per-user OAuth.
-2. **Key:** for static-key connectors, paste that connector's token from `REFDESK_KEYS`. Use one connector and key per access group (for example `claude_editorial` and `claude_analytics`).
+2. **Key:** for static-key connectors, paste that connector's token from `REFDESK_KEYS`. Use one connector and key per access group (for example `claude_editorial` and `claude_analytics`). Everyone who shares a key shares its `feedback.rate_limit_per_hour` budget (default `10` reports an hour per uninterrupted Cloud Run instance — counted in memory per instance, so `max_instances` uninterrupted instances can accept up to that many times the limit, and restarts or replacements start a fresh budget): raise it for a shared key, for example to `50`–`100`, or use [per-user OAuth](#per-user-oauth) so each person gets a budget of their own (see [`report_feedback`](/docs/feedback-and-triage/#report_feedback)).
 3. **Skill:** run `refdesk export-skill --config gateway.yaml --groups group:default/analytics --zip acme-skill.zip` and upload the zip to Claude, so agents start with your metrics and rules.
