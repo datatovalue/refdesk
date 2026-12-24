@@ -57,7 +57,6 @@ def _inline_code(text: str) -> str:
     return f"`{_markdown_line(str(text).replace('`', ''))}`"
 
 
-
 def _code_span_text(text: str) -> str:
     """Untrusted `text` for the inside of a title's code span: one line, without backticks, controls, escapes, bidi
     or invisible characters, a mention-like `@` broken. Not entity-escaped: Markdown renders no HTML, entity or link

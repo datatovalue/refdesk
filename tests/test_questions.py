@@ -258,14 +258,30 @@ class _Proxy:
 UNREPORTED = object()  # a scripted job that reports no billed bytes, as a failed or unfinished BigQuery job can
 
 
+class _SlowPages:
+    """A RowIterator whose rows after the first arrive `delay` seconds apart, as pages fetched one by one would."""
+
+    def __init__(self, inner: Any, delay: float):
+        self._inner, self._delay = inner, delay
+
+    def __iter__(self):
+        for index, row in enumerate(self._inner):
+            if index:
+                time.sleep(self._delay)
+            yield row
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
 class _ScriptedJob:
     def __init__(self, inner: Any, record: SimpleNamespace, delay: float, billed: Any, error: Exception | None,
-                 cache_hit: bool | None):
+                 cache_hit: bool | None, page_delay: float, cancel_delay: float):
         self._inner, self._record, self._delay, self._billed = inner, record, delay, billed
-        self._error, self._cache_hit = error, cache_hit
+        self._error, self._cache_hit, self._page_delay, self._cancel_delay = error, cache_hit, page_delay, cancel_delay
 
     def result(self, timeout=None, max_results=None, **kwargs):
-        self._record.timeout = timeout
+        self._record.timeout, self._record.result_kwargs = timeout, kwargs
         try:
             if timeout is not None and self._delay > timeout:
                 time.sleep(timeout)
@@ -273,11 +289,14 @@ class _ScriptedJob:
             time.sleep(self._delay)
             if self._error is not None:
                 raise self._error
-            return self._inner.result(timeout=timeout, max_results=max_results, **kwargs)
+            rows = self._inner.result(timeout=timeout, max_results=max_results, **kwargs)
+            return _SlowPages(rows, self._page_delay) if self._page_delay else rows
         finally:
             self._record.end = time.monotonic()
 
-    def cancel(self):
+    def cancel(self, **kwargs):
+        self._record.cancel_kwargs = kwargs
+        time.sleep(self._cancel_delay)
         self._record.cancelled = True
         return True
 
@@ -304,17 +323,19 @@ def _slow_call(delay: float, timeout: float | None) -> None:
 
 
 class Scripted:
-    """The eval warehouse with each job's delay, billed bytes (`UNREPORTED`: none) and row-fetch error scripted (by
-    job order), every job's `cache_hit` when given, every dry run's scanned bytes overridden by `scanned`, table
-    metadata failing when `broken_metadata`, and each dry run and metadata read taking `dry_delay` and
-    `metadata_delay` seconds (cut off at its `timeout`). Records each dry run and each job's SQL, config, keyword
-    arguments, timeout and start and end instants, and each metadata read's keyword arguments."""
+    """The eval warehouse with each job's delay, billed bytes (`UNREPORTED`: none), row-fetch error and submission
+    error (no job handle returned) scripted (by job order), every job's `cache_hit` when given, every dry run's scanned
+    bytes overridden by `scanned`, table metadata failing when `broken_metadata`, each dry run and metadata read taking
+    `dry_delay` and `metadata_delay` seconds (cut off at its `timeout`), each row after the first `page_delay` seconds
+    and each cancel `cancel_delay` seconds. Records each dry run and each job's SQL, config, keyword arguments, result
+    and cancel keyword arguments, timeout and start and end instants, and each metadata read's keyword arguments."""
 
-    def __init__(self, inner, *, delays=(), billed=(), errors=(), cache_hit: bool | None = None,
+    def __init__(self, inner, *, delays=(), billed=(), errors=(), submit_errors=(), cache_hit: bool | None = None,
                  scanned: int | None = None, broken_metadata: bool = False, dry_delay: float = 0.0,
-                 metadata_delay: float = 0.0):
+                 metadata_delay: float = 0.0, page_delay: float = 0.0, cancel_delay: float = 0.0):
         self.inner, self.delays, self.billed, self.scanned = inner, list(delays), list(billed), scanned
-        self.errors, self.cache_hit = list(errors), cache_hit
+        self.errors, self.submit_errors, self.cache_hit = list(errors), list(submit_errors), cache_hit
+        self.page_delay, self.cancel_delay = page_delay, cancel_delay
         self.broken_metadata, self.dry_delay, self.metadata_delay = broken_metadata, dry_delay, metadata_delay
         self.dry_runs: list[str] = []
         self.dry_kwargs: list[dict[str, Any]] = []
@@ -332,12 +353,15 @@ class Scripted:
         with self.lock:
             index = len(self.jobs)
             record = SimpleNamespace(sql=sql, config=job_config, kwargs=kwargs, start=time.monotonic(), end=None,
-                                     timeout=None, cancelled=False)
+                                     timeout=None, result_kwargs=None, cancel_kwargs=None, cancelled=False)
             self.jobs.append(record)
+        if index < len(self.submit_errors) and self.submit_errors[index] is not None:
+            raise self.submit_errors[index]
         delay = self.delays[index] if index < len(self.delays) else 0.0
         billed = self.billed[index] if index < len(self.billed) else None
         error = self.errors[index] if index < len(self.errors) else None
-        return _ScriptedJob(self.inner.query(sql, job_config=job_config), record, delay, billed, error, self.cache_hit)
+        return _ScriptedJob(self.inner.query(sql, job_config=job_config), record, delay, billed, error, self.cache_hit,
+                            self.page_delay, self.cancel_delay)
 
     def get_table(self, *args, **kwargs):
         self.metadata_kwargs.append(kwargs)
@@ -705,7 +729,7 @@ def test_evidence_runs_in_turn_under_one_shared_deadline(tmp_path, wh, monkeypat
     assert all(m["run_at_utc"] == NOW.isoformat() for m in (first, second, third))
     assert len(bq.jobs) == 2 and len(bq.dry_runs) == 2  # the third starts nothing once the deadline has passed
     assert bq.jobs[0].end <= bq.jobs[1].start  # one at a time
-    assert bq.jobs[1].cancelled
+    wait_for(lambda: bq.jobs[1].cancelled)  # cancelled in the background
     # each job waits only for what is left of the shared second, never for query_timeout_s (60 s)
     assert int(bq.jobs[0].config.job_timeout_ms) <= 1000 and bq.jobs[0].timeout <= 1.0
     assert int(bq.jobs[1].config.job_timeout_ms) <= 700 and bq.jobs[1].timeout <= 0.7
@@ -1056,28 +1080,46 @@ def test_failed_evidence_runs_never_raise_a_ticket_priority(tmp_path, wh, events
     assert triage._compute_priority(fb, tel) == "P3"
 
 
-def test_a_failed_or_unreported_job_still_spends_the_allowance(tmp_path, wh):
+@pytest.mark.parametrize("outcome,first", [
+    ({"errors": [gexc.InternalServerError("Backend error reading the result.")]}, ("unavailable", "error")),
+    ({}, ("ok", None)),  # answered, but no billed bytes reported
+    ({"submit_errors": [gexc.ServiceUnavailable("Backend unavailable.")]}, ("unavailable", "error")),  # no job handle
+], ids=["row_fetch_error", "unreported_bill", "no_job_handle"])
+def test_an_indeterminate_job_keeps_its_whole_reservation(tmp_path, wh, outcome, first):
     cfg = load(tmp_path, three_metrics())
     allowance = cfg.limits.max_bytes_billed
     assert allowance == 5 * GIB
-    # The first job fails reading its rows and the second reports no billed bytes: each is charged its 2 GiB dry-run
-    # estimate, so the third's 2 GiB dry run is over the 1 GiB left and starts no job.
-    bq = Scripted(wh, scanned=2 * GIB, billed=[UNREPORTED, UNREPORTED],
-                  errors=[gexc.InternalServerError("Backend error reading the result.")])
+    # BigQuery may still bill such a job up to its maximum_bytes_billed (the whole allowance), so all of it stays
+    # reserved, however small the 1 GiB dry run: the next two metrics have nothing left and start nothing.
+    bq = Scripted(wh, scanned=GIB, billed=[UNREPORTED], cache_hit=False, **outcome)
     with as_caller(MARKETING):
         result = GatewayRuntime(cfg, bq_client=bq).get_question(QID)
-    assert statuses(result) == [("unavailable", "error"), ("ok", None), ("unavailable", "byte_budget")]
-    assert [job.config.maximum_bytes_billed for job in bq.jobs] == [allowance, allowance - 2 * GIB]
-    assert len(bq.dry_runs) == 3
-    # A job that timed out is charged its estimate too, after BigQuery's 10 MiB per-job minimum.
+    assert statuses(result) == [first, ("unavailable", "byte_budget"), ("unavailable", "byte_budget")]
+    assert [job.config.maximum_bytes_billed for job in bq.jobs] == [allowance] and len(bq.dry_runs) == 1
+
+
+def test_a_timed_out_job_keeps_its_whole_reservation(tmp_path, wh):
+    cfg = load(tmp_path)
+    allowance = cfg.limits.max_bytes_billed
     bq = Scripted(wh, scanned=0, delays=[30.0], billed=[UNREPORTED])
+    left = refdesk.server.ByteAllowance(allowance - GIB)  # a job's cap is what is left, never more
     with as_caller(MARKETING):
-        rt = GatewayRuntime(cfg, bq_client=bq)
-        allowance_left = refdesk.server.ByteAllowance(allowance)
         with pytest.raises(ToolError, match="did not finish in the time left"):
-            rt.run_metric("net_revenue", "2026-10-01", "2026-10-07", deadline_monotonic=time.monotonic() + 0.3,
-                          byte_allowance=allowance_left, skip_throttle=True)
-    assert bq.jobs[0].cancelled and allowance_left.remaining == allowance - 10 * MIB
+            GatewayRuntime(cfg, bq_client=bq).run_metric(
+                "net_revenue", "2026-10-01", "2026-10-07", deadline_monotonic=time.monotonic() + 0.3,
+                byte_allowance=left, skip_throttle=True,
+            )
+    assert bq.jobs[0].config.maximum_bytes_billed == allowance - GIB and left.remaining == 0
+    wait_for(lambda: bq.jobs[0].cancelled)
+    # A bill BigQuery reports releases the rest of the reservation
+    bq = Scripted(wh, billed=[7 * MIB])
+    left = refdesk.server.ByteAllowance(allowance)
+    with as_caller(MARKETING):
+        GatewayRuntime(cfg, bq_client=bq).run_metric(
+            "net_revenue", "2026-10-01", "2026-10-07", deadline_monotonic=time.monotonic() + 30, byte_allowance=left,
+            skip_throttle=True,
+        )
+    assert left.remaining == allowance - 7 * MIB
 
 
 def test_refusals_and_cache_hits_spend_nothing(tmp_path, wh):
@@ -1107,6 +1149,7 @@ def test_a_slow_dry_run_waits_only_for_the_time_left(tmp_path, wh, monkeypatch, 
     assert bq.jobs == [] and len(bq.dry_runs) == 1  # the second starts nothing once the deadline has passed
     (asked,) = bq.dry_kwargs
     assert 0 < asked["timeout"] <= 1.0 and 0 < asked["retry"].timeout <= 1.0
+    assert asked["job_retry"] is None  # the client's own ten-minute resubmission loop is off
     (timeout,) = [e for e in events if e["event"] == "query_error"]
     assert timeout["error_class"] == "timeout" and timeout["question_id"] == QID
 
@@ -1204,6 +1247,11 @@ def test_group_names_may_be_group_addresses():
     "jan\u00ad@acme.example",   # a soft hyphen
     "jan\uff20acme.example",    # a fullwidth @
     "\uff4a\uff41\uff4e@acme.example",  # fullwidth letters
+    "jan\ufe0f@acme.example",   # a variation selector
+    "jan\ufe00@acme.example",   # another
+    "jan\u034f@acme.example",   # a combining grapheme joiner
+    "jan\u3164@acme.example",   # a Hangul filler (NFKC folds it to U+1160)
+    "jan\uffa0@acme.example",   # the halfwidth Hangul filler
 ])
 def test_an_email_cannot_hide_behind_invisible_or_fullwidth_characters(hidden):
     with pytest.raises(ValueError, match=r"invalid at entries/0/who_can_answer: it appears to contain an email"):
@@ -1267,6 +1315,8 @@ def test_inspect_warns_about_a_dated_series_cut_by_max_rows(tmp_path, capsys):
     ("0b101", "`0b101` is the number 5"),
     ("1_000", "`1_000` is the number 1000"),
     ("1_0.5", "`1_0.5` is the number 10.5"),
+    ("007.50", "`007.50` is the number 7.5"),
+    ("00.5", "`00.5` is the number 0.5"),
 ])
 def test_yaml_11_number_forms_must_be_quoted(tmp_path, written, shown):
     item = entry()
@@ -1335,3 +1385,69 @@ def test_a_decision_dated_tomorrow_in_utc_is_listed(tmp_path, frozen):
     (question,) = rt.config.questions
     assert q.within_resolved_window(question, NOW.date(), 30)
     assert not q.within_resolved_window(question, NOW.date() + dt.timedelta(days=31), 30)
+
+
+def test_a_slow_result_page_waits_only_for_the_time_left(tmp_path, wh, monkeypatch):
+    monkeypatch.setattr(refdesk.server, "QUESTION_EVIDENCE_DEADLINE_S", 1.0)
+    bq = Scripted(wh, page_delay=0.3)  # each row after the first comes 0.3 s later, as page by page
+    rt = GatewayRuntime(load(tmp_path), bq_client=bq)
+    started = time.monotonic()
+    with as_caller(MARKETING):
+        result = rt.get_question(QID)
+    assert time.monotonic() - started < 2.0  # not the 5 s its 19 rows would take
+    assert statuses(result) == [("unavailable", "deadline"), ("unavailable", "deadline")]
+    assert bq.jobs[0].result_kwargs["page_size"] == 25  # its max_rows, asked for in one page
+    wait_for(lambda: bq.jobs[0].cancelled)
+
+
+def test_a_slow_cancel_never_holds_the_caller(tmp_path, wh, monkeypatch):
+    monkeypatch.setattr(refdesk.server, "QUESTION_EVIDENCE_DEADLINE_S", 1.0)
+    bq = Scripted(wh, delays=[30.0], cancel_delay=2.0)
+    rt = GatewayRuntime(load(tmp_path), bq_client=bq)
+    started = time.monotonic()
+    with as_caller(MARKETING):
+        result = rt.get_question(QID)
+    assert time.monotonic() - started < 2.0  # not the deadline plus the 2 s cancel
+    assert statuses(result) == [("unavailable", "deadline"), ("unavailable", "deadline")]
+    wait_for(lambda: bq.jobs[0].cancelled)  # still requested, once, in the background
+    assert bq.jobs[0].cancel_kwargs == {"timeout": 1.0, "retry": None}
+
+
+class _ByShape(FakeBQClient):
+    """FakeBQClient answering a grouped metric query (GROUP BY) with `grouped` rows and any other with `scalar`."""
+
+    def __init__(self, grouped: list[dict[str, Any]], scalar: list[dict[str, Any]], **kwargs: Any):
+        super().__init__(rows=scalar, **kwargs)
+        self._grouped, self._scalar = grouped, scalar
+
+    def query(self, sql: str, job_config=None, **kwargs):
+        self._rows = self._grouped if "GROUP BY" in sql else self._scalar
+        return super().query(sql, job_config=job_config, **kwargs)
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_a_long_series_survives_beside_a_wide_value(tmp_path, version):
+    series = {"id": "by_country", "title": "Net revenue by country", "metric": "metric:commerce/net_revenue",
+              "start_date": "2026-10-01", "end_date": "2026-10-14", "date_grain": "day", "group_by": ["country"],
+              "max_rows": 20}
+    scalars = [
+        {"id": f"total_{n}", "title": f"Net revenue, part {n}", "metric": "metric:commerce/net_revenue",
+         "start_date": f"2026-10-0{1 + n}", "end_date": "2026-10-14"}
+        for n in range(2)
+    ]
+    item = entry()
+    item["evidence"]["metrics"] = [series, *scalars]
+    grouped = [
+        {"date_bucket": "2026-10-01", "country": "c" * 1_200 + f"{i:02d}", "metric_value": 1.5} for i in range(20)
+    ]
+    wide = [{"metric_value": "x" * 18_500, "_refdesk_matched_rows": 3}]
+    bq = _ByShape(grouped, wide, referenced_tables=[ORDERS_REF])
+    with http_gateway(load(tmp_path, item), bq) as gw:
+        reply = Wire(gw.client, version).call("get_question", {"question_id": QID})
+        content = structured(reply)
+    assert result_bytes(reply.message["result"]) <= MAX_RESULT_BYTES
+    kept, first, second = content["evidence"]["metrics"]
+    # The two wide values cannot both fit even without rows: one goes, and the series keeps the rows that fit.
+    assert kept["status"] == "ok" and kept["truncated"] is True and 0 < len(kept["rows"]) < 20
+    assert [first["status"], second["status"]] == ["ok", "unavailable"] and first["value"] == "x" * 18_500
+    assert second["reason"] == "response_size_cap" and second["id"] == "total_1"

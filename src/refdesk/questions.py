@@ -336,13 +336,16 @@ class _AmbiguousNumber(yaml.constructor.ConstructorError):
 # The only plain number forms questions.yaml takes: decimal integers and floats, and .inf and .nan (refused later
 # where a finite number is needed).
 _DECIMAL_INT = re.compile(r"[-+]?(?:0|[1-9][0-9]*)")
-_DECIMAL_FLOAT = re.compile(r"[-+]?(?:[0-9]+\.[0-9]*|\.[0-9]+)(?:[eE][-+]?[0-9]+)?|[-+]?\.(?:inf|Inf|INF)|\.(?:nan|NaN|NAN)")
+_DECIMAL_FLOAT = re.compile(
+    r"[-+]?(?:(?:0|[1-9][0-9]*)\.[0-9]*|\.[0-9]+)(?:[eE][-+]?[0-9]+)?|[-+]?\.(?:inf|Inf|INF)|\.(?:nan|NaN|NAN)"
+)
 
 
 class _QuestionsLoader(_StrictLoader):
     """`_StrictLoader` that also refuses the plain scalars YAML 1.1 turns into surprising numbers: octal (`010` is 8,
-    an `issue: 0112` is 74), sexagesimal (`10:30` is 630, `12:30:45` is 45045), hex (`0x1F`), binary (`0b101`) and
-    underscored numbers (`1_000`). Quote such a value, or write the number in plain decimal."""
+    an `issue: 0112` is 74), sexagesimal (`10:30` is 630, `12:30:45` is 45045), hex (`0x1F`), binary (`0b101`),
+    underscored numbers (`1_000`) and zero-padded decimals (`007.50` is 7.5). Quote such a value, or write the number
+    in plain decimal."""
 
     def _decimal_only(self, node: yaml.ScalarNode, plain: re.Pattern[str], construct: Any) -> Any:
         value = construct(self, node)
