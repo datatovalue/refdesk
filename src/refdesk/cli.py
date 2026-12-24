@@ -26,7 +26,7 @@ from refdesk.evidence import (
     synthesize_spec,
     synthesize_with_metadata,
 )
-from refdesk.gaps import stale_gap_warnings
+from refdesk.gaps import stale_gap_warnings, undeclared_table_warnings
 from refdesk.policy import PolicyEngine
 from refdesk.query_guard import (
     DryRunFacts,
@@ -89,6 +89,7 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         if t.project.lower() != cfg.data_project.lower()
     ]
     warnings += stale_gap_warnings(cfg.gaps, cfg.shipped)
+    warnings += undeclared_table_warnings(cfg)
     # Loaded leniently: list every executable metric `refdesk serve` would refuse to start with, and why.
     valid_metrics, invalid_metrics = validate_executable_metrics(cfg)
     warnings += [

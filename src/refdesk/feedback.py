@@ -9,6 +9,7 @@ import time
 import uuid
 from collections import defaultdict, deque
 from dataclasses import dataclass
+from types import MappingProxyType
 
 from refdesk.config import FeedbackConfig, GatewayConfig
 
@@ -18,6 +19,10 @@ _SECRET_RE = re.compile(
     r"\b(?:bearer\s+[A-Za-z0-9._-]{16,}|sk-[A-Za-z0-9]{16,}|gh[pousr]_[A-Za-z0-9]{16,}"
     r"|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[0-9A-Za-z-]{10,}|AKIA[0-9A-Z]{16}"
     r"|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b"
+    # GitHub fine-grained (`github_pat_<id>_<secret>`) and GitLab personal access tokens (a legacy body can be 20
+    # lowercase characters), also inside Markdown `_..._`, where `\b` finds no boundary. The GitHub shape lets
+    # identifiers such as `github_pat_expiry_by_repository_daily` pass.
+    r"|(?<![A-Za-z0-9])(?:github_pat_[A-Za-z0-9]{11,}_[A-Za-z0-9]{20,}|glpat-[A-Za-z0-9_-]{20,})"
     r"|\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis)(?:\+\w+)?://[^\s]+"
     r")"
 )
@@ -39,6 +44,12 @@ _JOB_ID_RE = re.compile(r"^[A-Za-z0-9_:-]{1,128}$")
 _FEEDBACK_ID = "fb_[0-9a-f]{12,32}"
 _FEEDBACK_ID_RE = re.compile(_FEEDBACK_ID)
 FOLLOWS_UP_INPUT_PATTERN = f"^{_WHITE_SPACE_CLASS}*(?:{_FEEDBACK_ID})?{_WHITE_SPACE_CLASS}*$"
+# What an MCP caller reads when an argument fails one of the input patterns above, in place of pydantic's message,
+# which quotes the whole pattern, white-space class included.
+INPUT_PATTERN_ERRORS = MappingProxyType({
+    FOLLOWS_UP_INPUT_PATTERN: "must be a feedback id such as fb_3daa895224ab4384",
+    RELATED_TABLE_INPUT_PATTERN: "must be a table name such as dataset.table or project.dataset.table",
+})
 _URGENCY_VALUES = frozenset({"low", "normal", "high"})
 _IMPACT_VALUES = frozenset({"", "blocked", "worked_around", "friction"})
 # Keep the local atom and domain label rules in sync with feedback.v1 and telemetry.v1.

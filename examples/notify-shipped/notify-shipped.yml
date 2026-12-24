@@ -60,8 +60,9 @@ jobs:
             --slack-webhook-env SLACK_WEBHOOK_URL "${initial[@]}"
 
   # Optional: DM each entry's requesters. Needs feedback.requester_identity: email in gateway.yaml, a Slack bot
-  # token with users:read, users:read.email and chat:write, and a service account that can read only
-  # mcp_feedback.v_feedback_requesters (an authorized view) and run jobs in the billing project.
+  # token with users:read, users:read.email and chat:write, and a service account with roles/bigquery.dataViewer on
+  # mcp_feedback (it reads mcp_feedback.v_feedback_requesters and can read every report there; see README.md) and
+  # roles/bigquery.jobUser on the billing project.
   # Authenticate with Workload Identity Federation; no key file.
   #
   # dm-requesters:

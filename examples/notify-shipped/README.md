@@ -45,9 +45,14 @@ The commented `dm-requesters` job messages the people whose feedback led to an e
 
 - Requester email turned on: `feedback.requester_identity: email` in `gateway.yaml` and the OAuth Worker's
   `FORWARD_REQUESTER_EMAIL: "true"` (see Requester email in the Refdesk Authentication docs).
-- A service account that can read only `mcp_feedback.v_feedback_requesters`. Make it an authorized view on its
-  source dataset and grant the account `roles/bigquery.dataViewer` on that one view. Grant it
-  `roles/bigquery.jobUser` on the billing project and nothing else.
+- A service account with `roles/bigquery.dataViewer` on `mcp_feedback` and `roles/bigquery.jobUser` on the
+  billing project. The command reads `<billing project>.mcp_feedback.v_feedback_requesters`, which reads
+  `v_feedback` and the feedback sink table in the same dataset, so the account can read every feedback report in
+  `mcp_feedback`, not only the requester rows. Isolating `v_feedback_requesters` with authorized views needs the
+  read view in a separate dataset in the same location, which `notify-shipped` cannot read from yet. If authorized
+  views are ever added to `mcp_feedback`, move its `google_bigquery_dataset_iam_member` grants (the Refdesk
+  Terraform's feedback sink writer and `triage_viewers`) to `google_bigquery_dataset_access`: the dataset IAM
+  resources remove authorized-view entries.
 - Workload Identity Federation, so no key file exists. Restrict the provider to this repository and the `main`
   branch. Only this job gets `id-token: write`.
 - A Slack bot token (`SLACK_BOT_TOKEN` in the same environment) with `users:read`, `users:read.email`
