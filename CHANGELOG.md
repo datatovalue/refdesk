@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.5.0
+
+Two-way **Questions from the data team** with zero BigQuery write IAM, a bundled zero-egress MCP App (`ui://refdesk/questions`), resolution DMs and a validated question-draft helper, plus post-0.4.0 polish and committed-head config isolation.
+
+- **Questions read path and demand exclusion (#32).** New `questions.yaml` ledger (`schemas/questions.v1.schema.json`) loaded alongside `gateway.yaml` with `project_map` rewriting, a 24 KiB authored-content budget, and closed-world visibility across `audience_groups`, `owner`, and every referenced table and metric. New `list_questions` and `get_question` tools (in the `questions` toolset) return question context, glossary terms, dated facts, static dated tables, and up to 3 sequential executable metric evidence queries bounded by one 45-second deadline, one throttle unit, a `DONE`-only fail-closed byte allowance, and bounded `RowIterator` paging, fitted inside the 64 KiB response cap. Evidence queries stamp `question_id` in telemetry and are excluded from `v_recurring_queries`, `v_metric_and_table_gaps`, `v_friction_sessions`, `v_demand_clusters`, and `synth-ticket`.
+- **Zero-write-IAM answers, two-dataset Terraform, read-back, CLI and isolation checks (#33).** New `answer_question` tool emits unbuffered `dev.refdesk.question_answer.v1` JSON lines to stdout; on startup with `questions.yaml`, the ASGI lifespan emits one `__schema_init__` record (failing startup closed if stdout cannot be flushed) so the Cloud Logging sink creates the full schema (`actor_groups` as `REPEATED STRING`) before serving traffic. Two-dataset Terraform rollout (`enable_questions` Stage 1, `create_question_views` Stage 2): private `mcp_questions` managed exclusively through `google_bigquery_dataset_access` (preserving authorized views across repeated `terraform apply` runs) and `mcp_questions_read.v_question_answers_public` as the sole answers view readable by the gateway service account. Two-query read-back keeps OAuth callers' latest explanation private to its author (latest answer replaces earlier ones per question) while shared-key and anonymous answers remain append-only with `explanation` withheld from peers (`v_question_answers_public` projects `NULL`). Adds `list_tables.open_questions`, the `review_open_questions` prompt, `refdesk questions [--share]`, `refdesk views --include-questions` (4 new views in byte-for-byte parity with `terraform/views.tf`), `refdesk verify-isolation --check-questions --require-question-views`, and evals E46–E48 + mutation M13.
+- **Bundled zero-egress MCP App `ui://refdesk/questions` (#34).** Self-contained interactive HTML/SVG/JS app served via `io.modelcontextprotocol/ui` (`text/html;profile=mcp-app`) under a zero-egress CSP (`connectDomains`, `resourceDomains`, `frameDomains`, `baseUriDomains` all empty) and `textContent`-only DOM rendering. Renders the question list, detail view, dated facts, static tables, honest SVG metric charts (with event markers and null/truncated gap handling instead of fabricated zeroes), prior answers, and a two-step Review & Confirm submission flow with uncertain-delivery recovery (`Check my answer` / `Submit again anyway`) and display-only fallback when a host omits `hostCapabilities.serverTools`. Raises the `tools/list` wire-budget cap from 24,000 to 28,000 bytes (peaking at 27,745 bytes).
+- **Resolution notifications and validated question-draft helper (#35).** New `refdesk notify-question-resolved` diffs two committed estate revisions (`--base`, `--head`), resolves verified respondent emails from `v_question_respondents` before sending any DM, bounds Slack `429 Retry-After` retries (60 s per retry, 300 s total), sends data-free DMs (identifiers and links only), and ships an example GitHub Actions recipe (`examples/notify-question-resolved/`) with a `github.run_attempt` re-run guard. New `refdesk question-draft` CLI (with `flock`-locked, `0o600`-temp, symlink- and rollover-safe `--write`) and maintainer `triage_mcp.draft_question` validate candidate questions against `questions.v1` and live estate contracts without echoing secrets or private input in errors.
+- **Post-0.4.0 polish and config-isolation hardening (#36, #39).**
+  - `refdesk inspect` warns on undeclared or ambiguous `gaps.yaml` tables; `gaps.py`, `shipped.py`, and `spec.py` resolve `gateway.yaml` overlays via `physical_tables()` so overlaid tables are no longer hidden while competing Stringline contracts stay fail-closed Tier B (`ambiguous_target` / `related_table_unresolved`).
+  - `report_feedback` secret screening rejects GitHub fine-grained (`github_pat_`) and GitLab (`glpat-`) personal access tokens (including Markdown-wrapped forms); `follows_up` and `related_tables` validation errors no longer print raw regexes; `examples/notify-shipped/README.md` documents the exact `dataViewer` + `jobUser` IAM grants; `tests/conftest.py` preserves process root logging handlers across tests.
+  - `load_gateway_config` and `load_gateway_config_with_meta` accept an explicit `env` mapping; committed-head loads (`notify-shipped`, `notify-question-resolved`, and `spec-check --stage post`) pass `env={}` instead of mutating `os.environ` or reading ambient `REFDESK_*` environment variables.
+
+### Upgrading
+
+1. **Refresh `v_events` and the four demand views (`v_recurring_queries`, `v_metric_and_table_gaps`, `v_friction_sessions`, `v_demand_clusters`).** Update `v_events` first so it projects `question_id` and the demand views exclude question evidence queries:
+   - **Without Terraform:** run `refdesk views --config gateway.yaml --print --view v_events --view v_recurring_queries --view v_metric_and_table_gaps --view v_friction_sessions --view v_demand_clusters` and apply the SQL with `bq query --use_legacy_sql=false`.
+   - **With Terraform:** re-apply `terraform/` (`views.tf` matches `refdesk views` byte for byte).
+   - Until `v_events` is refreshed, `refdesk synth-ticket` stops with a message naming `question_id`.
+2. **`notify-shipped` environment handling (behavioral change).** `refdesk notify-shipped` no longer reads ambient `REFDESK_BILLING_PROJECT` or other `REFDESK_*` environment variables when loading the committed `--head` configuration. Pass `--billing-project` explicitly if your workflow overrides the committed `bigquery.billing_project`.
+3. **Optional: enable Questions from the data team.**
+   - **Stage 1:** set `enable_questions = true` and `create_question_views = false` in Terraform, then apply (creates `mcp_questions`, `mcp_questions_read`, the log sink, and read grants).
+   - **Deploy:** add `questions.yaml` beside `gateway.yaml`, build and deploy the gateway image (startup `__schema_init__` creates `mcp_questions.run_googleapis_com_stdout`).
+   - **Stage 2:** after 1–2 minutes, set `create_question_views = true` and apply (creates the 4 question views and authorizes `v_question_answers_public` on `mcp_questions`). Without Terraform, run `refdesk views --config gateway.yaml --include-questions --print`.
+   - **Verify:** run `refdesk verify-isolation --config gateway.yaml --check-questions --require-question-views` as the gateway reader service account.
+
+Install it from PyPI:
+
+```sh
+uv tool install refdesk==0.5.0
+# or
+pip install refdesk==0.5.0
+```
+
 ## 0.4.0
 
 Filtered and grouped `run_metric` over ODCS dimensions, the shared Stringline executable metric SQL grammar, feedback follow-up chains and `gaps.yaml`, packaged BigQuery view SQL (`refdesk views`), actionable worded `data_gap` tickets, compact `run_query` responses and clearer rate-limit and isolation diagnostics.
