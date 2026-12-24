@@ -51,7 +51,6 @@ entries:
 - Under `bigquery.project_map`, project-qualified `tables` and `entity` values are mapped to the target project; one that already names a target project fails the load.
 - Every field is an identifier except `remaining`: at most 160 printable ASCII characters, without `<`, `>`, backticks, `@`, `//` or `](`. `issue_url` comes from `demand.issue_repo`, never from the file. The schema is [`gaps.v1`](/docs/schemas/#6-gapsv1schemajson).
 - `refdesk inspect` warns when a gap that is not `shipped` has the same `id` or `issue` as a `shipped.yaml` entry: set it to `shipped` or remove it.
->>>>>>> main
 
 ## Read the inbox: `refdesk triage`
 
