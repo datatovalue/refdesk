@@ -1471,10 +1471,10 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
     textarea.value = form.explanation;
     function update() {
       form.explanation = textarea.value;
-      var folded = foldSpace(form.explanation);
+      var sent = form.explanation.trim();
       var problem = explanationProblem(form.explanation);
-      var length = codePoints(folded);
-      var kib = (explanationWireBytes(folded) / 1024).toFixed(1);
+      var length = codePoints(sent);
+      var kib = (explanationWireBytes(sent) / 1024).toFixed(1);
       counter.textContent = length.toLocaleString("en-US") + " / 2,000 characters \u00b7 " + kib + " of 24 KiB" +
         (problem ? " \u00b7 " + problem : "");
       counter.setAttribute("class", problem && form.explanation.length ? "counter warn" : "counter");
@@ -1510,12 +1510,14 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
     return section;
   }
 
-  /* Measured as the gateway measures it (clean_explanation): white space folded to single spaces, ends trimmed. */
+  /* Measured on exactly the string sent: trimmed, with inner tabs and line breaks kept so the gateway can screen them
+     (pasted tables, and a secret or address split over two lines). answer_question's 10 to 2,000 character input limit
+     applies to this string as is. */
   function explanationProblem(value) {
-    var folded = foldSpace(value);
-    if (codePoints(folded) < MIN_EXPLANATION) { return "too short: write at least 10 characters."; }
-    if (codePoints(folded) > MAX_EXPLANATION) { return "too long: at most 2,000 characters."; }
-    if (explanationWireBytes(folded) > MAX_EXPLANATION_BYTES) { return "too large: shorten it (emoji and non-Latin text take more room)."; }
+    var sent = value.trim();
+    if (codePoints(sent) < MIN_EXPLANATION) { return "too short: write at least 10 characters."; }
+    if (codePoints(sent) > MAX_EXPLANATION) { return "too long: at most 2,000 characters."; }
+    if (explanationWireBytes(sent) > MAX_EXPLANATION_BYTES) { return "too large: shorten it (emoji and non-Latin text take more room)."; }
     return "";
   }
 
@@ -1538,7 +1540,7 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
     /* The exact answer reviewed, against the revision reviewed: this is what is sent, and what a receipt must match. */
     form.sending = {
       question_id: str(question.id), revision: str(question.revision), identity: identity,
-      choice_id: form.choice, explanation: foldSpace(form.explanation), respondent_name: name
+      choice_id: form.choice, explanation: form.explanation.trim(), respondent_name: name
     };
     form.step = "review";
     form.outcome = null;

@@ -752,7 +752,7 @@ def test_answering_takes_a_review_and_one_confirmation(live, identity, name, sen
     invalid = got["invalid"]["text"]
     assert "Choose one of the options." in invalid and "Explanation too short" in invalid
     assert ("Enter the name to record" in invalid) is (identity == "shared_key")
-    assert got["counter"].startswith(f"{len(' '.join(explanation.split()))} / 2,000 characters \u00b7 ")
+    assert got["counter"].startswith(f"{len(explanation.strip())} / 2,000 characters \u00b7 ")
     assert got["nameField"] == (None if identity == "anonymous" else
                                 {"required": identity == "shared_key", "maxlength": "60"})
     review = got["review"]["text"]
@@ -1429,16 +1429,17 @@ def test_a_closed_question_refusal_offers_a_reload(live, words):
     assert "Answering is closed for this question." in reloaded["texts"] and "confirm" not in reloaded["actions"]
 
 
-def test_the_explanation_limit_counts_folded_white_space_as_the_gateway_does(live):
+def test_the_explanation_limit_counts_the_text_as_sent(live):
     question = oauth(live)
-    spaced = "  ".join(["abcd"] * 400) + "   "  # 2,401 characters typed, 1,999 once white space is folded
+    spaced = "  ".join(["abcd"] * 400) + "   "  # 2,401 characters typed, 2,398 sent: inner white space is kept
     exact = "a" * 2000 + "   "
     got = session([host_result(question), {"op": "choose", "value": question["choices"][0]["id"]},
                    {"op": "type", "id": "explanation", "value": spaced}, snap("spaced"), click("review"),
-                   snap("review"), click("back-to-edit"), {"op": "type", "id": "explanation", "value": exact},
-                   click("review"), click("confirm")])
-    assert "1,999 / 2,000 characters" in got["snaps"]["spaced"]["text"]
-    assert "too long" not in got["snaps"]["spaced"]["text"] and "confirm" in got["snaps"]["review"]["actions"]
+                   snap("refused"), {"op": "type", "id": "explanation", "value": exact}, click("review"),
+                   click("confirm")])
+    spaced_view, refused = got["snaps"]["spaced"], got["snaps"]["refused"]
+    assert "2,398 / 2,000 characters" in spaced_view["text"] and "too long: at most 2,000 characters." in spaced_view["text"]
+    assert "confirm" not in refused["actions"] and "review" in refused["actions"]
     assert answer_calls(got)[0]["explanation"] == "a" * 2000
 
 
@@ -1493,19 +1494,39 @@ def test_a_late_receipt_supersedes_a_list_read_in_flight(live):
     assert fresh["busy"] != "true"
 
 
-def test_the_folded_explanation_is_sent_and_the_gateway_accepts_it(tmp_path):
-    spaced = "  ".join(["abcd"] * 400) + "   "  # 2,401 characters typed, 1,999 once white space is folded
+LONG = ((EXPLANATION + " ") * 40)[:2000]  # 2,000 characters, single spaces only, no blank at either end
+PARITY = {
+    "pasted_table": ("edge\tsessions\tshare\tok\tyes, so the GeoIP table refresh is the cause.",
+                     "looks like a pasted data table"),
+    "split_secret": ("Use token ghp_ABCDEFGHIJKL\nMNOPQRSTUVWX for the API backfill.", "appears to contain a secret or token"),
+    "split_email": ("Ask zoe.doe\n  @acme.example for the GeoIP backfill.", "appears to contain an email address"),
+    "split_email_after_at": ("Ask zoe@\nacme.example for the GeoIP backfill.", "appears to contain an email address"),
+    "padded_limit": ("   " + LONG + " \n ", None),
+}
+
+
+@pytest.mark.parametrize("case", list(PARITY))
+def test_the_gateway_screens_exactly_what_the_app_sends(tmp_path, case):
+    """The app sends the draft trimmed, its inner tabs and line breaks intact, so the gateway's own screening (pasted
+    tables, a secret or an address split over two lines) sees what the user typed; a draft of 2,000 characters
+    between blanks is trimmed to fit the tool's input limit and accepted."""
+    draft, refusal = PARITY[case]
+    assert len(LONG) == 2000 and LONG == LONG.strip() and "  " not in LONG
     with gateway(_three_states(tmp_path)) as gw:
         read = Wire(gw.client, MODERN).call("get_question", {"question_id": QID, "run_evidence": False})
         question = read.message["result"]["structuredContent"]
         got = session([host_result(question), {"op": "choose", "value": question["choices"][0]["id"]},
-                       {"op": "type", "id": "explanation", "value": spaced},
+                       {"op": "type", "id": "explanation", "value": draft},
                        {"op": "type", "id": "respondent-name", "value": "Ana"}, click("review"), click("confirm")])
         (sent,) = answer_calls(got)
-        assert sent["explanation"] == " ".join(["abcd"] * 400)  # within the tool's 2,000-character input limit
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(refdesk.server, "emit_answer_line", lambda _record: None)
             result = Wire(gw.client, MODERN).call("answer_question", sent).message["result"]
-    assert not result.get("isError"), result
-    assert {key: result["structuredContent"][key] for key in ("question_id", "revision", "choice_id")} == {
-        "question_id": QID, "revision": question["revision"], "choice_id": question["choices"][0]["id"]}
+    if refusal:
+        assert result.get("isError") is True, result  # the gateway saw the tabs or the line break
+        assert refusal in result["content"][0]["text"]
+    else:
+        assert not result.get("isError"), result
+        assert {key: result["structuredContent"][key] for key in ("question_id", "revision", "choice_id")} == {
+            "question_id": QID, "revision": question["revision"], "choice_id": question["choices"][0]["id"]}
+    assert sent["explanation"] == draft.strip()
