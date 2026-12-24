@@ -606,16 +606,16 @@ def cmd_notify_question_resolved(args: argparse.Namespace) -> int:
     return 1 if result["status"] == "partial_failure" else 0
 
 
-def _estate_for_draft(args: argparse.Namespace, config_path: str | Path):
+def _estate_for_draft(config_path: str | Path):
     """The estate at `config_path` that `question-draft` checks a draft against. A load failure becomes a DraftError
-    naming a field path and reason code, a YAML line, or the error type: never the files' text or a file name they
-    give (an `instructions_file`, say), which can hold addresses or secrets."""
+    naming a field path and reason code, a YAML line, or the error type: never the files' text, a file name they give
+    (an `instructions_file`, say) or the `--config` path itself, which can hold addresses or secrets."""
     import yaml
 
     from refdesk import question_draft
     from refdesk import questions as questions_mod
 
-    hint = f"run `refdesk inspect --config {args.config}` to see why"
+    hint = "run `refdesk inspect --config <gateway.yaml>` to see why"
     try:
         return load_gateway_config(config_path, allow_invalid_metrics=True)
     except questions_mod.QuestionsError as exc:
@@ -650,12 +650,13 @@ def cmd_question_draft(args: argparse.Namespace) -> int:
             "allow_other": True if args.allow_other else None,
         }
         params.update({key: value for key, value in flags.items() if value is not None})
-        config_path = args.config
-        if args.write:  # one directory, checked before the config loads: the estate checked is the estate written
-            config_path, dir_fd = question_draft.open_estate(args.config)
-        cfg = _estate_for_draft(args, config_path)
+        config_path, identity = args.config, None
+        if args.write:  # one directory, checked before the config loads and after: the estate checked is the one written
+            config_path, dir_fd, identity = question_draft.open_estate(args.config)
+        cfg = _estate_for_draft(config_path)
         result = question_draft.draft_question(cfg, params)
         if dir_fd is not None:
+            question_draft.confirm_estate(config_path, identity)
             path = Path(args.config).with_name("questions.yaml")
             question_draft.write_draft(path, result["entry"], issue_repo=cfg.demand.issue_repo, dir_fd=dir_fd)
             result["written"] = str(path)

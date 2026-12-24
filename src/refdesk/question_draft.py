@@ -336,24 +336,57 @@ def _open_dir(path: Path) -> int:
     return fd
 
 
-def open_estate(config_path: str | Path) -> tuple[Path, int]:
-    """For `--write`, before the config loads: the absolute gateway.yaml path and a descriptor of its directory
-    (`_open_dir`). Also refused: a gateway.yaml that is a symlink or not a regular file, which the loader would follow
-    into another estate. The path has no `..` and no symlink, so the config loaded from it describes the directory the
-    descriptor holds, and `write_draft(..., dir_fd=)` writes there: the estate checked is the estate written. The
-    caller closes the descriptor."""
-    path = Path(config_path)
-    dir_fd = _open_dir(path.parent)
+EstateIdentity = tuple[int, int, int, int]  # (st_dev, st_ino) of the estate directory, then of its gateway file
+
+
+def _estate_at(path: Path) -> tuple[int, EstateIdentity]:
+    """A descriptor of the gateway file's directory (`_open_dir`) and the identity of both. Refused: a gateway file
+    that is a symlink, which the loader would follow into another estate, or not a regular file. Errors never name the
+    path, which can hold an address."""
     try:
-        if not stat.S_ISREG(os.stat(path.name, dir_fd=dir_fd, follow_symlinks=False).st_mode):
+        dir_fd = _open_dir(path.parent)
+    except OSError as exc:
+        raise DraftError(f"the --config directory cannot be opened ({type(exc).__name__}).") from None
+    try:
+        status = os.stat(path.name, dir_fd=dir_fd, follow_symlinks=False)
+        if not stat.S_ISREG(status.st_mode):
             raise DraftError(
-                f"{path.name} is a symlink or not a regular file; pass the estate's own file, or add the printed "
+                "the --config file is a symlink or not a regular file; pass the estate's own file, or add the printed "
                 "entry by hand."
             )
-    except BaseException:
+        directory = os.fstat(dir_fd)
+    except BaseException as exc:
         os.close(dir_fd)
+        if isinstance(exc, OSError):
+            raise DraftError(f"the --config file cannot be read ({type(exc).__name__}).") from None
         raise
-    return Path(os.path.abspath(path)), dir_fd
+    return dir_fd, (directory.st_dev, directory.st_ino, status.st_dev, status.st_ino)
+
+
+def open_estate(config_path: str | Path) -> tuple[Path, int, EstateIdentity]:
+    """For `--write`, before the config loads: the absolute gateway file path, a descriptor of its directory and the
+    identity of both (`_estate_at`). The path has no `..` and no symlink, so the config loaded from it describes the
+    directory the descriptor holds, unless the directory or the file is replaced while it loads: `confirm_estate`
+    checks that after the load. `write_draft(..., dir_fd=)` then writes there: the estate checked is the estate
+    written. The caller closes the descriptor."""
+    path = Path(config_path)  # `..` is refused as written (`_open_dir`), before `abspath` could fold it away
+    dir_fd, identity = _estate_at(path)
+    return Path(os.path.abspath(path)), dir_fd, identity
+
+
+def confirm_estate(path: Path, identity: EstateIdentity) -> None:
+    """After the config loads, before the write: refused unless `path` (from `open_estate`) still names, through no
+    symlink, the same directory and gateway file. A directory renamed onto the estate's path, or a gateway file
+    renamed over it, while the config loaded would leave the config describing one estate and the descriptor holding
+    another. A swap undone before this check is not seen."""
+    changed = "the estate at --config changed while its config loaded; nothing was changed, run it again."
+    try:
+        dir_fd, now = _estate_at(path)
+    except DraftError:
+        raise DraftError(changed) from None
+    os.close(dir_fd)
+    if now != identity:
+        raise DraftError(changed)
 
 
 def _lock(dir_fd: int) -> None:

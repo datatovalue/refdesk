@@ -559,6 +559,16 @@ def test_a_gateway_that_does_not_load_is_a_one_line_error_without_its_values(est
     assert (estate.parent / "questions.yaml").read_bytes() == questions_before
 
 
+def test_the_error_hint_never_repeats_the_config_path(estate, monkeypatch, capsys):
+    named = estate.rename(estate.with_name("ops@acme.example.yaml"))
+    named.write_text(named.read_text(encoding="utf-8").replace(
+        "server:\n", "server:\n  instructions_file: private@acme.example.md\n", 1), encoding="utf-8")
+    for extra in ((), ("--write",)):
+        code, out, err = run(monkeypatch, capsys, [*cli_args(named), *extra])
+        assert_one_line_error(code, out, err, "(FileNotFoundError); run `refdesk inspect --config <gateway.yaml>` to")
+        assert "ops@" not in out + err and "private@" not in out + err and "acme.example" not in out + err
+
+
 def test_deeply_nested_input_is_a_one_line_error(estate, monkeypatch, capsys):
     nested = b'{"facts": ' + b"[" * 20_000 + b"]" * 20_000 + b"}"
     code, out, err = run(monkeypatch, capsys, ["question-draft", "--config", str(estate), "--from-json", "-"],
@@ -608,7 +618,7 @@ def test_write_checks_and_writes_one_estate_whatever_path_reaches_it(tmp_path, m
     before = _tree(tmp_path)
     for config, needle in (
         (through_alias, "the path to questions.yaml has a `..` component"),
-        (three / "estate" / "gateway.yaml", "gateway.yaml is a symlink or not a regular file"),
+        (three / "estate" / "gateway.yaml", "the --config file is a symlink or not a regular file"),
     ):
         code, out, err = run(monkeypatch, capsys, [*cli_args(config), "--write"])
         assert_one_line_error(code, out, err, needle)
@@ -647,6 +657,39 @@ def test_the_copy_of_a_private_ledger_is_private_while_it_fills(estate, monkeypa
     monkeypatch.undo()
     assert seen and set(seen) == {(0o600, path.stat().st_size)}, seen  # every byte written, never readable by others
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+@pytest.mark.parametrize("rollover", ["directory", "gateway-file"])
+def test_write_refuses_an_estate_replaced_while_its_config_loads(tmp_path, monkeypatch, capsys, rollover):
+    # The estate at --config has an invalid gateway (`bigquery: {}`). While the config loads, a valid estate takes
+    # over its path, the whole directory or the gateway file: the valid config loads, and a write through the
+    # directory opened before the load would add the draft to the invalid estate.
+    for name in ("REFDESK_BILLING_PROJECT", "REFDESK_DEFAULT_DATASET"):
+        monkeypatch.delenv(name, raising=False)
+    invalid, valid = tmp_path / "estate", tmp_path / "incoming"
+    for root in (invalid, valid):
+        shutil.copytree(ACME_DIR, root)
+    doc = yaml.safe_load((invalid / "gateway.yaml").read_text(encoding="utf-8"))
+    doc["bigquery"] = {}
+    (invalid / "gateway.yaml").write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+    code, out, err = run(monkeypatch, capsys, [*cli_args(invalid / "gateway.yaml"), "--write"])
+    assert_one_line_error(code, out, err, "the estate does not load (KeyError)")  # on its own, it is refused
+    real = cli.load_gateway_config
+
+    def roll_over_then_load(path, **kwargs):
+        if rollover == "directory":
+            invalid.rename(tmp_path / "estate.old")
+            valid.rename(invalid)
+        else:
+            os.replace(valid / "gateway.yaml", invalid / "gateway.yaml")
+        return real(path, **kwargs)
+
+    monkeypatch.setattr(cli, "load_gateway_config", roll_over_then_load)
+    code, out, err = run(monkeypatch, capsys, [*cli_args(invalid / "gateway.yaml"), "--write"])
+    assert_one_line_error(code, out, err, "the estate at --config changed while its config loaded; nothing was changed")
+    # Neither estate gained the draft, and no temporary copy is left.
+    ledgers = {rel: data for rel, data in _tree(tmp_path).items() if "questions" in os.path.basename(rel)}
+    assert len(ledgers) == 2 and set(ledgers.values()) == {(ACME_DIR / "questions.yaml").read_bytes()}, ledgers.keys()
 
 
 @pytest.mark.parametrize("mode, match", [
