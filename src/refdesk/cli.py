@@ -13,7 +13,7 @@ from pathlib import Path
 from google.cloud import bigquery
 
 from refdesk import __version__
-from refdesk.config import load_gateway_config
+from refdesk.config import load_gateway_config, load_gateway_config_with_meta
 from refdesk import spec as spec_mod
 from refdesk.evidence import (
     _PROJECT_ID,
@@ -38,6 +38,7 @@ from refdesk.query_guard import (
     sql_fingerprint,
 )
 from refdesk.semantic import SemanticEngine
+from refdesk.shipped import REVIEWED_CHANGE_TYPES as SHIPPED_REVIEWED_CHANGE_TYPES
 from refdesk.triage import FeedbackInput, TelemetryEvidence
 
 
@@ -54,7 +55,10 @@ def _load_config(args: argparse.Namespace):
 
 
 def cmd_inspect(args: argparse.Namespace) -> int:
-    cfg = _load_config(args)
+    # One read of gateway.yaml and shipped.yaml: the warnings describe the estate the rest of the output reports.
+    cfg, meta = load_gateway_config_with_meta(args.config)
+    if billing_project := getattr(args, "billing_project", None):
+        cfg = replace(cfg, billing_project=billing_project)
     pe = PolicyEngine(cfg)
     tables = [
         {
@@ -77,6 +81,13 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         for t in cfg.physical_tables().values()
         if t.project.lower() != cfg.data_project.lower()
     ]
+    # The loader reads shipped.yaml beside the resolved config, and an absent file is valid: say so only when the
+    # config sets `whats_new` itself, so a minimal config stays quiet.
+    if meta.whats_new_configured and meta.shipped_missing:
+        warnings.append(
+            f"`whats_new` is configured in {Path(args.config).name}, but `shipped.yaml` was not found next to it; "
+            "`list_tables.whats_new` will be empty."
+        )
     payload = {
         "server_name": cfg.server_name,
         "org": cfg.org,
@@ -410,7 +421,19 @@ def cmd_shipped_add(args: argparse.Namespace) -> int:
         return 2
     target = spec["target"]
     change_type = spec["change_type"]
-    if change_type == "expose_existing_column":
+    if args.change_type:
+        if spec["risk_tier"] == spec_mod.TIER_A:
+            # A Tier A entry must say exactly what spec-check --stage post verified: its own change type.
+            print(
+                f"--change-type is only for {spec_mod.TIER_B} specs; this spec is {spec_mod.TIER_A} and records its "
+                f"verified change type ({change_type}).",
+                file=sys.stderr,
+            )
+            return 2
+        # A person reviewed what shipped, whatever change the spec proposed: record it as named, tables only.
+        change_type = args.change_type
+        tables = list(args.table or ()) or ([target["table"]] if target["table"] else list(target["related_tables"]))
+    elif change_type == "expose_existing_column":
         tables = [target["table"]]
     elif change_type == "add_canonical_metric":
         tables = list(target["related_tables"])
@@ -418,7 +441,10 @@ def cmd_shipped_add(args: argparse.Namespace) -> int:
         change_type = change_type if change_type == "materialize_recurring_query" else "other"
         tables = list(args.table or ())
     if args.table and tables != list(args.table):
-        print("--table is only for specs without a target table (materialize or human-reviewed changes).", file=sys.stderr)
+        print(
+            f"--table is only for specs without a target table, or with --change-type on a {spec_mod.TIER_B} spec.",
+            file=sys.stderr,
+        )
         return 2
     if not tables:
         print("This spec names no table; pass --table DATASET.TABLE for what shipped.", file=sys.stderr)
@@ -622,7 +648,15 @@ def main(argv: list[str] | None = None) -> None:
     p_sa.add_argument("--spec", required=True)
     p_sa.add_argument("--issue", type=_positive_int)
     p_sa.add_argument("--shipped", metavar="YYYY-MM-DD", help="Ship date (default: today, UTC)")
-    p_sa.add_argument("--table", action="append", help="DATASET.TABLE, only for specs without a target table")
+    p_sa.add_argument(
+        "--table", action="append",
+        help="DATASET.TABLE, for specs without a target table or with --change-type (default: the spec's tables)",
+    )
+    p_sa.add_argument(
+        "--change-type", choices=SHIPPED_REVIEWED_CHANGE_TYPES,
+        help="What a tier_b_human spec shipped as, recorded as a tables-only entry (default: the spec's own type, "
+             "materialize_recurring_query or other); refused for tier_a_safe specs",
+    )
     p_sa.set_defaults(func=cmd_shipped_add)
 
     p_ns = sub.add_parser("notify-shipped", help="Announce shipped.yaml entries added between two commits")
