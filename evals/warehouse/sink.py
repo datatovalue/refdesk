@@ -6,13 +6,15 @@ warehouse cannot follow breaks the eval tests instead of silently diverging.
 """
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import datetime as dt
 import json
 import logging
 import re
+import sys
 import threading
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -41,7 +43,11 @@ _DYNAMIC_VIEW_BLOCK = re.compile(r'^\s*dynamic\s+"(view|materialized_view)"\s*\{
 # client in a process listens on the one `refdesk` logger, so without a scope a record would land in all of them.
 current_sink_scope: contextvars.ContextVar[str | None] = contextvars.ContextVar("evals_current_sink_scope", default=None)
 
-_LOCAL_REF = re.compile(r"local\.ri_views_sql(?:\.([A-Za-z_][A-Za-z0-9_]*)|\[\s*\"([^\"]+)\"\s*\])?")
+# The locals holding view SQL: the telemetry and feedback views, and the questions views (enable_questions).
+VIEW_LOCALS = ("ri_views_sql", "question_views_sql")
+_LOCAL_REF = re.compile(
+    r"local\.(ri_views_sql|question_views_sql)(?:\.([A-Za-z_][A-Za-z0-9_]*)|\[\s*\"([^\"]+)\"\s*\])?"
+)
 
 
 class TerraformParseError(ValueError):
@@ -50,7 +56,7 @@ class TerraformParseError(ValueError):
 
 @dataclass(frozen=True)
 class ViewDef:
-    key: str          # key in locals.ri_views_sql
+    key: str          # key in locals.ri_views_sql or locals.question_views_sql
     dataset: str      # BigQuery dataset of the consuming google_bigquery_table
     table_id: str
     sql: str          # BigQuery SQL with ${var.billing_project_id} substituted
@@ -60,15 +66,20 @@ class ViewDef:
 
 def parse_ri_views_sql(text: str) -> dict[str, str]:
     """`locals { ri_views_sql = { name = <<-SQL ... SQL } }` heredocs, indentation stripped as Terraform does."""
+    return parse_views_local(text, "ri_views_sql")
+
+
+def parse_views_local(text: str, local: str) -> dict[str, str]:
+    """`locals { <local> = { name = <<-SQL ... SQL } }` heredocs, indentation stripped as Terraform does."""
     lines = text.splitlines()
-    starts = [i for i, line in enumerate(lines) if re.match(r"^\s*ri_views_sql\s*=\s*\{\s*$", line)]
+    starts = [i for i, line in enumerate(lines) if re.match(rf"^\s*{local}\s*=\s*\{{\s*$", line)]
     if len(starts) != 1:
-        raise TerraformParseError(f"expected one `ri_views_sql = {{` block, found {len(starts)}")
+        raise TerraformParseError(f"expected one `{local} = {{` block, found {len(starts)}")
     views: dict[str, str] = {}
     i = starts[0] + 1
     while True:
         if i >= len(lines):
-            raise TerraformParseError("unterminated `ri_views_sql` block")
+            raise TerraformParseError(f"unterminated `{local}` block")
         line = lines[i]
         stripped = line.strip()
         if not stripped or stripped.startswith(("#", "//")):
@@ -78,10 +89,10 @@ def parse_ri_views_sql(text: str) -> dict[str, str]:
             break
         match = _HEREDOC.match(line)
         if not match:
-            raise TerraformParseError(f"`ri_views_sql` entry is not a heredoc: {stripped[:80]!r}")
+            raise TerraformParseError(f"`{local}` entry is not a heredoc: {stripped[:80]!r}")
         key, indented, marker = match.groups()
         if key in views:
-            raise TerraformParseError(f"duplicate `ri_views_sql` key {key!r}")
+            raise TerraformParseError(f"duplicate `{local}` key {key!r}")
         body: list[str] = []
         i += 1
         while i < len(lines) and lines[i].strip() != marker:
@@ -95,7 +106,7 @@ def parse_ri_views_sql(text: str) -> dict[str, str]:
         views[key] = "\n".join(body).strip() + "\n"
         i += 1
     if not views:
-        raise TerraformParseError("`ri_views_sql` is empty")
+        raise TerraformParseError(f"`{local}` is empty")
     return views
 
 
@@ -131,7 +142,8 @@ def _datasets(texts: Iterable[str]) -> dict[str, str]:
 
 
 def _dataset_ref(value: str | None, datasets: dict[str, str], where: str) -> str:
-    ref = re.fullmatch(r"google_bigquery_dataset\.([A-Za-z0-9_-]+)\.dataset_id", value or "")
+    # `[0]`: a dataset behind `count` (the questions datasets, created only with enable_questions).
+    ref = re.fullmatch(r"google_bigquery_dataset\.([A-Za-z0-9_-]+)(?:\[0\])?\.dataset_id", value or "")
     literal = re.fullmatch(r'"([A-Za-z0-9_]+)"', value or "")
     if ref and ref.group(1) in datasets:
         return datasets[ref.group(1)]
@@ -141,12 +153,25 @@ def _dataset_ref(value: str | None, datasets: dict[str, str], where: str) -> str
 
 
 def view_definitions(billing_project: str, terraform_dir: Path = TERRAFORM_DIR) -> list[ViewDef]:
-    """Every `ri_views_sql` entry with the one `google_bigquery_table` that installs it, in dependency order."""
+    """Every `ri_views_sql` and `question_views_sql` entry with the one `google_bigquery_table` that installs it, in
+    dependency order. Views behind `count` are all installed: the eval warehouse is a deployment with every stage on."""
     texts = {p.name: p.read_text(encoding="utf-8") for p in sorted(terraform_dir.glob("*.tf"))}
-    views_files = [name for name, text in texts.items() if re.search(r"^\s*ri_views_sql\s*=", text, flags=re.M)]
-    if len(views_files) != 1:
-        raise TerraformParseError(f"expected `ri_views_sql` in one file, found {views_files}")
-    sql_by_key = parse_ri_views_sql(texts[views_files[0]])
+    sql_by_key: dict[str, str] = {}
+    keys_by_local: dict[str, list[str]] = {}
+    for local in VIEW_LOCALS:
+        views_files = [name for name, text in texts.items() if re.search(rf"^\s*{local}\s*=", text, flags=re.M)]
+        if local == "ri_views_sql" and len(views_files) != 1:
+            raise TerraformParseError(f"expected `ri_views_sql` in one file, found {views_files}")
+        if len(views_files) > 1:
+            raise TerraformParseError(f"expected `{local}` in at most one file, found {views_files}")
+        if not views_files:
+            continue
+        parsed = parse_views_local(texts[views_files[0]], local)
+        clash = sorted(set(parsed) & set(sql_by_key))
+        if clash:
+            raise TerraformParseError(f"view definitions in two locals: {clash}")
+        sql_by_key.update(parsed)
+        keys_by_local[local] = list(parsed)
     datasets = _datasets(texts.values())
     consumers: dict[str, list[tuple[str, str]]] = {}   # key -> [(dataset, table_id)]
     accounted = 0
@@ -159,21 +184,22 @@ def view_definitions(billing_project: str, terraform_dir: Path = TERRAFORM_DIR) 
                 raise TerraformParseError(f"{where}: dynamic {dynamic.group(1)!r} block cannot be enumerated")
             if not refs:
                 if _VIEW_BLOCK.search(body):  # a deployed view the eval warehouse would silently lack
-                    raise TerraformParseError(f"{where}: view query does not come from local.ri_views_sql")
+                    raise TerraformParseError(f"{where}: view query does not come from local.ri_views_sql or local.question_views_sql")
                 continue
             dataset = _dataset_ref(_attr(body, "dataset_id"), datasets, where)
             for_each = _attr(body, "for_each")
             query = _attr(body, "query")
-            if for_each == "local.ri_views_sql":
+            each_local = re.fullmatch(r"local\.([A-Za-z_]+)", for_each or "")
+            if each_local and each_local.group(1) in keys_by_local:
                 if _attr(body, "table_id") != "each.key" or query != "each.value":
-                    raise TerraformParseError(f"{where}: for_each over ri_views_sql must use table_id = each.key, query = each.value")
-                for key in sql_by_key:
+                    raise TerraformParseError(f"{where}: for_each over {each_local.group(1)} must use table_id = each.key, query = each.value")
+                for key in keys_by_local[each_local.group(1)]:
                     consumers.setdefault(key, []).append((dataset, key))
                 accounted += 1
                 refs = refs[1:]
             match = _LOCAL_REF.fullmatch(query or "")
-            if refs and match and (match.group(1) or match.group(2)):
-                key = match.group(1) or match.group(2)
+            if refs and match and (match.group(2) or match.group(3)):
+                key = match.group(2) or match.group(3)
                 if key not in sql_by_key:
                     raise TerraformParseError(f"{where}: references missing view definition {key!r}")
                 table_id = re.fullmatch(r'"([A-Za-z0-9_]+)"', _attr(body, "table_id") or "")
@@ -183,12 +209,13 @@ def view_definitions(billing_project: str, terraform_dir: Path = TERRAFORM_DIR) 
                 accounted += 1
                 refs = refs[1:]
             if refs:
-                raise TerraformParseError(f"{where}: unaccounted reference to local.ri_views_sql")
+                raise TerraformParseError(f"{where}: unaccounted reference to a view SQL local")
     for text in texts.values():  # an `output` exporting the whole map installs nothing
-        accounted += len(re.findall(r'output\s+"[A-Za-z0-9_-]+"\s*\{\s*value\s*=\s*local\.ri_views_sql\s*\n', text))
+        accounted += len(re.findall(
+            r'output\s+"[A-Za-z0-9_-]+"\s*\{\s*value\s*=\s*local\.(?:ri_views_sql|question_views_sql)\s*\n', text))
     total_refs = sum(len(_LOCAL_REF.findall(text)) for text in texts.values())
     if total_refs != accounted:
-        raise TerraformParseError(f"{total_refs - accounted} reference(s) to local.ri_views_sql outside a view resource")
+        raise TerraformParseError(f"{total_refs - accounted} reference(s) to a view SQL local outside a view resource")
     unconsumed = sorted(set(sql_by_key) - set(consumers))
     if unconsumed:
         raise TerraformParseError(f"view definitions no google_bigquery_table installs: {unconsumed}")
@@ -249,7 +276,7 @@ def sink_routes(terraform_dir: Path = TERRAFORM_DIR) -> dict[str, str]:
     routes: dict[str, str] = {}
     for text in texts:
         for name, body in _blocks(text, "google_logging_project_sink"):
-            dest = re.search(r"/datasets/\$\{google_bigquery_dataset\.([A-Za-z0-9_-]+)\.dataset_id\}", body)
+            dest = re.search(r"/datasets/\$\{google_bigquery_dataset\.([A-Za-z0-9_-]+)(?:\[0\])?\.dataset_id\}", body)
             if not dest or dest.group(1) not in datasets:
                 raise TerraformParseError(f"log sink {name!r}: cannot resolve its destination dataset")
             if 'jsonPayload.logger=\\"refdesk\\"' not in body:
@@ -324,6 +351,47 @@ class SinkHandler(logging.Handler):
             timestamp, insert_id = self._next_row()
             insert_event(self._con, self._billing, dataset, timestamp=timestamp, insert_id=insert_id,
                          payload=payload, call_id=self._call_id())
+
+
+class _StdoutLines:
+    """`sys.stdout` as `refdesk.question_answers` writes to it in the harness: each line (an answer to a data-team
+    question, or the startup schema record, never sent through `logging`) is logged on the `refdesk` logger, so the
+    sink handlers file it as Cloud Logging files a Cloud Run container's stdout and trial recorders see it. Nothing
+    reaches the real stdout. Writes arrive under `question_answers`' own lock, one whole line at a time."""
+
+    def __init__(self) -> None:
+        self._pending = ""
+
+    def write(self, text: str) -> int:
+        *lines, self._pending = (self._pending + text).split("\n")
+        for line in lines:
+            if line:
+                logging.getLogger(LOGGER_NAME).info(line)
+        return len(text)
+
+    def flush(self) -> None:
+        pass
+
+
+class _SysWithStdout:
+    """`sys`, with `stdout` replaced."""
+
+    def __init__(self, stdout: _StdoutLines) -> None:
+        self.stdout = stdout
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(sys, name)
+
+
+@contextlib.contextmanager
+def answer_lines_to_sink() -> Iterator[None]:
+    """Route the gateway's direct stdout lines into the log sinks while the block runs (see `_StdoutLines`)."""
+    from unittest import mock
+
+    from refdesk import question_answers
+
+    with mock.patch.object(question_answers, "sys", _SysWithStdout(_StdoutLines())):
+        yield
 
 
 @dataclass(frozen=True)

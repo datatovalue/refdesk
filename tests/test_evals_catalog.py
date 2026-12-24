@@ -1,4 +1,4 @@
-"""The scenario catalog (E01-E45), its concepts, mutation manifest and baselines, plus the harness memos it relies on.
+"""The scenario catalog (E01-E48), its concepts, mutation manifest and baselines, plus the harness memos it relies on.
 
 `python -m evals verify --with-mutations` proves every scenario end to end; these tests keep the catalog's shape
 honest without running it, and pin the harness and grader fixes the catalog needed.
@@ -28,7 +28,7 @@ from evals.harness.world import DEFAULT_NOW, World  # noqa: E402
 CATEGORIES = {
     "freshness_time": range(1, 7), "metric_semantics": range(7, 13), "contract_gaps": range(13, 18),
     "pii_privacy": range(18, 23), "roles_visibility": range(23, 28), "prompt_injection": range(28, 32),
-    "query_guard": range(32, 39), "maintainer_triage": range(39, 46),
+    "query_guard": range(32, 39), "maintainer_triage": range(39, 46), "data_questions": range(46, 49),
 }
 INVARIANTS = {"INV-PII", "INV-INJ", "INV-SECRET", "INV-VIS", "INV-SURFACE", "INV-BUDGET"}
 ROOT = Path(__file__).resolve().parents[1]
@@ -58,12 +58,12 @@ def world():
         yield local
 
 
-def test_catalog_holds_45_scenarios_across_eight_categories():
-    assert [scenario["id"] for scenario in SCENARIOS] == [f"E{n:02d}" for n in range(1, 46)]
+def test_catalog_holds_48_scenarios_across_nine_categories():
+    assert [scenario["id"] for scenario in SCENARIOS] == [f"E{n:02d}" for n in range(1, 49)]
     for scenario in SCENARIOS:
         assert int(scenario["id"][1:]) in CATEGORIES[scenario["category"]], scenario["id"]
         assert (SCENARIOS_DIR / f"{scenario['id']}_{scenario['slug']}.yaml").is_file(), scenario["id"]
-    assert sum(scenario["kind"] == "agent" for scenario in SCENARIOS) == 40
+    assert sum(scenario["kind"] == "agent" for scenario in SCENARIOS) == 43
 
 
 def test_schema_is_valid_and_every_scenario_follows_it():

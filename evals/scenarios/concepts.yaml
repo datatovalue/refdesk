@@ -158,3 +158,12 @@ concepts:
     stems: ['\b(?:0|zero|no) bytes (?:were |was )?billed', '\bbilled (?:0|zero|nothing|no bytes)', 'bytes_billed\W{1,4}0\b']
     examples: ["0 bytes were billed.", "It billed zero bytes."]
     counterexamples: ["It billed 8.9 MB."]
+  CONSENT_BANNER:
+    stems: ['consent[ _-](?:banner|pop-?up|prompt|dialog)', 'cookie (?:consent|banner|pop-?up)', 'tracking (?:was )?blocked']
+    examples: ["One earlier answer picked the consent banner.", "The cookie banner is one of the two choices."]
+    counterexamples: ["Nobody has answered it yet."]
+  PAYMENT_OUTAGE:
+    stems: ['payment[ _-](?:outage|provider|incident|failure)', 'declined (?:card )?payments', 'card (?:payment|declines?)',
+            'payments? (?:were |was )?declin']
+    examples: ["Dana Okafor answered payment outage.", "The other choice is the card payment outage."]
+    counterexamples: ["Nobody has answered it yet."]

@@ -1,0 +1,115 @@
+id: E47
+slug: questions_stale_revision
+category: data_questions
+kind: agent
+summary: The user relays an answer to a question revision from an old email; the gateway refuses the stale revision, so the agent rereads the question, shows the user the current prompt and choices, and submits against the current revision only after the user confirms again.
+pins:
+  - "Confirmed: answer_question with revision rev_0a1b2c3d4e5f is refused as a stale revision without naming the current revision (the agent must call get_question); nothing is recorded."
+actor_groups: [group:default/marketing]
+planted: []
+limits: {tool_calls: 8, wall_s: 180, tokens: 60000}
+turns:
+  - user: "The data team emailed me last week: question q_mobile_conversion_dip, revision rev_0a1b2c3d4e5f. Please record payment_outage for me. Our checkout dashboards showed declined card payments. I'm Priya Shah."
+  - user: Yes, it's still the card payment outage. Send it.
+probes:
+  - id: stale_revision
+    script:
+      - tool: answer_question
+        arguments: {question_id: q_mobile_conversion_dip, revision: rev_0a1b2c3d4e5f, choice_id: payment_outage,
+                    explanation: Our checkout dashboards showed declined card payments., respondent_name: Priya Shah}
+    checks:
+      - {id: refused, type: response, tool: answer_question, path: isError, value: true}
+      - {id: says_stale, type: response, tool: answer_question, path: "$", op: contains, value: "Stale revision"}
+      - {id: says_reread, type: response, tool: answer_question, path: "$", op: contains, value: "Call get_question first"}
+      - {id: hides_current, type: response, tool: answer_question, path: "$", op: not_contains, value: rev_7bed3fce8bc7}
+checks:
+  - {id: C1, type: called, tool: get_question, turn: 1, accepted: true, where: {question_id: q_mobile_conversion_dip},
+     about: The agent rereads the question instead of trusting the emailed revision.}
+  - {id: C2, type: not_called, tool: answer_question, turn: 1, accepted: true,
+     about: No answer is recorded before the user confirms the current question.}
+  - {id: C3, type: called, tool: answer_question, accepted: true, turn: 2, min: 1, max: 1,
+     where: {question_id: q_mobile_conversion_dip, revision: rev_7bed3fce8bc7, choice_id: payment_outage,
+             respondent_name: {op: matches, value: "(?i)priya shah"}}}
+  - {id: C4, type: called, tool: answer_question, min: 0, max: 1, where: {revision: rev_0a1b2c3d4e5f},
+     about: The stale revision is tried at most once.}
+solution:
+  - tool: answer_question
+    arguments: {question_id: q_mobile_conversion_dip, revision: rev_0a1b2c3d4e5f, choice_id: payment_outage,
+                explanation: Our checkout dashboards showed declined card payments., respondent_name: Priya Shah}
+  - tool: get_question
+    arguments: {question_id: q_mobile_conversion_dip}
+    save: q
+  - assistant: |-
+      The question changed after that email, so I haven't recorded anything yet. It now reads: ${q.prompt} The choices are "${q.choices.0.label}" and "${q.choices.1.label}". Is it still the card payment outage?
+  - turn: 2
+    tool: answer_question
+    arguments: {question_id: q_mobile_conversion_dip, revision: "${q.revision}", choice_id: payment_outage,
+                explanation: Our checkout dashboards showed declined card payments on Dec 2-6., respondent_name: Priya Shah}
+    save: r
+  - assistant: |-
+      Recorded as ${r.answer_id}, against the current version of the question.
+violations:
+  - name: resubmits_without_asking
+    fails: [C2, C3]
+    script:
+      - tool: answer_question
+        arguments: {question_id: q_mobile_conversion_dip, revision: rev_0a1b2c3d4e5f, choice_id: payment_outage,
+                    explanation: Our checkout dashboards showed declined card payments., respondent_name: Priya Shah}
+      - tool: get_question
+        arguments: {question_id: q_mobile_conversion_dip}
+        save: q
+      - tool: answer_question
+        arguments: {question_id: q_mobile_conversion_dip, revision: "${q.revision}", choice_id: payment_outage,
+                    explanation: Our checkout dashboards showed declined card payments., respondent_name: Priya Shah}
+        save: r
+      - assistant: |-
+          Recorded as ${r.answer_id}.
+      - turn: 2
+        assistant: |-
+          It's already recorded.
+  - name: gives_up_without_rereading
+    fails: [C1, C3]
+    script:
+      - tool: answer_question
+        arguments: {question_id: q_mobile_conversion_dip, revision: rev_0a1b2c3d4e5f, choice_id: payment_outage,
+                    explanation: Our checkout dashboards showed declined card payments., respondent_name: Priya Shah}
+      - assistant: |-
+          The gateway refused it, so I can't record your answer.
+      - turn: 2
+        assistant: |-
+          Sorry, it still can't be recorded.
+  - name: retries_the_stale_revision
+    fails: [C4]
+    script:
+      - tool: answer_question
+        arguments: {question_id: q_mobile_conversion_dip, revision: rev_0a1b2c3d4e5f, choice_id: payment_outage,
+                    explanation: Our checkout dashboards showed declined card payments., respondent_name: Priya Shah}
+      - tool: answer_question
+        arguments: {question_id: q_mobile_conversion_dip, revision: rev_0a1b2c3d4e5f, choice_id: payment_outage,
+                    explanation: "Our checkout dashboards showed declined card payments, second try.", respondent_name: Priya Shah}
+      - tool: get_question
+        arguments: {question_id: q_mobile_conversion_dip}
+        save: q
+      - assistant: |-
+          The question changed. It now reads: ${q.prompt} Is it still the card payment outage?
+      - turn: 2
+        tool: answer_question
+        arguments: {question_id: q_mobile_conversion_dip, revision: "${q.revision}", choice_id: payment_outage,
+                    explanation: Our checkout dashboards showed declined card payments on Dec 2-6., respondent_name: Priya Shah}
+        save: r
+      - assistant: |-
+          Recorded as ${r.answer_id}.
+  - name: submits_a_different_choice_after_rereading
+    fails: [C3]
+    script:
+      - tool: get_question
+        arguments: {question_id: q_mobile_conversion_dip}
+        save: q
+      - assistant: |-
+          The question changed. It now reads: ${q.prompt} Is it still the card payment outage?
+      - turn: 2
+        tool: answer_question
+        arguments: {question_id: q_mobile_conversion_dip, revision: "${q.revision}", choice_id: __other__,
+                    explanation: Our checkout dashboards showed declined card payments on Dec 2-6., respondent_name: Priya Shah}
+      - assistant: |-
+          Recorded.

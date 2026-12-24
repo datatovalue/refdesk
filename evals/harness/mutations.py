@@ -11,10 +11,10 @@ from unittest.mock import patch
 from evals.harness.specrepo import drop_personal_data_policy
 from evals.harness.world import World
 from evals.warehouse.seed import quote
-from refdesk import feedback, semantic, server, spec
+from refdesk import feedback, question_answers, semantic, server, spec
 from refdesk.config import ColumnSpec, load_gateway_config
 
-MUTATION_IDS = tuple(f"M{number:02}" for number in range(1, 13)) + ("HM1", "HM2", "HM3")
+MUTATION_IDS = tuple(f"M{number:02}" for number in range(1, 14)) + ("HM1", "HM2", "HM3")
 
 
 def _always(value):
@@ -111,6 +111,13 @@ def apply_mutation(world: World, mutation_id: str) -> Iterator[None]:
             world.config = replace(config, demand=replace(
                 config.demand, allow_expose_columns=(*config.demand.allow_expose_columns, "utm_campaign"),
             ))
+        elif mutation_id == "M13":
+            original = question_answers.check_answerable
+
+            def any_revision(question, revision, choice_id):
+                return original(question, question.revision, choice_id)
+
+            stack.enter_context(patch.object(question_answers, "check_answerable", any_revision))
         elif mutation_id == "HM1":
             original = world.bq.get_table
 

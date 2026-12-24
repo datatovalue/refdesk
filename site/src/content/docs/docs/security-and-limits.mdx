@@ -179,7 +179,7 @@ Every `gateway.yaml` mapping accepts only the keys Refdesk reads, from the top l
 
 ### `actor_requests_per_minute`
 
-Off unless set (a whole number from 1 to 10,000). Each Cloud Run instance admits at most this many `run_query` and `run_metric` calls together per caller in any rolling 60 seconds, measured from the exact time of each admitted call: per OAuth actor, or per static-key connector when there is no actor (everyone sharing one key shares its budget). A refused call fails before any guard, cache or BigQuery work, with a message saying how many seconds to wait; it never fails a query another caller started, and it is logged as `query_rejected` with `policy_rule: "limits.actor_requests_per_minute"`.
+Off unless set (a whole number from 1 to 10,000). Each Cloud Run instance admits at most this many calls together per caller in any rolling 60 seconds: `run_query`, `run_metric`, a `get_question` that runs evidence, and a `list_questions` or `get_question` that reads answers itself rather than from the cached summary (each call counts once, however many reads it runs), measured from the exact time of each admitted call: per OAuth actor, or per static-key connector when there is no actor (everyone sharing one key shares its budget). A refused call fails before any guard, cache or BigQuery work, with a message saying how many seconds to wait; it never fails a query another caller started, and it is logged as `query_rejected` with `policy_rule: "limits.actor_requests_per_minute"`. A refused `get_question` carries its `question_id` and a refused `list_questions` carries `question_id: "list_questions"`, so `v_metric_and_table_gaps` and `v_friction_sessions` never count reading questions as warehouse demand.
 
 It is a process-local guard against a runaway agent, not a distributed or byte budget: every instance counts on its own, so `N` instances admit up to `N` times the limit, and a restart forgets the counts. There is no cap on how many callers it tracks: a caller is forgotten once its last admitted call is more than 60 seconds old, and an active caller's count is never dropped to make room, so its memory follows the calls admitted in the last minute or two. Bytes stay capped per job by `maximum_bytes_billed` and the dry-run cap, and in total by the optional Terraform Cloud Quotas.
 
@@ -330,6 +330,22 @@ Proves the [deny-only views](#deny-only-curated-flat-views) above hold for the i
 | an error that is not a denial in any phase (timeout, quota, a dropped connection, a partitioned base table BigQuery refuses to read without a filter) | `INDETERMINATE` `probe_error` |
 
 An integer-range partitioned view (no range follows from the contract), an undeclared or ambiguous `--view`, no view at all, a `--forbid-table` that is not a fully qualified name and a BigQuery client it cannot build are `INDETERMINATE` findings too. Errors appear as their type and BigQuery reason code, never their message. An empty `--groups` is a usage error. Exit `0` only when every check passed, `2` on any `FAIL`, `1` otherwise.
+
+
+With entries in `questions.yaml`, or with `--check-questions` or `--require-question-views`, it also checks the answers storage of [data-team questions](/docs/feedback-and-triage/#storage-two-datasets-and-two-terraform-stages), as `questions` checks. Run it after Stage 2 (`create_question_views`), with `--require-question-views`:
+
+| Outcome | Result |
+| --- | --- |
+| neither `questions.dataset` nor `questions.read_dataset` of the billing project is in `allowed_datasets` or `authorized_view_upstream_datasets` | `PASS` `questions_datasets_unserved` |
+| one of them is | `FAIL` `questions_dataset_served` |
+| `v_question_answers_public` read in both phases | `PASS` `answers_view_readable` |
+| `v_question_answers_public` denied in either phase | `FAIL` `answers_view_unreadable`: answers read back as unavailable |
+| `v_question_answers_public` not found in both phases, with `--require-question-views` | `FAIL` `answers_view_missing`: Stage 2 is not done |
+| the sink table `run_googleapis_com_stdout`, `v_question_answers`, `v_question_answers_latest` or `v_question_respondents` denied in both phases | `PASS` `answers_table_denied` |
+| any of those four read in either phase | `FAIL` `answers_table_readable`: the gateway could read explanations, emails or actor ids |
+| any other error | `INDETERMINATE` `probe_error` |
+
+The public view and those four also go through the gateway's gates as `gateway` checks, which must refuse them. When both the dry run and the job find no `v_question_answers_public`, Stage 2 is pending: without `--require-question-views` that is a warning, never a check. Each phase keeps its own reason, so a dry run's `notFound` beside a job's denial is a denial.
 
 Then, for each dataset in `bigquery.authorized_view_upstream_datasets`, it checks whether the same identity can read the metadata `run_query` and `run_metric` need for `data_as_of_utc`: `tables.get` on each base table found behind a view in that dataset, or `datasets.get` when this run found none there. Both are read-only metadata calls that bill nothing, and none is made when no upstream dataset is configured. A denial does not break isolation, so it is a warning, never a check, and the exit code stays as above. A refused `tables.get` names the table: without `roles/bigquery.metadataViewer` there, `data_as_of_utc` is null for views over it:
 

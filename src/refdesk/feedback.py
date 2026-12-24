@@ -94,16 +94,22 @@ class RateLimiter:
     """`feedback.rate_limit_per_hour`: at most `max_per_hour` accepted reports per key (`client:actor_id`; every caller
     of one static key shares one) in any 3600 seconds. A report leaves the window exactly 3600 seconds after it was
     accepted, the moment a refused caller is told it may report again. The count lives in this process's memory: each
-    Cloud Run instance keeps its own, and a restart clears it."""
+    Cloud Run instance keeps its own, and a restart clears it.
+
+    `label` and `unit` word the refusal for another kind of submission (`questions.rate_limit_per_hour` keeps its own
+    limiter for answers, so neither kind uses up the other's)."""
 
     WINDOW_S = 3600.0
 
-    def __init__(self, max_per_hour: int):
+    def __init__(self, max_per_hour: int, *, label: str = "Feedback", unit: str = "report"):
         self.max_per_hour = max_per_hour
+        self.label = label
+        self.unit = unit
         self._hits: dict[str, deque[float]] = defaultdict(deque)
         self._lock = threading.Lock()
 
-    def check_and_record(self, key: str, now: float | None = None) -> None:
+    def check_and_record(self, key: str, now: float | None = None) -> float:
+        """Take one slot for `key` now, or FeedbackRejected; the slot's time, which `release` takes to give it back."""
         with self._lock:
             # Read the clock only while holding the lock: a time read before it could reach the window after a later
             # one, leaving the deque out of order and promising a wait past the hour.
@@ -114,15 +120,23 @@ class RateLimiter:
                 window.popleft()
             if len(window) >= self.max_per_hour:
                 plural = "" if self.max_per_hour == 1 else "s"
-                limit = f"Feedback rate limit reached ({self.max_per_hour} submission{plural} per hour)."
+                limit = f"{self.label} rate limit reached ({self.max_per_hour} submission{plural} per hour)."
                 if not window:  # a limit of 0 accepts no report, so waiting never helps
                     raise FeedbackRejected(f"{limit} Do not retry; ask the user to follow up directly with their data team.")
                 retry_after_s = max(1, math.ceil(self.WINDOW_S - (ts - window[0])))
                 raise FeedbackRejected(
-                    f"{limit} Next report allowed in {_wait_text(retry_after_s)} ({retry_after_s}s). Do not retry "
+                    f"{limit} Next {self.unit} allowed in {_wait_text(retry_after_s)} ({retry_after_s}s). Do not retry "
                     "before then; if it cannot wait, ask the user to follow up directly with their data team."
                 )
             window.append(ts)
+            return ts
+
+    def release(self, key: str, slot: float) -> None:
+        """Give back a slot `check_and_record` took, for a submission that certainly recorded nothing."""
+        with self._lock:
+            window = self._hits.get(key)
+            if window is not None and slot in window:
+                window.remove(slot)
 
 
 def unquote_table_ref(ref: str) -> str:

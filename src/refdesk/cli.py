@@ -22,6 +22,7 @@ from refdesk.evidence import (
     list_demand_clusters,
     list_feedback_inbox,
     probe_target_column,
+    query_rows,
     synthesize_from_inbox,
     synthesize_spec,
     synthesize_with_metadata,
@@ -388,6 +389,51 @@ def cmd_demand(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_questions(args: argparse.Namespace) -> int:
+    """questions.yaml with every answer that counts (read as a triage viewer), or with --share a data-free nudge."""
+    from google.api_core.exceptions import GoogleAPIError, NotFound
+    from google.auth.exceptions import GoogleAuthError
+
+    from refdesk import question_report
+    from refdesk.verify_tags import _API_ERRORS, reason_code
+
+    cfg = _load_config(args, allow_invalid_metrics=True)
+    if not cfg.questions:
+        print("refdesk questions: no questions are configured (questions.yaml next to gateway.yaml).", file=sys.stderr)
+        return 1
+    if args.share:  # authored text only: no BigQuery read, so nothing an answer said can leak into the nudge
+        for note in question_report.share_notes(cfg):
+            print(f"Note: {note}", file=sys.stderr)
+        sys.stdout.write(question_report.render_share(cfg))
+        return 0
+    ids = sorted(question.id for question in cfg.questions)
+    try:
+        rows = query_rows(
+            _bq(cfg), cfg, question_report.latest_answers_sql(cfg),
+            [bigquery.ArrayQueryParameter("question_ids", "STRING", ids)],
+        )
+    except NotFound:
+        print(f"refdesk questions: {question_report.missing_view_message(cfg)}", file=sys.stderr)
+        return 1
+    except _API_ERRORS as exc:  # building the client or reading (RetryError and TimeoutError included): one line
+        name = type(exc).__name__  # with the error's type and BigQuery reason code, never its message or a traceback
+        if isinstance(exc, GoogleAuthError):
+            print(f"refdesk questions: no usable Google credentials ({name}); sign in with gcloud auth "
+                  "application-default login and try again.", file=sys.stderr)
+            return 1
+        code = reason_code(exc)
+        reason = name if code == "unknown" else f"{name}, {code}"
+        hint = "check access as a triage viewer" if isinstance(exc, GoogleAPIError) else "check the network"
+        print(f"refdesk questions: reading the answers failed ({reason}); {hint} and try again.", file=sys.stderr)
+        return 1
+    report = question_report.build_report(cfg, rows, args.status)
+    if args.format == "json":
+        print(json.dumps(jsonable(report), indent=2, ensure_ascii=False))
+    else:
+        sys.stdout.write(question_report.render_table(report))
+    return 0
+
+
 def cmd_spec(args: argparse.Namespace) -> int:
     from refdesk import issues
 
@@ -569,7 +615,9 @@ def cmd_verify_isolation(args: argparse.Namespace) -> int:
     """Read-only: prove each declared view is readable while the physical tables behind it (found from the view's
     own dry run and job, so a snapshot swap is followed) are refused by BigQuery IAM and by the gateway's guard, for
     every group the estate names and each `--groups` group. Then warn, without changing the exit code, about each
-    `authorized_view_upstream_datasets` entry whose metadata it cannot read (no `data_as_of_utc` for those views)."""
+    `authorized_view_upstream_datasets` entry whose metadata it cannot read (no `data_as_of_utc` for those views).
+    With questions configured, --check-questions or --require-question-views, also prove the answers storage isolated
+    (`question_checks`)."""
     from refdesk import verify_isolation
 
     cfg = _load_config(args)
@@ -584,6 +632,12 @@ def cmd_verify_isolation(args: argparse.Namespace) -> int:
             bq, cfg, views=args.view, forbid_tables=args.forbid_table, groups=extra,
         )
         warnings = verify_isolation.upstream_metadata_warnings(bq, cfg, checks)
+        if cfg.questions or args.check_questions or args.require_question_views:
+            answers_checks, answers_warnings = verify_isolation.question_checks(
+                bq, cfg, require_views=args.require_question_views,
+            )
+            checks += answers_checks
+            warnings += answers_warnings
     code, report = verify_isolation.summarize(checks, verify_isolation.phase3_groups(cfg, extra), warnings)
     if args.json:
         for warning in warnings:  # the text report prints them itself
@@ -593,13 +647,21 @@ def cmd_verify_isolation(args: argparse.Namespace) -> int:
 
 
 def cmd_views(args: argparse.Namespace) -> int:
-    billing_project = args.billing_project or load_gateway_config(
-        args.config, allow_invalid_metrics=True
-    ).billing_project
+    # The config is read for the billing project, and with --include-questions for questions.dataset/read_dataset.
+    config = (
+        load_gateway_config(args.config, allow_invalid_metrics=True)
+        if args.config and (not args.billing_project or args.include_questions) else None
+    )
+    billing_project = args.billing_project or config.billing_project
+    questions = config.questions_config if config else None
     try:
         sql = views_mod.create_view_statements(
             billing_project, telemetry_dataset=args.telemetry_dataset, feedback_dataset=args.feedback_dataset,
-            views=args.view or (),
+            views=args.view or (), include_questions=args.include_questions,
+            questions_dataset=args.questions_dataset or (questions.dataset if questions else
+                                                         views_mod.DEFAULT_QUESTIONS_DATASET),
+            questions_read_dataset=args.questions_read_dataset or (questions.read_dataset if questions else
+                                                                   views_mod.DEFAULT_QUESTIONS_READ_DATASET),
         )
     except ValueError as exc:
         print(f"refdesk views: {exc}", file=sys.stderr)
@@ -679,6 +741,23 @@ def main(argv: list[str] | None = None) -> None:
     p_demand.add_argument("--demand-type", choices=["", *spec_mod.DEMAND_TYPES], default="")
     p_demand.add_argument("--format", choices=["table", "json"], default="table")
     p_demand.set_defaults(func=cmd_demand)
+
+    p_q = sub.add_parser(
+        "questions", help="Show data-team questions with every answer that counts (run as a triage viewer), or a "
+        "data-free nudge with --share",
+    )
+    p_q.add_argument("--config", required=True)
+    p_q.add_argument(
+        "--status", choices=("open", "answered", "resolved", "dismissed", "all"), default="all",
+        help="Questions to show (answered: open with an answer to its current revision; default all)",
+    )
+    p_q.add_argument("--format", choices=("table", "json"), default="table")
+    p_q.add_argument(
+        "--share", action="store_true",
+        help="Print a ready-to-paste Slack or email nudge listing the open questions (ids, prompts, who can answer); "
+        "reads no answers",
+    )
+    p_q.set_defaults(func=cmd_questions)
 
     p_spec = sub.add_parser("spec", help="Build the spec v1 of a demand cluster or a feedback report")
     p_spec.add_argument("--config", required=True)
@@ -779,19 +858,41 @@ def main(argv: list[str] | None = None) -> None:
         help="Comma-separated actor groups the guard also checks, besides every group the estate names (default "
              "groups, policy principals and unless groups)",
     )
+    p_vi.add_argument(
+        "--check-questions", action="store_true",
+        help="Also check the answers storage of data-team questions when no questions are configured yet (always "
+        "checked when they are)",
+    )
+    p_vi.add_argument(
+        "--require-question-views", action="store_true",
+        help="After Terraform Stage 2: FAIL, instead of warning, when v_question_answers_public does not exist "
+        "(implies --check-questions)",
+    )
     p_vi.add_argument("--json", action="store_true", help="Print the report as JSON")
     p_vi.set_defaults(func=cmd_verify_isolation)
 
     p_views = sub.add_parser(
-        "views", help="Print CREATE OR REPLACE VIEW SQL for the telemetry and feedback views (what Terraform Stage 3 installs)"
+        "views", help="Print CREATE OR REPLACE VIEW SQL for the telemetry and feedback views (what Terraform Stage 3 "
+        "installs), and with --include-questions the four answers views"
     )
     p_views.add_argument("--config", help="gateway.yaml to read bigquery.billing_project from")
     p_views.add_argument("--print", action="store_true", help="Print the SQL to stdout (the default and only output)")
     p_views.add_argument("--telemetry-dataset", default=views_mod.DEFAULT_TELEMETRY_DATASET)
     p_views.add_argument("--feedback-dataset", default=views_mod.DEFAULT_FEEDBACK_DATASET)
     p_views.add_argument(
-        "--view", action="append", choices=views_mod.VIEW_NAMES, metavar="NAME",
-        help=f"Only this view (repeatable; printed in dependency order): {', '.join(views_mod.VIEW_NAMES)}",
+        "--include-questions", action="store_true",
+        help="Also print the answers views of data-team questions (Terraform create_question_views) and the grants a "
+        "deployment without Terraform must add by hand",
+    )
+    p_views.add_argument("--questions-dataset", help="Answers dataset (default: questions.dataset, or mcp_questions)")
+    p_views.add_argument(
+        "--questions-read-dataset", help="Dataset of v_question_answers_public (default: questions.read_dataset, or "
+        "mcp_questions_read)",
+    )
+    p_views.add_argument(
+        "--view", action="append", choices=views_mod.VIEW_NAMES + views_mod.QUESTION_VIEW_NAMES, metavar="NAME",
+        help=f"Only this view (repeatable; printed in dependency order): {', '.join(views_mod.VIEW_NAMES)}; with "
+        f"--include-questions also {', '.join(views_mod.QUESTION_VIEW_NAMES)}",
     )
     p_views.set_defaults(func=cmd_views)
 
@@ -801,7 +902,7 @@ def main(argv: list[str] | None = None) -> None:
     p_srv.add_argument("--port", type=int, default=8765)
     p_srv.set_defaults(func=cmd_serve)
 
-    for p_bq in (p_ins, p_chk, p_triage, p_triage_mcp, p_demand, p_spec, p_sc, p_ns, p_tk, p_vt, p_vi, p_views):
+    for p_bq in (p_ins, p_chk, p_triage, p_triage_mcp, p_demand, p_q, p_spec, p_sc, p_ns, p_tk, p_vt, p_vi, p_views):
         p_bq.add_argument(
             "--billing-project",
             type=_billing_project_id,

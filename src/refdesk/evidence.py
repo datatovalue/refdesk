@@ -11,7 +11,7 @@ from google.auth.exceptions import GoogleAuthError
 from google.cloud import bigquery
 
 from refdesk import spec as spec_mod
-from refdesk.config import GatewayConfig, TableSpec
+from refdesk.config import _PROJECT_ID, GatewayConfig, TableSpec
 from refdesk.triage import (
     FeedbackInput,
     SynthesizedTicket,
@@ -46,7 +46,6 @@ _DEMAND_VIEW_MISSING = (
 _MISSING_VIEW_COLUMN = re.compile(
     r"\bUnrecognized name: ([A-Za-z_][A-Za-z0-9_]{0,127})\b|\bName ([A-Za-z_][A-Za-z0-9_]{0,127}) not found inside\b"
 )
-_PROJECT_ID = re.compile(r"(?:[a-z][a-z0-9.-]{0,61}[a-z0-9]:)?[a-z][a-z0-9-]{4,28}[a-z0-9]")
 _LOCATION = re.compile(r"[a-z0-9-]{2,40}")
 _SQL_SAMPLE_CHARS = 4_000
 _SEMANTIC_DENIAL_RULES = {"policy.metric_source_denied", "policy.concept_source_denied"}

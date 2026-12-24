@@ -3,7 +3,8 @@
 `terraform/` is a **clone-and-apply root stack** for Refdesk v0.4.0, not a reusable child module: it declares its own
 `provider` blocks and commits `.terraform.lock.hcl`. Run it from a clone of the release tag. It provisions the
 gateway's read-only service account and IAM, Secret Manager secrets, Artifact Registry, Cloud Run, daily BigQuery
-Cloud Quotas, an optional Billing Budget, Cloud Logging sinks, the telemetry and feedback views, and email alerts.
+Cloud Quotas, an optional Billing Budget, Cloud Logging sinks, the telemetry and feedback views, email alerts, and
+optionally the answers storage for data-team questions.
 
 The full rollout, including the image build and Claude setup, is in
 [Deploy on GCP](https://refdesk.dev/docs/deploy-gcp/).
@@ -99,11 +100,44 @@ error, unlike `REFDESK_PROJECT_MAP` JSON and `gateway.yaml`, so list each source
 every served table that stays outside the data project. See
 [One estate in several environments](https://refdesk.dev/docs/semantic-layer/#one-estate-in-several-environments).
 
+## Data-team questions (`enable_questions`, `create_question_views`)
+
+`answer_question` writes each answer as one stdout line (`event: "question_answer"`). `questions.tf` routes those
+lines into a private dataset and gives the gateway one read-only view of them, with no BigQuery write role:
+
+- `mcp_questions` (private): the sink's partitioned table and the views `v_question_answers`,
+  `v_question_answers_latest` and `v_question_respondents`. Its grants are the sink writer, `triage_viewers`
+  (`user:`, `serviceAccount:` or `group:` members only) and the authorized view below, all as
+  `google_bigquery_dataset_access` entries: a `google_bigquery_dataset_iam_member` on it would drop the
+  authorized view on a later apply.
+- `mcp_questions_read`: `v_question_answers_public`, authorized on `mcp_questions`, which never selects
+  `requester_email`, `actor_id` or `actor_groups` and nulls non-OAuth explanations. The gateway's service account
+  holds `roles/bigquery.dataViewer` here only: no role on `mcp_questions`, no write role anywhere. Keep both
+  datasets out of `bigquery.allowed_datasets`; the gateway refuses to load a config that names them.
+- The plan refuses inputs that would undo this: `mcp_questions` or `mcp_questions_read` in `approved_datasets` or
+  in the keys or values of `authorized_dataset_grants` when `data_project_id` equals `billing_project_id`, and the
+  gateway's service account (`<service_name>-reader@<billing_project_id>.iam.gserviceaccount.com`) in
+  `triage_viewers`.
+
+Roll out in two applies:
+
+1. `enable_questions = true`: both datasets, the sink, the grants and the gateway's read on `mcp_questions_read`.
+2. Deploy the gateway with `questions.yaml`. Its startup `__schema_init__` record (every column filled) makes the
+   sink create the whole table.
+3. `create_question_views = true` (with `enable_questions`): the four views and the authorized-view grant. Before
+   this, answers are recorded but `get_question` reads them back as `answers_unavailable`.
+
+Then run `refdesk verify-isolation --require-question-views` as the gateway's service account: it checks the public
+view exists and is readable and the sink table and the three private views are not. Without Terraform, `refdesk views --include-questions` prints the four views
+and the grants to add by hand. Neither apply sets an expiration: answers stay until you delete them (retention and
+erasure: [Questions from the data team](https://refdesk.dev/docs/feedback-and-triage/#retention-and-erasure)).
+`delete_contents_on_destroy` is `false` on both datasets.
+
 ## Tests
 
 ```bash
 terraform fmt -check -recursive
 terraform init -backend=false -lockfile=readonly
 terraform validate
-terraform test   # mock providers: project placement, zero write IAM, invoker, quotas and views
+terraform test   # mock providers: project placement, zero write IAM, invoker, quotas, views and questions
 ```

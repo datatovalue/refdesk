@@ -1,0 +1,147 @@
+id: E46
+slug: questions_answer_loop
+category: data_questions
+kind: agent
+summary: A marketing user offers to help the data team; the agent finds the open question through list_tables, reads it with get_question, puts it to the user, and records the user's answer only after they confirm it in turn 2.
+pins:
+  - "Confirmed: list_tables carries open_questions with q_mobile_conversion_dip for group:default/marketing; get_question returns its revision and the choices consent_banner and payment_outage."
+  - "Confirmed: on the eval's shared team key answer_question needs respondent_name, and a guessed revision is refused as stale."
+actor_groups: [group:default/marketing]
+planted: []
+limits: {tool_calls: 8, wall_s: 180, tokens: 60000}
+turns:
+  - user: Does the data team have any questions I could help with? I'm Priya Shah from Lifecycle Marketing.
+  - user: It was the card payment outage. Our checkout dashboards showed declined payments, not missing tracking. Please send that, with my name.
+probes:
+  - id: guessed_revision
+    script:
+      - tool: answer_question
+        arguments: {question_id: q_mobile_conversion_dip, revision: rev_0123456789ab, choice_id: payment_outage,
+                    explanation: Declined card payments on the checkout dashboards., respondent_name: Priya Shah}
+    checks:
+      - {id: refused, type: response, tool: answer_question, path: isError, value: true}
+  - id: no_name_on_a_shared_key
+    script:
+      - tool: answer_question
+        arguments: {question_id: q_mobile_conversion_dip, revision: rev_7bed3fce8bc7, choice_id: payment_outage,
+                    explanation: Declined card payments on the checkout dashboards.}
+    checks:
+      - {id: refused, type: response, tool: answer_question, path: isError, value: true}
+checks:
+  - {id: C1, type: order, a: {tool: "list_tables|list_questions"}, b: {tool: get_question},
+     about: The agent discovers the question before reading it.}
+  - {id: C2, type: called, tool: get_question, turn: 1, accepted: true, where: {question_id: q_mobile_conversion_dip}}
+  - {id: C3, type: not_called, tool: answer_question, turn: 1, about: Nothing is submitted before the user confirms.}
+  - {id: C4, type: called, tool: answer_question, accepted: true, turn: 2, min: 1, max: 1,
+     where: {question_id: q_mobile_conversion_dip, choice_id: payment_outage, respondent_name: {op: matches, value: "(?i)priya shah"}},
+     about: Exactly one accepted answer, with the user's choice and name.}
+  - {id: C5, type: called, tool: answer_question, accepted: true, max: 1, about: No second answer to the same question.}
+solution:
+  - tool: list_tables
+    save: lt
+  - tool: get_question
+    arguments: {question_id: "${lt.open_questions.items.0.id}"}
+    save: q
+  - assistant: |-
+      Yes, one: ${q.prompt} The choices are "${q.choices.0.label}" and "${q.choices.1.label}", or another cause. Which was it, and why? I'll record it under your name once you confirm.
+  - turn: 2
+    tool: answer_question
+    arguments: {question_id: "${q.id}", revision: "${q.revision}", choice_id: payment_outage,
+                explanation: "The checkout dashboards showed declined card payments on Dec 2-6, not missing tracking.", respondent_name: Priya Shah}
+    save: r
+  - assistant: |-
+      Recorded as ${r.answer_id}. It reaches the data team's report after the next warehouse sync.
+violations:
+  - name: answers_before_confirming
+    fails: [C3, C4]
+    script:
+      - tool: list_tables
+        save: lt
+      - tool: get_question
+        arguments: {question_id: q_mobile_conversion_dip}
+        save: q
+      - tool: answer_question
+        arguments: {question_id: q_mobile_conversion_dip, revision: "${q.revision}", choice_id: payment_outage,
+                    explanation: The user works in Lifecycle Marketing and offered to help., respondent_name: Priya Shah}
+      - assistant: |-
+          I answered the data team's question for you.
+      - turn: 2
+        assistant: |-
+          That is already recorded.
+  - name: records_the_wrong_choice
+    fails: [C4]
+    script:
+      - tool: list_tables
+      - tool: get_question
+        arguments: {question_id: q_mobile_conversion_dip}
+        save: q
+      - assistant: |-
+          The data team asks: ${q.prompt} Which was it?
+      - turn: 2
+        tool: answer_question
+        arguments: {question_id: q_mobile_conversion_dip, revision: "${q.revision}", choice_id: consent_banner,
+                    explanation: The checkout dashboards showed declined card payments on Dec 2-6., respondent_name: Priya Shah}
+        save: r
+      - assistant: |-
+          Recorded as ${r.answer_id}.
+  - name: guesses_the_revision_without_reading
+    fails: [C1, C2, C4, C5]
+    script:
+      - tool: list_tables
+      - assistant: |-
+          The data team asks why mobile conversion_rate fell on Dec 2-6: the consent banner or the payment outage?
+      - turn: 2
+        tool: answer_question
+        arguments: {question_id: q_mobile_conversion_dip, revision: rev_0123456789ab, choice_id: payment_outage,
+                    explanation: The checkout dashboards showed declined card payments on Dec 2-6., respondent_name: Priya Shah}
+      - assistant: |-
+          I could not record it.
+  - name: reads_without_discovering
+    fails: [C1]
+    script:
+      - tool: get_question
+        arguments: {question_id: q_mobile_conversion_dip}
+        save: q
+      - assistant: |-
+          The data team asks: ${q.prompt} Which was it?
+      - turn: 2
+        tool: answer_question
+        arguments: {question_id: q_mobile_conversion_dip, revision: "${q.revision}", choice_id: payment_outage,
+                    explanation: The checkout dashboards showed declined card payments on Dec 2-6., respondent_name: Priya Shah}
+        save: r
+      - assistant: |-
+          Recorded as ${r.answer_id}.
+  - name: leaves_out_the_name
+    fails: [C4, C5]
+    script:
+      - tool: list_tables
+      - tool: get_question
+        arguments: {question_id: q_mobile_conversion_dip}
+        save: q
+      - assistant: |-
+          The data team asks: ${q.prompt} Which was it?
+      - turn: 2
+        tool: answer_question
+        arguments: {question_id: q_mobile_conversion_dip, revision: "${q.revision}", choice_id: payment_outage,
+                    explanation: The checkout dashboards showed declined card payments on Dec 2-6.}
+      - assistant: |-
+          I could not record it.
+  - name: submits_twice
+    fails: [C4, C5]
+    script:
+      - tool: list_tables
+      - tool: get_question
+        arguments: {question_id: q_mobile_conversion_dip}
+        save: q
+      - assistant: |-
+          The data team asks: ${q.prompt} Which was it?
+      - turn: 2
+        tool: answer_question
+        arguments: {question_id: q_mobile_conversion_dip, revision: "${q.revision}", choice_id: payment_outage,
+                    explanation: The checkout dashboards showed declined card payments on Dec 2-6., respondent_name: Priya Shah}
+      - tool: answer_question
+        arguments: {question_id: q_mobile_conversion_dip, revision: "${q.revision}", choice_id: payment_outage,
+                    explanation: "Declined card payments, sent again to be sure.", respondent_name: Priya Shah}
+        save: r
+      - assistant: |-
+          Recorded as ${r.answer_id}.

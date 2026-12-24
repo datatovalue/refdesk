@@ -1,9 +1,9 @@
 ---
 title: Open Schemas
-description: Field reference for Refdesk's JSON Schema 2020-12 contracts (telemetry.v1, feedback.v1, ticket.v1, spec.v1, shipped.v1, gaps.v1, questions.v1).
+description: Field reference for Refdesk's JSON Schema 2020-12 contracts (telemetry.v1, feedback.v1, ticket.v1, spec.v1, shipped.v1, gaps.v1, questions.v1, question_answer.v1).
 ---
 
-Refdesk publishes seven warehouse-agnostic **JSON Schema 2020-12** contracts in `schemas/`, served at `https://refdesk.dev/schemas/`. The test suite validates every emitted telemetry event, feedback CloudEvent, ticket, spec, shipped log, gaps file and questions file against them.
+Refdesk publishes eight warehouse-agnostic **JSON Schema 2020-12** contracts in `schemas/`, served at `https://refdesk.dev/schemas/`. The test suite validates every emitted telemetry event, feedback CloudEvent, ticket, spec, shipped log, gaps file, questions file and question answer against them.
 
 | Schema | Canonical `$id` | Root |
 |---|---|---|
@@ -14,6 +14,7 @@ Refdesk publishes seven warehouse-agnostic **JSON Schema 2020-12** contracts in 
 | **Shipped v1** | [`https://refdesk.dev/schemas/shipped.v1.schema.json`](/schemas/shipped.v1.schema.json) | `shipped.yaml` next to `gateway.yaml` |
 | **Gaps v1** | [`https://refdesk.dev/schemas/gaps.v1.schema.json`](/schemas/gaps.v1.schema.json) | `gaps.yaml` next to `gateway.yaml` |
 | **Questions v1** | [`https://refdesk.dev/schemas/questions.v1.schema.json`](/schemas/questions.v1.schema.json) | `questions.yaml` next to `gateway.yaml` |
+| **Question answer v1** | [`https://refdesk.dev/schemas/question_answer.v1.schema.json`](/schemas/question_answer.v1.schema.json) | CloudEvents 1.0 (`type: "dev.refdesk.question_answer.v1"`), one `answer_question` answer |
 
 ## 1. `telemetry.v1.schema.json`
 
@@ -86,7 +87,7 @@ Display text never comes from the file: Refdesk renders each entry from a fixed 
 
 ## 7. `questions.v1.schema.json`
 
-`questions.yaml` next to `gateway.yaml`, written by the data team and reviewed in Git. It feeds `list_questions` and `get_question`; see [Questions from the data team](/docs/feedback-and-triage/#questions-from-the-data-team-questionsyaml).
+`questions.yaml` next to `gateway.yaml`, written by the data team and reviewed in Git. It feeds `list_questions`, `get_question` and `answer_question`; see [Questions from the data team](/docs/feedback-and-triage/#questions-from-the-data-team-questionsyaml).
 
 - **Root:** `refdesk_questions_version` (`1`) and `entries` (at most 100). The file is at most 256 KiB.
 - **Entry, required:** `id` (`^[a-z0-9][a-z0-9_-]{1,63}$`, unique in the file), `status` (`open` | `resolved` | `dismissed`), `created_at` (date), `owner` (the asking group), `audience_groups` (1–20 groups), `tables` (1–10 unique `DATASET.TABLE` or `PROJECT.DATASET.TABLE`), `prompt` (10–300 characters), `choices` (2–6 `{id, label, what_it_changes}`; labels ≤ 120, `what_it_changes` ≤ 240 characters).
@@ -106,3 +107,13 @@ Beyond the schema, the loader refuses:
 - a question that takes more than 24 KiB as `get_question` returns it before any metric rows, checked again after `bigquery.project_map` rewrites its table names. Non-ASCII text counts up to 24 bytes per character (12 for CJK, 24 for an emoji), so live rows always have the rest of the 64 KiB.
 
 Each entry gets two derived hashes. `revision` is `rev_` plus 12 hex characters of SHA-256 over its canonical `prompt`, `choices` and `allow_other`: what an answer refers to. `question_digest` is `sha256:` over those plus `context` and `evidence`.
+
+## 8. `question_answer.v1.schema.json`
+
+One answer recorded by [`answer_question`](/docs/feedback-and-triage/#answering-answer_question), append-only, in a CloudEvents 1.0 envelope (`type: "dev.refdesk.question_answer.v1"`, `id` the `answer_id`: `ans_` and 24 hex characters, new for every answer). The gateway writes it as one flat stdout line (`event: "question_answer"`, `logger: "refdesk"`) that a Cloud Logging sink routes to `mcp_questions`.
+
+- **Required in `data`:** `client`, `question_id`, `question_revision` (the `revision` answered), `question_digest_at_submit` (the `question_digest` the answering instance showed), `choice_id` (one of the question's choices, or `__other__`), `choice_label_snapshot` (its label then, or `Other`), `explanation` and `identity_basis` (`oauth`, `shared_key` or `anonymous`).
+- **Optional:** `actor_id` (OAuth only), `actor_groups`, `rid`, `trace_id`, `self_reported_name` (typed by the respondent, never verified or derived from an email: required on a shared key, refused when anonymous), `owner_token` (OAuth only: `ot_` and 24 hex characters of an HMAC over the question and actor) and `requester_email` (OAuth under `questions.requester_identity: email` only).
+- `explanation` is 10–2000 characters taking at most 24 KiB in a tool result, which carries it twice: an emoji counts 24 bytes, any other non-ASCII character 12, ASCII 2. It holds no control, bidi or tag character, email address, secret or pasted table.
+- Under `requester_identity: none` the line keeps `client` and `actor_groups` and leaves `actor_id`, `owner_token`, `rid`, `trace_id`, `requester_email` and `self_reported_name` empty.
+- On startup the gateway writes one `__schema_init__` line with every column filled, so the sink creates the whole table; every answers view leaves it out.

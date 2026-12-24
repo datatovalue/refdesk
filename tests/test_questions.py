@@ -74,6 +74,8 @@ RESOLUTION = {
     "changed_refs": ["contracts/commerce/orders_daily.odcs.yaml"],
 }
 SUMMARY_FIELDS = {"id", "status", "revision", "created_at", "prompt", "who_can_answer", "issue", "issue_url"}
+ANSWER_FIELDS = {"answers_status", "runtime_state", "answer_count", "caller_has_answered"}  # the live answer state
+ANSWERS_VIEW = "v_question_answers_public"  # the read-back view every answers read names
 THIRD_METRIC = {
     "id": "zz_weekly_revenue", "title": "Weekly net revenue for country ZZ", "metric": "net_revenue",
     "start_date": "2026-09-28", "end_date": "2026-10-11", "date_grain": "week",
@@ -346,6 +348,7 @@ class Scripted:
         self.dry_kwargs: list[dict[str, Any]] = []
         self.metadata_kwargs: list[dict[str, Any]] = []
         self.jobs: list[SimpleNamespace] = []
+        self.answer_reads: list[str] = []
         self.lock = threading.Lock()
 
     def query(self, sql, job_config=None, **kwargs):
@@ -355,6 +358,9 @@ class Scripted:
             _slow_call(self.dry_delay, kwargs.get("timeout"))
             dry = self.inner.query(sql, job_config=job_config)
             return dry if self.scanned is None else _Proxy(dry, total_bytes_processed=self.scanned)
+        if ANSWERS_VIEW in sql:  # the answers read-back is its own capped job, outside the evidence script
+            self.answer_reads.append(sql)
+            return self.inner.query(sql, job_config=job_config)
         with self.lock:
             index = len(self.jobs)
             record = SimpleNamespace(sql=sql, config=job_config, kwargs=kwargs, start=time.monotonic(), end=None,
@@ -429,7 +435,9 @@ class _ShortFirstPage(Scripted):
 
     def query(self, sql, job_config=None, **kwargs):
         job = super().query(sql, job_config=job_config, **kwargs)
-        return job if job_config is not None and job_config.dry_run else _ShortFirstPageJob(job, self.client)
+        if (job_config is not None and job_config.dry_run) or ANSWERS_VIEW in sql:
+            return job
+        return _ShortFirstPageJob(job, self.client)
 
 
 def statuses(result: dict[str, Any]) -> list[tuple[str, str | None]]:
@@ -731,7 +739,7 @@ def test_list_questions_filters_by_status_and_the_resolved_window(tmp_path, froz
         assert [s["id"] for s in rt.list_questions("all")] == [QID, "q_recent", "q_dropped"]
         assert rt.get_question("q_old", run_evidence=False)["resolution"] == {**RESOLUTION, "decided_at": "2026-08-01"}
         open_summary = rt.list_questions()[0]
-        assert set(open_summary) == SUMMARY_FIELDS  # no answer counts
+        assert set(open_summary) == SUMMARY_FIELDS | ANSWER_FIELDS
         assert open_summary["issue_url"] == f"https://github.com/{ISSUE_REPO}/issues/112"
         with pytest.raises(ToolError):
             rt.list_questions("closed")
@@ -758,7 +766,7 @@ def test_list_questions_pages_with_a_cursor_bound_to_status_and_caller(tmp_path,
             reply = wire.call("list_questions", {"cursor": cursor} if cursor else {})
             content = structured(reply)
             assert result_bytes(reply.message["result"]) <= MAX_RESULT_BYTES
-            assert all(set(item) <= SUMMARY_FIELDS for item in content["questions"])  # no answer counts
+            assert all(set(item) <= SUMMARY_FIELDS | ANSWER_FIELDS for item in content["questions"])
             seen += [item["id"] for item in content["questions"]]
             pages += 1
             cursor = content.get("next_cursor") or ""
@@ -856,16 +864,16 @@ def test_evidence_never_leads_or_joins_an_in_flight_query(tmp_path, wh):
 
 def test_evidence_takes_one_throttle_unit(tmp_path, wh):
     cfg = load(tmp_path, three_metrics())
-    cfg = dataclasses.replace(cfg, limits=dataclasses.replace(cfg.limits, actor_requests_per_minute=2))
+    cfg = dataclasses.replace(cfg, limits=dataclasses.replace(cfg.limits, actor_requests_per_minute=3))
     bq = Scripted(wh)
     rt = GatewayRuntime(cfg, bq_client=bq)
     with as_caller(MARKETING):
-        for _ in range(3):
+        for _ in range(3):  # the first reads the answers summary (one unit); the others use its cache
             assert rt.get_question(QID, run_evidence=False)["evidence_status"] == "not_requested"
         assert statuses(rt.get_question(QID)) == [("ok", None)] * 3  # three metrics, one unit
-        assert rt.run_metric("net_revenue", "2026-10-01", "2026-10-07")["value"] is not None  # the second unit
+        assert rt.run_metric("net_revenue", "2026-10-01", "2026-10-07")["value"] is not None  # the third unit
         for call in (lambda: rt.run_metric("net_revenue", "2026-10-01", "2026-10-07"), lambda: rt.get_question(QID)):
-            with pytest.raises(ToolError, match=r"^Rate limit: this server allows 2 queries per minute"):
+            with pytest.raises(ToolError, match=r"^Rate limit: this server allows 3 queries per minute"):
                 call()
         assert rt.get_question(QID, run_evidence=False)["evidence_status"] == "not_requested"
     assert len(bq.jobs) == 4
@@ -941,17 +949,18 @@ def test_selectors_scope_the_question_tools(version):
     bq = FakeBQClient(rows=[], referenced_tables=[ORDERS_REF])
     with http_gateway(acme, bq) as gw:
         read_only = Wire(gw.client, version, query="?read_only=true").tool_names()
-        assert {"list_questions", "get_question"} <= set(read_only) and "report_feedback" not in read_only
+        assert {"list_questions", "get_question"} <= set(read_only)
+        assert "report_feedback" not in read_only and "answer_question" not in read_only
         tools = Wire(gw.client, version).result("tools/list")["tools"]
         hints = {t["name"]: t.get("annotations", {}).get("readOnlyHint") for t in tools}
-        assert hints["list_questions"] is True and hints["get_question"] is True
+        assert hints["list_questions"] is True and hints["get_question"] is True and hints["answer_question"] is False
         scoped = Wire(gw.client, version, query="?toolsets=questions")
-        assert scoped.tool_names() == ["list_questions", "get_question"]
+        assert scoped.tool_names() == ["list_questions", "get_question", "answer_question"]
         content = structured(scoped.call("get_question", {"question_id": QID}))
         assert content["evidence_status"] == "skipped_by_selector"
         assert [m["id"] for m in content["evidence"]["metrics"]] == ["zz_daily_revenue", "total_daily_revenue"]
         assert all("status" not in m for m in content["evidence"]["metrics"])
-        assert bq.job_configs == [] and bq.executed_sql == []
+        assert [sql for _, sql in bq.executed_sql if ANSWERS_VIEW not in sql] == []  # no metric ran
         assert [item["id"] for item in structured(scoped.call("list_questions"))["questions"]] == [QID]
 
 
@@ -1010,6 +1019,39 @@ def test_evidence_events_are_not_demand_in_the_views(wh):
     friction = {r["actor_id"]: r for r in _view(wh, f"SELECT * FROM {TELEMETRY}.v_friction_sessions`")}
     assert friction["actor-friction"]["failure_count"] == 2
     assert "actor-evidence-friction" not in friction
+
+
+def test_a_throttled_list_questions_is_neither_a_gap_nor_friction_in_the_views(tmp_path, wh, events):
+    """list_questions refused by actor_requests_per_minute logs query_rejected with question_id `list_questions`
+    (schema-valid), so v_metric_and_table_gaps and v_friction_sessions leave it out; an ordinary run_query refusal
+    still counts in both."""
+    cfg = load(tmp_path)
+    cfg = dataclasses.replace(
+        cfg, limits=dataclasses.replace(cfg.limits, actor_requests_per_minute=1),
+        questions_config=dataclasses.replace(cfg.questions_config, read_cache_s=0),  # every call reads, and is charged
+    )
+    rt = GatewayRuntime(cfg, bq_client=Scripted(wh))
+    reader, querier = "a_" + "1" * 32, "a_" + "2" * 32
+    with as_caller(MARKETING, actor=reader):
+        rt.list_questions()
+        for _ in range(2):
+            with pytest.raises(ToolError, match=r"^Rate limit"):
+                rt.list_questions()
+    with as_caller(MARKETING, actor=querier):
+        rt.run_query(f"SELECT order_date FROM {ORDERS} WHERE order_date = '2026-10-01' LIMIT 1")
+        for _ in range(2):
+            with pytest.raises(ToolError, match=r"^Rate limit"):
+                rt.run_query(f"SELECT order_date FROM {ORDERS} WHERE order_date = '2026-10-01' LIMIT 1")
+    rejected = [event for event in events if event["event"] == "query_rejected"]
+    assert sorted((e["actor_id"], e.get("tool"), e.get("question_id")) for e in rejected) == [
+        (reader, "list_questions", "list_questions")] * 2 + [(querier, None, None)] * 2
+    for n, event in enumerate(rejected, 1):
+        valid_telemetry(event)
+        _insert(wh, n, event, question=False)
+    gaps = _view(wh, f"SELECT * FROM {TELEMETRY}.v_metric_and_table_gaps` WHERE event = 'query_rejected'")
+    assert [(row["attempts"], row["unique_actors"]) for row in gaps] == [(2, 1)]  # the run_query refusals alone
+    friction = _view(wh, f"SELECT * FROM {TELEMETRY}.v_friction_sessions`")
+    assert [(row["actor_id"], row["failure_count"]) for row in friction] == [(querier, 2)]
 
 
 # --- refdesk inspect --------------------------------------------------------------------------------------------

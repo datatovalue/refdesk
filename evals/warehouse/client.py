@@ -356,6 +356,8 @@ class LocalBigQueryClient:
             default_dataset=None, location=self.location,
         )
         key = (self.project, view.dataset, view.table_id)
+        # A view dataset no sink writes (mcp_questions_read) has no raw table to create its schema.
+        self._con.execute(f"CREATE SCHEMA IF NOT EXISTS {seed.quote(self.project, view.dataset)}")
         self._con.execute(f"CREATE VIEW {seed.quote(*key)} AS {prepared.duck_sql}")
         described = self._con.execute(f"DESCRIBE {seed.quote(*key)}").fetchall()
         annotated = prepared.output_types or ()

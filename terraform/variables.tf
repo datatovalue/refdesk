@@ -347,7 +347,7 @@ variable "alert_emails" {
 }
 
 variable "triage_viewers" {
-  description = "IAM members (e.g. user:analyst@example.com) granted read-only monitoring on mcp_telemetry, mcp_feedback, and JOBS."
+  description = "IAM members (e.g. user:analyst@example.com) granted read-only monitoring on mcp_telemetry, mcp_feedback, and JOBS, and with enable_questions read on mcp_questions (user:, serviceAccount: or group: members only)."
   type        = set(string)
   default     = []
 }
@@ -360,6 +360,18 @@ variable "grant_triage_metadata_viewer" {
 
 variable "create_ri_views" {
   description = "Create the telemetry and feedback BigQuery views after the first smoke-test log event creates run_googleapis_com_stdout in each sink dataset."
+  type        = bool
+  default     = false
+}
+
+variable "enable_questions" {
+  description = "Stage 1 of data-team questions: create mcp_questions (private answers) and mcp_questions_read, the log sink routing event question_answer into mcp_questions, its grants (sink writer, triage_viewers read), and the gateway's read on mcp_questions_read only."
+  type        = bool
+  default     = false
+}
+
+variable "create_question_views" {
+  description = "Stage 2 of data-team questions, after the gateway with questions.yaml has started once (its __schema_init__ record creates the sink table): create the four answers views and authorize v_question_answers_public on mcp_questions. Takes effect only with enable_questions."
   type        = bool
   default     = false
 }

@@ -81,10 +81,12 @@ GATEWAY_PROFILES = {
 }
 GATEWAY_TOOLS = (
     "list_tables", "describe_table", "gateway_context", "list_metrics", "get_metric", "get_concept", "run_query",
-    "run_metric", "list_questions", "get_question", "report_feedback",
+    "run_metric", "list_questions", "get_question", "answer_question", "report_feedback",
 )
 # Tools a profile registers only when its configuration asks for them.
-OPTIONAL_GATEWAY_TOOLS = ("run_query", "run_metric", "list_questions", "get_question", "report_feedback")
+OPTIONAL_GATEWAY_TOOLS = (
+    "run_query", "run_metric", "list_questions", "get_question", "answer_question", "report_feedback",
+)
 TRIAGE_TOOLS = (
     "list_feedback_inbox", "get_gap_summary", "synthesize_ticket", "list_dashboard_candidates", "list_demand_clusters",
     "draft_cluster_spec", "preview_spec_issue", "create_spec_issue",
@@ -106,6 +108,10 @@ VALID_ARGS = {
     "run_metric": {"metric_id": "net_revenue", "start_date": "2026-11-01", "end_date": "2026-11-30"},
     "list_questions": {"status": "open"},
     "get_question": {"question_id": "q_orders_zz_country_spike", "run_evidence": False},
+    "answer_question": {
+        "question_id": "q_orders_zz_country_spike", "revision": "rev_d66839ca9818", "choice_id": "geoip_bug_backfill",
+        "explanation": "Edge ops rolled back a truncated GeoIP table on Oct 13.", "respondent_name": "Web Ops",
+    },
     "report_feedback": {"kind": "data_gap", "summary": "Weekly net revenue by marketing channel is missing."},
     "list_feedback_inbox": {"days": 7, "limit": 5},
     "get_gap_summary": {"days": 7, "limit": 5},
@@ -125,7 +131,7 @@ RUNTIME_ENTRYPOINTS = {
     "list_tables": "table_catalog", **{
         name: name for name in (
             "describe_table", "gateway_context", "list_metrics", "get_metric", "get_concept", "run_query",
-            "run_metric", "list_questions", "get_question", "report_feedback",
+            "run_metric", "list_questions", "get_question", "answer_question", "report_feedback",
         )
     },
 }
@@ -366,6 +372,7 @@ def surface(request, monkeypatch, triage_processes) -> Surface:
         "run_metric": any(metric.executable for metric in config.metrics),
         "list_questions": bool(config.questions),
         "get_question": bool(config.questions),
+        "answer_question": bool(config.questions),
         "report_feedback": config.feedback.enabled,
     }
     tools = tuple(name for name in GATEWAY_TOOLS if registered.get(name, True))

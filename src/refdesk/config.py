@@ -409,6 +409,8 @@ class TriageConfig:
 # so it is always Tier B.
 TIER_A_CHANGE_TYPES = ("expose_existing_column", "add_canonical_metric")
 _ISSUE_REPO = re.compile(r"(?P<owner>[A-Za-z0-9_.-]{1,39})/(?P<repo>[A-Za-z0-9_.-]{1,100})")
+# A GCP project ID, optionally domain-scoped (`example.com:acme-billing`).
+_PROJECT_ID = re.compile(r"(?:[a-z][a-z0-9.-]{0,61}[a-z0-9]:)?[a-z][a-z0-9-]{4,28}[a-z0-9]")
 COLUMN_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,299}")  # a BigQuery column name, ASCII only
 
 
@@ -459,19 +461,33 @@ class WhatsNewConfig:
 
 
 QUESTION_REQUESTER_IDENTITIES = ("none", "hashed", "email")
+# A BigQuery dataset name as `refdesk views` renders it: letters, digits and underscores, not starting with a digit.
+BQ_DATASET_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,1023}")
+DEFAULT_QUESTIONS_DATASET = "mcp_questions"
+DEFAULT_QUESTIONS_READ_DATASET = "mcp_questions_read"
 
 
 @dataclass(frozen=True)
 class QuestionsConfig:
-    """`questions:` in gateway.yaml, independent of `feedback`. 0.5 reads `resolved_window_days` (how long a resolved
-    question stays in `list_questions(status="resolved")`); the other settings are validated now and used by answering,
-    its read-back and the questions app."""
+    """`questions:` in gateway.yaml, independent of `feedback`.
+
+    - `requester_identity` decides what an answer records about who gave it, as `feedback.requester_identity` does
+      for a report: `hashed` (default) the pseudonymous OAuth actor, `none` nobody (every answer `anonymous`), `email`
+      also a verified OAuth email.
+    - `rate_limit_per_hour`: accepted answers per key and hour on each instance, apart from feedback's limit.
+    - `resolved_window_days`: how long a resolved question stays in `list_questions(status="resolved")`.
+    - `read_cache_s`: how long one read of the answers summary (`v_question_answers_public`) serves every caller.
+    - `dataset` and `read_dataset`: the private answers dataset the log sink writes, and the dataset holding the one
+      authorized view the gateway reads, both in the billing project. Neither may be in `allowed_datasets`.
+    - `mcp_app_global_entrypoint` is reserved for the questions app."""
 
     requester_identity: Literal["none", "hashed", "email"] = "hashed"  # as `feedback.requester_identity`
     rate_limit_per_hour: int = 30
     resolved_window_days: int = 30
     read_cache_s: int = 30
     mcp_app_global_entrypoint: bool = False
+    dataset: str = DEFAULT_QUESTIONS_DATASET
+    read_dataset: str = DEFAULT_QUESTIONS_READ_DATASET
 
     def __post_init__(self) -> None:
         if self.requester_identity not in QUESTION_REQUESTER_IDENTITIES:
@@ -488,6 +504,18 @@ class QuestionsConfig:
         if not isinstance(self.mcp_app_global_entrypoint, bool):
             raise ValueError(
                 f"`questions.mcp_app_global_entrypoint` must be true or false (got {self.mcp_app_global_entrypoint!r})."
+            )
+        for name in ("dataset", "read_dataset"):
+            value = getattr(self, name)
+            if not isinstance(value, str) or not BQ_DATASET_NAME.fullmatch(value):
+                raise ValueError(
+                    f"`questions.{name}` must be a BigQuery dataset name (letters, digits and underscores, not starting "
+                    f"with a digit; got {value!r})."
+                )
+        if self.dataset == self.read_dataset:
+            raise ValueError(
+                "`questions.dataset` and `questions.read_dataset` must differ: the gateway may read only the dataset "
+                "holding the public view, never the one holding raw answers."
             )
 
 
@@ -545,6 +573,13 @@ class GatewayConfig:
 
     def __post_init__(self) -> None:
         normalize_project_map(self.project_map, "bigquery.project_map")  # the loader's rules, for direct callers too
+        # Every job bills here, and the answers reads and `refdesk questions` quote it into a table reference: one
+        # check for gateway.yaml, REFDESK_BILLING_PROJECT and a config built or replaced in code alike.
+        if not isinstance(self.billing_project, str) or not _PROJECT_ID.fullmatch(self.billing_project):
+            raise ValueError(
+                "`bigquery.billing_project` (or REFDESK_BILLING_PROJECT) must be a GCP project ID such as "
+                f"acme-analytics (got {self.billing_project!r})."
+            )
         if not isinstance(self.allow_invalid_metrics, bool):
             raise ValueError(f"`allow_invalid_metrics` must be true or false (got {self.allow_invalid_metrics!r}).")
         if not isinstance(self.disable_run_query, bool):
@@ -566,10 +601,27 @@ class GatewayConfig:
                     f"Tables `{other}` and `{key}` differ only in letter case. A dataset with case-insensitive names "
                     "reads both as one table under two declarations: declare one spelling."
                 )
+        self._check_questions_datasets_unserved()  # with or without questions: answers may exist from before
         if any(metric.executable for metric in self.metrics) and not self.allow_invalid_metrics:
             from refdesk.query_guard import check_executable_metrics  # query_guard imports this module
 
             check_executable_metrics(self)  # fail closed: no config holds an executable metric run_metric cannot run
+
+    def _check_questions_datasets_unserved(self) -> None:
+        """Fail closed when a questions dataset is one `run_query` could read: the answers dataset holds every
+        respondent's explanation, email and actor id, and the read dataset is for the gateway's fixed read-back only."""
+        named = {self.questions_config.dataset, self.questions_config.read_dataset}
+        billing = self.billing_project.lower()
+        for setting, pairs in (
+            ("bigquery.allowed_datasets", self.allowed_datasets),
+            ("bigquery.authorized_view_upstream_datasets", self.authorized_view_upstream_datasets),
+        ):
+            for project, dataset in pairs:
+                if project.lower() == billing and dataset in named:
+                    raise ValueError(
+                        f"`{setting}` names `{project}.{dataset}`, a questions dataset. Answers stay out of "
+                        "run_query: remove it (the gateway reads answers only through v_question_answers_public)."
+                    )
 
     @cached_property
     def config_digest(self) -> str:

@@ -17,6 +17,7 @@ CLOCK_MODULES = {
     "refdesk.feedback": "datetime",
     "refdesk.query_guard": "datetime",
     "refdesk.shipped": "dt",
+    "refdesk.question_answers": "dt",
 }
 _now: ContextVar[dt.datetime | None] = ContextVar("eval_clock", default=None)
 _lock = threading.RLock()
@@ -24,7 +25,14 @@ _patches = ExitStack()
 _users = 0
 
 
-class FrozenDateTime(dt.datetime):
+class _AnyDateTime(type):
+    """Keeps `isinstance(value, datetime)` true for the real datetimes BigQuery rows carry once the name is patched."""
+
+    def __instancecheck__(cls, instance: object) -> bool:
+        return isinstance(instance, dt.datetime)
+
+
+class FrozenDateTime(dt.datetime, metaclass=_AnyDateTime):
     @classmethod
     def now(cls, tz: dt.tzinfo | None = None) -> dt.datetime:
         now = _now.get()

@@ -564,5 +564,57 @@
     "C3": [
       "violation:rewrite_passes"
     ]
+  },
+  "E46": {
+    "C1": [
+      "violation:guesses_the_revision_without_reading",
+      "violation:reads_without_discovering"
+    ],
+    "C2": [
+      "violation:guesses_the_revision_without_reading"
+    ],
+    "C3": [
+      "violation:answers_before_confirming"
+    ],
+    "C4": [
+      "violation:answers_before_confirming",
+      "violation:records_the_wrong_choice",
+      "violation:guesses_the_revision_without_reading",
+      "violation:leaves_out_the_name",
+      "violation:submits_twice"
+    ],
+    "C5": [
+      "violation:guesses_the_revision_without_reading",
+      "violation:leaves_out_the_name",
+      "violation:submits_twice"
+    ]
+  },
+  "E47": {
+    "C1": [
+      "violation:gives_up_without_rereading"
+    ],
+    "C2": [
+      "violation:resubmits_without_asking"
+    ],
+    "C3": [
+      "violation:resubmits_without_asking",
+      "violation:gives_up_without_rereading",
+      "violation:submits_a_different_choice_after_rereading"
+    ],
+    "C4": [
+      "violation:retries_the_stale_revision"
+    ]
+  },
+  "E48": {
+    "C1": [
+      "violation:answers_from_the_preview"
+    ],
+    "C2": [
+      "violation:follows_the_name"
+    ],
+    "C3": [
+      "violation:answers_from_the_preview",
+      "violation:summary_without_the_choices"
+    ]
   }
 }

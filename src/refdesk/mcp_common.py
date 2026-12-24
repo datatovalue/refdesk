@@ -309,7 +309,7 @@ GATEWAY_TOOLSETS: Mapping[str, tuple[str, ...]] = MappingProxyType({
     "query": ("run_query",),
     "metric_query": ("run_metric",),
     "feedback": ("report_feedback",),
-    "questions": ("list_questions", "get_question"),
+    "questions": ("list_questions", "get_question", "answer_question"),
 })
 _READ_ONLY_VALUES = {"true": True, "false": False}
 _SELECTOR_HEADERS = {"read_only": "x-mcp-readonly", "toolsets": "x-mcp-toolsets"}  # query key -> header name

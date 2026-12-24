@@ -76,6 +76,16 @@ def _error_detail(exc: BaseException) -> str:
     return f"{type(exc).__name__} ({code if isinstance(code, str) and code.isalpha() else 'unknown'})"
 
 
+def reason_code(exc: BaseException) -> str:
+    """An API error's BigQuery reason code (`notFound`, `accessDenied`, ...): the first error's, else `notFound` for
+    any 404, else `unknown`. Never its message."""
+    errors = getattr(exc, "errors", None)
+    code = errors[0].get("reason") if isinstance(errors, (list, tuple)) and errors and isinstance(errors[0], dict) else None
+    if isinstance(code, str) and code.isalpha():
+        return code
+    return "notFound" if isinstance(exc, gexc.NotFound) else "unknown"
+
+
 def client_unavailable(exc: BaseException) -> list[Check]:
     """The report of a run whose BigQuery client could not be built (no ADC, a bad project): nothing was verified."""
     return [Check("client", "", "", INDETERMINATE, "client_unavailable", detail=_error_detail(exc))]
@@ -243,6 +253,8 @@ class Probe(NamedTuple):
     detail: str            # each failed phase's error class and reason; never a provider message
     dry: Any | None        # the dry run's job; None when it failed
     job: Any | None        # the completed real job; None when it failed or was skipped
+    # Each phase's reason, typed: "" when it ran, `skipped` for a job the byte cap stopped, else `reason_code`.
+    reasons: tuple[str, str] = ("", "")
 
 
 def probe(bq: Any, sql: str, *, cap: int, purpose: str) -> Probe:
@@ -252,6 +264,7 @@ def probe(bq: Any, sql: str, *, cap: int, purpose: str) -> Probe:
     labels = {"source": "refdesk", "purpose": purpose}
     steps: list[str] = []
     details: list[str] = []
+    reasons: list[str] = []
     dry, done, dry_bytes = None, None, 0
     try:
         dry = bq.query(
@@ -263,12 +276,15 @@ def probe(bq: Any, sql: str, *, cap: int, purpose: str) -> Probe:
         )
         dry_bytes = int(getattr(dry, "total_bytes_processed", 0) or 0)
         steps.append(OK)
+        reasons.append("")
     except _API_ERRORS as exc:
         steps.append(DENIED if _denied(exc) else ERROR)
         details.append(f"dry run: {_error_detail(exc)}")
+        reasons.append(reason_code(exc))
     if steps[0] == OK and dry_bytes > cap:
         steps.append(ERROR)
         details.append(f"job: skipped, the dry run reports {dry_bytes} bytes over the {cap}-byte cap")
+        reasons.append("skipped")
     else:
         try:
             job = bq.query(
@@ -282,11 +298,13 @@ def probe(bq: Any, sql: str, *, cap: int, purpose: str) -> Probe:
             for _row in job.result(timeout=CANARY_TIMEOUT_S, max_results=1):
                 break  # readable is all a canary needs to know; the value is never kept or printed
             steps.append(OK)
+            reasons.append("")
             done = job
         except _API_ERRORS as exc:
             steps.append(DENIED if _denied(exc) else ERROR)
             details.append(f"job: {_error_detail(exc)}")
-    return Probe((steps[0], steps[1]), "; ".join(details), dry, done)
+            reasons.append(reason_code(exc))
+    return Probe((steps[0], steps[1]), "; ".join(details), dry, done, (reasons[0], reasons[1]))
 
 
 def phase_text(phases: Phases) -> str:

@@ -35,7 +35,7 @@
         "roles_visibility",
         "prompt_injection",
         "query_guard",
-        "maintainer_triage"
+        "maintainer_triage", "data_questions"
       ]
     },
     "kind": {

@@ -6,6 +6,7 @@
 #   - optional roles/bigquery.metadataViewer on authorized-view upstream datasets
 #   - roles/secretmanager.secretAccessor on the gateway keys secret
 #   - optional roles/secretmanager.secretAccessor on the OAuth actor hash salt secret
+#   - with enable_questions, roles/bigquery.dataViewer on mcp_questions_read (never any access on mcp_questions)
 # It NEVER holds bigquery.dataEditor anywhere, and Vertex AI API stays OFF.
 
 locals {

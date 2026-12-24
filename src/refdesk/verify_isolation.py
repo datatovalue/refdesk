@@ -25,6 +25,21 @@ check: isolation holds without `roles/bigquery.metadataViewer`, but `run_query` 
 `data_as_of_utc` for views over a table whose metadata is refused. `datasets.get` reads the dataset's metadata only,
 so its refusal says table freshness could not be verified, not that it will be missing.
 
+With data-team questions configured (or `--check-questions`, or `--require-question-views`), the answers storage is
+checked too (`question_checks`, kind `questions`):
+
+- config: neither `questions.dataset` nor `questions.read_dataset` is in `allowed_datasets` or
+  `authorized_view_upstream_datasets` (FAIL `questions_dataset_served`).
+- read view: `v_question_answers_public` in the read dataset must be readable (dry run and job, cache off), the
+  gateway's only answers read; denied is FAIL `answers_view_unreadable`. Not found in both phases is a warning that
+  Terraform Stage 2 (`create_question_views`) is pending, never a check, so a Stage 1 deployment can still pass; with
+  `--require-question-views` it is FAIL `answers_view_missing`. Each phase's reason is kept apart, so a dry run's
+  `notFound` beside a job's denial is judged as a denial, never as Stage 2 pending.
+- denied: the raw sink table, `v_question_answers`, `v_question_answers_latest` and `v_question_respondents` in the
+  answers dataset must be denied in both phases (FAIL `answers_table_readable` when either runs).
+- gateway: the public view and each of those four through the gateway's guard must be refused, as for any underlying
+  table.
+
 No row value and no provider message is ever reported. Refdesk never changes a view, a table or an IAM binding.
 """
 from __future__ import annotations
@@ -39,6 +54,7 @@ from sqlglot import exp
 
 from refdesk.config import GatewayConfig, TableSpec, dataset_key
 from refdesk.policy import PolicyEngine
+from refdesk.question_answers import PUBLIC_VIEW
 from refdesk.query_guard import (
     DryRunFacts,
     QueryRejected,
@@ -81,6 +97,17 @@ UPSTREAM_DATASET_METADATA_DENIED = (
     "table freshness (data_as_of_utc) could not be verified. Grant roles/bigquery.metadataViewer on {name} (no row-read "
     "permission) if run_query and run_metric should report freshness timestamps for views over it."
 )
+QUESTIONS_STAGE_2_PENDING = (
+    "{view} does not exist yet, so answers read back as unavailable. Terraform Stage 2 is pending: after the gateway "
+    "has started once with enable_questions (its __schema_init__ record creates the sink table), apply "
+    "create_question_views = true, or run `refdesk views --include-questions` and authorize the view. Pass "
+    "--require-question-views to fail instead once Stage 2 should be done."
+)
+# The tables of the answers dataset the gateway's identity must never read: the sink table and the three private views.
+ANSWERS_SINK_TABLE = "run_googleapis_com_stdout"
+PRIVATE_ANSWER_TABLES = (
+    ANSWERS_SINK_TABLE, "v_question_answers", "v_question_answers_latest", "v_question_respondents",
+)
 UPSTREAM_METADATA_UNCHECKED = (
     "Could not check metadata access on upstream {name} ({detail}); if it is not readable, run_query and run_metric "
     "omit data_as_of_utc for authorized views."
@@ -89,7 +116,7 @@ UPSTREAM_METADATA_UNCHECKED = (
 
 @dataclass(frozen=True)
 class Check:
-    kind: str                # "view" | "direct" | "gateway" | "client"
+    kind: str                # "view" | "direct" | "gateway" | "questions" | "client"
     view: str                # the view a table was found behind; "" for a `--forbid-table` or a "client" finding
     table: str               # the table probed (the view itself for a "view" check); "" for a "client" finding
     status: str              # one of STATUSES
@@ -344,6 +371,61 @@ def verify_isolation(
             continue
         checks.extend(isolation("", key))
     return checks
+
+
+def question_checks(bq: Any, config: GatewayConfig, *, require_views: bool = False) -> tuple[list[Check], list[str]]:
+    """(checks, warnings) of the answers storage, as the module docstring lists them. Every real job is capped at
+    `limits.max_bytes_billed`, BigQuery's cache off.
+
+    The public view counts as missing (Stage 2 pending) only when both its dry run and its job report `notFound`:
+    then a warning, or with `require_views` a FAIL. Any other mix, a dry run's 404 beside a job's 403 included, is
+    judged on its phases as usual."""
+    settings, billing = config.questions_config, config.billing_project
+    engine = PolicyEngine(config)
+    cap = config.limits.max_bytes_billed
+    checks: list[Check] = []
+    served = [
+        f"{project}.{dataset}"
+        for project, dataset in (*config.allowed_datasets, *config.authorized_view_upstream_datasets)
+        if project.lower() == billing.lower() and dataset in (settings.dataset, settings.read_dataset)
+    ]
+    checks.append(
+        Check("questions", "", ", ".join(served), FAIL, "questions_dataset_served") if served else
+        Check("questions", "", f"{billing}.{settings.dataset}, {billing}.{settings.read_dataset}", PASS,
+              "questions_datasets_unserved")
+    )
+    warnings: list[str] = []
+    public: TableKey = (billing, settings.read_dataset, PUBLIC_VIEW)
+    result = probe(bq, probe_sql(public), cap=cap, purpose="verify_isolation")
+    missing = result.reasons == ("notFound", "notFound")
+    if missing and not require_views:
+        warnings.append(QUESTIONS_STAGE_2_PENDING.format(view=_fq(public)))
+    else:
+        if result.phases == (OK, OK):
+            status, reason = PASS, "answers_view_readable"
+        elif missing:
+            status, reason = FAIL, "answers_view_missing"
+        elif DENIED in result.phases:
+            status, reason = FAIL, "answers_view_unreadable"
+        else:
+            status, reason = INDETERMINATE, "probe_error"
+        checks.append(Check("questions", "", _fq(public), status, reason, outcome=phase_text(result.phases),
+                            detail=result.detail))
+    for name in PRIVATE_ANSWER_TABLES:
+        key: TableKey = (billing, settings.dataset, name)
+        result = probe(bq, probe_sql(key), cap=cap, purpose="verify_isolation")
+        if OK in result.phases:
+            status, reason = FAIL, "answers_table_readable"
+        elif result.phases == (DENIED, DENIED):
+            status, reason = PASS, "answers_table_denied"
+        else:
+            status, reason = INDETERMINATE, "probe_error"
+        checks.append(Check("questions", "", _fq(key), status, reason, outcome=phase_text(result.phases),
+                            detail=result.detail))
+    for key in (public, *((billing, settings.dataset, name) for name in PRIVATE_ANSWER_TABLES)):
+        g_status, g_reason, g_class, g_detail = gateway_verdict(config, engine, key)
+        checks.append(Check("gateway", "", _fq(key), g_status, g_reason, error_class=g_class, detail=g_detail))
+    return checks, warnings
 
 
 def upstream_metadata_warnings(bq: Any, config: GatewayConfig, checks: Sequence[Check]) -> list[str]:

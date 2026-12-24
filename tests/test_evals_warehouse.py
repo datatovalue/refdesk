@@ -50,6 +50,7 @@ VIEWS = {
     "v_events", "v_feedback", "v_adoption_daily", "v_feedback_inbox", "v_feedback_requesters", "v_friction_sessions",
     "v_metric_and_table_gaps", "v_recurring_queries", "v_demand_clusters",
 }
+QUESTION_VIEWS = {"v_question_answers", "v_question_answers_latest", "v_question_respondents", "v_question_answers_public"}
 
 
 @pytest.fixture(scope="module")
@@ -666,9 +667,10 @@ def test_a_derived_query_cte_does_not_hide_the_physical_table(wh):
 
 def test_all_terraform_views_install_in_dependency_order_and_run(wh):
     order = [v.key for v in wh.views]
-    assert set(order) == VIEWS and len(order) == 9
+    assert set(order) == VIEWS | QUESTION_VIEWS and len(order) == 13
     assert order.index("v_events") < order.index("v_recurring_queries") < order.index("v_demand_clusters")
     assert order.index("v_feedback") < order.index("v_feedback_inbox")
+    assert order.index("v_question_answers") < order.index("v_question_answers_latest") < order.index("v_question_respondents")
     for view in wh.views:
         assert run(wh, f"SELECT * FROM `acme-analytics-mcp.{view.dataset}.{view.table_id}`").total_rows >= 0
     assert wh.faults == []
@@ -852,10 +854,17 @@ CYCLE = "(SELECT 'x' FROM `${var.billing_project_id}.mcp_telemetry.v_adoption_da
     (lambda tf: _edit(tf / "views.tf", "JSON_VALUE(j, '$.client') AS client", "'${var.region}' AS client"),
      "unresolved Terraform template"),
     (lambda tf: _edit(tf / "views.tf", "JSON_VALUE(j, '$.client') AS client", CYCLE), "view dependency cycle"),
+    (lambda tf: _edit(tf / "views.tf", "  question_views_sql = {\n", "  question_views_sql = {\n" + ORPHAN.replace("v_orphan", "v_events")),
+     r"view definitions in two locals: \['v_events'\]"),
+    (lambda tf: _edit(tf / "views.tf", "query          = local.question_views_sql.v_question_respondents",
+                      "query          = local.question_views_sql.v_missing"), "references missing view definition 'v_missing'"),
+    (lambda tf: (tf / "extra.tf").write_text('locals {\n  stray = local.question_views_sql\n}\n'), "outside a view resource"),
+    (lambda tf: (tf / "extra.tf").write_text('locals {\n  question_views_sql = {\n' + ORPHAN + '  }\n}\n'),
+     "expected `question_views_sql` in at most one file"),
 ])
 def test_terraform_parse_fails_loudly(tmp_path, mutate, match):
     terraform = _terraform_copy(tmp_path)
-    assert len(sink.view_definitions("p", terraform)) == 9  # the unmodified copy parses
+    assert len(sink.view_definitions("p", terraform)) == 13  # the unmodified copy parses
     mutate(terraform)
     with pytest.raises(sink.TerraformParseError, match=match):
         sink.view_definitions("p", terraform)
@@ -906,8 +915,9 @@ def test_view_dependencies_resolve_every_table_spelling(tmp_path, spelling):
 
 def test_sink_routes_follow_the_log_sink_filters():
     routes = sink.sink_routes()
-    assert set(routes.values()) == {"mcp_telemetry", "mcp_feedback"}
+    assert set(routes.values()) == {"mcp_telemetry", "mcp_feedback", "mcp_questions"}
     assert routes["feedback"] == "mcp_feedback" and routes["query"] == routes["policy_denied"] == "mcp_telemetry"
+    assert routes["question_answer"] == "mcp_questions"
 
 
 # --- Faults ------------------------------------------------------------------------------------------------------

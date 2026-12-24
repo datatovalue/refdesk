@@ -27,7 +27,8 @@ current_session_id: contextvars.ContextVar[str] = contextvars.ContextVar("curren
 current_client: contextvars.ContextVar[str] = contextvars.ContextVar("current_client", default="unknown")
 current_actor_id: contextvars.ContextVar[str] = contextvars.ContextVar("current_actor_id", default="")
 current_actor_groups: contextvars.ContextVar[tuple[str, ...]] = contextvars.ContextVar("current_actor_groups", default=())
-# A verified OAuth email, set only when `feedback.requester_identity` is "email"; read only by report_feedback.
+# A verified OAuth email, set only when `feedback.requester_identity` or `questions.requester_identity` is "email";
+# read only by report_feedback and answer_question, each under its own setting.
 current_requester_email: contextvars.ContextVar[str] = contextvars.ContextVar("current_requester_email", default="")
 # The gateway tools this request may see and call, as narrowed by its selectors (`refdesk.auth`); None when it sent
 # none, which leaves every configured tool visible. Read it through `tool_visible`.

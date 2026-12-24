@@ -57,13 +57,13 @@ TOOLSETS = {
     "query": ("run_query",),
     "metric_query": ("run_metric",),
     "feedback": ("report_feedback",),
-    "questions": ("list_questions", "get_question"),
+    "questions": ("list_questions", "get_question", "answer_question"),
 }
 ALL_TOOLS = (
     "list_tables", "describe_table", "gateway_context", "list_metrics", "get_metric", "get_concept", "run_query",
-    "run_metric", "list_questions", "get_question", "report_feedback",
+    "run_metric", "list_questions", "get_question", "answer_question", "report_feedback",
 )
-READ_ONLY_TOOLS = ALL_TOOLS[:-1]
+READ_ONLY_TOOLS = tuple(tool for tool in ALL_TOOLS if tool not in ("answer_question", "report_feedback"))
 INVALID_SELECTOR = {
     "error": "invalid_selector",
     "allowed": {"read_only": ["true", "false"], "toolsets": ["catalog", "metrics", "concepts", "query", "metric_query", "feedback", "questions"]},
