@@ -746,6 +746,19 @@ def test_trim_removes_what_bigquery_trim_removes(wh):
     assert wh.faults == []
 
 
+@pytest.mark.parametrize("comment", ["-- a report's key\n", "/* it's */ ", "-- it's\n-- and it's\n-- still it's\n"])
+def test_an_apostrophe_in_a_comment_leaves_later_literals_alone(wh, comment):
+    # DuckDB 2.0 misreads a non-ASCII string literal after a block comment with an odd number of apostrophes; the
+    # harness writes DuckDB SQL without comments, so the views' comments cannot change what TRIM removes.
+    _insert_live(wh, {"event": "feedback", "feedback_id": "fb_00000000000c0de1", "client": "claude_ai",
+                      "kind": "data_gap", "urgency": "normal", "summary": "Comment parity case.",
+                      "missing_entity": "\xa0discount_code\u3000"}, "comment-parity")
+    sql = (f"{comment}WITH t AS ({comment}SELECT TRIM(missing_entity) AS x "
+           "FROM `acme-analytics-mcp.mcp_feedback.v_feedback` WHERE feedback_id = 'fb_00000000000c0de1') SELECT x FROM t")
+    assert rows(wh, sql) == [("discount_code",)]
+    assert wh.faults == []
+
+
 # The same report through the live writer (report_feedback -> sink -> v_demand_clusters) and through
 # `--feedback-json` (cluster_from_feedback). The live writer refuses what it could only store by changing the key.
 LIVE_AND_FILE_TABLES = [

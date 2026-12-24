@@ -270,12 +270,34 @@ def test_summaries_come_from_fixed_templates_over_identifiers():
     assert render_entry_summary(entry("other")) == (
         "A requested data change shipped for curated_mart.orders_daily, curated_mart.web_sessions_daily."
     )
+    assert render_entry_summary(entry("add_table")) == (
+        "A new table is available: curated_mart.orders_daily, curated_mart.web_sessions_daily."
+    )
+    assert render_entry_summary(entry("change_definition")) == (
+        "The definition of curated_mart.orders_daily, curated_mart.web_sessions_daily changed on 2026-12-17. "
+        "Read its description before you compare with older figures."
+    )
+
+
+def test_every_schema_change_type_has_a_fixed_template_and_reviewed_types_name_tables_only():
+    schema = load_schema("shipped.v1")["$defs"]["entry"]
+    assert set(shipped_module._SUMMARY) == set(schema["properties"]["change_type"]["enum"])
+    tables_only = next(rule for rule in schema["allOf"] if "enum" in rule["if"]["properties"]["change_type"])
+    assert tables_only["if"]["properties"]["change_type"]["enum"] == list(shipped_module.REVIEWED_CHANGE_TYPES)
+    assert shipped_module.REVIEWED_CHANGE_TYPES == ("add_table", "change_definition", "materialize_recurring_query", "other")
+    for kind in ("add_table", "change_definition"):
+        parse_shipped(_doc(_entry(1, change_type=kind)))
+        for field in ({"column": "channel"}, {"metric": "aov"}):
+            with pytest.raises(ValueError, match="shipped.yaml"):
+                parse_shipped(_doc(_entry(1, change_type=kind, **field)))
 
 
 def test_visible_entries_keeps_the_window_orders_newest_first_and_caps_after_filtering():
+    def distinct(n, days_ago):  # each on its own table, so no two announce the same change
+        return _entry(n, days_ago=days_ago, tables=[f"curated_mart.table_{n}"])
+
     entries = parse_shipped(_doc(
-        _entry(1, days_ago=15), _entry(2, days_ago=14), _entry(3, days_ago=0), _entry(4, days_ago=-1),
-        _entry(5, days_ago=3), _entry(6, days_ago=3), _entry(7, days_ago=1),
+        distinct(1, 15), distinct(2, 14), distinct(3, 0), distinct(4, -1), distinct(5, 3), distinct(6, 3), distinct(7, 1),
     ))
     seen = []
 
@@ -288,6 +310,86 @@ def test_visible_entries_keeps_the_window_orders_newest_first_and_caps_after_fil
     # position wins a same-day tie; the cap stops visibility checks early.
     assert [e.id for e in picked] == [_id(7), _id(6), _id(5)]
     assert seen == [_id(3), _id(7), _id(6), _id(5)]
+
+
+def test_duplicate_announcements_collapse_to_the_newest_before_the_cap():
+    entries = parse_shipped(_doc(
+        _entry(1, days_ago=4, change_type="add_table", tables=[SESSIONS]),
+        _entry(2, days_ago=3, change_type="add_table", tables=[ORDERS]),
+        _entry(3, days_ago=2, change_type="add_table", tables=[ORDERS]),            # repeats 2
+        _entry(4, days_ago=1, change_type="other", tables=[ORDERS, SESSIONS]),
+        _entry(5, days_ago=0, change_type="other", tables=[SESSIONS.upper(), ORDERS]),  # repeats 4: order and case
+        _entry(6, days_ago=5, change_type="change_definition", tables=[ORDERS]),
+        _entry(7, days_ago=6, change_type="change_definition", tables=[ORDERS]),   # another date: its own change
+    ))
+    checked = []
+
+    def is_visible(entry):
+        checked.append(entry.id)
+        return True
+
+    picked = visible_entries(entries, today=TODAY, cfg=WhatsNewConfig(max_age_days=14, max_entries=4), is_visible=is_visible)
+    # The repeats take no slot, so the older distinct deliveries 1 and 6 still fit under a cap of 4.
+    assert [e.id for e in picked] == [_id(5), _id(3), _id(1), _id(6)]
+    assert render_entry_summary(picked[0]) == "A requested data change shipped for CURATED_MART.WEB_SESSIONS_DAILY, curated_mart.orders_daily."
+    assert checked == [_id(5), _id(3), _id(1), _id(6)]  # a repeat of a shown entry is not even checked
+
+    everything = visible_entries(entries, today=TODAY, cfg=WhatsNewConfig(max_age_days=14, max_entries=50),
+                                 is_visible=lambda entry: True)
+    assert [e.id for e in everything] == [_id(5), _id(3), _id(1), _id(6), _id(7)]
+
+
+def test_a_hidden_entry_never_suppresses_a_visible_repeat():
+    entries = parse_shipped(_doc(_entry(1, days_ago=0, change_type="add_table"), _entry(2, days_ago=1, change_type="add_table")))
+    picked = visible_entries(entries, today=TODAY, cfg=WhatsNewConfig(), is_visible=lambda entry: entry.id != _id(1))
+    assert [e.id for e in picked] == [_id(2)]
+
+
+def test_list_tables_shows_one_announcement_per_change(estate, frozen):
+    cfg = estate(
+        _entry(1, days_ago=2, change_type="add_table", tables=[ORDERS]),
+        _entry(2, days_ago=1, change_type="add_table", tables=[ORDERS]),
+        _entry(3, days_ago=0, change_type="change_definition", tables=[SESSIONS]),
+    )
+    assert _whats_new(cfg) == [
+        {"shipped": "2026-12-17", "change_type": "change_definition", "tables": [SESSIONS], "summary": (
+            "The definition of curated_mart.web_sessions_daily changed on 2026-12-17. Read its description before you "
+            "compare with older figures.")},
+        {"shipped": "2026-12-16", "change_type": "add_table", "tables": [ORDERS],
+         "summary": "A new table is available: curated_mart.orders_daily."},
+    ]
+
+
+def test_one_table_named_two_ways_or_a_column_in_another_case_is_one_announcement(estate, frozen):
+    """BigQuery compares column names case-insensitively, and an entry may name a table by its short or fq name."""
+    fq = {t.short_name: t.fq_name for t in estate().tables}
+    fq_orders, fq_events = fq[ORDERS], fq[EVENTS]
+    assert fq_orders == f"acme-analytics.{ORDERS}"
+    cfg = estate(
+        _entry(1, days_ago=3, change_type="add_table", tables=[ORDERS]),
+        _entry(2, days_ago=2, change_type="add_table", tables=[fq_orders]),                   # repeats 1
+        _entry(3, days_ago=1, change_type="expose_existing_column", tables=[EVENTS], column="discount_code"),
+        _entry(4, days_ago=0, change_type="expose_existing_column", tables=[fq_events.upper()], column="Discount_Code"),
+    )
+    shown = _whats_new(cfg, groups=ANALYTICS)
+    assert [(e["shipped"], e["change_type"], e["tables"]) for e in shown] == [
+        ("2026-12-17", "expose_existing_column", [fq_events.upper()]),
+        ("2026-12-15", "add_table", [fq_orders]),
+    ]
+
+    # The default key compares names as written: only the server knows the tables they resolve to.
+    entries = cfg.shipped
+    assert len(visible_entries(entries, today=TODAY, cfg=WhatsNewConfig(), is_visible=lambda entry: True)) == 4
+    picked = visible_entries(entries, today=TODAY, cfg=WhatsNewConfig(), is_visible=lambda entry: True,
+                             table_key=shipped_module.entry_table_key(cfg))
+    assert [e.id for e in picked] == [_id(4), _id(2)]
+
+
+def test_max_entries_defaults_to_ten():
+    assert WhatsNewConfig() == WhatsNewConfig(max_age_days=14, max_entries=10)
+    assert load_gateway_config(ROOT / "examples" / "standalone" / "gateway.yaml").whats_new.max_entries == 10
+    entries = parse_shipped(_doc(*(_entry(i, change_type="add_table", tables=[f"curated_mart.t{i}"]) for i in range(12))))
+    assert len(visible_entries(entries, today=TODAY, cfg=WhatsNewConfig(), is_visible=lambda entry: True)) == 10
 
 
 @pytest.mark.parametrize(("settings", "match"), [
@@ -354,7 +456,8 @@ def test_list_tables_omits_whats_new_when_nothing_is_visible(estate, frozen):
 
 
 def test_max_age_and_max_entries_come_from_config(estate, frozen):
-    cfg = estate(*(_entry(i, days_ago=i) for i in range(1, 8)))
+    # A definition change names its date, so seven of them on one table are seven distinct announcements.
+    cfg = estate(*(_entry(i, days_ago=i, change_type="change_definition") for i in range(1, 8)))
     assert [e["shipped"] for e in _whats_new(cfg)] == ["2026-12-16", "2026-12-15", "2026-12-14", "2026-12-13", "2026-12-12"]
     narrow = replace(cfg, whats_new=WhatsNewConfig(max_age_days=2, max_entries=50))
     assert [e["shipped"] for e in _whats_new(narrow)] == ["2026-12-16", "2026-12-15"]
@@ -521,3 +624,248 @@ def test_add_entry_refuses_to_extend_an_invalid_file(tmp_path):
     path.write_text("refdesk_shipped_version: 1\nentries:\n  - title: free text\n", encoding="utf-8")
     with pytest.raises(ValueError, match="shipped.yaml"):
         add_entry(path, entry_id=_id(1), change_type="other", tables=[ORDERS], shipped=TODAY)
+
+
+# ---------------------------------------------------------------------------
+# refdesk shipped-add --change-type
+# ---------------------------------------------------------------------------
+
+
+def _spec_file(tmp_path: Path, cfg, demand_type: str, target: str, **build) -> Path:
+    from refdesk import spec as spec_mod
+
+    cluster = spec_mod.ClusterEvidence(
+        cluster_key=spec_mod.cluster_key(f"{demand_type}:{target}"), demand_type=demand_type, target=target,
+    )
+    path = tmp_path / f"{demand_type}.spec.json"
+    path.write_text(spec_mod.dumps_spec(spec_mod.build_spec(cluster, cfg, **build)), encoding="utf-8")
+    return path
+
+
+def _shipped_add(*args: str) -> int:
+    from refdesk import cli
+
+    with pytest.raises(SystemExit) as exited:
+        cli.main(["shipped-add", *args])
+    return exited.value.code
+
+
+@pytest.mark.parametrize(("demand_type", "target", "flag", "expected"), [
+    ("entity", "refund_reasons", None, "other"),
+    ("entity", "refund_reasons", "add_table", "add_table"),
+    ("entity", "refund_reasons", "change_definition", "change_definition"),
+    ("query", "0123456789abcdef", None, "materialize_recurring_query"),
+    ("query", "0123456789abcdef", "add_table", "add_table"),
+])
+def test_shipped_add_records_a_reviewed_change_type(estate, tmp_path, capsys, demand_type, target, flag, expected):
+    cfg = estate()
+    spec = _spec_file(tmp_path, cfg, demand_type, target)
+    flags = ["--change-type", flag] if flag else []
+    gateway = str(estate.root / "gateway.yaml")
+    assert _shipped_add("--config", gateway, "--spec", str(spec), "--table", ORDERS, "--shipped", "2026-12-17", *flags) == 0
+    printed = json.loads(capsys.readouterr().out)
+    assert printed["change_type"] == expected and printed["tables"] == [ORDERS]
+    assert "column" not in printed and "metric" not in printed
+    [entry] = load_shipped(estate.root / "shipped.yaml")
+    assert (entry.change_type, entry.tables) == (expected, (ORDERS,))
+
+
+@pytest.mark.parametrize("tier_a", ["expose_existing_column", "add_canonical_metric"])
+def test_shipped_add_refuses_a_change_type_for_a_tier_a_spec(estate, tmp_path, capsys, tier_a):
+    from refdesk import spec as spec_mod
+
+    cfg = estate()
+    if tier_a == "expose_existing_column":
+        probe = spec_mod.ColumnProbe(probed=True, columns=(
+            spec_mod.ProbedColumn("acme-analytics", "curated_mart", "orders_daily", "discount_code", "STRING", ()),
+        ))
+        spec = _spec_file(tmp_path, cfg, "column", "curated_mart.orders_daily.discount_code", probe=probe)
+    else:
+        spec = _spec_file(tmp_path, cfg, "metric", "checkout_rate", related_tables=[SESSIONS])
+    assert (json.loads(spec.read_text())["change_type"], json.loads(spec.read_text())["risk_tier"]) == (tier_a, "tier_a_safe")
+    gateway = str(estate.root / "gateway.yaml")
+    (estate.root / "shipped.yaml").unlink()
+    for kind in shipped_module.REVIEWED_CHANGE_TYPES:
+        assert _shipped_add("--config", gateway, "--spec", str(spec), "--change-type", kind) == 2
+        assert (f"--change-type is only for tier_b_human specs; this spec is tier_a_safe and records its verified "
+                f"change type ({tier_a}).") in capsys.readouterr().err
+    assert not (estate.root / "shipped.yaml").exists()
+    # Without the flag the Tier A entry still records its own change type, which spec-check --stage post verifies.
+    assert _shipped_add("--config", gateway, "--spec", str(spec)) == 0
+    assert [e.change_type for e in load_shipped(estate.root / "shipped.yaml")] == [tier_a]
+
+
+def test_shipped_add_change_type_follows_the_risk_tier_not_the_change_type(estate, tmp_path, capsys):
+    """A human-reviewed spec can still propose a named column change (Tier A disabled for it here); a person may record
+    what actually shipped as a tables-only entry."""
+    from refdesk import spec as spec_mod
+
+    cfg = estate()
+    reviewed = replace(cfg, demand=replace(cfg.demand, tier_a_change_types=("add_canonical_metric",)))
+    probe = spec_mod.ColumnProbe(probed=True, columns=(
+        spec_mod.ProbedColumn("acme-analytics", "curated_mart", "orders_daily", "discount_code", "STRING", ()),
+    ))
+    spec = _spec_file(tmp_path, reviewed, "column", "curated_mart.orders_daily.discount_code", probe=probe)
+    doc = json.loads(spec.read_text())
+    assert (doc["risk_tier"], doc["change_type"], doc["target"]["column"]) == (
+        "tier_b_human", "expose_existing_column", "discount_code",
+    )
+    gateway = str(estate.root / "gateway.yaml")
+    (estate.root / "shipped.yaml").unlink()
+    assert _shipped_add("--config", gateway, "--spec", str(spec), "--change-type", "add_table",
+                        "--shipped", "2026-12-16") == 0
+    printed = json.loads(capsys.readouterr().out)
+    assert (printed["change_type"], printed["tables"]) == ("add_table", [ORDERS])  # the spec's own target table
+    assert "column" not in printed and "metric" not in printed
+    assert _shipped_add("--config", gateway, "--spec", str(spec), "--change-type", "change_definition",
+                        "--table", SESSIONS) == 2  # same cluster id: one entry per spec
+    assert "entry ids must be unique" in capsys.readouterr().err
+    (estate.root / "shipped.yaml").unlink()
+    assert _shipped_add("--config", gateway, "--spec", str(spec), "--change-type", "change_definition",
+                        "--table", SESSIONS) == 0
+    [entry] = load_shipped(estate.root / "shipped.yaml")
+    assert (entry.change_type, entry.tables, entry.column) == ("change_definition", (SESSIONS,), "")
+    # Without the flag a tier B spec still records its own change, as before.
+    (estate.root / "shipped.yaml").unlink()
+    assert _shipped_add("--config", gateway, "--spec", str(spec)) == 0
+    [entry] = load_shipped(estate.root / "shipped.yaml")
+    assert (entry.change_type, entry.column) == ("expose_existing_column", "discount_code")
+
+
+@pytest.mark.parametrize("kind", ["expose_existing_column", "add_canonical_metric", "drop_table"])
+def test_shipped_add_change_type_accepts_only_reviewed_types(estate, tmp_path, capsys, kind):
+    spec = _spec_file(tmp_path, estate(), "entity", "refund_reasons")
+    code = _shipped_add("--config", str(estate.root / "gateway.yaml"), "--spec", str(spec), "--table", ORDERS,
+                        "--change-type", kind)
+    assert code == 2 and "invalid choice" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# refdesk inspect: whats_new without shipped.yaml
+# ---------------------------------------------------------------------------
+
+MISSING_SHIPPED = (
+    "`whats_new` is configured in gateway.yaml, but `shipped.yaml` was not found next to it; "
+    "`list_tables.whats_new` will be empty."
+)
+
+
+def _inspect(path: Path, capsys) -> tuple[dict, str]:
+    from refdesk import cli
+
+    with pytest.raises(SystemExit) as exited:
+        cli.main(["inspect", "--config", str(path)])
+    assert exited.value.code == 0
+    captured = capsys.readouterr()
+    return json.loads(captured.out), captured.err
+
+
+def _gateway(root: Path, *, whats_new: bool, shipped: bool) -> Path:
+    shutil.copytree(ACME, root, ignore=shutil.ignore_patterns("shipped.yaml"))
+    doc = yaml.safe_load((ACME / "gateway.yaml").read_text(encoding="utf-8"))
+    if not whats_new:
+        doc.pop("whats_new")
+    (root / "gateway.yaml").write_text(yaml.safe_dump(doc), encoding="utf-8")
+    if shipped:
+        shutil.copy(ACME / "shipped.yaml", root / "shipped.yaml")
+    return root / "gateway.yaml"
+
+
+@pytest.mark.parametrize(("whats_new", "shipped", "warned"), [
+    (True, False, True),
+    (True, True, False),
+    (False, False, False),   # a minimal config stays quiet
+    (False, True, False),
+])
+def test_inspect_warns_when_whats_new_has_no_shipped_yaml(tmp_path, capsys, whats_new, shipped, warned):
+    payload, err = _inspect(_gateway(tmp_path / "estate", whats_new=whats_new, shipped=shipped), capsys)
+    assert payload["warnings"] == ([MISSING_SHIPPED] if warned else [])
+    assert err == (f"Warning: {MISSING_SHIPPED}\n" if warned else "")
+
+
+def test_inspect_looks_for_shipped_yaml_where_the_gateway_loads_it(tmp_path, capsys):
+    """A symlinked gateway.yaml reads shipped.yaml beside its target, so the warning follows the same path."""
+    real = _gateway(tmp_path / "real", whats_new=True, shipped=True)
+    (tmp_path / "link").mkdir()
+    (tmp_path / "link" / "gateway.yaml").symlink_to(real)
+    payload, err = _inspect(tmp_path / "link" / "gateway.yaml", capsys)
+    assert payload["warnings"] == [] and err == ""
+    assert load_gateway_config(tmp_path / "link" / "gateway.yaml").shipped
+
+    (real.parent / "shipped.yaml").rename(tmp_path / "link" / "shipped.yaml")  # beside the link only: never read
+    assert load_gateway_config(tmp_path / "link" / "gateway.yaml").shipped == ()
+    payload, err = _inspect(tmp_path / "link" / "gateway.yaml", capsys)
+    assert payload["warnings"] == [MISSING_SHIPPED] and err == f"Warning: {MISSING_SHIPPED}\n"
+
+
+def test_the_warning_names_the_config_file_inspect_was_given(tmp_path, capsys):
+    gateway = _gateway(tmp_path / "estate", whats_new=True, shipped=False)
+    prod = gateway.rename(gateway.with_name("prod.yaml"))
+    payload, err = _inspect(prod, capsys)
+    expected = MISSING_SHIPPED.replace("in gateway.yaml", "in prod.yaml")
+    assert payload["warnings"] == [expected] and err == f"Warning: {expected}\n"
+
+
+@pytest.mark.parametrize(("whats_new", "shipped", "facts"), [
+    ("{max_entries: 5}", "file", (True, False)),
+    ("{}", None, (True, True)),
+    ("null", "dangling", (True, True)),
+    (None, None, (False, True)),
+])
+def test_the_loader_reports_what_inspect_warns_about_from_the_same_read(tmp_path, whats_new, shipped, facts):
+    from refdesk.config import ConfigLoadFacts, load_gateway_config_with_meta
+
+    gateway = _gateway(tmp_path / "estate", whats_new=False, shipped=shipped == "file")
+    if whats_new is not None:
+        gateway.write_text(gateway.read_text(encoding="utf-8") + f"whats_new: {whats_new}\n", encoding="utf-8")
+    if shipped == "dangling":
+        (gateway.parent / "shipped.yaml").symlink_to(tmp_path / "nowhere.yaml")
+    cfg, found = load_gateway_config_with_meta(gateway)
+    assert found == ConfigLoadFacts(*facts)
+    assert cfg == load_gateway_config(gateway)
+    assert bool(cfg.shipped) is (shipped == "file")
+
+
+def test_a_missing_shipped_schema_fails_an_existing_ledger_never_reads_as_absent(tmp_path, monkeypatch):
+    """Only opening shipped.yaml may find nothing: a package installed without `shipped.v1` must not silently drop a
+    ledger that exists."""
+    from refdesk.config import load_gateway_config_with_meta
+    from refdesk.shipped import load_shipped_with_status
+
+    def no_schema(name):
+        raise FileNotFoundError(f"refdesk schema `{name}.schema.json` is missing from the installed package.")
+
+    monkeypatch.setattr(shipped_module, "load_schema", no_schema)
+    present = _gateway(tmp_path / "present", whats_new=True, shipped=True)
+    for load in (load_gateway_config, load_gateway_config_with_meta):
+        with pytest.raises(FileNotFoundError, match="shipped.v1"):
+            load(present)
+    with pytest.raises(FileNotFoundError, match="shipped.v1"):
+        load_shipped_with_status(present.parent / "shipped.yaml")
+
+    absent = _gateway(tmp_path / "absent", whats_new=True, shipped=False)
+    assert load_shipped_with_status(absent.parent / "shipped.yaml") == ((), True)
+    cfg, facts = load_gateway_config_with_meta(absent)
+    assert cfg.shipped == () and facts.shipped_missing is True
+
+
+def test_inspect_warns_from_the_load_it_reports_never_a_second_read(tmp_path, capsys, monkeypatch):
+    """The warning comes from the one load the rest of the output describes: inspect reads neither file again."""
+    from refdesk import cli
+    from refdesk.config import ConfigLoadFacts
+
+    gateway = _gateway(tmp_path / "estate", whats_new=True, shipped=True)
+    cfg = load_gateway_config(gateway)
+    for facts, warned in ((ConfigLoadFacts(True, True), True), (ConfigLoadFacts(True, False), False),
+                          (ConfigLoadFacts(False, True), False)):
+        monkeypatch.setattr(cli, "load_gateway_config_with_meta", lambda _path, facts=facts, **__: (cfg, facts))
+        gone = tmp_path / "gone" / "gateway.yaml"  # never opened
+        payload, err = _inspect(gone, capsys)
+        assert payload["warnings"] == ([MISSING_SHIPPED] if warned else [])
+        assert payload["data_project"] == cfg.data_project
+
+
+def test_the_bundled_example_inspects_without_warnings(capsys):
+    payload, err = _inspect(ACME / "gateway.yaml", capsys)
+    assert (ACME / "shipped.yaml").exists() and "whats_new" in yaml.safe_load((ACME / "gateway.yaml").read_text())
+    assert payload["warnings"] == [] and err == ""

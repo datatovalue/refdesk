@@ -10,6 +10,7 @@ Supports two equally first-class modes:
 from __future__ import annotations
 
 import dataclasses
+import datetime
 import difflib
 import hashlib
 import importlib.resources
@@ -26,6 +27,7 @@ from typing import TYPE_CHECKING, Any
 import yaml
 
 if TYPE_CHECKING:
+    from refdesk.gaps import GapEntry
     from refdesk.shipped import ShippedEntry
 
 
@@ -36,6 +38,8 @@ POLICY_TAG_NAME = re.compile(
 # A column's personal-data label (`none`, `indirect`, `direct`, ...): ASCII letters, digits, `_` and `-`, so a
 # zero-width or look-alike character never makes `none` read as some other label.
 PERSONAL_DATA_LABEL = re.compile(r"[A-Za-z0-9_-]{1,32}", re.ASCII)
+# A column's role (ODCS 3.2.0 `semanticType`, standalone `semantic_type`).
+SEMANTIC_TYPES = ("column", "measure", "dimension")
 
 
 @dataclass(frozen=True)
@@ -51,8 +55,28 @@ class ColumnSpec:
     # 0.3: the policy tag the warehouse owner attached to this physical column; set, the gateway never serves the
     # column to anyone and `refdesk verify-tags` checks the tag is there. Refdesk never creates or changes taxonomies.
     expected_policy_tag: str = ""
+    # 0.4: `column` (the default), `measure` or `dimension` (ODCS `semanticType`, standalone `semantic_type`), in any
+    # letter case. run_metric may filter and group an executable metric by its table's eligible dimensions
+    # (`metric_dimension_problem`).
+    semantic_type: str = "column"
+    # 0.4: the values a dimension may hold (standalone `enum`: strings, whole numbers or booleans; an ODCS dimension's
+    # `enum[].value`, any scalar). run_metric refuses a filter value that is not one of them, type included (`true` is
+    # never `1`); a dimension with a value no filter can match (a decimal, null) is not eligible.
+    enum_values: tuple[str | int | float | bool | None, ...] = ()
 
     def __post_init__(self) -> None:
+        semantic = "column" if self.semantic_type is None else self.semantic_type
+        if not isinstance(semantic, str) or semantic.strip().lower() not in SEMANTIC_TYPES:
+            raise ValueError(
+                f"Column `{self.name}`: `semantic_type` must be column, measure or dimension (got {self.semantic_type!r})."
+            )
+        object.__setattr__(self, "semantic_type", semantic.strip().lower())
+        values = self.enum_values
+        if not isinstance(values, (list, tuple)) or any(
+            type(value) not in (str, int, float, bool, type(None)) for value in values
+        ):
+            raise ValueError(f"Column `{self.name}`: `enum` must be a list of scalar values (got {values!r:.120}).")
+        object.__setattr__(self, "enum_values", tuple(values))
         if not isinstance(self.personal_data, str) or (
             self.personal_data.strip() and not PERSONAL_DATA_LABEL.fullmatch(self.personal_data.strip())
         ):
@@ -328,8 +352,9 @@ class FeedbackConfig:
     """`requester_identity` decides who a feedback record names:
 
     - `hashed` (default): the pseudonymous `actor_id`, `rid` and `trace_id`, as for every other event.
-    - `none`: the feedback record carries no `actor_id`, `rid`, `trace_id`, `mcp_session_id` or `related_job_id`,
-      so it cannot be joined to request or query telemetry by key. `client` and `actor_groups` stay. The
+    - `none`: the feedback record carries no `actor_id`, `rid`, `trace_id`, `mcp_session_id`, `related_job_id` or
+      `follows_up`, so it cannot be joined to request or query telemetry by key, nor through an earlier identified
+      report it follows up. `client` and `actor_groups` stay. The
       `request` event of the same call still carries the actor and its time, so a time-based join remains.
     - `email`: as `hashed`, plus the verified email of an OAuth caller whose JWT carries `email_verified: true`.
       Static-key callers never have one. The email goes only into the feedback record.
@@ -421,7 +446,7 @@ MAX_WHATS_NEW_ENTRIES = 50
 @dataclass(frozen=True)
 class WhatsNewConfig:
     max_age_days: int = 14
-    max_entries: int = 5
+    max_entries: int = 10
 
     def __post_init__(self) -> None:
         if not _is_int(self.max_age_days) or not 1 <= self.max_age_days <= 365:
@@ -472,9 +497,19 @@ class GatewayConfig:
     # 0.3.3: `bigquery.project_map` (or REFDESK_PROJECT_MAP), source project -> target project. `load_gateway_config`
     # has already rewritten every project reference above with it; kept for inspect, spec-check and the digest.
     project_map: dict[str, str] = field(default_factory=dict)
+    # 0.4: build this config even when an executable metric is invalid, for the offline and triage commands
+    # (`load_gateway_config(..., allow_invalid_metrics=True)`), so one broken metric never stops unrelated work. It is
+    # never a way to serve one: SemanticEngine (so GatewayRuntime and `refdesk serve`) and spec-check run
+    # `query_guard.check_executable_metrics` whatever this says. Not part of `config_digest`.
+    allow_invalid_metrics: bool = False
+    # 0.4: `gaps.yaml` next to gateway.yaml, the gaps the data team already tracks; empty when absent. Always last, so
+    # no positional constructor call shifts.
+    gaps: tuple[GapEntry, ...] = ()
 
     def __post_init__(self) -> None:
         normalize_project_map(self.project_map, "bigquery.project_map")  # the loader's rules, for direct callers too
+        if not isinstance(self.allow_invalid_metrics, bool):
+            raise ValueError(f"`allow_invalid_metrics` must be true or false (got {self.allow_invalid_metrics!r}).")
         if not isinstance(self.disable_run_query, bool):
             raise ValueError(f"`server.disable_run_query` must be true or false (got {self.disable_run_query!r}).")
         if not isinstance(self.strict_flat_schema, bool):
@@ -494,7 +529,7 @@ class GatewayConfig:
                     f"Tables `{other}` and `{key}` differ only in letter case. A dataset with case-insensitive names "
                     "reads both as one table under two declarations: declare one spelling."
                 )
-        if any(metric.executable for metric in self.metrics):
+        if any(metric.executable for metric in self.metrics) and not self.allow_invalid_metrics:
             from refdesk.query_guard import check_executable_metrics  # query_guard imports this module
 
             check_executable_metrics(self)  # fail closed: no config holds an executable metric run_metric cannot run
@@ -748,19 +783,28 @@ class _ProjectMapper:
         return rule if resource_id == rule.resource_id else dataclasses.replace(rule, resource_id=resource_id)
 
 
-def map_shipped_entries(entries: Iterable[ShippedEntry], project_map: dict[str, str]) -> tuple[ShippedEntry, ...]:
-    """`shipped.yaml` entries with each `project.dataset.table` in its mapped project, so they name the tables of a
-    config loaded with `project_map`; ValueError on one that already names a mapped target project. The loader, the
-    What's New notice, `notify-shipped` and `spec-check` all read entries through it."""
+def map_shipped_entries(
+    entries: Iterable[Any], project_map: dict[str, str], *, source: str = "shipped.yaml",
+) -> tuple[Any, ...]:
+    """`shipped.yaml` (or `gaps.yaml`) entries with each `project.dataset.table` in its mapped project, so they name
+    the tables of a config loaded with `project_map`; ValueError on one that already names a mapped target project.
+    A gap's `project.dataset.table.column` entity follows its table the same way.
+    The loader, the What's New notice, `notify-shipped` and `spec-check` all read entries through it."""
     if not project_map:
         return tuple(entries)
     mapper = _ProjectMapper(project_map)
-    return tuple(
-        dataclasses.replace(entry, tables=tuple(
-            mapper.table_ref(ref, f"shipped.yaml entry `{entry.id}` table") for ref in entry.tables
-        ))
-        for entry in entries
-    )
+
+    def mapped(entry: Any) -> Any:
+        changes: dict[str, Any] = {"tables": tuple(
+            mapper.table_ref(ref, f"{source} entry `{entry.id}` table") for ref in entry.tables
+        )}
+        entity = getattr(entry, "entity", "")
+        if entity.count(".") == 3:
+            table, column = entity.rsplit(".", 1)
+            changes["entity"] = f"{mapper.table_ref(table, f'{source} entry `{entry.id}` entity')}.{column}"
+        return dataclasses.replace(entry, **changes)
+
+    return tuple(mapped(entry) for entry in entries)
 
 
 def yaml_text(value: Any) -> str:
@@ -777,6 +821,18 @@ def personal_data_label(value: Any, where: str) -> str:
     if not isinstance(value, str) or (value.strip() and not PERSONAL_DATA_LABEL.fullmatch(value.strip())):
         raise ValueError(f"{where} must be a label such as none, indirect or direct (got {value!r}).")
     return value.strip()
+
+
+def column_enum(value: Any, where: str) -> tuple[str | int | bool, ...]:
+    """A standalone column's `enum`: omitted or null is none; otherwise a non-empty list of strings, whole numbers or
+    booleans (never a decimal, null, list or mapping), or the load fails."""
+    if value is None:
+        return ()
+    if isinstance(value, list):  # an unquoted YAML date is a DATE dimension's value, as its `YYYY-MM-DD` text
+        value = [item.isoformat() if type(item) is datetime.date else item for item in value]
+    if not isinstance(value, list) or not value or any(type(item) not in (str, int, bool) for item in value):
+        raise ValueError(f"{where} must be a non-empty list of strings, whole numbers or booleans (got {value!r:.120}).")
+    return tuple(value)
 
 
 _SCHEMA_NAME = re.compile(r"[a-z][a-z0-9_]{0,31}\.v[1-9][0-9]{0,2}")
@@ -827,7 +883,9 @@ _TABLE_KEYS = frozenset({
     "id", "project", "dataset", "table", "physical_type", "description", "instructions", "owner", "freshness",
     "partition_field", "require_partition_filter", "columns",
 })
-_COLUMN_KEYS = frozenset({"name", "type", "description", "personal_data", "classification", "expected_policy_tag"})
+_COLUMN_KEYS = frozenset({
+    "name", "type", "description", "personal_data", "classification", "expected_policy_tag", "semantic_type", "enum",
+})
 _METRIC_KEYS = frozenset({
     "id", "name", "display_name", "description", "sql", "datatype", "source_tables", "synonyms", "concept", "owner",
     "caveats", "executable", "date_field",
@@ -884,6 +942,8 @@ def _load_standalone_tables(raw_tables: list[dict[str, Any]], default_project: s
                 classification=c.get("classification", ""),
                 # Uncoerced, so ColumnSpec rejects a number or a list; an empty YAML value means "none".
                 expected_policy_tag="" if c.get("expected_policy_tag") is None else c["expected_policy_tag"],
+                semantic_type=c.get("semantic_type"),  # null or omitted is `column`; ColumnSpec refuses other values
+                enum_values=column_enum(c.get("enum"), f"`tables[{idx}].columns[{cidx}].enum`"),
             )
             for cidx, c in enumerate(raw_columns, start=1)
         )
@@ -1125,9 +1185,29 @@ class _GatewayYamlLoader(yaml.SafeLoader):
         return super().construct_document(node)
 
 
-def load_gateway_config(config_path: str | Path) -> GatewayConfig:
-    """Load gateway.yaml, optionally merging a Stringline estate and the `shipped.yaml` next to it."""
-    from refdesk.shipped import load_shipped
+@dataclass(frozen=True)
+class ConfigLoadFacts:
+    """What one `load_gateway_config_with_meta` pass found in the files it read, for `refdesk inspect`."""
+
+    whats_new_configured: bool   # gateway.yaml sets `whats_new` itself (values, `{}` or null)
+    shipped_missing: bool        # no `shipped.yaml` beside the resolved gateway.yaml
+
+
+def load_gateway_config(config_path: str | Path, *, allow_invalid_metrics: bool = False) -> GatewayConfig:
+    """Load gateway.yaml, optionally merging a Stringline estate and the `shipped.yaml` and `gaps.yaml` next to it.
+
+    Fails closed on an executable metric `run_metric` cannot run, unless `allow_invalid_metrics` (for offline and triage
+    commands, which list the invalid ones with `query_guard.validate_executable_metrics`; see
+    `GatewayConfig.allow_invalid_metrics`)."""
+    return load_gateway_config_with_meta(config_path, allow_invalid_metrics=allow_invalid_metrics)[0]
+
+
+def load_gateway_config_with_meta(
+    config_path: str | Path, *, allow_invalid_metrics: bool = False
+) -> tuple[GatewayConfig, ConfigLoadFacts]:
+    """`load_gateway_config`, plus facts about the same read of the files, so a caller never reads them twice."""
+    from refdesk.gaps import load_gaps
+    from refdesk.shipped import load_shipped_with_status
     from refdesk.stringline_loader import PolicyParseError, load_stringline_estate
 
     path = Path(config_path).resolve()
@@ -1277,7 +1357,10 @@ def load_gateway_config(config_path: str | Path) -> GatewayConfig:
     triage = _load_triage(raw.get("triage"))
     demand = _load_demand(raw)
     whats_new = _load_whats_new(raw)
-    shipped = load_shipped(base_dir / "shipped.yaml", missing_ok=True)
+    # Absent (or a dangling link) is valid and leaves What's New empty; a ledger that exists but cannot be validated
+    # (a missing `shipped.v1` schema included) fails the load.
+    shipped, shipped_missing = load_shipped_with_status(base_dir / "shipped.yaml")
+    gaps = load_gaps(base_dir / "gaps.yaml", missing_ok=True)
 
     if project_map:
         # Before any access check: every table, metric source, policy and shipped entry names its mapped project.
@@ -1290,7 +1373,9 @@ def load_gateway_config(config_path: str | Path) -> GatewayConfig:
         ]
         policies = [mapper.policy(rule) for rule in policies]
         shipped = map_shipped_entries(shipped, project_map)
+        gaps = map_shipped_entries(gaps, project_map, source="gaps.yaml")
 
+    facts = ConfigLoadFacts(whats_new_configured="whats_new" in raw, shipped_missing=shipped_missing)
     return GatewayConfig(
         server_name=srv_cfg.get("name", f"BigQuery {data_project} - governed"),
         billing_project=billing_project,
@@ -1321,4 +1406,6 @@ def load_gateway_config(config_path: str | Path) -> GatewayConfig:
         whats_new=whats_new,
         shipped=shipped,
         project_map=project_map,
-    )
+        allow_invalid_metrics=allow_invalid_metrics,
+        gaps=gaps,
+    ), facts

@@ -34,6 +34,11 @@ WHITE_SPACE = (
 _WHITE_SPACE_CLASS = "[" + "".join(f"\\u{ord(c):04x}" for c in WHITE_SPACE) + "]"
 RELATED_TABLE_INPUT_PATTERN = f"^{_WHITE_SPACE_CLASS}*(?:{_TABLE_REF}|`{_TABLE_REF}`){_WHITE_SPACE_CLASS}*$"
 _JOB_ID_RE = re.compile(r"^[A-Za-z0-9_:-]{1,128}$")
+# A `follows_up` value: the id of an earlier report (feedback.v1 `id`). The MCP input pattern also admits the outer
+# white space the normalizer strips, so the advertised schema and the normalizer accept the same strings.
+_FEEDBACK_ID = "fb_[0-9a-f]{12,32}"
+_FEEDBACK_ID_RE = re.compile(_FEEDBACK_ID)
+FOLLOWS_UP_INPUT_PATTERN = f"^{_WHITE_SPACE_CLASS}*(?:{_FEEDBACK_ID})?{_WHITE_SPACE_CLASS}*$"
 _URGENCY_VALUES = frozenset({"low", "normal", "high"})
 _IMPACT_VALUES = frozenset({"", "blocked", "worked_around", "friction"})
 # Keep the local atom and domain label rules in sync with feedback.v1 and telemetry.v1.
@@ -162,10 +167,12 @@ def build_feedback_event(
     requester_email: str = "",
     anonymous: bool = False,
     now_monotonic: float | None = None,
+    follows_up: str = "",
 ) -> FeedbackPayload:
     """`anonymous` (forced by `requester_identity: none`) leaves out every key that joins the record to request or
     query telemetry; the rate limit still counts the real `actor_id`. `requester_email` is recorded only under
-    `requester_identity: email`."""
+    `requester_identity: email`. `follows_up` names an earlier report. Anonymous reports drop it after validating it:
+    the earlier report may have been filed before the switch to `none`, with its actor and request ids."""
     fb_cfg = config.feedback
     if not fb_cfg.enabled:
         raise FeedbackRejected("Feedback submission is disabled on this gateway.")
@@ -203,11 +210,18 @@ def build_feedback_event(
     if clean_job_id and not _JOB_ID_RE.match(clean_job_id):
         raise FeedbackRejected("Invalid `related_job_id` format.")
 
+    clean_follows_up = follows_up.strip(WHITE_SPACE) if isinstance(follows_up, str) else None
+    if clean_follows_up is None or (clean_follows_up and not _FEEDBACK_ID_RE.fullmatch(clean_follows_up)):
+        raise FeedbackRejected(
+            "Invalid `follows_up`: give the feedback_id of the earlier report (fb_ followed by 12 to 32 lowercase hex "
+            "digits), or leave it empty."
+        )
+
     rate_key = f"{client}:{actor_id or 'anon'}"
     anonymous = anonymous or fb_cfg.requester_identity == "none"
     if anonymous:
-        # A job id leads to the query event, which names the actor.
-        actor_id = rid = trace_id = clean_job_id = requester_email = ""
+        # A job id leads to the query event, which names the actor; an earlier report may name it too.
+        actor_id = rid = trace_id = clean_job_id = requester_email = clean_follows_up = ""
     elif fb_cfg.requester_identity != "email":
         requester_email = ""
     if requester_email and not is_valid_requester_email(requester_email):
@@ -263,6 +277,8 @@ def build_feedback_event(
         data["suggested_grain"] = clean_grain
     if requester_email:
         data["requester_email"] = requester_email.lower()
+    if clean_follows_up:  # only when set, so a report without one is byte-identical to v0.3.3
+        data["follows_up"] = clean_follows_up
 
     cloudevent = {
         "specversion": "1.0",

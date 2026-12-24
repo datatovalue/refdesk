@@ -6,7 +6,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any
 
-from google.api_core.exceptions import Forbidden, GoogleAPIError, NotFound
+from google.api_core.exceptions import BadRequest, Forbidden, GoogleAPIError, NotFound
 from google.auth.exceptions import GoogleAuthError
 from google.cloud import bigquery
 
@@ -21,9 +21,10 @@ from refdesk.triage import (
     synthesize_ticket,
 )
 
-_INBOX_COLUMNS = "timestamp, feedback_id, kind, urgency, summary"
+_REPORT_COLUMNS = "timestamp, feedback_id, kind, urgency, summary"
+_INBOX_COLUMNS = f"{_REPORT_COLUMNS}, follows_up"
 _FEEDBACK_COLUMNS = (
-    f"{_INBOX_COLUMNS}, client, actor_id, actor_groups, impact, goal, missing_entity, stuck_metric, "
+    f"{_REPORT_COLUMNS}, client, actor_id, actor_groups, impact, goal, missing_entity, stuck_metric, "
     "expected_vs_actual, related_tables, related_job_id, suggested_grain"
 )
 _CANDIDATE_COLUMNS = (
@@ -40,6 +41,11 @@ _DEMAND_VIEW_MISSING = (
     "Run Terraform Stage 3 (`create_ri_views = true`) after both the telemetry and feedback sinks "
     "have exported their first event."
 )
+# BigQuery's 400 for a column the installed view does not have: `Unrecognized name: x`, or `Name x not found inside v`
+# for a qualified reference. The name comes from Refdesk's own SQL; only an identifier is ever echoed.
+_MISSING_VIEW_COLUMN = re.compile(
+    r"\bUnrecognized name: ([A-Za-z_][A-Za-z0-9_]{0,127})\b|\bName ([A-Za-z_][A-Za-z0-9_]{0,127}) not found inside\b"
+)
 _PROJECT_ID = re.compile(r"(?:[a-z][a-z0-9.-]{0,61}[a-z0-9]:)?[a-z][a-z0-9-]{4,28}[a-z0-9]")
 _LOCATION = re.compile(r"[a-z0-9-]{2,40}")
 _SQL_SAMPLE_CHARS = 4_000
@@ -53,6 +59,38 @@ class EvidenceUnavailable(RuntimeError):
     """A required evidence view or feedback record was not found."""
 
 
+def stale_views_error(exc: BadRequest) -> EvidenceUnavailable | None:
+    """The friendly error for a 400 naming a column a Refdesk view lacks (views from an older release), else None."""
+    match = _MISSING_VIEW_COLUMN.search(str(getattr(exc, "message", None) or exc))
+    if match is None:
+        return None
+    return EvidenceUnavailable(
+        "The telemetry/feedback views in BigQuery are from an older Refdesk version "
+        f"(missing column `{match.group(1) or match.group(2)}`). "
+        "Refresh them with `refdesk views --print` or Terraform Stage 3."
+    )
+
+
+def _view_rows(
+    bq_client: bigquery.Client,
+    config: GatewayConfig,
+    sql: str,
+    parameters: list[bigquery.ScalarQueryParameter | bigquery.ArrayQueryParameter],
+    *,
+    missing: str,
+) -> list[dict[str, Any]]:
+    """`query_rows` on a Refdesk view: a missing view raises `missing`, a view missing a column names the refresh."""
+    try:
+        return query_rows(bq_client, config, sql, parameters)
+    except NotFound as exc:
+        raise EvidenceUnavailable(missing) from exc
+    except BadRequest as exc:
+        stale = stale_views_error(exc)
+        if stale is None:
+            raise
+        raise stale from exc
+
+
 def escape_like(token: str) -> str:
     """Escape a bound GoogleSQL LIKE pattern using its implicit backslash escape."""
     return token.replace("\\", r"\\").replace("%", r"\%").replace("_", r"\_")
@@ -64,20 +102,30 @@ def like_patterns(tokens: list[str]) -> bigquery.ArrayQueryParameter:
     )
 
 
-def query_rows(
+def start_query(
     bq_client: bigquery.Client,
     config: GatewayConfig,
     sql: str,
     parameters: list[bigquery.ScalarQueryParameter | bigquery.ArrayQueryParameter],
-) -> list[dict[str, Any]]:
+) -> Any:
+    """Submit `sql` as a byte-capped query job (30 s timeouts). An error raised here came at job submission, before
+    BigQuery read anything; `query_rows` then waits for the rows."""
     job_config = bigquery.QueryJobConfig(
         use_legacy_sql=False,
         maximum_bytes_billed=int(config.triage.max_bytes_billed_gib * 2**30),
         query_parameters=parameters,
         job_timeout_ms=30_000,
     )
-    job = bq_client.query(sql, job_config=job_config, timeout=30)
-    return [dict(row.items()) for row in job.result(timeout=30)]
+    return bq_client.query(sql, job_config=job_config, timeout=30)
+
+
+def query_rows(
+    bq_client: bigquery.Client,
+    config: GatewayConfig,
+    sql: str,
+    parameters: list[bigquery.ScalarQueryParameter | bigquery.ArrayQueryParameter],
+) -> list[dict[str, Any]]:
+    return [dict(row.items()) for row in start_query(bq_client, config, sql, parameters).result(timeout=30)]
 
 
 def _feedback_rows(
@@ -107,13 +155,10 @@ def _feedback_rows(
         ORDER BY timestamp DESC, feedback_id
         LIMIT @limit
     """
-    try:
-        return query_rows(bq_client, config, sql, params)
-    except NotFound as exc:
-        raise EvidenceUnavailable(
-            "BigQuery view `mcp_feedback.v_feedback` not found. "
-            "Run Terraform Stage 3 (`create_ri_views = true`) after the first feedback event."
-        ) from exc
+    return _view_rows(bq_client, config, sql, params, missing=(
+        "BigQuery view `mcp_feedback.v_feedback` not found. "
+        "Run Terraform Stage 3 (`create_ri_views = true`) after the first feedback event."
+    ))
 
 
 def list_feedback_inbox(
@@ -133,16 +178,13 @@ def list_gap_summary(
         ORDER BY attempts DESC, day DESC, event, requested_target, error_class
         LIMIT @limit
     """
-    try:
-        return query_rows(bq_client, config, sql, [
-            bigquery.ScalarQueryParameter("days", "INT64", days),
-            bigquery.ScalarQueryParameter("limit", "INT64", limit),
-        ])
-    except NotFound as exc:
-        raise EvidenceUnavailable(
-            "BigQuery view `mcp_telemetry.v_metric_and_table_gaps` not found. "
-            "Run Terraform Stage 3 (`create_ri_views = true`) after the first telemetry event."
-        ) from exc
+    return _view_rows(bq_client, config, sql, [
+        bigquery.ScalarQueryParameter("days", "INT64", days),
+        bigquery.ScalarQueryParameter("limit", "INT64", limit),
+    ], missing=(
+        "BigQuery view `mcp_telemetry.v_metric_and_table_gaps` not found. "
+        "Run Terraform Stage 3 (`create_ri_views = true`) after the first telemetry event."
+    ))
 
 
 def _feedback_record(rows: list[dict[str, Any]]) -> tuple[FeedbackInput, datetime] | None:
@@ -384,7 +426,10 @@ def fetch_telemetry_evidence(
           )
         ORDER BY timestamp DESC
     """
-    rows = query_rows(bq_client, config, sql, params)
+    rows = _view_rows(bq_client, config, sql, params, missing=(
+        "BigQuery view `mcp_telemetry.v_events` not found. "
+        "Run Terraform Stage 3 (`create_ri_views = true`) after the first telemetry event."
+    ))
     if has_specific_anchors:
         rows = [
             row for row in rows
@@ -527,14 +572,11 @@ def list_dashboard_candidates(
           COALESCE(est_usd_28d, 0) DESC, runs_28d DESC, client ASC, sql_fingerprint ASC
         LIMIT @limit
     """
-    try:
-        rows = query_rows(bq_client, config, sql, [bigquery.ScalarQueryParameter("limit", "INT64", limit)])
-    except NotFound as exc:
-        raise EvidenceUnavailable(
-            "BigQuery view `mcp_telemetry.v_recurring_queries` not found. "
-            "Run Terraform Stage 3 (`create_ri_views = true`) after both the telemetry and feedback sinks "
-            "have exported their first event (see `deploy-gcp.mdx`)."
-        ) from exc
+    rows = _view_rows(bq_client, config, sql, [bigquery.ScalarQueryParameter("limit", "INT64", limit)], missing=(
+        "BigQuery view `mcp_telemetry.v_recurring_queries` not found. "
+        "Run Terraform Stage 3 (`create_ri_views = true`) after both the telemetry and feedback sinks "
+        "have exported their first event (see `deploy-gcp.mdx`)."
+    ))
     for row in rows:
         row["signals"] = _candidate_signals(row)
     if not include_sql:
@@ -558,10 +600,12 @@ def synthesize_with_metadata(
 ) -> SynthesizedTicket:
     tokens = extract_search_tokens(feedback)
     probe_executed = probe_client is not None and bool(tokens)
-    matches, truncated = probe_bigquery_columns_live(probe_client, config, tokens) if probe_executed else ([], False)
+    matches, truncated, note = (
+        probe_bigquery_columns_live(probe_client, config, tokens) if probe_executed else ([], False, "")
+    )
     return synthesize_ticket(
         config=config, feedback=feedback, telemetry=telemetry, warehouse_matches=matches,
-        probe_executed=probe_executed, probe_truncated=truncated,
+        probe_executed=probe_executed, probe_truncated=truncated, probe_note=note,
     )
 
 
@@ -607,13 +651,10 @@ def list_demand_clusters(
         ORDER BY demand_score DESC, last_seen DESC, cluster_key
         LIMIT @limit
     """
-    try:
-        return query_rows(bq_client, config, sql, [
-            bigquery.ScalarQueryParameter("demand_type", "STRING", demand_type),
-            bigquery.ScalarQueryParameter("limit", "INT64", limit),
-        ])
-    except NotFound as exc:
-        raise EvidenceUnavailable(_DEMAND_VIEW_MISSING) from exc
+    return _view_rows(bq_client, config, sql, [
+        bigquery.ScalarQueryParameter("demand_type", "STRING", demand_type),
+        bigquery.ScalarQueryParameter("limit", "INT64", limit),
+    ], missing=_DEMAND_VIEW_MISSING)
 
 
 def fetch_demand_cluster(bq_client: bigquery.Client, config: GatewayConfig, cluster_key: str) -> dict[str, Any] | None:
@@ -626,10 +667,8 @@ def fetch_demand_cluster(bq_client: bigquery.Client, config: GatewayConfig, clus
         WHERE cluster_key = @cluster_key
         LIMIT 2
     """
-    try:
-        rows = query_rows(bq_client, config, sql, [bigquery.ScalarQueryParameter("cluster_key", "STRING", cluster_key)])
-    except NotFound as exc:
-        raise EvidenceUnavailable(_DEMAND_VIEW_MISSING) from exc
+    rows = _view_rows(bq_client, config, sql, [bigquery.ScalarQueryParameter("cluster_key", "STRING", cluster_key)],
+                      missing=_DEMAND_VIEW_MISSING)
     if len(rows) > 1:
         raise EvidenceUnavailable(f"Demand cluster {cluster_key} matches more than one row; refusing to pick one.")
     return rows[0] if rows else None
@@ -638,22 +677,21 @@ def fetch_demand_cluster(bq_client: bigquery.Client, config: GatewayConfig, clus
 def fetch_feedback_related_tables(
     bq_client: bigquery.Client, config: GatewayConfig, feedback_ids: list[str],
 ) -> tuple[str, ...]:
-    """`related_tables` named by a cluster's feedback (28 days). The names are only looked up in the estate."""
+    """`related_tables` named by a cluster's feedback. Read over 180 days, the horizon `v_demand_clusters` follows a
+    follow-up back to its root in, so an older root's tables count. The names are only looked up in the estate."""
     ids = [fid for fid in dict.fromkeys(feedback_ids) if spec_mod.FEEDBACK_ID.fullmatch(fid)][:50]
     if not ids:
         return ()
     sql = f"""
         SELECT feedback_id, related_tables
         FROM `{config.billing_project}.mcp_feedback.v_feedback`
-        WHERE timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 28 DAY)
+        WHERE timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 180 DAY)
           AND feedback_id IN UNNEST(@feedback_ids)
         ORDER BY timestamp DESC, feedback_id
         LIMIT 50
     """
-    try:
-        rows = query_rows(bq_client, config, sql, [bigquery.ArrayQueryParameter("feedback_ids", "STRING", ids)])
-    except NotFound as exc:
-        raise EvidenceUnavailable("BigQuery view `mcp_feedback.v_feedback` not found.") from exc
+    rows = _view_rows(bq_client, config, sql, [bigquery.ArrayQueryParameter("feedback_ids", "STRING", ids)],
+                      missing="BigQuery view `mcp_feedback.v_feedback` not found.")
     names = (str(name)[:256] for row in rows for name in (row.get("related_tables") or ()) if name)
     return tuple(list(dict.fromkeys(names))[:spec_mod.MAX_RELATED_TABLES + 1])
 
@@ -661,27 +699,25 @@ def fetch_feedback_related_tables(
 def fetch_requester_emails(
     bq_client: bigquery.Client, config: GatewayConfig, feedback_ids: list[str],
 ) -> list[dict[str, Any]]:
-    """`feedback_id, requester_email, missing_entity, stuck_metric, related_tables` from the least-privilege, 180-day
-    `v_feedback_requesters` view. Callers must re-derive each row's cluster before using its address."""
+    """`feedback_id, requester_email, cluster_key` from the least-privilege, 180-day `v_feedback_requesters` view. It
+    returns only reports with an email, each keyed as `v_demand_clusters` keys it (a follow-up by its root report,
+    found among all stored reports, not only these ids). Callers must check `cluster_key` before using an address."""
     ids = list(dict.fromkeys(feedback_ids))
     if len(ids) > 50 or not all(isinstance(fid, str) and spec_mod.FEEDBACK_ID.fullmatch(fid) for fid in ids):
         raise ValueError("feedback_ids must be at most 50 ids matching fb_<16 hex>.")
     if not ids:
         return []
     sql = f"""
-        SELECT feedback_id, requester_email, missing_entity, stuck_metric, related_tables
+        SELECT feedback_id, requester_email, cluster_key
         FROM `{config.billing_project}.mcp_feedback.v_feedback_requesters`
         WHERE feedback_id IN UNNEST(@feedback_ids)
         ORDER BY feedback_id
         LIMIT 200
     """
-    try:
-        return query_rows(bq_client, config, sql, [bigquery.ArrayQueryParameter("feedback_ids", "STRING", ids)])
-    except NotFound as exc:
-        raise EvidenceUnavailable(
-            "BigQuery view `mcp_feedback.v_feedback_requesters` not found. "
-            "Run Terraform Stage 3 (`create_ri_views = true`)."
-        ) from exc
+    return _view_rows(bq_client, config, sql, [bigquery.ArrayQueryParameter("feedback_ids", "STRING", ids)], missing=(
+        "BigQuery view `mcp_feedback.v_feedback_requesters` not found. "
+        "Run Terraform Stage 3 (`create_ri_views = true`)."
+    ))
 
 
 def probe_target_column(

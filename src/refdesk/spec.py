@@ -41,6 +41,7 @@ from refdesk.config import (
 from refdesk.feedback import WHITE_SPACE as _WHITE_SPACE
 from refdesk.feedback import unquote_table_ref
 from refdesk.policy import PolicyEngine
+from refdesk.query_guard import check_executable_metrics
 
 SPEC_VERSION = 1
 CLUSTER_KEY = re.compile(r"dc_[0-9a-f]{16}")
@@ -1040,8 +1041,10 @@ def check_spec_pre(
     """Refusal reasons for starting work on `spec`; an empty list passes.
 
     `expose_existing_column` needs a fresh live `probe`; the spec's own probe facts are used only when
-    `offline_trust_spec` is set explicitly, so the default fails closed.
+    `offline_trust_spec` is set explicitly, so the default fails closed. ValueError (the guard cannot evaluate) when
+    an executable metric of `config` cannot run, even in a config loaded with `allow_invalid_metrics`.
     """
+    check_executable_metrics(config)
     try:
         spec = validate_spec(spec)
     except ValueError:
@@ -1312,7 +1315,7 @@ _CONFIG_FIELDS = (
     "server_name", "org", "billing_project", "data_project", "location", "default_dataset", "allowed_datasets",
     "authorized_view_upstream_datasets", "instructions_extra", "codeowners", "limits", "feedback", "telemetry",
     "default_groups", "allowed_hosts", "allow_static_keys_with_oauth", "default_allow_dataset", "triage", "demand", "whats_new", "concepts",
-    "policies", "disable_run_query", "strict_flat_schema", "project_map",
+    "policies", "disable_run_query", "strict_flat_schema", "project_map", "gaps",
 )
 
 

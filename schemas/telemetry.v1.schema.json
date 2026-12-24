@@ -118,6 +118,11 @@
     "related_tables": { "type": "array", "items": { "type": "string" } },
     "related_job_id": { "type": "string" },
     "suggested_grain": { "type": "string" },
+    "follows_up": {
+      "description": "Feedback events only, and only when set: the feedback_id of the earlier report this one follows up on.",
+      "type": "string",
+      "pattern": "^fb_[0-9a-f]{12,32}$"
+    },
     "requester_email": {
       "description": "Feedback events only: a verified requester email, or \"\" when none is recorded.",
       "type": "string",

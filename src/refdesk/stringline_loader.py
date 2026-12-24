@@ -10,6 +10,7 @@ Reads a Stringline repository directly — no custom export format required:
 """
 from __future__ import annotations
 
+import datetime
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -124,6 +125,23 @@ def _extract_section_bullets(markdown: str, heading: str) -> tuple[str, ...]:
     return tuple(bullets)
 
 
+def _odcs_enum(value: Any, where: str) -> tuple[Any, ...]:
+    """The `value` of each entry of an ODCS 3.2.0 property `enum` (a non-empty list of objects with a `value`), or
+    ValueError. The values are kept as written; a dimension with one a filter can never match (a decimal, null) is
+    left out of run_metric (`query_guard.metric_dimension_problem`), not a load failure."""
+    if value is None:
+        return ()
+    if not isinstance(value, list) or not value or any(not isinstance(item, dict) or "value" not in item for item in value):
+        raise ValueError(f"{where} must be a non-empty list of objects with a `value` (got {value!r:.120}).")
+    # An unquoted YAML date or timestamp is its ISO text, which a DATE dimension's filter compares with.
+    values = tuple(
+        item["value"].isoformat() if isinstance(item["value"], datetime.date) else item["value"] for item in value
+    )
+    if any(isinstance(item, (list, dict)) for item in values):
+        raise ValueError(f"{where}: each `value` must be a single value, not a list or mapping.")
+    return values
+
+
 def _parse_odcs_contract(
     path: Path,
     rel_path: str,
@@ -164,6 +182,9 @@ def _parse_odcs_contract(
             pdata = _personal_data(
                 prop.get("customProperties"), f"{rel_path}: column `{prop['name']}` customProperties `personalData`"
             )
+            where = f"{rel_path}: column `{prop['name']}`"
+            # ODCS 3.2.0 `semanticType`: null or omitted is `column`; ColumnSpec refuses anything but its three values.
+            semantic = prop.get("semanticType")
             cols.append(
                 ColumnSpec(
                     name=str(prop["name"]),
@@ -172,6 +193,12 @@ def _parse_odcs_contract(
                     description=str(prop.get("description", "")),
                     personal_data=pdata,
                     classification=str(prop.get("classification", "")),
+                    semantic_type=semantic,
+                    # Read on dimensions only, the one place Refdesk uses it, so no other column's enum changes a load.
+                    enum_values=(
+                        _odcs_enum(prop.get("enum"), f"{where} `enum`")
+                        if isinstance(semantic, str) and semantic.strip().lower() == "dimension" else ()
+                    ),
                 )
             )
         out.append(

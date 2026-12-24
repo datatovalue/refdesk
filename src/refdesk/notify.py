@@ -4,9 +4,9 @@ New entries are the `shipped.yaml` ids at the head commit that are absent at the
 objects (never the working tree). Visibility is judged against the gateway config and estate of that same head
 commit, extracted from git, so a checkout with other policies cannot widen what an announcement names. Messages
 come from `shipped.render_entry_summary` over validated identifiers; an entry whose tables are not visible to
-`default_groups` gets a generic sentence instead. Requester DMs re-derive every row's cluster key from the feedback
-itself and drop rows that do not match the entry, so a feedback id copied into `shipped.yaml` cannot route a
-message to an unrelated requester. Output and errors are counts, field paths and reason codes, never addresses or
+`default_groups` gets a generic sentence instead. Requester DMs use the cluster key `v_feedback_requesters` resolves
+for each report from the stored feedback (a follow-up by its root report) and drop rows that do not match the entry,
+so a feedback id copied into `shipped.yaml` cannot route a message to an unrelated requester. Output and errors are counts, field paths and reason codes, never addresses or
 file contents.
 """
 from __future__ import annotations
@@ -36,6 +36,7 @@ from refdesk import spec as spec_mod
 from refdesk.config import GatewayConfig, load_gateway_config, load_schema, map_shipped_entries
 from refdesk.feedback import is_valid_requester_email
 from refdesk.policy import PolicyEngine
+from refdesk.query_guard import validate_executable_metrics
 from refdesk.semantic import SemanticEngine
 from refdesk.shipped import ShippedEntry
 
@@ -208,7 +209,8 @@ def config_at_commit(config_path: str | Path, sha: str) -> Iterator[GatewayConfi
         if problems:
             raise NotifyError(f"The estate at {sha[:12]} cannot be read from git ({problems[0]}). Nothing was sent.")
         try:
-            config = load_gateway_config(Path(tmp) / config_rel)
+            # Leniently: `entry_visible` never shows an executable metric run_metric cannot run.
+            config = load_gateway_config(Path(tmp) / config_rel, allow_invalid_metrics=True)
         except Exception as exc:
             # The exception message may quote file contents.
             raise NotifyError(
@@ -261,10 +263,17 @@ def entry_visible(config: GatewayConfig, entry: ShippedEntry, groups: tuple[str,
     groups = config.default_groups if groups is None else groups
     policy = PolicyEngine(config)
     visible_fq = {t.fq_name.lower() for t in policy.visible_tables(groups)}
-    return shipped_mod.entry_visible(
-        config, entry, groups, visible_fq, policy,
-        lambda metric: SemanticEngine(config, policy).is_metric_visible(metric, groups),
-    )
+
+    def metric_visible(metric) -> bool:
+        # A config loaded leniently may hold executable metrics run_metric cannot run: never visible, and judged
+        # without them so SemanticEngine (which refuses them) can judge the rest.
+        invalid = [bad for bad, _ in validate_executable_metrics(config)[1]]
+        if any(metric is bad for bad in invalid):
+            return False
+        valid = replace(config, metrics=tuple(m for m in config.metrics if not any(m is bad for bad in invalid)))
+        return SemanticEngine(valid, policy).is_metric_visible(metric, groups)
+
+    return shipped_mod.entry_visible(config, entry, groups, visible_fq, policy, metric_visible)
 
 
 def entry_message(config: GatewayConfig, entry: ShippedEntry, *, visible: bool) -> str:
@@ -369,21 +378,15 @@ class _LookupFailed(Exception):
 
 
 def requester_recipients(entry: ShippedEntry, rows: list[dict[str, Any]], counts: Counter) -> list[str]:
-    """Valid addresses of `rows` whose feedback belongs to `entry`: the id is listed on the entry AND the cluster key
-    re-derived from the row's own feedback fields equals `entry.id`. Everything else is dropped and counted."""
+    """Valid addresses of `rows` whose feedback belongs to `entry`: the id is listed on the entry AND the row's
+    `cluster_key` equals `entry.id`. `v_feedback_requesters` resolves that key over every stored report as
+    `v_demand_clusters` does, so a follow-up counts under its root report even when the entry lists only the follow-up,
+    and never under its own key when its stored root is in another cluster. Everything else is dropped and counted."""
     listed = set(entry.feedback_ids)
     recipients: dict[str, str] = {}
     for row in rows:
         counts["requester_rows"] += 1
-        feedback_id = row.get("feedback_id")
-        try:
-            key = spec_mod.cluster_key(spec_mod.natural_key(
-                feedback_id=feedback_id, missing_entity=row.get("missing_entity"), stuck_metric=row.get("stuck_metric"),
-                related_tables=row.get("related_tables"),
-            ))
-        except (ValueError, AttributeError, TypeError):
-            key = None
-        if feedback_id not in listed or key != entry.id:
+        if row.get("feedback_id") not in listed or row.get("cluster_key") != entry.id:
             counts["dropped_cluster_mismatch"] += 1
             continue
         email = row.get("requester_email")

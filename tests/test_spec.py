@@ -4,6 +4,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -198,6 +199,32 @@ def test_view_sql_still_uses_the_mirrored_rules():
     assert "TRIM(REGEXP_REPLACE(LOWER(IFNULL(stuck_metric, '')), r'[^a-z0-9]+', '_'), '_')" in views
     assert "CONCAT('query:', sql_fingerprint, ':', IFNULL(client, ''))" in views
     assert "CONCAT('dc_', SUBSTR(TO_HEX(SHA256(natural_key)), 1, 16))" in views
+
+
+def _ctes(sql: str) -> dict[str, str]:
+    """Each `name AS (...)` CTE body of a packaged view, comments dropped and white space collapsed."""
+    sql = re.sub(r"--[^\n]*", "", sql)
+    return {m.group(1): " ".join(m.group(2).split()) for m in re.finditer(r"\b(fb\w*) AS \(\n(.*?)\n\)", sql, flags=re.S)}
+
+
+def test_the_requester_view_keys_reports_with_the_demand_view_rules():
+    """v_feedback_requesters repeats the keying CTEs of v_demand_clusters (a view cannot share them): they must not
+    drift apart, or the notifier would check addresses against keys demand never gives."""
+    views = ROOT / "src/refdesk/_views"
+    demand = _ctes((views / "v_demand_clusters.sql").read_text())
+    requesters = _ctes((views / "v_feedback_requesters.sql").read_text())
+    for name in ("fb_keyed", "fb_own", "fb_parent", "fb_rooted"):
+        assert requesters[name] == demand[name], name
+    # Only which reports are keyed differs: the last 28 days for demand, every report with an address here.
+    assert requesters["fb_linked"].replace("WHERE r.requester_email IS NOT NULL", "") == demand["fb_linked"].replace(
+        "WHERE r.timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 28 DAY)", "")
+    natural = re.compile(r"CASE WHEN root_feedback_id IS NULL .*? END AS natural_key")
+    assert natural.search(requesters["fb"]).group(0) == natural.search(demand["fb"]).group(0)
+    for line in (views / "v_demand_clusters.sql").read_text().split("WITH fb_all AS (", 1)[1].split("\n),", 1)[0].splitlines():
+        if line.strip() and not line.strip().startswith(("--", "SELECT", "timestamp, feedback_id, client")):
+            assert " ".join(line.split()) in requesters["fb_all"], line
+    assert "CONCAT('dc_', SUBSTR(TO_HEX(SHA256(natural_key)), 1, 16)) AS cluster_key" in (
+        views / "v_feedback_requesters.sql").read_text()
 
 
 # ---------------------------------------------------------------------------

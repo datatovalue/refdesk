@@ -13,8 +13,9 @@ from pathlib import Path
 from google.cloud import bigquery
 
 from refdesk import __version__
-from refdesk.config import load_gateway_config
+from refdesk.config import load_gateway_config, load_gateway_config_with_meta
 from refdesk import spec as spec_mod
+from refdesk import views as views_mod
 from refdesk.evidence import (
     _PROJECT_ID,
     EvidenceUnavailable,
@@ -25,6 +26,7 @@ from refdesk.evidence import (
     synthesize_spec,
     synthesize_with_metadata,
 )
+from refdesk.gaps import stale_gap_warnings
 from refdesk.policy import PolicyEngine
 from refdesk.query_guard import (
     DryRunFacts,
@@ -35,9 +37,12 @@ from refdesk.query_guard import (
     check_sql_text,
     dry_run_output_fields,
     jsonable,
+    metric_dimension_problem,
     sql_fingerprint,
+    validate_executable_metrics,
 )
 from refdesk.semantic import SemanticEngine
+from refdesk.shipped import REVIEWED_CHANGE_TYPES as SHIPPED_REVIEWED_CHANGE_TYPES
 from refdesk.triage import FeedbackInput, TelemetryEvidence
 
 
@@ -47,14 +52,20 @@ def _billing_project_id(value: str) -> str:
     return value
 
 
-def _load_config(args: argparse.Namespace):
-    cfg = load_gateway_config(args.config)
+def _load_config(args: argparse.Namespace, *, allow_invalid_metrics: bool = False):
+    """The gateway config `args.config` names. Fails closed on an executable metric run_metric cannot run, unless
+    `allow_invalid_metrics`: the offline and triage commands that never serve a metric (inspect, triage, synth-ticket,
+    demand, spec) pass it, so one broken metric never stops unrelated work."""
+    cfg = load_gateway_config(args.config, allow_invalid_metrics=allow_invalid_metrics)
     bp = getattr(args, "billing_project", None)
     return replace(cfg, billing_project=bp) if bp else cfg
 
 
 def cmd_inspect(args: argparse.Namespace) -> int:
-    cfg = _load_config(args)
+    # One read of gateway.yaml and shipped.yaml: the warnings describe the estate the rest of the output reports.
+    cfg, meta = load_gateway_config_with_meta(args.config, allow_invalid_metrics=True)
+    if billing_project := getattr(args, "billing_project", None):
+        cfg = replace(cfg, billing_project=billing_project)
     pe = PolicyEngine(cfg)
     tables = [
         {
@@ -77,6 +88,34 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         for t in cfg.physical_tables().values()
         if t.project.lower() != cfg.data_project.lower()
     ]
+    warnings += stale_gap_warnings(cfg.gaps, cfg.shipped)
+    # Loaded leniently: list every executable metric `refdesk serve` would refuse to start with, and why.
+    valid_metrics, invalid_metrics = validate_executable_metrics(cfg)
+    warnings += [
+        f"Executable metric `{metric.name}` ({metric.metric_id}) is invalid, so `refdesk serve` will not start with "
+        f"this config: {reason}"
+        for metric, reason in invalid_metrics
+    ]
+    # Declared dimensions run_metric leaves out; a warning where an executable metric reads the table.
+    excluded_dimensions = [
+        {"table": t.fq_name, "column": c.name, "reason": reason}
+        for t in cfg.physical_tables().values()
+        for c in t.columns
+        if c.semantic_type == "dimension" and (reason := metric_dimension_problem(c)) is not None
+    ]
+    metric_tables = {compiled.table.fq_name for compiled in valid_metrics.values()}
+    warnings += [
+        f"Dimension `{d['column']}` of `{d['table']}` is left out of run_metric's filters and group_by: {d['reason']}."
+        for d in excluded_dimensions
+        if d["table"] in metric_tables
+    ]
+    # The loader reads shipped.yaml beside the resolved config, and an absent file is valid: say so only when the
+    # config sets `whats_new` itself, so a minimal config stays quiet.
+    if meta.whats_new_configured and meta.shipped_missing:
+        warnings.append(
+            f"`whats_new` is configured in {Path(args.config).name}, but `shipped.yaml` was not found next to it; "
+            "`list_tables.whats_new` will be empty."
+        )
     payload = {
         "server_name": cfg.server_name,
         "org": cfg.org,
@@ -104,6 +143,10 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         "tables": tables,
         "unlabelled_column_count": sum(len(t["unlabelled_columns"]) for t in tables),
         "metrics": [{"id": m.metric_id, "name": m.name, "synonyms": list(m.synonyms)} for m in cfg.metrics],
+        "invalid_executable_metrics": [
+            {"id": metric.metric_id, "name": metric.name, "reason": reason} for metric, reason in invalid_metrics
+        ],
+        "excluded_metric_dimensions": excluded_dimensions,
         "concepts": [c.concept_id for c in cfg.concepts],
         "policies": [r.rule_id for r in cfg.policies],
         "warnings": warnings,
@@ -236,7 +279,7 @@ def _read_feedback_json(path: str) -> tuple[FeedbackInput, TelemetryEvidence]:
 
 
 def cmd_triage(args: argparse.Namespace) -> int:
-    cfg = _load_config(args)
+    cfg = _load_config(args, allow_invalid_metrics=True)
     bq = bigquery.Client(project=cfg.billing_project, location=cfg.location)
     try:
         rows = list_feedback_inbox(bq, cfg, days=args.days, limit=args.limit)
@@ -246,15 +289,18 @@ def cmd_triage(args: argparse.Namespace) -> int:
     if args.format == "json":
         print(json.dumps(jsonable(rows), indent=2))
     else:
-        print("feedback_id\ttimestamp\tkind\turgency\tsummary")
+        print("feedback_id\ttimestamp\tkind\turgency\tfollows_up\tsummary")
         for row in rows:
             summary = " ".join((row["summary"] or "").split())[:80]
-            print(f"{row['feedback_id']}\t{jsonable(row['timestamp'])}\t{row['kind']}\t{row['urgency']}\t{summary}")
+            print(
+                f"{row['feedback_id']}\t{jsonable(row['timestamp'])}\t{row['kind']}\t{row['urgency']}\t"
+                f"{row.get('follows_up') or ''}\t{summary}"
+            )
     return 0
 
 
 def cmd_synth_ticket(args: argparse.Namespace) -> int:
-    cfg = _load_config(args)
+    cfg = _load_config(args, allow_invalid_metrics=True)
     bq = None
     if args.live_bq or not args.feedback_json:
         bq = bigquery.Client(project=cfg.billing_project, location=cfg.location)
@@ -320,7 +366,7 @@ def _bq(cfg) -> bigquery.Client:
 
 
 def cmd_demand(args: argparse.Namespace) -> int:
-    cfg = _load_config(args)
+    cfg = _load_config(args, allow_invalid_metrics=True)
     try:
         rows = list_demand_clusters(_bq(cfg), cfg, limit=args.limit, demand_type=args.demand_type)
     except EvidenceUnavailable as exc:
@@ -341,7 +387,7 @@ def cmd_demand(args: argparse.Namespace) -> int:
 def cmd_spec(args: argparse.Namespace) -> int:
     from refdesk import issues
 
-    cfg = _load_config(args)
+    cfg = _load_config(args, allow_invalid_metrics=True)
     feedback = _read_feedback_json(args.feedback_json)[0] if args.feedback_json else None
     bq = _bq(cfg) if args.cluster_key or args.live_bq else None
     try:
@@ -410,7 +456,19 @@ def cmd_shipped_add(args: argparse.Namespace) -> int:
         return 2
     target = spec["target"]
     change_type = spec["change_type"]
-    if change_type == "expose_existing_column":
+    if args.change_type:
+        if spec["risk_tier"] == spec_mod.TIER_A:
+            # A Tier A entry must say exactly what spec-check --stage post verified: its own change type.
+            print(
+                f"--change-type is only for {spec_mod.TIER_B} specs; this spec is {spec_mod.TIER_A} and records its "
+                f"verified change type ({change_type}).",
+                file=sys.stderr,
+            )
+            return 2
+        # A person reviewed what shipped, whatever change the spec proposed: record it as named, tables only.
+        change_type = args.change_type
+        tables = list(args.table or ()) or ([target["table"]] if target["table"] else list(target["related_tables"]))
+    elif change_type == "expose_existing_column":
         tables = [target["table"]]
     elif change_type == "add_canonical_metric":
         tables = list(target["related_tables"])
@@ -418,7 +476,10 @@ def cmd_shipped_add(args: argparse.Namespace) -> int:
         change_type = change_type if change_type == "materialize_recurring_query" else "other"
         tables = list(args.table or ())
     if args.table and tables != list(args.table):
-        print("--table is only for specs without a target table (materialize or human-reviewed changes).", file=sys.stderr)
+        print(
+            f"--table is only for specs without a target table, or with --change-type on a {spec_mod.TIER_B} spec.",
+            file=sys.stderr,
+        )
         return 2
     if not tables:
         print("This spec names no table; pass --table DATASET.TABLE for what shipped.", file=sys.stderr)
@@ -527,6 +588,22 @@ def cmd_verify_isolation(args: argparse.Namespace) -> int:
     return code
 
 
+def cmd_views(args: argparse.Namespace) -> int:
+    billing_project = args.billing_project or load_gateway_config(
+        args.config, allow_invalid_metrics=True
+    ).billing_project
+    try:
+        sql = views_mod.create_view_statements(
+            billing_project, telemetry_dataset=args.telemetry_dataset, feedback_dataset=args.feedback_dataset,
+            views=args.view or (),
+        )
+    except ValueError as exc:
+        print(f"refdesk views: {exc}", file=sys.stderr)
+        return 2
+    sys.stdout.write(sql)
+    return 0
+
+
 def cmd_serve(args: argparse.Namespace) -> int:
     import uvicorn
     from refdesk.server import build_asgi_app
@@ -628,7 +705,15 @@ def main(argv: list[str] | None = None) -> None:
     p_sa.add_argument("--spec", required=True)
     p_sa.add_argument("--issue", type=_positive_int)
     p_sa.add_argument("--shipped", metavar="YYYY-MM-DD", help="Ship date (default: today, UTC)")
-    p_sa.add_argument("--table", action="append", help="DATASET.TABLE, only for specs without a target table")
+    p_sa.add_argument(
+        "--table", action="append",
+        help="DATASET.TABLE, for specs without a target table or with --change-type (default: the spec's tables)",
+    )
+    p_sa.add_argument(
+        "--change-type", choices=SHIPPED_REVIEWED_CHANGE_TYPES,
+        help="What a tier_b_human spec shipped as, recorded as a tables-only entry (default: the spec's own type, "
+             "materialize_recurring_query or other); refused for tier_a_safe specs",
+    )
     p_sa.set_defaults(func=cmd_shipped_add)
 
     p_ns = sub.add_parser("notify-shipped", help="Announce shipped.yaml entries added between two commits")
@@ -693,13 +778,26 @@ def main(argv: list[str] | None = None) -> None:
     p_vi.add_argument("--json", action="store_true", help="Print the report as JSON")
     p_vi.set_defaults(func=cmd_verify_isolation)
 
+    p_views = sub.add_parser(
+        "views", help="Print CREATE OR REPLACE VIEW SQL for the telemetry and feedback views (what Terraform Stage 3 installs)"
+    )
+    p_views.add_argument("--config", help="gateway.yaml to read bigquery.billing_project from")
+    p_views.add_argument("--print", action="store_true", help="Print the SQL to stdout (the default and only output)")
+    p_views.add_argument("--telemetry-dataset", default=views_mod.DEFAULT_TELEMETRY_DATASET)
+    p_views.add_argument("--feedback-dataset", default=views_mod.DEFAULT_FEEDBACK_DATASET)
+    p_views.add_argument(
+        "--view", action="append", choices=views_mod.VIEW_NAMES, metavar="NAME",
+        help=f"Only this view (repeatable; printed in dependency order): {', '.join(views_mod.VIEW_NAMES)}",
+    )
+    p_views.set_defaults(func=cmd_views)
+
     p_srv = sub.add_parser("serve", help="Run the MCP gateway locally")
     p_srv.add_argument("--config", required=True)
     p_srv.add_argument("--host", default="127.0.0.1")
     p_srv.add_argument("--port", type=int, default=8765)
     p_srv.set_defaults(func=cmd_serve)
 
-    for p_bq in (p_ins, p_chk, p_triage, p_triage_mcp, p_demand, p_spec, p_sc, p_ns, p_tk, p_vt, p_vi):
+    for p_bq in (p_ins, p_chk, p_triage, p_triage_mcp, p_demand, p_spec, p_sc, p_ns, p_tk, p_vt, p_vi, p_views):
         p_bq.add_argument(
             "--billing-project",
             type=_billing_project_id,
@@ -715,6 +813,13 @@ def main(argv: list[str] | None = None) -> None:
         p_sc.error("--stage post requires --base")
     if args.command == "spec-check" and args.stage == "post" and args.billing_project:
         p_sc.error("--billing-project is only for --stage pre")
+    if args.command == "views" and not (args.config or args.billing_project):
+        env_project = os.environ.get("REFDESK_BILLING_PROJECT", "")
+        if not env_project:
+            p_views.error("--billing-project (or REFDESK_BILLING_PROJECT) is required without --config")
+        if not _PROJECT_ID.fullmatch(env_project):
+            p_views.error("REFDESK_BILLING_PROJECT must be a valid GCP project ID")
+        args.billing_project = env_project
     if args.command == "verify-isolation" and args.groups is not None and not args.groups.replace(",", "").strip():
         p_vi.error("--groups needs at least one group name")  # never a vacuous pass as no group at all
     if args.command == "notify-shipped" and args.dm_requesters and not args.dry_run and not args.slack_token_env:

@@ -37,6 +37,7 @@ from test_server_and_triage import ROOT, FakeBQClient
 import refdesk.server as server_module
 from refdesk import evidence, issues
 from refdesk.config import ColumnSpec, GatewayConfig, TableSpec, load_gateway_config
+from refdesk.gaps import GapEntry
 from refdesk.mcp_common import (
     MAX_ERROR_BYTES,
     StrictArgModelBase,
@@ -64,6 +65,11 @@ GATEWAY_PROFILES = {
     "feedback_off": replace(ACME, shipped=(), feedback=replace(ACME.feedback, enabled=False)),
     "email_identity": replace(ACME, shipped=(), feedback=replace(ACME.feedback, requester_identity="email")),
     "shipped": ACME,
+    # gaps.yaml with shipped.yaml: list_tables carries `known_gaps` beside `whats_new`.
+    "gaps": replace(ACME, gaps=(
+        GapEntry(id="weekly-net-revenue", status="partly_shipped", tables=("curated_mart.orders_daily",),
+                 entity="net_revenue", issue=8, remaining="Weekly grain by marketing channel is still missing."),
+    )),
     # No run_query; net_revenue runs through run_metric.
     "metrics_only": replace(
         ACME, shipped=(), disable_run_query=True,
@@ -452,6 +458,14 @@ def test_every_tool_is_titled_annotated_described_and_closed(surface):
                 assert {"maxLength", "pattern", "enum"} & set(spec), (name, prop)
             elif kind == "integer":
                 assert "minimum" in spec and "maximum" in spec, (name, prop)
+            elif kind == "array" and spec["items"].get("type") == "object":
+                # run_metric's filters: closed objects whose every string is bounded and every array capped.
+                items = spec["items"]
+                assert "maxItems" in spec and items["additionalProperties"] is False and items["required"], (name, prop)
+                for sub in items["properties"].values():
+                    node = sub["items"] if sub.get("type") == "array" else sub
+                    assert sub.get("type") != "array" or "maxItems" in sub, (name, prop)
+                    assert "string" not in node["type"] or "maxLength" in node, (name, prop)
             elif kind == "array":
                 assert "maxItems" in spec and spec["items"].get("type") == "string", (name, prop)
             else:
@@ -740,8 +754,8 @@ def test_clipping_fits_every_serializer_and_cuts_on_character_boundaries():
 
 
 def _strict_type(annotation: Any) -> bool:
-    """str, int, bool, a Literal of strings or a list of strings, optionally Annotated: the types strict mode keeps
-    exact on the wire."""
+    """str, int, bool, a Literal of strings, a list of strings or a list of JSON objects (run_metric's `filters`, which
+    the tool checks itself), optionally Annotated: the types strict mode keeps exact on the wire."""
     while get_origin(annotation) is Annotated:
         annotation = get_args(annotation)[0]
     if annotation in (str, int, bool):
@@ -749,7 +763,10 @@ def _strict_type(annotation: Any) -> bool:
     if get_origin(annotation) is Literal:
         return bool(get_args(annotation)) and all(type(value) is str for value in get_args(annotation))
     if get_origin(annotation) is list:
-        return _strict_type(get_args(annotation)[0]) and get_args(annotation)[0] not in (int, bool)
+        item = get_args(annotation)[0]
+        if get_origin(item) is dict:
+            return get_args(item) == (str, Any)
+        return _strict_type(item) and item not in (int, bool)
     return False
 
 
@@ -1234,7 +1251,8 @@ def test_run_query_keeps_the_longest_prefix_that_fits_beside_wide_columns(monkey
     original = server_module._fit_query_rows
     monkeypatch.setattr(
         server_module, "_fit_query_rows",
-        lambda response, stamp_reserve: fits.append(len(response["rows"])) or original(response, stamp_reserve),
+        lambda response, stamp_reserve, *args, **kwargs: fits.append(len(response["rows"]))
+        or original(response, stamp_reserve, *args, **kwargs),
     )
     columns = [f"column_with_a_long_name_{i:03d}" for i in range(240)]
     rows = [{column: "v" for column in columns} for _ in range(30)]
