@@ -42,7 +42,7 @@ from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import Future
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, NamedTuple
 
 from google.api_core import exceptions as gexc
 from google.auth import exceptions as gauth_exc
@@ -142,20 +142,25 @@ from refdesk.gaps import GapEntry, active_gaps, gap_visible, matching_gaps, rend
 from refdesk.question_answers import (
     CHOICE_ID_PATTERN,
     REVISION_PATTERN,
-    SUMMARY_MAX_ROWS,
+    AnswerDeliveryUncertain,
     AnswerNotRecorded,
     AnswerRejected,
-    AnswerRow,
+    QuestionSummary,
+    answer_row,
     answer_state,
+    answered_sql,
     build_answer,
+    caller_answered,
     caller_owner_token,
     emit_answer_line,
     emit_schema_init,
     own_answer,
     own_answer_sql,
-    parse_answer_rows,
+    parse_summary,
     prior_answers,
+    summary_max_rows,
     summary_sql,
+    with_own_answer,
 )
 from refdesk.questions import (
     QuestionEntry,
@@ -276,12 +281,17 @@ _EVIDENCE_UNAVAILABLE = {"timeout": "deadline", "bytes_cap": "byte_budget"}  # b
 _EVIDENCE_LIVE_FIELDS = frozenset(
     ("status", "reason", "data_as_of_utc", "columns", "rows", "total_rows", "truncated", "value", "note", "stale")
 )
-# The reads of v_question_answers_public one call makes (the summary, unless cached, and an OAuth caller's own answer)
-# share one deadline of this many seconds, before and apart from get_question's evidence deadline: a slow or missing
-# answers view costs a call at most this long.
+# The reads of v_question_answers_public one call makes (the summary, unless cached, and for an OAuth caller its own
+# answer or answered check) share one wall-clock deadline of this many seconds, before and apart from get_question's
+# evidence deadline: a slow or missing answers view costs a call at most this long.
 ANSWERS_READ_TIMEOUT_S = 5.0
-# What list_questions adds to a question from the answers summary; a list_questions cursor does not depend on them.
-_ANSWER_LIVE_FIELDS = frozenset(("answers_status", "runtime_state", "answer_count", "caller_has_answered"))
+# How long a failed summary read is remembered (at most `questions.read_cache_s`), so a missing view is not queried
+# by every call, yet a fixed one shows soon.
+ANSWERS_FAILURE_CACHE_S = 30.0
+# What list_questions adds to a question from the answers reads; a list_questions cursor does not depend on them.
+_ANSWER_LIVE_FIELDS = frozenset(
+    ("answers_status", "runtime_state", "answer_count", "caller_has_answered", "caller_answer_status")
+)
 OPEN_QUESTIONS_SHOWN = 3        # list_tables.open_questions items
 OPEN_QUESTION_PREVIEW_CHARS = 100
 
@@ -322,6 +332,41 @@ def _cancel_in_background(job: Any) -> None:
             pass
 
     threading.Thread(target=cancel, name="refdesk-cancel", daemon=True).start()
+
+
+class _SummaryEntry(NamedTuple):
+    """A published read of query 1: until when it serves (monotonic), which read it was, and its result (None: the
+    read failed)."""
+
+    expires: float
+    seq: int
+    summary: dict[str, QuestionSummary] | None
+
+
+@dataclass
+class _SummaryFlight:
+    """Query 1's read in flight: the one caller that runs it, and every caller that waits for it, share its result."""
+
+    seq: int
+    done: threading.Event = dataclasses.field(default_factory=threading.Event)
+    summary: dict[str, QuestionSummary] | None = None
+
+
+class _AnswersCall:
+    """One list_questions or get_question call's reads of the answers view: one wall-clock deadline for all of them,
+    and at most one admission against `limits.actor_requests_per_minute`, taken before the first read the call itself
+    runs (a cached or shared summary runs none) and shared with get_question's evidence."""
+
+    def __init__(self, runtime: "GatewayRuntime", extras: dict[str, Any]) -> None:
+        self.runtime, self.extras = runtime, extras
+        self.deadline = time.monotonic() + ANSWERS_READ_TIMEOUT_S
+        self.charged = False
+
+    def charge(self, question_category: str = "other") -> None:
+        """Admit this call once (a ToolError when the caller is over its limit); later charges cost nothing."""
+        if not self.charged:
+            self.runtime._throttle(question_category, None, self.extras)
+            self.charged = True
 
 
 def _drain_rows(rows: Iterable[Any], limit: int, deadline_monotonic: float | None) -> list[Any]:
@@ -971,7 +1016,7 @@ class ReportFeedbackOutput(_Output):
 class ListQuestionsOutput(_Output):
     questions: list[dict[str, Any]] = Field(
         description="id, status, revision, created_at, prompt, answers_status, runtime_state; optionally answer_count, "
-        "caller_has_answered, who_can_answer, issue, resolution.",
+        "caller_has_answered, caller_answer_status, who_can_answer, issue, resolution.",
     )
     next_cursor: str | None = None
 
@@ -1004,6 +1049,7 @@ class GetQuestionOutput(_Output):
     ]
     answer_count: int | None = None
     caller_has_answered: bool | None = None
+    caller_answer_status: Literal["ok", "unavailable"] | None = None
     caller_latest_answer: dict[str, Any] | None = None
     prior_answers: list[dict[str, Any]] | None = None
     prior_answers_truncated: bool | None = None
@@ -1052,9 +1098,11 @@ class GatewayRuntime:
         self._policy_groups = frozenset(
             group for rule in config.policies for group in (*rule.principal_groups, *rule.unless_groups)
         )
-        # Query 1's last read of the answers summary, shared by every caller: (expires_monotonic, rows or None).
+        # Query 1's newest published read, shared by every caller (`_answer_summary`), and the read in flight, if any.
         self._answers_lock = threading.Lock()
-        self._answers_summary: tuple[float, list[AnswerRow] | None] | None = None
+        self._answers_entry: _SummaryEntry | None = None
+        self._answers_flight: _SummaryFlight | None = None
+        self._answers_seq = 0
 
     @property
     def bq(self) -> bigquery.Client:
@@ -2778,7 +2826,11 @@ class GatewayRuntime:
         """The questions.yaml entries this caller may see with `status` (`all`: any), in file order, as list_questions
         shows them, each with its live answer state (`answer_state`) from the shared answers summary. A resolved
         question is listed only within `questions.resolved_window_days` UTC days of its decision; get_question still
-        shows it."""
+        shows it.
+
+        An OAuth caller also gets `caller_answer_status` and, unless that is `unavailable`, `caller_has_answered`: from
+        the summary's preview when it holds every answer to the question, else from one uncached answered check
+        (query 3) for all such questions at once, inside the same deadline."""
         if status not in ("open", "resolved", "dismissed", "all"):  # the tool's schema refuses it first
             raise ToolError('status must be "open", "resolved", "dismissed" or "all".')
         groups = self._groups()
@@ -2793,18 +2845,35 @@ class GatewayRuntime:
         ]
         if not entries:  # nothing this caller may see: no answers read
             return []
-        rows = self._answer_rows(time.monotonic() + ANSWERS_READ_TIMEOUT_S)
+        call = _AnswersCall(self, {"tool": "list_questions"})
+        summary = self._answer_summary(call)
         actor = current_actor_id.get()
-        return [
-            {
-                **render_summary(entry, self.config.demand.issue_repo),
-                **answer_state(
-                    entry, None if rows is None else [row for row in rows if row.question_id == entry.id],
-                    caller_owner_token(self.config, entry.id, actor),
-                ),
+        tokens = {entry.id: caller_owner_token(self.config, entry.id, actor) for entry in entries}
+        answered: dict[str, bool | None] = {}
+        if summary is not None:
+            answered = {
+                question_id: caller_answered(summary.get(question_id, QuestionSummary()), token)
+                for question_id, token in tokens.items() if token
             }
-            for entry in entries
-        ]
+            overflow = [question_id for question_id, known in answered.items() if known is None]
+            if overflow:
+                found = self._answered_questions(overflow, [tokens[question_id] for question_id in overflow], call)
+                answered.update({qid: None if found is None else qid in found for qid in overflow})
+        items = []
+        for entry in entries:
+            item = {
+                **render_summary(entry, self.config.demand.issue_repo),
+                **answer_state(entry, None if summary is None else summary.get(entry.id, QuestionSummary())),
+            }
+            if tokens[entry.id]:
+                known = answered.get(entry.id)
+                item["caller_answer_status"] = "unavailable" if known is None else "ok"
+                if known is not None:
+                    item["caller_has_answered"] = known
+            elif summary is not None:  # a shared key or an anonymous caller has no answers of its own to find
+                item["caller_has_answered"] = False
+            items.append(item)
+        return items
 
     def get_question(self, question_id: str, run_evidence: bool = True) -> dict[str, Any]:
         """One question this caller may see, with its answer state and evidence; `Unknown question.` for any other id,
@@ -2812,12 +2881,15 @@ class GatewayRuntime:
 
         Answers: the live state of `answer_state`, up to PRIOR_ANSWERS_LIMIT newest answers as `prior_answers` (never
         an explanation), and for an OAuth caller its own newest answer with its explanation (`caller_latest_answer`,
-        read uncached). With `run_evidence` and run_metric visible to the caller, each evidence metric runs in turn
-        through run_metric, all of them inside one QUESTION_EVIDENCE_DEADLINE_S deadline and one
-        `limits.max_bytes_billed` allowance, counted once against the caller's rate limit, never sharing an in-flight
-        job, and with `question_id` on every telemetry event. Every job a metric submits is charged to the allowance,
-        answered or not (`ByteAllowance`). A metric that runs out of time, bytes or luck is `unavailable` with its
-        reason; the others still answer. An answered metric carries run_metric's `note` and `stale` when it has them.
+        read uncached), which also corrects the caller's own row in a cached summary (`with_own_answer`) before
+        anything is counted; `caller_answer_status` is `unavailable` when that read fails. With `run_evidence` and
+        run_metric visible to the caller, each evidence metric runs in turn through run_metric, all of them inside one
+        QUESTION_EVIDENCE_DEADLINE_S deadline and one `limits.max_bytes_billed` allowance, never sharing an in-flight
+        job, and with `question_id` on every telemetry event. The whole call counts once against the caller's rate
+        limit, whether it reads answers, runs evidence or both. Every job a metric submits is charged to the
+        allowance, answered or not (`ByteAllowance`). A metric that runs out of time, bytes or luck is `unavailable`
+        with its reason; the others still answer. An answered metric carries run_metric's `note` and `stale` when it
+        has them.
 
         The result is fitted to 64 KiB in order: the authored question and the caller's own answer are kept whole,
         then metric rows are fitted (`_fit_evidence`), then as many prior answers as still fit."""
@@ -2827,18 +2899,36 @@ class GatewayRuntime:
             raise ToolError(UNKNOWN_QUESTION)
         result = render_question(entry, self.config.demand.issue_repo)
         token = caller_owner_token(self.config, entry.id, current_actor_id.get())
-        answers_deadline = time.monotonic() + ANSWERS_READ_TIMEOUT_S
-        rows = self._answer_rows(answers_deadline)
-        question_rows = None if rows is None else [row for row in rows if row.question_id == entry.id]
-        result.update(answer_state(entry, question_rows, token))
-        # Query 2 for every OAuth caller, never from the cached summary: an answer synced since it was read still shows.
-        if token and (own := self._own_latest_answer(entry, token, answers_deadline)) is not None:
-            result["caller_latest_answer"] = own
-            if result["answers_status"] == "ok":
-                result["caller_has_answered"] = True
-        prior = prior_answers(entry, question_rows) if question_rows is not None else None
-        if prior is not None:  # placeholders, so the evidence is fitted with room for the preview's own fields
-            result.update(prior_answers=[], prior_answers_truncated=bool(question_rows))
+        call = _AnswersCall(self, {"tool": "get_question", "question_id": entry.id})
+        summary = self._answer_summary(call)
+        question_summary = None if summary is None else summary.get(entry.id, QuestionSummary())
+        caller: dict[str, Any] = {}
+        if token:
+            # Query 2 for every OAuth caller, never from the cached summary: an answer synced since it was read shows,
+            # and is counted.
+            found, own_row = self._own_latest_answer(entry, token, call)
+            if found:
+                own = own_answer(entry, own_row) if own_row is not None else None
+                caller = {"caller_has_answered": own_row is not None, "caller_answer_status": "ok"}
+                if own is not None:
+                    caller["caller_latest_answer"] = own
+                own_summary_row = (
+                    answer_row({**own_row, "question_id": entry.id, "identity_basis": "oauth", "owner_token": token})
+                    if own_row is not None else None
+                )
+                if question_summary is not None and (own_row is None or own_summary_row is not None):
+                    question_summary = with_own_answer(question_summary, token, own_summary_row)
+            else:
+                known = caller_answered(question_summary, token) if question_summary is not None else None
+                caller = {"caller_answer_status": "unavailable"}
+                if known is not None:
+                    caller["caller_has_answered"] = known
+        elif question_summary is not None:  # a shared key or an anonymous caller has no answers of its own to find
+            caller = {"caller_has_answered": False}
+        result.update(answer_state(entry, question_summary))
+        result.update(caller)
+        if question_summary is not None:  # placeholders, so the evidence is fitted with room for the preview's fields
+            result.update(prior_answers=[], prior_answers_truncated=question_summary.total > 0)
         if not entry.evidence_metrics:
             result["evidence_status"] = "none_declared"
         elif not run_evidence:
@@ -2846,14 +2936,15 @@ class GatewayRuntime:
         elif not self._offered("run_metric"):
             result["evidence_status"] = "skipped_by_selector"
         else:
+            call.charge("kpi_lookup")  # free when an answers read already admitted this call
             result = self._fit_evidence({**result, **self._run_evidence(entry, result), "evidence_status": "ran"})
-        if prior is None:
+        if question_summary is None:
             return result
-        return self._fit_prior_answers(result, prior, len(question_rows or ()))
+        return self._fit_prior_answers(result, prior_answers(entry, question_summary), question_summary.total)
 
     def _run_evidence(self, entry: QuestionEntry, result: dict[str, Any]) -> dict[str, Any]:
-        """`result`'s `evidence` with every declared metric run (see get_question)."""
-        self._throttle("kpi_lookup", None, {"tool": "get_question", "question_id": entry.id})
+        """`result`'s `evidence` with every declared metric run (see get_question); the caller has already admitted
+        the call against the rate limit."""
         limits = self.config.limits
         deadline = time.monotonic() + QUESTION_EVIDENCE_DEADLINE_S
         allowance = ByteAllowance(limits.max_bytes_billed)
@@ -2906,69 +2997,174 @@ class GatewayRuntime:
         return fitted(low)
 
     def _read_answers(self, sql: str, parameters: list[Any], max_rows: int, deadline: float) -> list[dict[str, Any]]:
-        """Rows of one fixed read of v_question_answers_public, by the monotonic `deadline` or a TimeoutError: no
+        """Rows of one fixed read of v_question_answers_public by the monotonic `deadline`, or an exception: no
         telemetry event, so answer reads never count as demand; bounded by `limits.max_bytes_billed`; BigQuery's cache
-        off. A job still running at the deadline is cancelled in the background. Neither the submission nor the wait
-        is retried past the deadline (the client's own `retry` and `job_retry` loops run for minutes)."""
-        left = deadline - time.monotonic()
-        if left <= 0:
-            raise TimeoutError("no time left to read answers")
-        job = self.bq.query(
-            sql,
-            job_config=bigquery.QueryJobConfig(
-                query_parameters=parameters, use_query_cache=False,
-                maximum_bytes_billed=self.config.limits.max_bytes_billed,
-                job_timeout_ms=max(int(left * 1000), 1),
-                labels={"source": "refdesk", "purpose": "question_answers"},
-            ),
-            job_retry=None, timeout=left, retry=bigquery.DEFAULT_RETRY.with_deadline(left),
-        )
-        try:
-            left = max(deadline - time.monotonic(), 0.001)
-            result = job.result(timeout=left, max_results=max_rows, retry=bigquery.DEFAULT_RETRY.with_deadline(left))
-            return [dict(row.items()) for row in _drain_rows(result, max_rows, deadline)]
-        except TimeoutError:  # also concurrent.futures.TimeoutError, which job.result raises
-            _cancel_in_background(job)
-            raise
+        off; neither the submission nor the wait retried past the deadline (the client's own `retry` and `job_retry`
+        loops run for minutes).
 
-    def _answer_rows(self, deadline: float) -> list[AnswerRow] | None:
-        """Query 1: the answers summary of every configured question, newest first, or None when it cannot be read
-        (the view is missing before Terraform Stage 2, access is denied, the job fails). One read serves every caller
-        for `questions.read_cache_s` seconds, failures included; callers filter it to the questions they may see."""
-        settings = self.config.questions_config
+        The whole read (building the client, the submission, a duplicate-job lookup, every poll and every page of
+        rows) runs on one daemon thread that the caller waits on only until the deadline, then a TimeoutError: no
+        single call the client makes can hold it longer, whatever HTTP timeout that call uses. The job is cancelled in
+        the background when the caller stops waiting (even when its handle arrives only afterwards) and when the read
+        ends in a TimeoutError or RetryError."""
+        if deadline - time.monotonic() <= 0:
+            raise TimeoutError("no time left to read answers")
+        lock = threading.Lock()
+        state: dict[str, Any] = {"job": None, "abandoned": False}
+        outcome: list[Any] = []
+        done = threading.Event()
+
+        def adopt(job: Any) -> None:
+            with lock:
+                state["job"] = job
+                abandoned = state["abandoned"]
+            if abandoned:  # the caller stopped waiting before the handle arrived
+                _cancel_in_background(job)
+
+        def read() -> None:
+            try:
+                left = max(deadline - time.monotonic(), 0.001)
+                job = self.bq.query(
+                    sql,
+                    job_config=bigquery.QueryJobConfig(
+                        query_parameters=parameters, use_query_cache=False,
+                        maximum_bytes_billed=self.config.limits.max_bytes_billed,
+                        job_timeout_ms=max(int(left * 1000), 1),
+                        labels={"source": "refdesk", "purpose": "question_answers"},
+                    ),
+                    job_retry=None, timeout=left, retry=bigquery.DEFAULT_RETRY.with_deadline(left),
+                )
+                adopt(job)
+                left = max(deadline - time.monotonic(), 0.001)
+                rows = job.result(timeout=left, max_results=max_rows, retry=bigquery.DEFAULT_RETRY.with_deadline(left))
+                outcome.append([dict(row.items()) for row in itertools.islice(rows, max_rows)])
+            except BaseException as exc:  # handed to the caller, if it still waits
+                outcome.append(exc)
+            finally:
+                done.set()
+
+        context = contextvars.copy_context()
+        threading.Thread(target=context.run, args=(read,), name="refdesk-answers", daemon=True).start()
+        finished = done.wait(max(deadline - time.monotonic(), 0.0))
+        with lock:
+            state["abandoned"] = not finished
+            job = state["job"]
+        if not finished:
+            if job is not None:
+                _cancel_in_background(job)
+            raise TimeoutError("the answers read passed its deadline")
+        result = outcome[0]
+        if isinstance(result, BaseException):
+            if job is not None and isinstance(result, (TimeoutError, gexc.RetryError)):
+                _cancel_in_background(job)
+            raise result
+        return result
+
+    def _answer_summary(self, call: _AnswersCall) -> dict[str, QuestionSummary] | None:
+        """Query 1: one QuestionSummary per configured question, or None when it cannot be read (the view is missing
+        before Terraform Stage 2, access is denied, the job fails or the call's deadline passes first). Callers filter
+        it to the questions they may see.
+
+        With `questions.read_cache_s`, one read serves every caller: a fresh published read is returned as is; else
+        one caller runs a new read (single flight) while the others wait for it only until their own deadline. A read
+        is published for `read_cache_s` (a failure for at most ANSWERS_FAILURE_CACHE_S), never over a newer read and
+        never as a failure over a success still fresh. With `read_cache_s: 0` every call reads, and nothing is shared.
+        A caller admits its call against the rate limit before it runs a read, never to use one."""
+        ttl = self.config.questions_config.read_cache_s
+        if not ttl:
+            call.charge()
+            return self._read_summary(call.deadline)
+        while True:
+            with self._answers_lock:
+                entry = self._answers_entry
+                if entry is not None and entry.expires > time.monotonic():
+                    return entry.summary
+                flight, leads = self._answers_flight, False
+                if flight is None and call.charged:
+                    self._answers_seq += 1
+                    flight = self._answers_flight = _SummaryFlight(self._answers_seq)
+                    leads = True
+            if flight is None:
+                call.charge()  # outside the lock; a caller over its limit fails here and never leads a read
+                continue
+            if not leads:
+                if not flight.done.wait(max(call.deadline - time.monotonic(), 0.0)):
+                    return None  # this caller's deadline came first; the read goes on for the callers after it
+                return flight.summary
+            summary = None
+            try:
+                summary = self._read_summary(call.deadline)
+            finally:
+                self._publish_summary(flight, summary, ttl)
+            return summary
+
+    def _publish_summary(self, flight: _SummaryFlight, summary: dict[str, QuestionSummary] | None, ttl: float) -> None:
+        """End `flight` with `summary` and publish it, unless a newer read is published or it is a failure and the
+        published read a success still fresh."""
+        now = time.monotonic()
         with self._answers_lock:
-            cached = self._answers_summary
-            if cached is not None and cached[0] > time.monotonic():
-                return cached[1]
+            published = self._answers_entry
+            older = published is not None and published.seq > flight.seq
+            keeps_success = (
+                summary is None and published is not None and published.summary is not None and published.expires > now
+            )
+            if not older and not keeps_success:
+                lifetime = ttl if summary is not None else min(ttl, ANSWERS_FAILURE_CACHE_S)
+                self._answers_entry = _SummaryEntry(now + lifetime, flight.seq, summary)
+            if self._answers_flight is flight:
+                self._answers_flight = None
+            flight.summary = summary
+        flight.done.set()
+
+    def _read_summary(self, deadline: float) -> dict[str, QuestionSummary] | None:
+        """One read of query 1, None when it fails or returns more rows than it may."""
         ids = sorted(entry.id for entry in self.config.questions)
-        rows: list[AnswerRow] | None = None
+        cap = summary_max_rows(len(ids))
         try:
             raw = self._read_answers(
-                summary_sql(self.config), [bigquery.ArrayQueryParameter("question_ids", "STRING", ids)],
-                SUMMARY_MAX_ROWS, deadline,
+                summary_sql(self.config), [bigquery.ArrayQueryParameter("question_ids", "STRING", ids)], cap + 1,
+                deadline,
             )
-            rows = parse_answer_rows(raw, set(ids))
+            if len(raw) > cap:
+                raise OverflowError(f"the answers summary returned more than {cap} rows")
+            return parse_summary(raw, ids)
         except Exception as exc:  # noqa: BLE001 - any failure reads as "unavailable", never as zero answers
             _answers_log.warning("Answers summary unavailable (%s).", type(exc).__name__)
-        if settings.read_cache_s:
-            with self._answers_lock:
-                self._answers_summary = (time.monotonic() + settings.read_cache_s, rows)
-        return rows
+            return None
 
-    def _own_latest_answer(self, entry: QuestionEntry, token: str, deadline: float) -> dict[str, Any] | None:
-        """Query 2, never cached: the newest answer under this OAuth caller's owner token, with its explanation; None
-        when there is none or it cannot be read (`caller_has_answered` still says whether one exists)."""
+    def _own_latest_answer(
+        self, entry: QuestionEntry, token: str, call: _AnswersCall,
+    ) -> tuple[bool, dict[str, Any] | None]:
+        """Query 2, never cached: (True, the newest row under this OAuth caller's owner token, or None when it has
+        none), or (False, None) when it cannot be read."""
+        call.charge()
         try:
             rows = self._read_answers(
                 own_answer_sql(self.config),
                 [bigquery.ScalarQueryParameter("question_id", "STRING", entry.id),
                  bigquery.ScalarQueryParameter("owner_token", "STRING", token)],
-                1, deadline,
+                1, call.deadline,
             )
         except Exception as exc:  # noqa: BLE001 - the rest of get_question still answers
             _answers_log.warning("Own answer to %s unavailable (%s).", entry.id, type(exc).__name__)
+            return False, None
+        return True, (rows[0] if rows else None)
+
+    def _answered_questions(self, question_ids: list[str], tokens: list[str], call: _AnswersCall) -> set[str] | None:
+        """Query 3, never cached: which of `question_ids` this OAuth caller answered (`tokens`, its owner tokens for
+        them), or None when it cannot be read."""
+        call.charge()
+        try:
+            rows = self._read_answers(
+                answered_sql(self.config),
+                [bigquery.ArrayQueryParameter("question_ids", "STRING", question_ids),
+                 bigquery.ArrayQueryParameter("owner_tokens", "STRING", tokens)],
+                len(question_ids), call.deadline,
+            )
+        except Exception as exc:  # noqa: BLE001 - list_questions still answers
+            _answers_log.warning("Answered check unavailable (%s).", type(exc).__name__)
             return None
-        return own_answer(entry, rows[0]) if rows else None
+        return {row.get("question_id") for row in rows} & set(question_ids)
 
     def open_questions(self, groups: tuple[str, ...]) -> dict[str, Any] | None:
         """list_tables' pointer to the open questions this caller may see, from questions.yaml alone (no query): their
@@ -3005,20 +3201,29 @@ class GatewayRuntime:
         if entry is None or not self._question_visible(entry, groups, served_tables(self.config, self.policy, groups)):
             raise ToolError(UNKNOWN_QUESTION)
         client, actor_id = current_client.get(), current_actor_id.get()
+        key = f"{client}:{actor_id or 'anon'}"
         try:
             submission = build_answer(
                 config=self.config, question=entry, revision=revision, choice_id=choice_id, explanation=explanation,
                 respondent_name=respondent_name, client=client, actor_id=actor_id, actor_groups=groups,
                 rid=current_rid.get(), trace_id=current_trace_id.get(), requester_email=current_requester_email.get(),
             )
-            self.answer_rate_limiter.check_and_record(f"{client}:{actor_id or 'anon'}")
+            slot = self.answer_rate_limiter.check_and_record(key)  # reserved before the write, so none overtakes it
         except (AnswerRejected, FeedbackRejected) as exc:
             raise ToolError(f"Answer refused: {exc}") from exc
         try:
             emit_answer_line(submission.record)
         except AnswerNotRecorded as exc:
+            self.answer_rate_limiter.release(key, slot)  # certainly nothing written: the slot is given back
             _answers_log.error("An answer to %s was not recorded: %s", entry.id, exc)
             raise ToolError("The answer could not be recorded, so nothing was saved; try again in a minute.") from exc
+        except AnswerDeliveryUncertain as exc:
+            _answers_log.error("Delivery of answer %s to %s is uncertain: %s", submission.answer_id, entry.id, exc)
+            raise ToolError(
+                f"Saving answer {submission.answer_id} may have failed part-way, so it may or may not have been "
+                "recorded. In a minute or two, call get_question and check caller_latest_answer or prior_answers for "
+                "it before answering again."
+            ) from exc
         return submission.receipt()
 
     def _fit_evidence(self, result: dict[str, Any]) -> dict[str, Any]:
@@ -3648,7 +3853,11 @@ def create_mcp_server(config: GatewayConfig, bq_client: Any | None = None, *, cu
 class _QuestionSchemaInit:
     """ASGI wrapper: writes the questions schema-init record (`question_answers.emit_schema_init`) once, when the
     server's lifespan starts, so a fresh answers sink table gets every column before any answer or view needs it. A
-    server built without being started (most tests) writes nothing. A failed write fails the startup."""
+    server built without being started (most tests) writes nothing.
+
+    A failed write fails the startup: the wrapper answers `lifespan.startup.failed` itself, before the app sees the
+    startup, so the server exits instead of serving answers no sink table could hold. (Raising instead would only tell
+    Uvicorn's default `lifespan="auto"` that the app has no lifespan support, and it would serve on.)"""
 
     def __init__(self, app: Any, config: GatewayConfig) -> None:
         self.app, self.config, self.started = app, config, False
@@ -3656,15 +3865,28 @@ class _QuestionSchemaInit:
     async def __call__(self, scope, receive, send):
         if scope["type"] != "lifespan":
             return await self.app(scope, receive, send)
-
-        async def receive_startup():
-            message = await receive()
-            if message.get("type") == "lifespan.startup" and not self.started:
-                self.started = True
+        first = await receive()
+        if first.get("type") == "lifespan.startup" and not self.started:
+            try:
                 emit_schema_init(self.config)
-            return message
+            except OSError as exc:  # AnswerNotRecorded and AnswerDeliveryUncertain are OSErrors
+                _answers_log.error("The questions schema-init record was not written: %s", exc)
+                await send({
+                    "type": "lifespan.startup.failed",
+                    "message": f"Refdesk could not write the questions schema-init record to stdout ({exc}).",
+                })
+                return None
+            self.started = True
+        replayed = False
 
-        return await self.app(scope, receive_startup, send)
+        async def receive_after_first():
+            nonlocal replayed
+            if not replayed:
+                replayed = True
+                return first
+            return await receive()
+
+        return await self.app(scope, receive_after_first, send)
 
 
 def _cursor_signer(config: GatewayConfig, keys_json: str | None) -> CursorSigner:

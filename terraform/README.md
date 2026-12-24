@@ -114,6 +114,10 @@ lines into a private dataset and gives the gateway one read-only view of them, w
   `requester_email`, `actor_id` or `actor_groups` and nulls non-OAuth explanations. The gateway's service account
   holds `roles/bigquery.dataViewer` here only: no role on `mcp_questions`, no write role anywhere. Keep both
   datasets out of `bigquery.allowed_datasets`; the gateway refuses to load a config that names them.
+- The plan refuses inputs that would undo this: `mcp_questions` or `mcp_questions_read` in `approved_datasets` or
+  in the keys or values of `authorized_dataset_grants` when `data_project_id` equals `billing_project_id`, and the
+  gateway's service account (`<service_name>-reader@<billing_project_id>.iam.gserviceaccount.com`) in
+  `triage_viewers`.
 
 Roll out in two applies:
 
@@ -123,8 +127,8 @@ Roll out in two applies:
 3. `create_question_views = true` (with `enable_questions`): the four views and the authorized-view grant. Before
    this, answers are recorded but `get_question` reads them back as `answers_unavailable`.
 
-Then run `refdesk verify-isolation` as the gateway's service account: it checks the public view is readable and the
-sink table and private views are not. Without Terraform, `refdesk views --include-questions` prints the four views
+Then run `refdesk verify-isolation --require-question-views` as the gateway's service account: it checks the public
+view exists and is readable and the sink table and the three private views are not. Without Terraform, `refdesk views --include-questions` prints the four views
 and the grants to add by hand. Neither apply sets an expiration: answers stay until you delete them (retention and
 erasure: [Questions from the data team](https://refdesk.dev/docs/feedback-and-triage/#retention-and-erasure)).
 `delete_contents_on_destroy` is `false` on both datasets.

@@ -409,6 +409,8 @@ class TriageConfig:
 # so it is always Tier B.
 TIER_A_CHANGE_TYPES = ("expose_existing_column", "add_canonical_metric")
 _ISSUE_REPO = re.compile(r"(?P<owner>[A-Za-z0-9_.-]{1,39})/(?P<repo>[A-Za-z0-9_.-]{1,100})")
+# A GCP project ID, optionally domain-scoped (`example.com:acme-billing`).
+_PROJECT_ID = re.compile(r"(?:[a-z][a-z0-9.-]{0,61}[a-z0-9]:)?[a-z][a-z0-9-]{4,28}[a-z0-9]")
 COLUMN_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,299}")  # a BigQuery column name, ASCII only
 
 
@@ -571,6 +573,13 @@ class GatewayConfig:
 
     def __post_init__(self) -> None:
         normalize_project_map(self.project_map, "bigquery.project_map")  # the loader's rules, for direct callers too
+        # Every job bills here, and the answers reads and `refdesk questions` quote it into a table reference: one
+        # check for gateway.yaml, REFDESK_BILLING_PROJECT and a config built or replaced in code alike.
+        if not isinstance(self.billing_project, str) or not _PROJECT_ID.fullmatch(self.billing_project):
+            raise ValueError(
+                "`bigquery.billing_project` (or REFDESK_BILLING_PROJECT) must be a GCP project ID such as "
+                f"acme-analytics (got {self.billing_project!r})."
+            )
         if not isinstance(self.allow_invalid_metrics, bool):
             raise ValueError(f"`allow_invalid_metrics` must be true or false (got {self.allow_invalid_metrics!r}).")
         if not isinstance(self.disable_run_query, bool):
@@ -592,8 +601,7 @@ class GatewayConfig:
                     f"Tables `{other}` and `{key}` differ only in letter case. A dataset with case-insensitive names "
                     "reads both as one table under two declarations: declare one spelling."
                 )
-        if self.questions:
-            self._check_questions_datasets_unserved()
+        self._check_questions_datasets_unserved()  # with or without questions: answers may exist from before
         if any(metric.executable for metric in self.metrics) and not self.allow_invalid_metrics:
             from refdesk.query_guard import check_executable_metrics  # query_guard imports this module
 

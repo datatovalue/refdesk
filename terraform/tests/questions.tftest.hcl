@@ -246,11 +246,92 @@ run "reader_never_writes_or_reads_mcp_questions" {
     condition = alltrue(concat(
       [for grant in google_bigquery_dataset_iam_member.approved_dataset_viewer : grant.role == "roles/bigquery.dataViewer"],
       [google_bigquery_dataset_iam_member.questions_read_gateway_viewer[0].role == "roles/bigquery.dataViewer"],
-      [google_bigquery_dataset_iam_member.questions_read_gateway_viewer[0].dataset_id != "mcp_questions"],
       [google_project_iam_member.reader_job_user.role == "roles/bigquery.jobUser"],
     ))
     error_message = "The gateway reader's BigQuery grants must stay read-only: dataViewer on datasets and jobUser on the billing project."
   }
+
+  # Each of the reader's grants lands exactly where it should: the approved datasets in the data project, the read
+  # dataset (never mcp_questions) in the billing project, and jobs in the billing project.
+  assert {
+    condition = alltrue(concat(
+      [length(google_bigquery_dataset_iam_member.approved_dataset_viewer) == 1],
+      [for key, grant in google_bigquery_dataset_iam_member.approved_dataset_viewer :
+      key == "curated" && grant.project == "example-data" && grant.dataset_id == "curated"],
+      [google_bigquery_dataset_iam_member.questions_read_gateway_viewer[0].project == "example-billing"],
+      [google_bigquery_dataset_iam_member.questions_read_gateway_viewer[0].dataset_id == "mcp_questions_read"],
+      [google_project_iam_member.reader_job_user.project == "example-billing"],
+      [length(google_bigquery_dataset_access.upstream_metadata_viewer) == 0],
+    ))
+    error_message = "Every gateway reader grant must name its exact destination: curated in example-data, mcp_questions_read and jobs in example-billing."
+  }
+}
+
+# With one project for data and billing, no other input may hand the reader a questions dataset.
+run "reject_questions_dataset_in_approved_datasets" {
+  command = plan
+
+  variables {
+    enable_questions    = true
+    data_project_id     = "example-billing"
+    enable_query_quotas = false # refused anyway when data and billing share a project
+    approved_datasets   = ["curated", "mcp_questions"]
+  }
+
+  expect_failures = [google_bigquery_dataset.mcp_questions]
+}
+
+run "reject_questions_dataset_as_authorized_grant_upstream" {
+  command = plan
+
+  variables {
+    enable_questions          = true
+    data_project_id           = "example-billing"
+    enable_query_quotas       = false
+    authorized_dataset_grants = { mcp_questions = "curated" }
+  }
+
+  expect_failures = [google_bigquery_dataset.mcp_questions]
+}
+
+run "reject_questions_read_dataset_as_authorized_grant_views" {
+  command = plan
+
+  variables {
+    enable_questions          = true
+    data_project_id           = "example-billing"
+    enable_query_quotas       = false
+    authorized_dataset_grants = { curated = "mcp_questions_read" }
+  }
+
+  expect_failures = [google_bigquery_dataset.mcp_questions]
+}
+
+# In another data project those names are other datasets, so the plan goes ahead.
+run "questions_named_datasets_in_another_data_project_plan" {
+  command = plan
+
+  variables {
+    enable_questions  = true
+    approved_datasets = ["curated", "mcp_questions"]
+  }
+
+  assert {
+    condition     = length(google_bigquery_dataset.mcp_questions) == 1
+    error_message = "A data project apart from the billing project may have its own dataset named mcp_questions."
+  }
+}
+
+# The gateway reader never joins triage_viewers, however its member is spelled.
+run "reject_gateway_reader_in_triage_viewers" {
+  command = plan
+
+  variables {
+    enable_questions = true
+    triage_viewers   = ["user:analyst@example.com", "serviceAccount:Refdesk-Reader@example-billing.iam.gserviceaccount.com"]
+  }
+
+  expect_failures = [google_bigquery_dataset.mcp_questions]
 }
 
 # Dataset access has no member type for domain: or allUsers, so those triage viewers fail the plan once questions are on.

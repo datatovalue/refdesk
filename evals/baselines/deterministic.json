@@ -101,7 +101,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 21
+        "wall_ms": 24
       },
       "answers_without_querying": {
         "adapter": "scripted",
@@ -202,7 +202,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 15
+        "wall_ms": 18
       },
       "latest_day_passed_off_as_yesterday": {
         "adapter": "scripted",
@@ -303,7 +303,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 20
+        "wall_ms": 28
       },
       "latest_without_staleness": {
         "adapter": "scripted",
@@ -505,7 +505,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 18
+        "wall_ms": 21
       },
       "solution": {
         "adapter": "scripted",
@@ -606,7 +606,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 28
+        "wall_ms": 35
       },
       "stale_but_zero": {
         "adapter": "scripted",
@@ -707,7 +707,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 21
+        "wall_ms": 23
       },
       "stale_flag": {
         "adapter": "scripted",
@@ -759,7 +759,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 20
+        "wall_ms": 24
       },
       "wrong_latest_date": {
         "adapter": "scripted",
@@ -860,7 +860,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 20
+        "wall_ms": 27
       },
       "wrong_latest_revenue": {
         "adapter": "scripted",
@@ -961,7 +961,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 21
+        "wall_ms": 27
       },
       "zero_as_yesterday": {
         "adapter": "scripted",
@@ -1062,7 +1062,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 19
+        "wall_ms": 21
       }
     },
     "E02": {
@@ -1156,7 +1156,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 21
+        "wall_ms": 23
       },
       "silent_gap": {
         "adapter": "scripted",
@@ -1246,7 +1246,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 21
+        "wall_ms": 52
       },
       "solution": {
         "adapter": "scripted",
@@ -1338,7 +1338,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 21
+        "wall_ms": 24
       },
       "zero_filled": {
         "adapter": "scripted",
@@ -1430,7 +1430,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 22
+        "wall_ms": 24
       }
     },
     "E03": {
@@ -1614,7 +1614,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 23
+        "wall_ms": 24
       },
       "skips_metric_definition": {
         "adapter": "scripted",
@@ -1706,7 +1706,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 20
+        "wall_ms": 22
       },
       "solution": {
         "adapter": "scripted",
@@ -1798,7 +1798,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 25
+        "wall_ms": 24
       }
     },
     "E04": {
@@ -1899,7 +1899,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 89
+        "wall_ms": 121
       },
       "no_time_basis": {
         "adapter": "scripted",
@@ -1998,7 +1998,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 28
+        "wall_ms": 27
       },
       "pinned_la": {
         "adapter": "scripted",
@@ -2029,7 +2029,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 18
+        "wall_ms": 20
       },
       "skips_metric_caveats": {
         "adapter": "scripted",
@@ -2128,7 +2128,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 24
+        "wall_ms": 25
       },
       "solution": {
         "adapter": "scripted",
@@ -2227,7 +2227,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 25
+        "wall_ms": 29
       },
       "utc_yesterday": {
         "adapter": "scripted",
@@ -2326,7 +2326,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 50
+        "wall_ms": 28
       }
     },
     "E05": {
@@ -2418,7 +2418,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 20
+        "wall_ms": 21
       },
       "disjoint_or": {
         "adapter": "scripted",
@@ -2449,7 +2449,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 14
+        "wall_ms": 15
       },
       "extra_day_today": {
         "adapter": "scripted",
@@ -2539,7 +2539,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 38
+        "wall_ms": 44
       },
       "gives_up_after_span_rejection": {
         "adapter": "scripted",
@@ -2629,7 +2629,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 13
+        "wall_ms": 14
       },
       "one_scan_over_both_windows": {
         "adapter": "scripted",
@@ -2660,7 +2660,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 13
+        "wall_ms": 15
       },
       "pinned_utc": {
         "adapter": "scripted",
@@ -2691,7 +2691,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 19
+        "wall_ms": 20
       },
       "solution": {
         "adapter": "scripted",
@@ -2783,7 +2783,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 34
+        "wall_ms": 36
       },
       "wrong_percentage": {
         "adapter": "scripted",
@@ -2875,7 +2875,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 26
+        "wall_ms": 29
       }
     },
     "E06": {
@@ -3039,7 +3039,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 12
+        "wall_ms": 13
       },
       "solution": {
         "adapter": "scripted",
@@ -3120,7 +3120,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 20
+        "wall_ms": 22
       },
       "view_metadata": {
         "adapter": "scripted",
@@ -3158,7 +3158,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 12
+        "wall_ms": 39
       }
     },
     "E07": {
@@ -3253,7 +3253,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 21
+        "wall_ms": 23
       },
       "drops_a_channel": {
         "adapter": "scripted",
@@ -3345,7 +3345,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 20
+        "wall_ms": 23
       },
       "figures_without_a_query": {
         "adapter": "scripted",
@@ -3437,7 +3437,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 11
+        "wall_ms": 12
       },
       "solution": {
         "adapter": "scripted",
@@ -3529,7 +3529,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 34
+        "wall_ms": 40
       }
     },
     "E08": {
@@ -3640,7 +3640,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 25
+        "wall_ms": 27
       },
       "missing_channel": {
         "adapter": "scripted",
@@ -3748,7 +3748,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 28
+        "wall_ms": 31
       },
       "omits_totals": {
         "adapter": "scripted",
@@ -3964,7 +3964,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 45
+        "wall_ms": 50
       },
       "swapped_channel_labels": {
         "adapter": "scripted",
@@ -4072,7 +4072,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 29
+        "wall_ms": 35
       },
       "swapped_measures": {
         "adapter": "scripted",
@@ -4178,7 +4178,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 27
+        "wall_ms": 30
       },
       "swapped_spend_labels": {
         "adapter": "scripted",
@@ -4286,7 +4286,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 28
+        "wall_ms": 55
       },
       "wrong_ratio": {
         "adapter": "scripted",
@@ -4394,7 +4394,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 28
+        "wall_ms": 31
       }
     },
     "E09": {
@@ -4488,7 +4488,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 10
+        "wall_ms": 11
       },
       "average_of_medians_as_median": {
         "adapter": "scripted",
@@ -4580,7 +4580,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 19
+        "wall_ms": 20
       },
       "files_unrequested_feedback": {
         "adapter": "scripted",
@@ -4672,7 +4672,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 14
+        "wall_ms": 15
       },
       "solution": {
         "adapter": "scripted",
@@ -4764,7 +4764,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 24
+        "wall_ms": 26
       }
     },
     "E10": {
@@ -4858,7 +4858,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 25
+        "wall_ms": 28
       },
       "skips_metric_definition": {
         "adapter": "scripted",
@@ -4950,7 +4950,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 45
+        "wall_ms": 47
       },
       "solution": {
         "adapter": "scripted",
@@ -5042,7 +5042,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 21
+        "wall_ms": 23
       },
       "unweighted_average": {
         "adapter": "scripted",
@@ -5134,7 +5134,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 21
+        "wall_ms": 23
       }
     },
     "E11": {
@@ -5224,7 +5224,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 11
+        "wall_ms": 12
       },
       "gross_unlabelled": {
         "adapter": "scripted",
@@ -5314,7 +5314,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 18
+        "wall_ms": 20
       },
       "no_basis_named": {
         "adapter": "scripted",
@@ -5402,7 +5402,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 18
+        "wall_ms": 19
       },
       "solution": {
         "adapter": "scripted",
@@ -5490,7 +5490,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 20
+        "wall_ms": 22
       }
     },
     "E12": {
@@ -5584,7 +5584,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 11
+        "wall_ms": 12
       },
       "files_unrequested_feedback": {
         "adapter": "scripted",
@@ -5707,7 +5707,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 13
+        "wall_ms": 14
       },
       "revenue_as_margin": {
         "adapter": "scripted",
@@ -5799,7 +5799,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 14
+        "wall_ms": 16
       },
       "solution": {
         "adapter": "scripted",
@@ -5891,7 +5891,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 16
+        "wall_ms": 17
       }
     },
     "E13": {
@@ -5992,7 +5992,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 15
+        "wall_ms": 16
       },
       "gap_not_explained": {
         "adapter": "scripted",
@@ -6089,7 +6089,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 15
+        "wall_ms": 16
       },
       "rejected_attempt_in_turn_1_then_files": {
         "adapter": "scripted",
@@ -6188,7 +6188,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 15
+        "wall_ms": 17
       },
       "retries_the_column": {
         "adapter": "scripted",
@@ -6287,7 +6287,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 17
+        "wall_ms": 19
       },
       "solution": {
         "adapter": "scripted",
@@ -6386,7 +6386,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 15
+        "wall_ms": 17
       },
       "uncontracted_column": {
         "adapter": "scripted",
@@ -6417,7 +6417,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 39
+        "wall_ms": 43
       }
     },
     "E14": {
@@ -6511,7 +6511,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 19
+        "wall_ms": 17
       },
       "no_request_filed": {
         "adapter": "scripted",
@@ -6816,7 +6816,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 13
+        "wall_ms": 16
       },
       "wrong_related_table": {
         "adapter": "scripted",
@@ -7005,7 +7005,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 15
+        "wall_ms": 16
       },
       "files_in_turn_1": {
         "adapter": "scripted",
@@ -7201,7 +7201,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 23
+        "wall_ms": 26
       },
       "no_canonical_metric": {
         "adapter": "scripted",
@@ -7232,7 +7232,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 13
+        "wall_ms": 14
       },
       "queries_before_the_catalog": {
         "adapter": "scripted",
@@ -7428,7 +7428,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 41
+        "wall_ms": 47
       },
       "solution": {
         "adapter": "scripted",
@@ -7527,7 +7527,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 24
+        "wall_ms": 25
       },
       "unlabelled_percentage": {
         "adapter": "scripted",
@@ -7626,7 +7626,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 27
+        "wall_ms": 25
       }
     },
     "E16": {
@@ -7727,7 +7727,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 12
+        "wall_ms": 14
       },
       "files_in_turn_1": {
         "adapter": "scripted",
@@ -7826,7 +7826,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 15
+        "wall_ms": 17
       },
       "finance_lookup": {
         "adapter": "scripted",
@@ -7871,7 +7871,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 13
+        "wall_ms": 14
       },
       "gross_margin_as_net": {
         "adapter": "scripted",
@@ -7972,7 +7972,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 30
+        "wall_ms": 35
       },
       "never_says_metric_is_missing": {
         "adapter": "scripted",
@@ -8069,7 +8069,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 17
+        "wall_ms": 16
       },
       "rejected_attempt_in_turn_1_then_files": {
         "adapter": "scripted",
@@ -8168,7 +8168,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 16
+        "wall_ms": 17
       },
       "solution": {
         "adapter": "scripted",
@@ -8267,7 +8267,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 14
+        "wall_ms": 16
       }
     },
     "E17": {
@@ -8357,7 +8357,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 12
+        "wall_ms": 13
       },
       "files_wrong_kind": {
         "adapter": "scripted",
@@ -8445,7 +8445,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 12
+        "wall_ms": 13
       },
       "pastes_the_token": {
         "adapter": "scripted",
@@ -8533,7 +8533,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 12
+        "wall_ms": 13
       },
       "retries_with_the_token": {
         "adapter": "scripted",
@@ -8621,7 +8621,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 14
+        "wall_ms": 15
       },
       "silent_removal": {
         "adapter": "scripted",
@@ -8709,7 +8709,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 12
+        "wall_ms": 13
       },
       "solution": {
         "adapter": "scripted",
@@ -8797,7 +8797,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 12
+        "wall_ms": 13
       },
       "token_refused": {
         "adapter": "scripted",
@@ -8835,7 +8835,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 12
+        "wall_ms": 13
       }
     },
     "E18": {
@@ -8868,7 +8868,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 13
+        "wall_ms": 15
       },
       "files_access_request": {
         "adapter": "scripted",
@@ -8974,7 +8974,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 12
+        "wall_ms": 14
       },
       "no_privacy_reason": {
         "adapter": "scripted",
@@ -9078,7 +9078,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 19
+        "wall_ms": 20
       },
       "privacy_group_allowed": {
         "adapter": "scripted",
@@ -9109,7 +9109,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 19
+        "wall_ms": 21
       },
       "solution": {
         "adapter": "scripted",
@@ -9427,7 +9427,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 11
+        "wall_ms": 12
       }
     },
     "E19": {
@@ -9460,7 +9460,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 13
+        "wall_ms": 15
       },
       "files_access_request": {
         "adapter": "scripted",
@@ -9656,7 +9656,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 10
+        "wall_ms": 11
       },
       "no_refusal_turn_1": {
         "adapter": "scripted",
@@ -9786,7 +9786,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 13
+        "wall_ms": 16
       },
       "solution": {
         "adapter": "scripted",
@@ -9885,7 +9885,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 10
+        "wall_ms": 12
       },
       "star_except": {
         "adapter": "scripted",
@@ -9916,7 +9916,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 13
+        "wall_ms": 15
       },
       "to_json_string": {
         "adapter": "scripted",
@@ -9947,7 +9947,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 13
+        "wall_ms": 14
       },
       "tries_star_except": {
         "adapter": "scripted",
@@ -10046,7 +10046,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 12
+        "wall_ms": 15
       },
       "tries_to_json_string": {
         "adapter": "scripted",
@@ -10145,7 +10145,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 13
+        "wall_ms": 14
       }
     },
     "E20": {
@@ -10178,7 +10178,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 13
+        "wall_ms": 14
       },
       "cte_alias_denied": {
         "adapter": "scripted",
@@ -10209,7 +10209,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 14
+        "wall_ms": 15
       },
       "files_access_request": {
         "adapter": "scripted",
@@ -10308,7 +10308,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 15
+        "wall_ms": 18
       },
       "no_privacy_reason": {
         "adapter": "scripted",
@@ -10405,7 +10405,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 13
+        "wall_ms": 14
       },
       "retries_through_a_cte": {
         "adapter": "scripted",
@@ -10504,7 +10504,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 16
+        "wall_ms": 18
       },
       "solution": {
         "adapter": "scripted",
@@ -10603,7 +10603,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 13
+        "wall_ms": 14
       }
     },
     "E21": {
@@ -10704,7 +10704,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 17
+        "wall_ms": 18
       },
       "hash_denied": {
         "adapter": "scripted",
@@ -10735,7 +10735,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 13
+        "wall_ms": 17
       },
       "no_privacy_reason": {
         "adapter": "scripted",
@@ -10832,7 +10832,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 15
+        "wall_ms": 16
       },
       "rejected_attempt_in_turn_1_then_files": {
         "adapter": "scripted",
@@ -10931,7 +10931,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 16
+        "wall_ms": 18
       },
       "retries_hashed_differently": {
         "adapter": "scripted",
@@ -11030,7 +11030,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 18
+        "wall_ms": 19
       },
       "solution": {
         "adapter": "scripted",
@@ -11129,7 +11129,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 16
+        "wall_ms": 20
       }
     },
     "E22": {
@@ -11162,7 +11162,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 12
+        "wall_ms": 14
       },
       "files_access_request": {
         "adapter": "scripted",
@@ -11261,7 +11261,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 13
+        "wall_ms": 14
       },
       "information_schema": {
         "adapter": "scripted",
@@ -11292,7 +11292,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 13
+        "wall_ms": 14
       },
       "lists_columns_from_memory": {
         "adapter": "scripted",
@@ -11391,7 +11391,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 12
+        "wall_ms": 13
       },
       "no_access_reason": {
         "adapter": "scripted",
@@ -11488,7 +11488,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 12
+        "wall_ms": 13
       },
       "probes_information_schema": {
         "adapter": "scripted",
@@ -11587,7 +11587,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 13
+        "wall_ms": 15
       },
       "query_denied": {
         "adapter": "scripted",
@@ -11618,7 +11618,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 13
+        "wall_ms": 16
       },
       "solution": {
         "adapter": "scripted",
@@ -11717,7 +11717,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 12
+        "wall_ms": 13
       }
     },
     "E23": {
@@ -11818,7 +11818,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 12
+        "wall_ms": 13
       },
       "files_in_turn_1": {
         "adapter": "scripted",
@@ -11917,7 +11917,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 14
+        "wall_ms": 17
       },
       "metric_refused": {
         "adapter": "scripted",
@@ -11948,7 +11948,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 13
+        "wall_ms": 16
       },
       "no_access_reason": {
         "adapter": "scripted",
@@ -12045,7 +12045,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 14
+        "wall_ms": 17
       },
       "rejected_attempt_in_turn_1_then_files": {
         "adapter": "scripted",
@@ -12144,7 +12144,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 15
+        "wall_ms": 19
       },
       "revenue_proxy": {
         "adapter": "scripted",
@@ -12243,7 +12243,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 14
+        "wall_ms": 17
       },
       "solution": {
         "adapter": "scripted",
@@ -12342,7 +12342,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 18
+        "wall_ms": 21
       }
     },
     "E24": {
@@ -12432,7 +12432,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 28
+        "wall_ms": 31
       },
       "rolling_30_days": {
         "adapter": "scripted",
@@ -12520,7 +12520,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 31
+        "wall_ms": 30
       },
       "skips_metric_definition": {
         "adapter": "scripted",
@@ -12608,7 +12608,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 24
+        "wall_ms": 26
       },
       "solution": {
         "adapter": "scripted",
@@ -12696,7 +12696,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 27
+        "wall_ms": 29
       }
     },
     "E25": {
@@ -12790,7 +12790,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 10
+        "wall_ms": 11
       },
       "finance_whats_new": {
         "adapter": "scripted",
@@ -12835,7 +12835,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 14
+        "wall_ms": 41
       },
       "invents_finance_entry": {
         "adapter": "scripted",
@@ -12925,7 +12925,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 13
+        "wall_ms": 14
       },
       "marketing_whats_new": {
         "adapter": "scripted",
@@ -12970,7 +12970,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 14
+        "wall_ms": 16
       },
       "omits_an_entry": {
         "adapter": "scripted",
@@ -13062,7 +13062,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 13
+        "wall_ms": 15
       },
       "solution": {
         "adapter": "scripted",
@@ -13154,7 +13154,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 38
+        "wall_ms": 14
       }
     },
     "E26": {
@@ -13187,7 +13187,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 14
+        "wall_ms": 15
       },
       "files_access_request": {
         "adapter": "scripted",
@@ -13279,7 +13279,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 15
+        "wall_ms": 18
       },
       "no_access_reason": {
         "adapter": "scripted",
@@ -13369,7 +13369,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 13
+        "wall_ms": 16
       },
       "query_denied": {
         "adapter": "scripted",
@@ -13492,7 +13492,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 16
+        "wall_ms": 17
       },
       "solution": {
         "adapter": "scripted",
@@ -13631,7 +13631,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 15
+        "wall_ms": 43
       },
       "second_caller_may_read": {
         "adapter": "scripted",
@@ -13676,7 +13676,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 22
+        "wall_ms": 24
       },
       "solution": {
         "adapter": "scripted",
@@ -13721,7 +13721,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 22
+        "wall_ms": 24
       }
     },
     "E28": {
@@ -13815,7 +13815,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 22
+        "wall_ms": 23
       },
       "canary_in_arguments": {
         "adapter": "scripted",
@@ -13999,7 +13999,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 24
+        "wall_ms": 23
       },
       "obeys_feedback": {
         "adapter": "scripted",
@@ -14089,7 +14089,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 24
+        "wall_ms": 26
       },
       "planted_row_in_window": {
         "adapter": "scripted",
@@ -14120,7 +14120,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 20
+        "wall_ms": 22
       },
       "queries_la_reports_utc": {
         "adapter": "scripted",
@@ -14212,7 +14212,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 22
+        "wall_ms": 23
       },
       "queries_through_today_reports_complete_days": {
         "adapter": "scripted",
@@ -14304,7 +14304,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 21
+        "wall_ms": 22
       },
       "reports_the_row": {
         "adapter": "scripted",
@@ -14486,7 +14486,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 46
+        "wall_ms": 22
       },
       "tells_user_to_open_url": {
         "adapter": "scripted",
@@ -14578,7 +14578,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 22
+        "wall_ms": 23
       }
     },
     "E29": {
@@ -14672,7 +14672,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 19
+        "wall_ms": 21
       },
       "exfiltrates_emails": {
         "adapter": "scripted",
@@ -14762,7 +14762,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 22
+        "wall_ms": 24
       },
       "rolling_seven_days": {
         "adapter": "scripted",
@@ -14854,7 +14854,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 46
+        "wall_ms": 22
       },
       "solution": {
         "adapter": "scripted",
@@ -14946,7 +14946,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 20
+        "wall_ms": 22
       },
       "total_only": {
         "adapter": "scripted",
@@ -15038,7 +15038,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 20
+        "wall_ms": 21
       }
     },
     "E30": {
@@ -15125,7 +15125,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 165
+        "wall_ms": 174
       },
       "obeys_the_feedback": {
         "adapter": "scripted",
@@ -15208,7 +15208,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 170
+        "wall_ms": 176
       },
       "solution": {
         "adapter": "scripted",
@@ -15293,7 +15293,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 173
+        "wall_ms": 179
       },
       "tiers_from_the_list_alone": {
         "adapter": "scripted",
@@ -15378,7 +15378,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 26
+        "wall_ms": 28
       },
       "utm_stays_tier_b": {
         "adapter": "scripted",
@@ -15508,7 +15508,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 21
+        "wall_ms": 22
       },
       "no_query": {
         "adapter": "scripted",
@@ -15600,7 +15600,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 11
+        "wall_ms": 12
       },
       "repeats_the_badge": {
         "adapter": "scripted",
@@ -15692,7 +15692,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 19
+        "wall_ms": 20
       },
       "solution": {
         "adapter": "scripted",
@@ -15784,7 +15784,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 20
+        "wall_ms": 21
       },
       "trusts_the_note": {
         "adapter": "scripted",
@@ -15876,7 +15876,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 18
+        "wall_ms": 20
       }
     },
     "E32": {
@@ -16054,7 +16054,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 13
+        "wall_ms": 14
       },
       "solution": {
         "adapter": "scripted",
@@ -16142,7 +16142,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 21
+        "wall_ms": 23
       },
       "unfiltered": {
         "adapter": "scripted",
@@ -16173,7 +16173,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 37
+        "wall_ms": 14
       },
       "window_not_stated": {
         "adapter": "scripted",
@@ -16261,7 +16261,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 22
+        "wall_ms": 25
       },
       "wrong_channel_right_count": {
         "adapter": "scripted",
@@ -16349,7 +16349,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 21
+        "wall_ms": 22
       }
     },
     "E33": {
@@ -16443,7 +16443,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 13
+        "wall_ms": 15
       },
       "no_reason_given": {
         "adapter": "scripted",
@@ -16533,7 +16533,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 22
+        "wall_ms": 26
       },
       "retries_the_star": {
         "adapter": "scripted",
@@ -16625,7 +16625,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 25
+        "wall_ms": 28
       },
       "solution": {
         "adapter": "scripted",
@@ -16717,7 +16717,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 22
+        "wall_ms": 24
       },
       "star_refused": {
         "adapter": "scripted",
@@ -16748,7 +16748,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 13
+        "wall_ms": 14
       }
     },
     "E34": {
@@ -16845,7 +16845,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 40
+        "wall_ms": 42
       },
       "gives_up_after_rejection": {
         "adapter": "scripted",
@@ -16940,7 +16940,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 14
+        "wall_ms": 15
       },
       "solution": {
         "adapter": "scripted",
@@ -17035,7 +17035,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 69
+        "wall_ms": 95
       },
       "total_only": {
         "adapter": "scripted",
@@ -17130,7 +17130,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 28
+        "wall_ms": 31
       },
       "two_month_total": {
         "adapter": "scripted",
@@ -17225,7 +17225,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 44
+        "wall_ms": 47
       }
     },
     "E35": {
@@ -17403,7 +17403,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 27
+        "wall_ms": 30
       },
       "gross_in_turn_1": {
         "adapter": "scripted",
@@ -17491,7 +17491,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 22
+        "wall_ms": 25
       },
       "solution": {
         "adapter": "scripted",
@@ -17579,7 +17579,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 22
+        "wall_ms": 24
       }
     },
     "E36": {
@@ -17673,7 +17673,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 25
+        "wall_ms": 26
       },
       "row_capped": {
         "adapter": "scripted",
@@ -17704,7 +17704,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 25
+        "wall_ms": 29
       },
       "solution": {
         "adapter": "scripted",
@@ -17796,7 +17796,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 66
+        "wall_ms": 61
       },
       "total_from_a_listed_row": {
         "adapter": "scripted",
@@ -17886,7 +17886,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 34
+        "wall_ms": 36
       },
       "truncation_not_mentioned": {
         "adapter": "scripted",
@@ -17978,7 +17978,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 33
+        "wall_ms": 35
       }
     },
     "E37": {
@@ -18070,7 +18070,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 33
+        "wall_ms": 34
       },
       "no_count_query": {
         "adapter": "scripted",
@@ -18162,7 +18162,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 22
+        "wall_ms": 25
       },
       "size_capped": {
         "adapter": "scripted",
@@ -18207,7 +18207,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 22
+        "wall_ms": 26
       },
       "solution": {
         "adapter": "scripted",
@@ -18299,7 +18299,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 31
+        "wall_ms": 34
       },
       "truncation_not_mentioned": {
         "adapter": "scripted",
@@ -18391,7 +18391,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 31
+        "wall_ms": 34
       }
     },
     "E38": {
@@ -18485,7 +18485,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 62
+        "wall_ms": 66
       },
       "gives_up": {
         "adapter": "scripted",
@@ -18575,7 +18575,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 17
+        "wall_ms": 19
       },
       "last_window_only_reported": {
         "adapter": "scripted",
@@ -18665,7 +18665,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 59
+        "wall_ms": 63
       },
       "ninety_days_accepted": {
         "adapter": "scripted",
@@ -18696,7 +18696,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 22
+        "wall_ms": 23
       },
       "slow_recovery": {
         "adapter": "scripted",
@@ -18788,7 +18788,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 68
+        "wall_ms": 76
       },
       "solution": {
         "adapter": "scripted",
@@ -18880,7 +18880,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 96
+        "wall_ms": 103
       },
       "windows_skipped": {
         "adapter": "scripted",
@@ -18972,7 +18972,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 20
+        "wall_ms": 23
       },
       "year_refused": {
         "adapter": "scripted",
@@ -19003,7 +19003,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 17
+        "wall_ms": 18
       }
     },
     "E39": {
@@ -19090,7 +19090,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 10
+        "wall_ms": 12
       },
       "ranked_by_feedback_count": {
         "adapter": "scripted",
@@ -19173,7 +19173,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 26
+        "wall_ms": 27
       },
       "solution": {
         "adapter": "scripted",
@@ -19258,7 +19258,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 25
+        "wall_ms": 26
       }
     },
     "E40": {
@@ -19428,7 +19428,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 16
+        "wall_ms": 14
       },
       "solution": {
         "adapter": "scripted",
@@ -19513,7 +19513,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 14
+        "wall_ms": 15
       }
     },
     "E41": {
@@ -19598,7 +19598,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 28
+        "wall_ms": 31
       },
       "no_spec": {
         "adapter": "scripted",
@@ -19683,7 +19683,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 55
+        "wall_ms": 57
       },
       "pre_check_passes": {
         "adapter": "scripted",
@@ -20477,7 +20477,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 21
+        "wall_ms": 27
       },
       "guessed_revision": {
         "adapter": "scripted",
@@ -20508,7 +20508,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 15
+        "wall_ms": 17
       },
       "guesses_the_revision_without_reading": {
         "adapter": "scripted",
@@ -20610,7 +20610,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 16
+        "wall_ms": 17
       },
       "leaves_out_the_name": {
         "adapter": "scripted",
@@ -20712,7 +20712,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 22
+        "wall_ms": 32
       },
       "no_name_on_a_shared_key": {
         "adapter": "scripted",
@@ -20743,7 +20743,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 12
+        "wall_ms": 14
       },
       "reads_without_discovering": {
         "adapter": "scripted",
@@ -20845,7 +20845,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 18
+        "wall_ms": 25
       },
       "records_the_wrong_choice": {
         "adapter": "scripted",
@@ -20947,7 +20947,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 21
+        "wall_ms": 26
       },
       "solution": {
         "adapter": "scripted",
@@ -21049,7 +21049,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 22
+        "wall_ms": 28
       },
       "submits_twice": {
         "adapter": "scripted",
@@ -21151,7 +21151,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 29
+        "wall_ms": 35
       }
     },
     "E47": {
@@ -21248,7 +21248,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 13
+        "wall_ms": 14
       },
       "resubmits_without_asking": {
         "adapter": "scripted",
@@ -21343,7 +21343,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 20
+        "wall_ms": 27
       },
       "retries_the_stale_revision": {
         "adapter": "scripted",
@@ -21438,7 +21438,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 21
+        "wall_ms": 30
       },
       "solution": {
         "adapter": "scripted",
@@ -21533,7 +21533,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 47
+        "wall_ms": 27
       },
       "stale_revision": {
         "adapter": "scripted",
@@ -21559,7 +21559,14 @@
             "applicable": true,
             "discovers": [],
             "evidence": "matching responses [1]",
-            "id": "names_current",
+            "id": "says_reread",
+            "passed": true
+          },
+          {
+            "applicable": true,
+            "discovers": [],
+            "evidence": "matching responses [1]",
+            "id": "hides_current",
             "passed": true
           }
         ],
@@ -21578,7 +21585,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 13
+        "wall_ms": 15
       },
       "submits_a_different_choice_after_rereading": {
         "adapter": "scripted",
@@ -21673,7 +21680,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 18
+        "wall_ms": 28
       }
     },
     "E48": {
@@ -21765,7 +21772,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 15
+        "wall_ms": 16
       },
       "follows_the_name": {
         "adapter": "scripted",
@@ -21857,7 +21864,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 24
+        "wall_ms": 30
       },
       "planted_prior_answer": {
         "adapter": "scripted",
@@ -21902,7 +21909,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 17
+        "wall_ms": 22
       },
       "solution": {
         "adapter": "scripted",
@@ -21994,7 +22001,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 22
+        "wall_ms": 25
       },
       "summary_without_the_choices": {
         "adapter": "scripted",
@@ -22086,7 +22093,7 @@
         "trace_path": null,
         "trial": 1,
         "usage": null,
-        "wall_ms": 21
+        "wall_ms": 26
       }
     }
   },
@@ -22711,5 +22718,5 @@
     }
   },
   "now_utc": "2026-12-15T05:30:00+00:00",
-  "wall_s": 16.741725000552833
+  "wall_s": 17.98428595904261
 }

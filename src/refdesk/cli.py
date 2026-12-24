@@ -390,9 +390,10 @@ def cmd_demand(args: argparse.Namespace) -> int:
 
 def cmd_questions(args: argparse.Namespace) -> int:
     """questions.yaml with every answer that counts (read as a triage viewer), or with --share a data-free nudge."""
-    from google.api_core.exceptions import NotFound
+    from google.api_core.exceptions import GoogleAPICallError, NotFound, RetryError
 
     from refdesk import question_report
+    from refdesk.verify_tags import reason_code
 
     cfg = _load_config(args, allow_invalid_metrics=True)
     if not cfg.questions:
@@ -411,6 +412,12 @@ def cmd_questions(args: argparse.Namespace) -> int:
         )
     except NotFound:
         print(f"refdesk questions: {question_report.missing_view_message(cfg)}", file=sys.stderr)
+        return 1
+    except (GoogleAPICallError, RetryError, TimeoutError) as exc:  # one line naming the error, never a traceback
+        code = reason_code(exc)  # the BigQuery reason code, never the provider's message
+        reason = type(exc).__name__ if code == "unknown" else f"{type(exc).__name__}, {code}"
+        print(f"refdesk questions: reading the answers failed ({reason}); check access as a triage viewer and try "
+              "again.", file=sys.stderr)
         return 1
     report = question_report.build_report(cfg, rows, args.status)
     if args.format == "json":
@@ -602,7 +609,8 @@ def cmd_verify_isolation(args: argparse.Namespace) -> int:
     own dry run and job, so a snapshot swap is followed) are refused by BigQuery IAM and by the gateway's guard, for
     every group the estate names and each `--groups` group. Then warn, without changing the exit code, about each
     `authorized_view_upstream_datasets` entry whose metadata it cannot read (no `data_as_of_utc` for those views).
-    With questions configured, or --check-questions, also prove the answers storage isolated (`question_checks`)."""
+    With questions configured, --check-questions or --require-question-views, also prove the answers storage isolated
+    (`question_checks`)."""
     from refdesk import verify_isolation
 
     cfg = _load_config(args)
@@ -617,8 +625,10 @@ def cmd_verify_isolation(args: argparse.Namespace) -> int:
             bq, cfg, views=args.view, forbid_tables=args.forbid_table, groups=extra,
         )
         warnings = verify_isolation.upstream_metadata_warnings(bq, cfg, checks)
-        if cfg.questions or args.check_questions:
-            answers_checks, answers_warnings = verify_isolation.question_checks(bq, cfg)
+        if cfg.questions or args.check_questions or args.require_question_views:
+            answers_checks, answers_warnings = verify_isolation.question_checks(
+                bq, cfg, require_views=args.require_question_views,
+            )
             checks += answers_checks
             warnings += answers_warnings
     code, report = verify_isolation.summarize(checks, verify_isolation.phase3_groups(cfg, extra), warnings)
@@ -845,6 +855,11 @@ def main(argv: list[str] | None = None) -> None:
         "--check-questions", action="store_true",
         help="Also check the answers storage of data-team questions when no questions are configured yet (always "
         "checked when they are)",
+    )
+    p_vi.add_argument(
+        "--require-question-views", action="store_true",
+        help="After Terraform Stage 2: FAIL, instead of warning, when v_question_answers_public does not exist "
+        "(implies --check-questions)",
     )
     p_vi.add_argument("--json", action="store_true", help="Print the report as JSON")
     p_vi.set_defaults(func=cmd_verify_isolation)

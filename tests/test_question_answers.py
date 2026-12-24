@@ -13,6 +13,8 @@ import hmac
 import importlib
 import io
 import json
+import logging
+import os
 import re
 import threading
 import unicodedata
@@ -20,6 +22,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import jsonschema
@@ -185,15 +188,141 @@ class _BrokenStdout(io.StringIO):
             raise OSError(5, "Input/output error")
 
 
-@pytest.mark.parametrize("fail_on", ["write", "flush"])
-def test_a_failed_stdout_write_fails_the_call_instead_of_returning_a_receipt(monkeypatch, fail_on):
-    broken = _BrokenStdout(fail_on)
-    monkeypatch.setattr("sys.stdout", broken)
-    rt = runtime()
+def test_a_failed_stdout_write_fails_the_call_and_gives_the_rate_limit_slot_back(monkeypatch):
+    """Nothing reached the stream: the call says nothing was saved, and the reserved slot is released, so a limit of
+    one still takes the retry."""
+    monkeypatch.setattr("sys.stdout", _BrokenStdout("write"))
+    rt = runtime(config(rate_limit_per_hour=1))
     with caller(), pytest.raises(ToolError, match=r"^The answer could not be recorded, so nothing was saved"):
         answer(rt, respondent_name="Web Ops")
     with pytest.raises(_qa().AnswerNotRecorded):
         _qa().emit_answer_line({"event": "question_answer"})
+    monkeypatch.setattr("sys.stdout", io.StringIO())
+    with caller():
+        answer(rt, respondent_name="Web Ops")  # the failed attempt used none of the limit
+
+
+def test_a_failed_flush_after_the_write_is_uncertain_and_keeps_the_slot(monkeypatch):
+    """The stream took the line, then failing to flush it: it may be saved, so the call names the answer id, never
+    says nothing was saved, and keeps the slot (a retry is not free)."""
+    monkeypatch.setattr("sys.stdout", _BrokenStdout("flush"))
+    rt = runtime(config(rate_limit_per_hour=1))
+    with caller(), pytest.raises(ToolError) as failure:
+        answer(rt, respondent_name="Web Ops")
+    message = str(failure.value)
+    assert re.fullmatch(
+        r"Saving answer ans_[0-9a-f]{24} may have failed part-way, so it may or may not have been recorded\. In a "
+        r"minute or two, call get_question and check caller_latest_answer or prior_answers for it before answering "
+        r"again\.", message,
+    ), message
+    assert "nothing was saved" not in message
+    with pytest.raises(_qa().AnswerDeliveryUncertain):
+        _qa().emit_answer_line({"event": "question_answer"})
+    monkeypatch.setattr("sys.stdout", io.StringIO())
+    with caller(), pytest.raises(ToolError, match=r"Answer rate limit reached \(1 submission per hour\)"):
+        answer(rt, respondent_name="Web Ops")
+
+
+@contextmanager
+def piped_stdout(monkeypatch) -> Iterator[tuple[io.TextIOWrapper, list[bytes]]]:
+    """sys.stdout as a buffered text stream over a real pipe, with everything written to it collected."""
+    read_fd, write_fd = os.pipe()
+    stream = io.TextIOWrapper(io.FileIO(write_fd, "w", closefd=True), encoding="utf-8", write_through=False)
+    received: list[bytes] = []
+
+    def drain() -> None:
+        while chunk := os.read(read_fd, 65536):
+            received.append(chunk)
+
+    reader = threading.Thread(target=drain, daemon=True)
+    reader.start()
+    monkeypatch.setattr("sys.stdout", stream)
+    try:
+        yield stream, received
+    finally:
+        stream.close()
+        reader.join(5)
+        os.close(read_fd)
+
+
+def test_the_answer_line_goes_to_the_stdout_descriptor_whole_after_pending_text(monkeypatch):
+    """A line longer than PIPE_BUF leaves through os.write on the stream's descriptor, after the text already buffered
+    in front of it, while a logging handler on the same stream is held off: nothing lands inside it."""
+    record = {"event": "question_answer", "explanation": "x" * 13_000}
+    with piped_stdout(monkeypatch) as (stream, received):
+        handler = logging.StreamHandler(stream)
+        handler.setFormatter(logging.Formatter("%(message)s"))
+        logger = logging.getLogger("refdesk.test_emitter")
+        logger.addHandler(handler)
+        logger.propagate = False
+        try:
+            stream.write("pending text\n")  # buffered, not yet flushed
+            stop = threading.Event()
+
+            def chatter() -> None:
+                while not stop.is_set():
+                    logger.warning("log line")
+
+            noisy = threading.Thread(target=chatter, daemon=True)
+            noisy.start()
+            for _ in range(20):
+                _qa().emit_answer_line(record)
+            stop.set()
+            noisy.join(5)
+            stream.flush()
+        finally:
+            logger.removeHandler(handler)
+    out = b"".join(received).decode()
+    assert out.startswith("pending text\n")
+    answer_lines = [line for line in out.splitlines() if line.startswith("{")]
+    assert len(answer_lines) == 20 and all(json.loads(line) == record for line in answer_lines)
+    assert {line for line in out.splitlines() if not line.startswith("{")} <= {"pending text", "log line"}
+
+
+def test_a_descriptor_write_that_stops_part_way_is_uncertain(monkeypatch):
+    real_write = os.write
+    calls: list[int] = []
+    with piped_stdout(monkeypatch) as (stream, _received):
+        target = stream.fileno()
+
+        def flaky(fd: int, data: bytes) -> int:
+            if fd != target:
+                return real_write(fd, data)
+            calls.append(len(data))
+            if len(calls) == 1:
+                return real_write(fd, data[:100])  # a short write: 100 bytes taken
+            raise BrokenPipeError(32, "Broken pipe")
+
+        monkeypatch.setattr(os, "write", flaky)
+        with pytest.raises(_qa().AnswerDeliveryUncertain, match=r"stopped after 100 of \d+ bytes"):
+            _qa().emit_answer_line({"event": "question_answer", "explanation": "y" * 500})
+        calls.clear()
+
+        def refused_write(fd: int, data: bytes) -> int:
+            if fd != target:
+                return real_write(fd, data)
+            raise BlockingIOError(11, "Resource temporarily unavailable")
+
+        monkeypatch.setattr(os, "write", refused_write)
+        with pytest.raises(_qa().AnswerNotRecorded):
+            _qa().emit_answer_line({"event": "question_answer"})
+        monkeypatch.setattr(os, "write", real_write)
+
+
+def test_a_closed_stdout_pipe_is_a_definite_failure(monkeypatch):
+    read_fd, write_fd = os.pipe()
+    os.close(read_fd)  # nobody reads: EPIPE on the first byte
+    stream = io.TextIOWrapper(io.FileIO(write_fd, "w", closefd=True), encoding="utf-8")
+    monkeypatch.setattr("sys.stdout", stream)
+    try:
+        with pytest.raises(_qa().AnswerNotRecorded):
+            _qa().emit_answer_line({"event": "question_answer"})
+    finally:
+        monkeypatch.undo()
+        try:
+            stream.close()
+        except OSError:
+            pass
 
 
 def test_the_emitter_bypasses_logging_and_safe_log(monkeypatch, capsys):
@@ -242,6 +371,45 @@ def test_the_server_writes_one_schema_init_record_when_it_starts(capsys):
     scalars = {key: value for key, value in record.items() if key != "actor_groups"}
     assert all(isinstance(value, str) and value for value in scalars.values()), scalars
     assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z", record["time"])
+
+
+def uvicorn_lifespan(app) -> Any:
+    """Run `app`'s lifespan startup (and, when it starts, shutdown) as Uvicorn's default `lifespan="auto"` does."""
+    import asyncio
+
+    import uvicorn
+    from uvicorn.lifespan.on import LifespanOn
+
+    async def run():
+        lifespan = LifespanOn(uvicorn.Config(app, lifespan="auto", log_config=None))
+        await lifespan.startup()
+        failed, should_exit = lifespan.startup_failed, lifespan.should_exit
+        if not should_exit:
+            await lifespan.shutdown()
+        return SimpleNamespace(startup_failed=failed, should_exit=should_exit, error_occurred=lifespan.error_occurred,
+                               shutdown_failed=lifespan.shutdown_failed)
+
+    return asyncio.run(run())
+
+
+@pytest.mark.parametrize("fail_on", ["write", "flush"])
+def test_a_failed_schema_init_write_fails_uvicorn_startup(monkeypatch, fail_on):
+    """Uvicorn's default lifespan mode reads an exception during startup as "no lifespan support" and serves on, so
+    the failure must be a `lifespan.startup.failed` message: then Uvicorn exits."""
+    app, _ = build_asgi_app(config(), bq_client=FakeBQClient(), keys_json=KEYS_JSON)
+    monkeypatch.setattr("sys.stdout", _BrokenStdout(fail_on))
+    outcome = uvicorn_lifespan(app)
+    assert outcome.startup_failed is True and outcome.should_exit is True
+    assert outcome.error_occurred is False  # a clean refusal, never an exception Uvicorn would shrug off
+
+
+def test_a_written_schema_init_record_lets_uvicorn_start_and_stop(capsys):
+    app, _ = build_asgi_app(config(), bq_client=FakeBQClient(), keys_json=KEYS_JSON)
+    outcome = uvicorn_lifespan(app)
+    assert (outcome.startup_failed, outcome.should_exit, outcome.error_occurred, outcome.shutdown_failed) == (
+        False, False, False, False)
+    (record,) = answers_in(capsys.readouterr().out)
+    assert record["answer_id"] == "__schema_init__"
 
 
 def test_no_questions_means_no_schema_init_record(capsys):
@@ -372,9 +540,9 @@ def wire_bytes(text: str) -> int:
     return len(json.dumps(text)) + len(json.dumps(text)) - 2 + 4
 
 
-def test_an_explanation_of_1023_emoji_fits_its_24_kib_wire_cap(capsys):
-    text = EMOJI * 1023  # 24 bytes each: 12 in structuredContent, 12 in the text block
-    assert wire_bytes(text) == 24 * 1023 + 6 == 24_558 <= 24 * 1024
+def test_an_explanation_of_1022_emoji_fits_its_24_kib_wire_cap(capsys):
+    text = "Spike " + EMOJI * 1022  # 24 bytes each: 12 in structuredContent, 12 in the text block; ASCII 2
+    assert wire_bytes(text) == 2 * 6 + 24 * 1022 + 6 == 24_546 <= 24 * 1024
     with caller():
         answer(runtime(), explanation=text, respondent_name="Web Ops")
     assert answers_in(capsys.readouterr().out)[0]["explanation"] == text
@@ -402,11 +570,42 @@ def test_the_wire_cap_and_the_length_cap_each_refuse(capsys):
     ("edge\tsessions\tshare\tok\tyes and more", "pasted data table"),
     ("a" + "\u200b" * 30 + "b", "at least 10 visible characters"),
     ("          short     ", "at least 10 visible characters"),
+    # Blank Braille and bare combining marks look like text and show nothing.
+    ("\u2800" * 12, "at least 10 visible characters"),
+    ("ok " + "\u0301" * 20, "at least 10 visible characters"),
+    ("\u2800 " * 6 + "fine", "at least 10 visible characters"),
+    # Three Roman numeral eights are 3 characters as stored, though NFKC spells them as 12.
+    ("\u2167\u2167\u2167", "at least 10 visible characters"),
+    # Visible, but not one letter or digit.
+    ("!!!???...!!!", "with letters or digits"),
+    (EMOJI * 12, "with letters or digits"),
+    # Column bars of any kind, after NFKC folding.
+    ("eu-central \uff5c 48200 \uff5c 34.8 \uff5c ok \uff5c yes", "pasted data table"),
+    ("eu-central \u2502 48200 \u2502 34.8 \u2502 ok \u2502 yes", "pasted data table"),
+    ("eu-central | 48200 \u2502 34.8 \uff5c ok \u00a6 yes", "pasted data table"),
+    # Addresses in other scripts, and one split over two lines.
+    ("Ask zo\u00eb@m\u00fcnchen.example for the backfill.", "email address"),
+    ("Ask ivan@\u043f\u043e\u0447\u0442\u0430.\u0440\u0444 for the backfill.", "email address"),
+    ("Ask zoe@\nacme.example for the backfill.", "email address"),
+    ("Ask zoe.doe\n  @acme.example for the backfill.", "email address"),
 ])
 def test_explanations_refuse_pii_secrets_tables_and_padding(explanation, message, capsys):
     with caller():
         refused(runtime(), message, explanation=explanation, respondent_name="Web Ops")
     assert answers_in(capsys.readouterr().out) == []
+
+
+@pytest.mark.parametrize("explanation", [
+    "Edge ops met @ 10.30am on Oct 13 and rolled the table back.",
+    "The ratio hit 3.5x @ peak; ERP billing country is intact.",
+    "Ask the team @\nops review; the GeoIP table was truncated.",
+    "Revenue per user (EUR) fell 12% after the release on Oct 13.",
+    "Caf\u00e9 orders from M\u00fcnchen look right; only the GeoIP join broke.",
+])
+def test_ordinary_explanations_are_not_mistaken_for_addresses_or_padding(explanation, capsys):
+    with caller():
+        answer(runtime(), explanation=explanation, respondent_name="Web Ops")
+    assert len(answers_in(capsys.readouterr().out)) == 1
 
 
 def test_explanations_lose_controls_and_bidi_and_fold_white_space(capsys):
@@ -422,8 +621,13 @@ def test_stale_revisions_closed_questions_and_unknown_choices_are_refused(capsys
     rt = runtime()
     question = ACME.questions[0]
     with caller():
-        refused(rt, r"Stale revision: .*now rev_d66839ca9818\)\. Call get_question again", revision="rev_000000000000",
-                respondent_name="Web Ops")
+        with pytest.raises(ToolError) as stale:
+            answer(rt, revision="rev_000000000000", respondent_name="Web Ops")
+        assert str(stale.value) == (  # never names the current revision: only get_question shows the question
+            f"Answer refused: Stale revision: question `{QID}` changed after it was read. Call get_question first, "
+            "show the user the current prompt and choices, and confirm their choice before answering."
+        )
+        assert REVISION not in str(stale.value)
         refused(rt, r"Unknown choice `keep_zz` .*geoip_bug_backfill, keep_zz_privacy_change, new_partner_referral_gap, "
                     r"__other__\.$", choice_id="keep_zz", respondent_name="Web Ops")
         receipt = answer(rt, choice_id="__other__", respondent_name="Web Ops")
@@ -593,6 +797,28 @@ def test_invalid_questions_settings_fail_the_load(tmp_path, settings, message):
         load_gateway_config(_acme_copy(tmp_path, text + "\nquestions:\n" + settings))
 
 
+@pytest.mark.parametrize("value", ["invalid project", "acme-analytics`.x", "Acme-Analytics-Mcp", "acme", 42])
+def test_the_billing_project_is_checked_once_at_the_config_boundary(tmp_path, monkeypatch, value):
+    """gateway.yaml, REFDESK_BILLING_PROJECT and a config built in code all meet the same project-ID grammar, since the
+    answers reads quote the billing project into a table reference."""
+    message = r"`bigquery\.billing_project` \(or REFDESK_BILLING_PROJECT\) must be a GCP project ID"
+    text = (ACME_DIR / "gateway.yaml").read_text(encoding="utf-8")
+    spelled = json.dumps(value)
+    bad = text.replace('billing_project: "acme-analytics-mcp"', f"billing_project: {spelled}")
+    assert bad != text
+    with pytest.raises(ValueError, match=message):
+        load_gateway_config(_acme_copy(tmp_path / "yaml", bad))
+    if isinstance(value, str):
+        monkeypatch.setenv("REFDESK_BILLING_PROJECT", value)
+        with pytest.raises(ValueError, match=message):
+            load_gateway_config(ACME_DIR / "gateway.yaml")
+        monkeypatch.delenv("REFDESK_BILLING_PROJECT")
+    with pytest.raises(ValueError, match=message):
+        replace(ACME, billing_project=value)
+    for good in ("acme-analytics-mcp", "example.com:acme-billing"):
+        assert replace(ACME, billing_project=good).billing_project == good
+
+
 @pytest.mark.parametrize("entry", ["acme-analytics-mcp.mcp_questions", "acme-analytics-mcp.mcp_questions_read",
                                    "ACME-ANALYTICS-MCP.mcp_questions"])
 def test_a_questions_dataset_can_never_be_served_to_run_query(tmp_path, entry):
@@ -601,7 +827,8 @@ def test_a_questions_dataset_can_never_be_served_to_run_query(tmp_path, entry):
     assert served != text
     with pytest.raises(ValueError, match=r"a questions dataset\. Answers stay out of run_query"):
         load_gateway_config(_acme_copy(tmp_path, served))
-    # Without questions.yaml there are no answers to protect, and the dataset is an ordinary one.
+    # Without questions.yaml too: answers recorded while questions were on are still in the dataset.
     target = _acme_copy(tmp_path / "no_questions", served)
     (target.parent / "questions.yaml").unlink()
-    assert load_gateway_config(target).questions == ()
+    with pytest.raises(ValueError, match=r"a questions dataset\. Answers stay out of run_query"):
+        load_gateway_config(target)

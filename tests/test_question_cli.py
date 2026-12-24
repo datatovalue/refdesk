@@ -16,7 +16,7 @@ from typing import Any
 import pytest
 from google.api_core import exceptions as gexc
 from test_questions import QID, RESOLUTION, entry, estate
-from test_verify_isolation import HASH1, MARKER, VIEW, IsolationWarehouse, _config
+from test_verify_isolation import HASH1, MARKER, TABLE_IN_SQL, VIEW, IsolationWarehouse, _config
 
 from refdesk import cli
 from refdesk.config import load_gateway_config
@@ -27,8 +27,8 @@ OLD_REVISION = "rev_000000000000"
 PROJECT = "acme-analytics-mcp"
 LATEST = f"`{PROJECT}.mcp_questions.v_question_answers_latest`"
 PUBLIC = f"{PROJECT}.mcp_questions_read.v_question_answers_public"
-PRIVATE = [f"{PROJECT}.mcp_questions.{name}"
-           for name in ("run_googleapis_com_stdout", "v_question_answers_latest", "v_question_respondents")]
+PRIVATE = [f"{PROJECT}.mcp_questions.{name}" for name in (
+    "run_googleapis_com_stdout", "v_question_answers", "v_question_answers_latest", "v_question_respondents")]
 ESC = "\x1b[31m"  # a terminal colour escape a stored explanation must never carry to the screen
 
 
@@ -51,15 +51,18 @@ def latest_row(n: int, *, question: str = QID, revision: str | None = None, choi
 
 
 class LatestBQ:
-    """`bigquery.Client` for `refdesk questions`: every query answered with `rows`, or NotFound when `missing`."""
+    """`bigquery.Client` for `refdesk questions`: every query answered with `rows`, or NotFound when `missing`, or
+    `error` raised."""
 
-    def __init__(self, rows=(), missing: bool = False):
-        self.rows, self.missing, self.queries = list(rows), missing, []
+    def __init__(self, rows=(), missing: bool = False, error: BaseException | None = None):
+        self.rows, self.missing, self.error, self.queries = list(rows), missing, error, []
 
     def query(self, sql, job_config=None, timeout=None):
         self.queries.append(SimpleNamespace(sql=sql, config=job_config, timeout=timeout))
         if self.missing:
             raise gexc.NotFound(f"Not found: Table {LATEST} {MARKER}")
+        if self.error is not None:
+            raise self.error
         return SimpleNamespace(result=lambda timeout=None: list(self.rows))
 
 
@@ -161,6 +164,40 @@ def test_refdesk_questions_explains_a_missing_view(tmp_path, monkeypatch, capsys
     assert "Traceback" not in err and MARKER not in err
 
 
+@pytest.mark.parametrize("error", [
+    gexc.Forbidden(f"Access Denied: Table {LATEST}: {MARKER}", errors=[{"reason": "accessDenied"}]),
+    gexc.ServiceUnavailable(f"Backend error {MARKER}"),
+    TimeoutError(f"timed out {MARKER}"),
+])
+def test_refdesk_questions_reports_a_failed_read_in_one_line(tmp_path, monkeypatch, capsys, error):
+    code, out, err = run_cli(monkeypatch, capsys, ["questions", "--config", str(three_questions(tmp_path))],
+                             LatestBQ(error=error))
+    assert code == 1 and out == ""
+    assert err.count("\n") == 1 and err.startswith("refdesk questions: reading the answers failed (")
+    assert "Traceback" not in err and MARKER not in err
+    if isinstance(error, gexc.Forbidden):
+        assert "(Forbidden, accessDenied)" in err
+
+
+def test_the_report_orders_answers_by_instant_and_shows_the_choice_label(tmp_path, monkeypatch, capsys):
+    """`12:00:00.000001Z` is after `12:00:00Z`, though as text it sorts first; each answer shows its choice label
+    beside its id, cleaned like every stored string."""
+    path = three_questions(tmp_path)
+    revision = load_gateway_config(path).questions[0].revision
+    second = NOW.replace(microsecond=0)
+    earlier = {**latest_row(1, revision=revision), "timestamp": second, "answer_id": "ans_" + "f" * 24}
+    later = {**latest_row(2, revision=revision, choice="keep_zz_privacy_change"),
+             "timestamp": second + dt.timedelta(microseconds=1), "answer_id": "ans_" + "0" * 24,
+             "choice_label_snapshot": f"{ESC}Keep\u202e ZZ"}
+    report = report_mod().build_report(load_gateway_config(path), [earlier, later])
+    assert [a["answer_id"] for a in report[0]["answers"]] == [later["answer_id"], earlier["answer_id"]]
+    code, out, _ = run_cli(monkeypatch, capsys, ["questions", "--config", str(path)], LatestBQ([earlier, later]))
+    assert code == 0 and "\x1b" not in out and "\u202e" not in out
+    lines = [line for line in out.splitlines() if line.startswith("  - ")]
+    assert lines[0].startswith("  - 2026-10-16T12:00:00.000001Z  keep_zz_privacy_change (Keep ZZ)  ")
+    assert lines[1].startswith("  - 2026-10-16T12:00:00Z  geoip_bug_backfill (Label of geoip_bug_backfill)  ")
+
+
 def test_share_prints_a_data_free_nudge_without_reading_answers(tmp_path, monkeypatch, capsys):
     path = three_questions(tmp_path)
     code, out, err = run_cli(monkeypatch, capsys, ["questions", "--config", str(path), "--share"])  # no client
@@ -184,8 +221,8 @@ def acme_questions(tmp_path):
     return load_gateway_config(estate(tmp_path))
 
 
-def question_report(bq, cfg) -> tuple[int, dict[str, Any], list[str]]:
-    checks, warnings = vi().question_checks(bq, cfg)
+def question_report(bq, cfg, **kwargs: Any) -> tuple[int, dict[str, Any], list[str]]:
+    checks, warnings = vi().question_checks(bq, cfg, **kwargs)
     code, report = vi().summarize(checks, (), warnings)
     return code, report, warnings
 
@@ -234,6 +271,48 @@ def test_a_missing_public_view_warns_that_stage_2_is_pending(tmp_path):
     assert MARKER not in warning
 
 
+def test_a_missing_public_view_fails_once_stage_2_is_required(tmp_path):
+    missing = gexc.NotFound(f"Not found: Table {PUBLIC} {MARKER}", errors=[{"reason": "notFound"}])
+    code, report, warnings = question_report(IsolationWarehouse({}, errors={PUBLIC: missing}),
+                                             acme_questions(tmp_path), require_views=True)
+    assert code == 2 and warnings == []
+    assert rows(report) == [("questions", PUBLIC, "answers_view_missing")]
+    assert MARKER not in json.dumps(report)
+
+
+class NotFoundThenDenied(IsolationWarehouse):
+    """The public view's dry run reports `notFound`, its job `accessDenied`."""
+
+    def query(self, sql, job_config=None, timeout=None):
+        if ".".join(TABLE_IN_SQL.search(sql).groups()) == PUBLIC and job_config.dry_run:
+            self.queries.append((sql, job_config, PUBLIC))
+            raise gexc.NotFound(f"Not found: Table {PUBLIC} {MARKER}", errors=[{"reason": "notFound"}])
+        return super().query(sql, job_config=job_config, timeout=timeout)
+
+
+def test_a_dry_run_not_found_beside_a_job_denial_is_a_denial_never_stage_2_pending(tmp_path):
+    cfg = acme_questions(tmp_path)
+    for require in (False, True):
+        code, report, warnings = question_report(NotFoundThenDenied({}), cfg, require_views=require)
+        assert code == 2 and warnings == []
+        assert rows(report) == [("questions", PUBLIC, "answers_view_unreadable")]
+        (public,) = [c for c in report["checks"] if c["kind"] == "questions" and c["table"] == PUBLIC]
+        assert public["outcome"] == "error/denied"
+
+
+def test_probe_keeps_each_phases_reason():
+    from refdesk.verify_tags import probe
+
+    sql = vi().probe_sql(tuple(PUBLIC.split(".")))
+    result = probe(NotFoundThenDenied({}), sql, cap=10**9, purpose="verify_isolation")
+    assert result.reasons == ("notFound", "accessDenied")
+    missing = gexc.NotFound(f"Not found {MARKER}", errors=[{"reason": "notFound"}])
+    result = probe(IsolationWarehouse({}, errors={PUBLIC: missing}), sql, cap=10**9, purpose="verify_isolation")
+    assert result.reasons == ("notFound", "notFound")
+    result = probe(IsolationWarehouse({PUBLIC: [PUBLIC]}), sql, cap=10**9, purpose="verify_isolation")
+    assert result.reasons == ("", "")
+
+
 def test_an_answers_probe_error_is_indeterminate(tmp_path):
     broken = gexc.InternalServerError(f"boom {MARKER}", errors=[{"reason": "backendError"}])
     code, report, _ = question_report(IsolationWarehouse({PUBLIC: [PUBLIC]}, errors={PRIVATE[1]: broken}),
@@ -261,5 +340,22 @@ def test_cli_checks_the_answers_storage_with_questions_or_the_flag(tmp_path, mon
         return [c["kind"] for c in json.loads(out)["checks"]]
 
     assert "questions" not in kinds(views_only, "--view", "serving.v_orders")
-    assert kinds(views_only, "--view", "serving.v_orders", "--check-questions").count("questions") == 5
-    assert kinds(estate_path).count("questions") == 5
+    assert kinds(views_only, "--view", "serving.v_orders", "--check-questions").count("questions") == 6
+    assert kinds(views_only, "--view", "serving.v_orders", "--require-question-views").count("questions") == 6
+    assert kinds(estate_path).count("questions") == 6
+
+
+def test_cli_require_question_views_fails_a_stage_1_deployment(tmp_path, monkeypatch, capsys):
+    path = estate(tmp_path)
+    missing = gexc.NotFound(f"Not found: Table {PUBLIC} {MARKER}", errors=[{"reason": "notFound"}])
+
+    def verify(*extra: str) -> tuple[int, dict[str, Any]]:
+        bq = IsolationWarehouse({}, errors={PUBLIC: missing})
+        code, out, _ = run_cli(monkeypatch, capsys, ["verify-isolation", "--config", str(path), "--json", *extra], bq)
+        return code, json.loads(out)
+
+    code, report = verify()
+    assert PUBLIC not in [c["table"] for c in report["checks"] if c["kind"] == "questions"]
+    code_required, report_required = verify("--require-question-views")
+    assert code_required == 2
+    assert ("questions", PUBLIC, "answers_view_missing") in rows(report_required)

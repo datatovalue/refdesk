@@ -97,7 +97,8 @@ class RateLimiter:
         self._hits: dict[str, deque[float]] = defaultdict(deque)
         self._lock = threading.Lock()
 
-    def check_and_record(self, key: str, now: float | None = None) -> None:
+    def check_and_record(self, key: str, now: float | None = None) -> float:
+        """Take one slot for `key` now, or FeedbackRejected; the slot's time, which `release` takes to give it back."""
         with self._lock:
             # Read the clock only while holding the lock: a time read before it could reach the window after a later
             # one, leaving the deque out of order and promising a wait past the hour.
@@ -117,6 +118,14 @@ class RateLimiter:
                     "before then; if it cannot wait, ask the user to follow up directly with their data team."
                 )
             window.append(ts)
+            return ts
+
+    def release(self, key: str, slot: float) -> None:
+        """Give back a slot `check_and_record` took, for a submission that certainly recorded nothing."""
+        with self._lock:
+            window = self._hits.get(key)
+            if window is not None and slot in window:
+                window.remove(slot)
 
 
 def unquote_table_ref(ref: str) -> str:

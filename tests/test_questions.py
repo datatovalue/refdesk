@@ -864,16 +864,16 @@ def test_evidence_never_leads_or_joins_an_in_flight_query(tmp_path, wh):
 
 def test_evidence_takes_one_throttle_unit(tmp_path, wh):
     cfg = load(tmp_path, three_metrics())
-    cfg = dataclasses.replace(cfg, limits=dataclasses.replace(cfg.limits, actor_requests_per_minute=2))
+    cfg = dataclasses.replace(cfg, limits=dataclasses.replace(cfg.limits, actor_requests_per_minute=3))
     bq = Scripted(wh)
     rt = GatewayRuntime(cfg, bq_client=bq)
     with as_caller(MARKETING):
-        for _ in range(3):
+        for _ in range(3):  # the first reads the answers summary (one unit); the others use its cache
             assert rt.get_question(QID, run_evidence=False)["evidence_status"] == "not_requested"
         assert statuses(rt.get_question(QID)) == [("ok", None)] * 3  # three metrics, one unit
-        assert rt.run_metric("net_revenue", "2026-10-01", "2026-10-07")["value"] is not None  # the second unit
+        assert rt.run_metric("net_revenue", "2026-10-01", "2026-10-07")["value"] is not None  # the third unit
         for call in (lambda: rt.run_metric("net_revenue", "2026-10-01", "2026-10-07"), lambda: rt.get_question(QID)):
-            with pytest.raises(ToolError, match=r"^Rate limit: this server allows 2 queries per minute"):
+            with pytest.raises(ToolError, match=r"^Rate limit: this server allows 3 queries per minute"):
                 call()
         assert rt.get_question(QID, run_evidence=False)["evidence_status"] == "not_requested"
     assert len(bq.jobs) == 4

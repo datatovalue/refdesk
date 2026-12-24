@@ -14,6 +14,15 @@
 
 locals {
   question_views_enabled = var.enable_questions && var.create_question_views
+  question_datasets      = ["mcp_questions", "mcp_questions_read"]
+  # Dataset ids the gateway reader would be granted in the billing project through the other inputs: only when the
+  # data project is the billing project can they name a questions dataset.
+  reader_granted_billing_datasets = var.data_project_id == var.billing_project_id ? concat(
+    tolist(var.approved_datasets), keys(var.authorized_dataset_grants), values(var.authorized_dataset_grants),
+  ) : []
+  # triage_viewers as bare lowercase emails, to compare with the gateway reader's identity.
+  triage_viewer_emails = [for member in var.triage_viewers : lower(replace(member, "/^(user|serviceAccount|group):/", ""))]
+  derived_reader_email = lower("${var.service_name}-reader@${var.billing_project_id}.iam.gserviceaccount.com")
 }
 
 resource "google_bigquery_dataset" "mcp_questions" {
@@ -29,6 +38,19 @@ resource "google_bigquery_dataset" "mcp_questions" {
     precondition {
       condition     = alltrue([for member in var.triage_viewers : can(regex("^(user|serviceAccount|group):[^:]+$", member))])
       error_message = "With enable_questions, every triage_viewers entry must start with user:, serviceAccount: or group: (BigQuery dataset access has no other member type for mcp_questions)."
+    }
+    # The gateway reader must never read mcp_questions, nor reach mcp_questions_read except through its one grant.
+    precondition {
+      condition     = length(setintersection(toset(local.reader_granted_billing_datasets), toset(local.question_datasets))) == 0
+      error_message = "With enable_questions and data_project_id equal to billing_project_id, approved_datasets and authorized_dataset_grants (keys and values) must not name mcp_questions or mcp_questions_read: that would grant the gateway reader the private answers."
+    }
+    precondition {
+      condition     = !contains(local.triage_viewer_emails, local.derived_reader_email)
+      error_message = "With enable_questions, triage_viewers must not include the gateway reader's service account (it would read every explanation and email in mcp_questions)."
+    }
+    precondition {
+      condition     = !contains(local.triage_viewer_emails, lower(google_service_account.mcp_reader.email))
+      error_message = "With enable_questions, triage_viewers must not include the gateway reader's service account (it would read every explanation and email in mcp_questions)."
     }
   }
 }

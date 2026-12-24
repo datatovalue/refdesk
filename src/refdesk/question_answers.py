@@ -17,14 +17,18 @@ Who answered is one of three `identity_basis` values, never more than the deploy
   (append-only): nobody on the key can replace a colleague's answer.
 - `anonymous`: `questions.requester_identity: none`. Only `client` and `actor_groups` are kept; a name is refused.
 
-Reading answers back, both reads of `v_question_answers_public`, parameterized and capped:
+Reading answers back, every read of `v_question_answers_public` parameterized and capped:
 
-- Query 1 (`summary_sql`), the impersonal summary: every answer to every configured question, without the
-  explanation (the SQL never names it). One read serves every caller for `questions.read_cache_s`; each caller then
-  sees only the questions it may see (`answer_state`, `prior_answers`). The owner token is matched in memory to set
-  `caller_has_answered` and never returned. A read that fails reads as `answers_unavailable`, never as zero answers.
-- Query 2 (`own_answer_sql`), never cached and only for an OAuth caller: its newest answer, the explanation masked in
-  SQL to its own owner token (`caller_latest_answer`), however many colleagues answered since.
+- Query 1 (`summary_sql`), the impersonal summary: for every configured question, exact answer counts per revision
+  over all of its answers and a preview of its newest ones, without the explanation (the SQL never names it). One read
+  serves every caller for `questions.read_cache_s`; each caller then sees only the questions it may see
+  (`answer_state`, `prior_answers`). The owner token is matched in memory to set `caller_has_answered` and never
+  returned. A read that fails reads as `answers_unavailable`, never as zero answers.
+- Query 2 (`own_answer_sql`), never cached and only for an OAuth caller in get_question: its newest answer, the
+  explanation masked in SQL to its own owner token (`caller_latest_answer`), however many colleagues answered since.
+  It is also the truth about that caller's own row in the summary (`with_own_answer`).
+- Query 3 (`answered_sql`), never cached and only for an OAuth caller in list_questions: which of its questions with
+  more answers than the preview holds it answered, as question ids alone.
 
 Nothing here imports the MCP SDK, so the CLI and the config loader can use it.
 """
@@ -34,13 +38,16 @@ import datetime as dt
 import hashlib
 import hmac
 import json
+import logging
+import os
 import re
 import sys
 import threading
 import unicodedata
 import uuid
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Iterable, Mapping
+from contextlib import ExitStack
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from refdesk.feedback import _EMAIL_RE, _SECRET_RE, is_valid_requester_email
@@ -75,6 +82,14 @@ _NAME_PUNCTUATION = frozenset(" .,'()_-")
 _TYPOGRAPHIC_APOSTROPHE = str.maketrans({"\u2019": "'"})
 _LINE_BREAKS = re.compile(r"[\t\n\r\x0b\x0c\x85\u2028\u2029]")
 _WHITESPACE_RUN = re.compile(r"\s+")
+# A line break with the blanks around it, removed to rejoin an address split over two lines (`jane@` / `acme.com`).
+_LINE_JOIN = re.compile(r"[ \t]*[\n\u2028\u2029]\s*")
+# An email address in any script: a Unicode local part and domain, and a top-level domain of letters only, so a time
+# (`@10.30am`) or a version (`x@3.5`) never matches. feedback's ASCII pattern runs as well.
+_UNICODE_EMAIL = re.compile(r"[\w.%+-]+@[\w-]+(?:\.[\w-]+)*\.[^\W\d_]{2,}")
+# Bars a pasted table separates its columns with, counted after NFKC folding (which makes a fullwidth `｜` a `|`).
+_TABLE_BARS = "|\u00a6\u2223\u2502\u2503\u2506\u2507\u250a\u250b\u2551\u254e\u254f\u257d\u257f"
+_BLANK_BRAILLE = "\u2800"
 _EMIT_LOCK = threading.Lock()
 
 
@@ -83,7 +98,12 @@ class AnswerRejected(ValueError):
 
 
 class AnswerNotRecorded(OSError):
-    """Writing the answer line to stdout failed: nothing was recorded."""
+    """Writing the answer line to stdout failed before any of its bytes were written: nothing was recorded."""
+
+
+class AnswerDeliveryUncertain(OSError):
+    """Writing the answer line failed part-way, or its flush failed after the line was handed over: the log may or may
+    not hold it."""
 
 
 class OwnerTokenUnavailable(AnswerRejected):
@@ -102,9 +122,8 @@ def check_answerable(question: QuestionEntry, revision: str, choice_id: str) -> 
         )
     if revision != question.revision:
         raise AnswerRejected(
-            f"Stale revision: question `{question.id}` changed after it was read (its revision is now "
-            f"{question.revision}). Call get_question again, show the user the current prompt and choices, and "
-            "confirm their choice before answering."
+            f"Stale revision: question `{question.id}` changed after it was read. Call get_question first, show the "
+            "user the current prompt and choices, and confirm their choice before answering."
         )
     for choice in question.choices:
         if choice["id"] == choice_id:
@@ -170,19 +189,36 @@ def _screened(text: str) -> str:
     return INVISIBLE_CHARACTERS.sub("", unicodedata.normalize("NFKC", text))
 
 
+def _visible(text: str) -> list[str]:
+    """The characters of `text` that show: no white space, combining mark, blank Braille pattern or invisible format
+    character."""
+    return [
+        char for char in INVISIBLE_CHARACTERS.sub("", text)
+        if not char.isspace() and char != _BLANK_BRAILLE and unicodedata.category(char)[0] != "M"
+    ]
+
+
+def _has_email(text: str) -> bool:
+    return bool(_EMAIL_RE.search(text) or _UNICODE_EMAIL.search(text))
+
+
 def clean_explanation(raw: str) -> str:
     """`raw` as an answer records it: control, bidi and tag characters removed, NFC, white space folded to single
-    spaces. Refused when it looks like a pasted table (4 or more tabs or pipes, counted before folding), takes more
-    than MAX_EXPLANATION_WIRE_BYTES in a tool result, is longer than MAX_EXPLANATION_CHARS, has fewer than
-    MIN_EXPLANATION_CHARS visible characters, or holds a secret or an email address (both checked after folding and
-    after removing invisible characters)."""
+    spaces. Refused when it looks like a pasted table (4 or more tabs, or 4 or more column bars of any kind, counted
+    on the NFKC-folded text before white space is folded), takes more than MAX_EXPLANATION_WIRE_BYTES in a tool
+    result, is longer than MAX_EXPLANATION_CHARS, has fewer than MIN_EXPLANATION_CHARS visible characters as stored
+    and as screened (or no letter or digit at all), or holds a secret or an email address in any script (checked
+    after folding, after removing invisible characters, and with line breaks removed so an address split over two
+    lines is still one)."""
     if not isinstance(raw, str):
         raise AnswerRejected("`explanation` must be text.")
-    if raw.count("\t") >= 4 or raw.count("|") >= 4:
+    folded = unicodedata.normalize("NFKC", raw)
+    if folded.count("\t") >= 4 or sum(folded.count(bar) for bar in _TABLE_BARS) >= 4:
         raise AnswerRejected(
             "`explanation` looks like a pasted data table; explain the reasoning in words without pasting rows."
         )
-    text = _WHITESPACE_RUN.sub(" ", unicodedata.normalize("NFC", sanitize_control_and_bidi(raw))).strip()
+    sanitized = unicodedata.normalize("NFC", sanitize_control_and_bidi(raw))
+    text = _WHITESPACE_RUN.sub(" ", sanitized).strip()
     if explanation_wire_bytes(text) > MAX_EXPLANATION_WIRE_BYTES:
         raise AnswerRejected(
             f"`explanation` takes more than {MAX_EXPLANATION_WIRE_BYTES} bytes in a tool result; shorten it (an "
@@ -191,13 +227,19 @@ def clean_explanation(raw: str) -> str:
     if len(text) > MAX_EXPLANATION_CHARS:
         raise AnswerRejected(f"`explanation` exceeds {MAX_EXPLANATION_CHARS} characters.")
     screened = _screened(text)
-    if len(screened.strip()) < MIN_EXPLANATION_CHARS:
+    shown = _visible(screened)
+    if (
+        len(_visible(text)) < MIN_EXPLANATION_CHARS or len(shown) < MIN_EXPLANATION_CHARS
+        or not any(unicodedata.category(char)[0] in "LN" for char in shown)
+    ):
         raise AnswerRejected(
-            f"`explanation` needs at least {MIN_EXPLANATION_CHARS} visible characters saying why this choice fits."
+            f"`explanation` needs at least {MIN_EXPLANATION_CHARS} visible characters, with letters or digits, "
+            "saying why this choice fits."
         )
     if _SECRET_RE.search(text) or _SECRET_RE.search(screened):
         raise AnswerRejected("`explanation` appears to contain a secret or token; remove it and retry.")
-    if _EMAIL_RE.search(text) or _EMAIL_RE.search(screened):
+    joined = _LINE_JOIN.sub("", sanitized)
+    if any(_has_email(variant) for variant in (text, screened, joined, _screened(joined))):
         raise AnswerRejected("`explanation` appears to contain an email address; remove personal data and retry.")
     return text
 
@@ -339,18 +381,77 @@ def build_answer(
     return AnswerSubmission(answer_id, basis, now, record, cloudevent)
 
 
-def emit_answer_line(record: Mapping[str, Any]) -> None:
-    """Write `record` as one JSON line to the current `sys.stdout` and flush it, under a lock so concurrent answers
-    never interleave. ASCII escapes keep the line writable whatever the stream's encoding. Raises AnswerNotRecorded
-    when the write or the flush fails: the answer was not recorded."""
-    line = json.dumps(record, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
-    with _EMIT_LOCK:
+def _handlers_on(stream: Any) -> list[logging.Handler]:
+    """Every logging handler writing to `stream` (`telemetry.configure_logging` installs one, shared by the root and
+    uvicorn loggers), in a fixed order so two emitters always take their locks alike."""
+    loggers: Iterable[Any] = (logging.getLogger(), *list(logging.Logger.manager.loggerDict.values()))
+    found = {
+        id(handler): handler
+        for logger in loggers if isinstance(logger, logging.Logger)
+        for handler in logger.handlers if getattr(handler, "stream", None) is stream
+    }
+    return [found[key] for key in sorted(found)]
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    """`data` written to `fd` in full with `os.write`, unbuffered. AnswerNotRecorded when not one byte was written,
+    AnswerDeliveryUncertain when only part of it was."""
+    written = 0
+    while written < len(data):
         try:
-            stream = sys.stdout
-            stream.write(line + "\n")
-            stream.flush()
-        except (OSError, ValueError) as exc:  # ValueError: a closed stream
+            count = os.write(fd, data[written:])
+        except OSError as exc:
+            if not written:
+                raise AnswerNotRecorded(f"Writing the answer record failed ({type(exc).__name__}).") from exc
+            raise AnswerDeliveryUncertain(
+                f"Writing the answer record stopped after {written} of {len(data)} bytes ({type(exc).__name__})."
+            ) from exc
+        if count <= 0:
+            if not written:
+                raise AnswerNotRecorded("Writing the answer record failed (no bytes written).")
+            raise AnswerDeliveryUncertain(f"Writing the answer record stopped after {written} of {len(data)} bytes.")
+        written += count
+
+
+def emit_answer_line(record: Mapping[str, Any]) -> None:
+    """Write `record` as one JSON line to the current `sys.stdout`. ASCII escapes keep the line writable whatever the
+    stream's encoding.
+
+    A stream with a file descriptor (the process's stdout) gets the line's bytes straight from `os.write`, after the
+    text already buffered in front of it is flushed, all while holding this module's lock and the lock of every
+    logging handler on that stream: no other answer or log line can land inside it, however long it is. A stream
+    without one (a test's StringIO) is written and flushed as text.
+
+    Raises AnswerNotRecorded when the line certainly was not written (flushing the text before it failed, or not one
+    of its bytes was), and AnswerDeliveryUncertain when it may have been (only part of it was written, or the stream
+    took it and then failed to flush)."""
+    data = (json.dumps(record, ensure_ascii=True, separators=(",", ":"), allow_nan=False) + "\n").encode("ascii")
+    stream = sys.stdout
+    with _EMIT_LOCK, ExitStack() as held:
+        for handler in _handlers_on(stream):
+            handler.acquire()
+            held.callback(handler.release)
+        try:
+            fd = stream.fileno()
+        except (AttributeError, OSError, ValueError):  # io.UnsupportedOperation is both; ValueError: a closed stream
+            fd = None
+        if fd is not None:
+            try:
+                stream.flush()
+            except (OSError, ValueError) as exc:
+                raise AnswerNotRecorded(f"Flushing stdout before the answer record failed ({type(exc).__name__}).") from exc
+            _write_all(fd, data)
+            return
+        try:
+            stream.write(data.decode("ascii"))
+        except (OSError, ValueError) as exc:
             raise AnswerNotRecorded(f"Writing the answer record failed ({type(exc).__name__}).") from exc
+        try:
+            stream.flush()
+        except (OSError, ValueError) as exc:
+            raise AnswerDeliveryUncertain(
+                f"Flushing the answer record failed after it was written ({type(exc).__name__})."
+            ) from exc
 
 
 def schema_init_record(config: GatewayConfig) -> dict[str, Any]:
@@ -379,8 +480,8 @@ def schema_init_record(config: GatewayConfig) -> dict[str, Any]:
 
 
 def emit_schema_init(config: GatewayConfig) -> bool:
-    """Write the startup record when questions.yaml has an entry; whether it did. Raises AnswerNotRecorded when the
-    write fails."""
+    """Write the startup record when questions.yaml has an entry; whether it did. Raises AnswerNotRecorded or
+    AnswerDeliveryUncertain (both OSErrors) when the write fails."""
     if not config.questions:
         return False
     emit_answer_line(schema_init_record(config))
@@ -389,15 +490,19 @@ def emit_schema_init(config: GatewayConfig) -> bool:
 
 # --- Reading answers back -------------------------------------------------------------------------------------------
 #
-# The gateway reads answers only from `<billing>.<questions.read_dataset>.v_question_answers_public`, with two fixed
+# The gateway reads answers only from `<billing>.<questions.read_dataset>.v_question_answers_public`, with three fixed
 # queries. The summary (query 1) is the same for every caller: it names no explanation, is cached for
 # `questions.read_cache_s`, and is filtered to the caller's visible questions afterwards; owner tokens are matched
 # here and never returned. The own-answer read (query 2) runs uncached for an OAuth caller alone and returns its own
-# explanation, masked in SQL by its owner token.
+# explanation, masked in SQL by its owner token. The answered check (query 3) runs uncached for an OAuth caller whose
+# questions have more answers than the summary previews, and returns only question ids.
 
 PUBLIC_VIEW = "v_question_answers_public"
 PRIOR_ANSWERS_LIMIT = 20
-SUMMARY_MAX_ROWS = 10_000  # the newest answers across every configured question
+# Query 1 previews one answer more per question than get_question shows.
+PREVIEW_ROWS = PRIOR_ANSWERS_LIMIT + 1
+# Count rows (one per question and revision) query 1 may return beside the previews; more reads as unavailable.
+SUMMARY_MAX_COUNT_ROWS = 10_000
 _OWNER_TOKEN = re.compile(r"ot_[0-9a-f]{24}")
 _ANSWER_ID = re.compile(r"ans_[0-9a-f]{24}")
 _REVISION = re.compile(REVISION_PATTERN.strip("^$"))
@@ -410,12 +515,37 @@ def public_view(config: GatewayConfig) -> str:
 
 
 def summary_sql(config: GatewayConfig) -> str:
-    """Query 1: every caller's impersonal answer summary for `@question_ids`. It never names `explanation`."""
+    """Query 1, every caller's impersonal answer summary for `@question_ids`, in two kinds of row: `count`, the exact
+    number of answers per question and revision over every answer (no cap ever cuts a count short), and `preview`, each
+    question's PREVIEW_ROWS newest answers. It never names `explanation`."""
     return (
-        "SELECT timestamp, answer_id, question_id, question_revision, choice_id, self_reported_name, identity_basis, "
-        f"owner_token\nFROM `{public_view(config)}`\nWHERE question_id IN UNNEST(@question_ids)\n"
-        f"ORDER BY timestamp DESC, answer_id DESC\nLIMIT {SUMMARY_MAX_ROWS}"
+        "WITH answers AS (\n"
+        "  SELECT timestamp, answer_id, question_id, question_revision, choice_id, self_reported_name, identity_basis, "
+        "owner_token\n"
+        f"  FROM `{public_view(config)}`\n"
+        "  WHERE question_id IN UNNEST(@question_ids)\n"
+        ")\n"
+        "SELECT 'count' AS row_kind, question_id, question_revision, COUNT(*) AS answer_count, "
+        "CAST(NULL AS TIMESTAMP) AS timestamp, CAST(NULL AS STRING) AS answer_id, CAST(NULL AS STRING) AS choice_id, "
+        "CAST(NULL AS STRING) AS self_reported_name, CAST(NULL AS STRING) AS identity_basis, "
+        "CAST(NULL AS STRING) AS owner_token\n"
+        "FROM answers\n"
+        "GROUP BY question_id, question_revision\n"
+        "UNION ALL\n"
+        "SELECT 'preview', question_id, question_revision, CAST(NULL AS INT64), timestamp, answer_id, choice_id, "
+        "self_reported_name, identity_basis, owner_token\n"
+        "FROM (\n"
+        "  SELECT *, ROW_NUMBER() OVER (PARTITION BY question_id ORDER BY timestamp DESC, answer_id DESC) AS preview_rank\n"
+        "  FROM answers\n"
+        ")\n"
+        f"WHERE preview_rank <= {PREVIEW_ROWS}"
     )
+
+
+def summary_max_rows(question_count: int) -> int:
+    """The most rows query 1 may return for `question_count` questions: every preview row and SUMMARY_MAX_COUNT_ROWS
+    count rows."""
+    return question_count * PREVIEW_ROWS + SUMMARY_MAX_COUNT_ROWS
 
 
 def own_answer_sql(config: GatewayConfig) -> str:
@@ -428,16 +558,35 @@ def own_answer_sql(config: GatewayConfig) -> str:
     )
 
 
-def _utc_iso(value: Any) -> str | None:
-    if isinstance(value, dt.datetime):
-        moment = value if value.tzinfo else value.replace(tzinfo=dt.timezone.utc)
-        return moment.astimezone(dt.timezone.utc).isoformat().replace("+00:00", "Z")
+def answered_sql(config: GatewayConfig) -> str:
+    """Query 3: which of `@question_ids` one OAuth caller answered, by its per-question `@owner_tokens`. Only question
+    ids come back, never a token."""
+    return (
+        f"SELECT DISTINCT question_id\nFROM `{public_view(config)}`\n"
+        "WHERE question_id IN UNNEST(@question_ids) AND owner_token IN UNNEST(@owner_tokens)"
+    )
+
+
+def _utc_datetime(value: Any) -> dt.datetime | None:
+    """`value` (a datetime, naive ones read as UTC, or an ISO 8601 string) as an aware UTC datetime; None otherwise."""
     if isinstance(value, str):
         try:
-            return _utc_iso(dt.datetime.fromisoformat(value.replace("Z", "+00:00")))
+            value = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
         except ValueError:
             return None
+    if isinstance(value, dt.datetime):
+        moment = value if value.tzinfo else value.replace(tzinfo=dt.timezone.utc)
+        return moment.astimezone(dt.timezone.utc)
     return None
+
+
+def _iso(moment: dt.datetime) -> str:
+    return moment.isoformat().replace("+00:00", "Z")
+
+
+def _utc_iso(value: Any) -> str | None:
+    moment = _utc_datetime(value)
+    return None if moment is None else _iso(moment)
 
 
 def _shown_name(value: Any) -> str:
@@ -450,9 +599,9 @@ def _shown_name(value: Any) -> str:
 
 @dataclass(frozen=True)
 class AnswerRow:
-    """One row of query 1. `owner_token` stays inside the gateway: it is matched, never returned."""
+    """One answer of query 1's preview. `owner_token` stays inside the gateway: it is matched, never returned."""
 
-    answered_at_utc: str
+    answered_at: dt.datetime   # aware, UTC
     answer_id: str
     question_id: str
     revision: str
@@ -461,28 +610,79 @@ class AnswerRow:
     identity_basis: str
     owner_token: str
 
+    @property
+    def answered_at_utc(self) -> str:
+        return _iso(self.answered_at)
 
-def parse_answer_rows(rows: list[Mapping[str, Any]], question_ids: set[str]) -> list[AnswerRow]:
-    """Query 1's rows for configured questions, newest first; a row of any other shape is skipped."""
-    parsed = []
+    @property
+    def order(self) -> tuple[dt.datetime, str]:
+        """Newest-first order, by instant and then answer id, as the views order answers: never by the text of a
+        timestamp, whose fraction of a second has no fixed width."""
+        return (self.answered_at, self.answer_id)
+
+
+def answer_row(row: Mapping[str, Any]) -> AnswerRow | None:
+    """One well-formed answer row (query 1's preview, or query 2's with the question, basis and token added), or None
+    for a row of any other shape."""
+    answered_at = _utc_datetime(row.get("timestamp"))
+    answer_id, question_id = row.get("answer_id"), row.get("question_id")
+    revision, choice_id, basis = row.get("question_revision"), row.get("choice_id"), row.get("identity_basis")
+    if (
+        answered_at is None or not isinstance(question_id, str) or basis not in IDENTITY_BASES
+        or not isinstance(answer_id, str) or not _ANSWER_ID.fullmatch(answer_id)
+        or not isinstance(revision, str) or not _REVISION.fullmatch(revision)
+        or not isinstance(choice_id, str) or not _CHOICE.fullmatch(choice_id)
+    ):
+        return None
+    token = row.get("owner_token")
+    return AnswerRow(
+        answered_at, answer_id, question_id, revision, choice_id, _shown_name(row.get("self_reported_name")), basis,
+        token if basis == "oauth" and isinstance(token, str) and _OWNER_TOKEN.fullmatch(token) else "",
+    )
+
+
+@dataclass(frozen=True)
+class QuestionSummary:
+    """One question's part of query 1: the exact number of answers to each revision, and its newest answers."""
+
+    counts: Mapping[str, int] = field(default_factory=dict)
+    preview: tuple[AnswerRow, ...] = ()   # newest first
+
+    @property
+    def total(self) -> int:
+        return sum(self.counts.values())
+
+    @property
+    def complete(self) -> bool:
+        """Whether the preview holds every answer, so an owner token it lacks has no answer to this question."""
+        return self.total <= len(self.preview)
+
+
+def parse_summary(rows: Iterable[Mapping[str, Any]], question_ids: Iterable[str]) -> dict[str, QuestionSummary]:
+    """Query 1's rows as one QuestionSummary per configured question (an empty one for a question nobody answered).
+    A row of any other shape, or for another question, is skipped."""
+    counts: dict[str, dict[str, int]] = {question_id: {} for question_id in question_ids}
+    previews: dict[str, list[AnswerRow]] = {question_id: [] for question_id in counts}
     for row in rows:
-        answered_at = _utc_iso(row.get("timestamp"))
-        answer_id, question_id = row.get("answer_id"), row.get("question_id")
-        revision, choice_id, basis = row.get("question_revision"), row.get("choice_id"), row.get("identity_basis")
-        if (
-            answered_at is None or question_id not in question_ids or basis not in IDENTITY_BASES
-            or not isinstance(answer_id, str) or not _ANSWER_ID.fullmatch(answer_id)
-            or not isinstance(revision, str) or not _REVISION.fullmatch(revision)
-            or not isinstance(choice_id, str) or not _CHOICE.fullmatch(choice_id)
-        ):
+        question_id = row.get("question_id")
+        if question_id not in counts:
             continue
-        token = row.get("owner_token")
-        parsed.append(AnswerRow(
-            answered_at, answer_id, question_id, revision, choice_id, _shown_name(row.get("self_reported_name")),
-            basis, token if basis == "oauth" and isinstance(token, str) and _OWNER_TOKEN.fullmatch(token) else "",
-        ))
-    parsed.sort(key=lambda r: (r.answered_at_utc, r.answer_id), reverse=True)
-    return parsed
+        if row.get("row_kind") == "count":
+            revision, count = row.get("question_revision"), row.get("answer_count")
+            if (
+                isinstance(revision, str) and _REVISION.fullmatch(revision)
+                and isinstance(count, int) and not isinstance(count, bool) and count > 0
+            ):
+                counts[question_id][revision] = counts[question_id].get(revision, 0) + count
+        elif row.get("row_kind") == "preview" and (parsed := answer_row(row)) is not None:
+            previews[question_id].append(parsed)
+    return {
+        question_id: QuestionSummary(
+            counts[question_id],
+            tuple(sorted(previews[question_id], key=lambda r: r.order, reverse=True)[:PREVIEW_ROWS]),
+        )
+        for question_id in counts
+    }
 
 
 def caller_owner_token(config: GatewayConfig, question_id: str, actor_id: str) -> str:
@@ -496,26 +696,55 @@ def caller_owner_token(config: GatewayConfig, question_id: str, actor_id: str) -
         return ""
 
 
-def answer_state(question: QuestionEntry, rows: list[AnswerRow] | None, token: str) -> dict[str, Any]:
-    """The live answer fields of one question for one caller. `rows` are this question's rows of query 1, or None
-    when the summary could not be read: then the state is `answers_unavailable`, never a count of zero."""
+def answer_state(question: QuestionEntry, summary: QuestionSummary | None) -> dict[str, Any]:
+    """The impersonal live answer fields of one question. `summary` is None when query 1 could not be read: then the
+    state is `answers_unavailable`, never a count of zero."""
     closed = question.status != "open"
-    if rows is None:
+    if summary is None:
         return {"answers_status": "unavailable", "runtime_state": question.status if closed else "answers_unavailable"}
-    current = [row for row in rows if row.revision == question.revision]
+    count = summary.counts.get(question.revision, 0)
     state = question.status if closed else (
-        "answered" if current else "needs_reconfirmation" if rows else "awaiting_answer"
+        "answered" if count else "needs_reconfirmation" if summary.total else "awaiting_answer"
     )
-    return {
-        "answers_status": "ok", "runtime_state": state, "answer_count": len(current),
-        "caller_has_answered": bool(token) and any(row.owner_token == token for row in rows),
-    }
+    return {"answers_status": "ok", "runtime_state": state, "answer_count": count}
 
 
-def prior_answers(question: QuestionEntry, rows: list[AnswerRow]) -> list[dict[str, Any]]:
+def caller_answered(summary: QuestionSummary, token: str) -> bool | None:
+    """Whether the owner token `token` answered, from query 1 alone: True when the preview holds it, False when the
+    preview holds every answer and not it, None when only a fuller read can tell."""
+    if any(row.owner_token == token for row in summary.preview):
+        return True
+    return False if summary.complete else None
+
+
+def with_own_answer(summary: QuestionSummary, token: str, own: AnswerRow | None) -> QuestionSummary:
+    """`summary`, which may be up to `read_cache_s` old, with query 2's fresh read as the truth about the caller's own
+    answer (`own`, its newest; None: it has none). A cached row of the caller's is replaced by a newer answer (an edit,
+    perhaps to another revision) or removed when query 2 no longer finds it, and its revision's count follows. A new
+    answer is added and counted unless it is older than a partial preview's oldest row: then the summary already
+    counts it, outside the preview."""
+    mine = [row for row in summary.preview if row.owner_token == token]
+    if own is not None and [row.answer_id for row in mine] == [own.answer_id]:
+        return summary
+    counts = dict(summary.counts)
+    preview = [row for row in summary.preview if row.owner_token != token]
+    for row in mine:
+        counts[row.revision] = counts.get(row.revision, 0) - 1
+        if counts[row.revision] <= 0:
+            del counts[row.revision]
+    if own is not None and (
+        mine or summary.complete or not summary.preview or own.order > summary.preview[-1].order
+    ):
+        preview.append(own)
+        counts[own.revision] = counts.get(own.revision, 0) + 1
+    preview.sort(key=lambda r: r.order, reverse=True)
+    return QuestionSummary(counts, tuple(preview))
+
+
+def prior_answers(question: QuestionEntry, summary: QuestionSummary) -> list[dict[str, Any]]:
     """This question's answers as get_question previews them, newest first: no explanation, no owner token."""
     shown = []
-    for row in rows[:PRIOR_ANSWERS_LIMIT]:
+    for row in summary.preview[:PRIOR_ANSWERS_LIMIT]:
         item: dict[str, Any] = {"answer_id": row.answer_id, "choice_id": row.choice_id}
         if row.respondent_name:
             item["self_reported_name"] = row.respondent_name

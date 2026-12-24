@@ -49,10 +49,26 @@ def _clean(value: Any, *, fold: bool) -> str:
     return _WHITESPACE_RUN.sub(" ", text).strip() if fold else text
 
 
-def _utc(value: Any) -> str:
+_EARLIEST = dt.datetime.min.replace(tzinfo=dt.timezone.utc)
+
+
+def _moment(value: Any) -> dt.datetime | None:
+    """`value` (a datetime, naive ones read as UTC, or an ISO 8601 string) as an aware UTC datetime; None otherwise."""
+    if isinstance(value, str):
+        try:
+            value = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return None
     if isinstance(value, dt.datetime):
         moment = value if value.tzinfo else value.replace(tzinfo=dt.timezone.utc)
-        return moment.astimezone(dt.timezone.utc).isoformat().replace("+00:00", "Z")
+        return moment.astimezone(dt.timezone.utc)
+    return None
+
+
+def _utc(value: Any) -> str:
+    moment = _moment(value)
+    if moment is not None:
+        return moment.isoformat().replace("+00:00", "Z")
     return _clean(str(value) if value is not None else "", fold=True)
 
 
@@ -90,8 +106,12 @@ def build_report(
         by_question.setdefault(str(row.get("question_id")), []).append(row)
     report = []
     for question in config.questions:
-        answers = [_answer(question, row) for row in by_question.get(question.id, ())]
-        answers.sort(key=lambda a: (a["answered_at_utc"], a["answer_id"]), reverse=True)
+        rows = sorted(  # by instant, never by the text, whose fraction of a second has no fixed width
+            by_question.get(question.id, ()),
+            key=lambda row: (_moment(row.get("timestamp")) or _EARLIEST, _clean(row.get("answer_id"), fold=True)),
+            reverse=True,
+        )
+        answers = [_answer(question, row) for row in rows]
         current = [a for a in answers if not a["stale_for_current_revision"]]
         state = _runtime_state(question, current, answers)
         wanted = (
@@ -133,7 +153,8 @@ def render_table(report: list[dict[str, Any]]) -> str:
         for answer in item["answers"]:
             name = answer["self_reported_name"] or "(no name)"
             stale = f"  STALE ({answer['question_revision']})" if answer["stale_for_current_revision"] else ""
-            lines.append(f"  - {answer['answered_at_utc']}  {answer['choice_id']}  {name}  "
+            choice = answer["choice_id"] + (f" ({answer['choice_label']})" if answer["choice_label"] else "")
+            lines.append(f"  - {answer['answered_at_utc']}  {choice}  {name}  "
                          f"[{answer['identity_basis']}]  {answer['answer_id']}{stale}")
             for text in (answer["explanation"] or "(no explanation)").splitlines() or [""]:
                 lines.append(f"      {_clean(text, fold=True)}")
