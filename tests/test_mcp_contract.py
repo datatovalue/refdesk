@@ -54,7 +54,8 @@ LEGACY, MODERN = "2025-06-18", "2026-07-28"
 VERSIONS = (LEGACY, MODERN)
 SENTINEL = "SECRET-ECHO-7f3a"
 MAX_TOOLS = 25
-MAX_TOOLS_LIST_BYTES = 24_000
+# Raised from 24_000 for the closed output schemas of the questions surface (list_questions, get_question).
+MAX_TOOLS_LIST_BYTES = 28_000
 MAX_DESCRIPTION_CHARS = 250
 HINTS = ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint")
 
@@ -80,10 +81,10 @@ GATEWAY_PROFILES = {
 }
 GATEWAY_TOOLS = (
     "list_tables", "describe_table", "gateway_context", "list_metrics", "get_metric", "get_concept", "run_query",
-    "run_metric", "report_feedback",
+    "run_metric", "list_questions", "get_question", "report_feedback",
 )
 # Tools a profile registers only when its configuration asks for them.
-OPTIONAL_GATEWAY_TOOLS = ("run_query", "run_metric", "report_feedback")
+OPTIONAL_GATEWAY_TOOLS = ("run_query", "run_metric", "list_questions", "get_question", "report_feedback")
 TRIAGE_TOOLS = (
     "list_feedback_inbox", "get_gap_summary", "synthesize_ticket", "list_dashboard_candidates", "list_demand_clusters",
     "draft_cluster_spec", "preview_spec_issue", "create_spec_issue",
@@ -103,6 +104,8 @@ VALID_ARGS = {
     "get_concept": {"query": "net_revenue"},
     "run_query": {"sql": "SELECT order_date FROM orders_daily WHERE order_date >= DATE '2026-12-01'", "max_rows": 5},
     "run_metric": {"metric_id": "net_revenue", "start_date": "2026-11-01", "end_date": "2026-11-30"},
+    "list_questions": {"status": "open"},
+    "get_question": {"question_id": "q_orders_zz_country_spike", "run_evidence": False},
     "report_feedback": {"kind": "data_gap", "summary": "Weekly net revenue by marketing channel is missing."},
     "list_feedback_inbox": {"days": 7, "limit": 5},
     "get_gap_summary": {"days": 7, "limit": 5},
@@ -122,7 +125,7 @@ RUNTIME_ENTRYPOINTS = {
     "list_tables": "table_catalog", **{
         name: name for name in (
             "describe_table", "gateway_context", "list_metrics", "get_metric", "get_concept", "run_query",
-            "run_metric", "report_feedback",
+            "run_metric", "list_questions", "get_question", "report_feedback",
         )
     },
 }
@@ -361,6 +364,8 @@ def surface(request, monkeypatch, triage_processes) -> Surface:
     registered = {
         "run_query": not config.disable_run_query,
         "run_metric": any(metric.executable for metric in config.metrics),
+        "list_questions": bool(config.questions),
+        "get_question": bool(config.questions),
         "report_feedback": config.feedback.enabled,
     }
     tools = tuple(name for name in GATEWAY_TOOLS if registered.get(name, True))
@@ -962,12 +967,18 @@ def test_every_result_fits_64_kib_and_its_text_is_its_structured_content(surface
         if not result.get("isError"):
             _success(reply)
             successes += 1
-    assert successes >= len(surface.tools) - 1
+    # One tool may be refused; on the gateway, the fake warehouse's dry run names a table outside the approved
+    # datasets, so both query tools are.
+    refused = max(1, len({"run_query", "run_metric"} & set(surface.tools)))
+    assert successes >= len(surface.tools) - refused
 
 
 @pytest.mark.parametrize("version", VERSIONS)
 def test_list_metrics_pages_every_visible_metric_once_in_order(version):
-    expected = GatewayRuntime(MANY_METRICS, bq_client=FakeBQClient()).semantic.list_metrics(actor_groups=(MARKETING,))
+    # A caller who sees run_metric gets the executable metric marked runnable.
+    expected = GatewayRuntime(MANY_METRICS, bq_client=FakeBQClient()).semantic.list_metrics(
+        actor_groups=(MARKETING,), mark_runnable=True,
+    )
     with _wire(_gateway(MANY_METRICS), version) as wire:
         pages = _pages(wire, "list_metrics", {}, "metrics")
     assert len(pages) >= 3 and len(expected) == 403

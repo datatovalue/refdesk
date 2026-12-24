@@ -55,16 +55,18 @@ TOOLSETS = {
     "metrics": ("list_metrics", "get_metric"),
     "concepts": ("get_concept",),
     "query": ("run_query",),
+    "metric_query": ("run_metric",),
     "feedback": ("report_feedback",),
+    "questions": ("list_questions", "get_question"),
 }
 ALL_TOOLS = (
     "list_tables", "describe_table", "gateway_context", "list_metrics", "get_metric", "get_concept", "run_query",
-    "report_feedback",
+    "run_metric", "list_questions", "get_question", "report_feedback",
 )
 READ_ONLY_TOOLS = ALL_TOOLS[:-1]
 INVALID_SELECTOR = {
     "error": "invalid_selector",
-    "allowed": {"read_only": ["true", "false"], "toolsets": ["catalog", "metrics", "concepts", "query", "metric_query", "feedback"]},
+    "allowed": {"read_only": ["true", "false"], "toolsets": ["catalog", "metrics", "concepts", "query", "metric_query", "feedback", "questions"]},
 }
 MODERN_META = {"io.modelcontextprotocol/protocolVersion": MODERN, "io.modelcontextprotocol/clientCapabilities": {}}
 ORDERS_REF = SimpleNamespace(project="acme-analytics", dataset_id="curated_mart", table_id="orders_daily")
@@ -79,6 +81,9 @@ VALID_ARGS = {
     "get_metric": {"query": "net_revenue"},
     "get_concept": {"query": "net_revenue"},
     "run_query": {"sql": ORDERS_SQL, "max_rows": 5},
+    "run_metric": {"metric_id": "net_revenue", "start_date": "2026-12-01", "end_date": "2026-12-07"},
+    "list_questions": {},
+    "get_question": {"question_id": "q_orders_zz_country_spike", "run_evidence": False},
     "report_feedback": {"kind": "data_gap", "summary": "Weekly net revenue by marketing channel is missing."},
 }
 
@@ -206,7 +211,7 @@ VALID_SELECTORS = [
     ("?toolsets=metrics,query", {}, ("list_metrics", "get_metric", "run_query")),
     ("?toolsets=query,metrics", {}, ("list_metrics", "get_metric", "run_query")),  # order is not significant
     ("?toolsets=metrics%2Cquery", {}, ("list_metrics", "get_metric", "run_query")),  # percent-encoded comma
-    ("?toolsets=catalog,metrics,concepts,query,feedback", {}, ALL_TOOLS),
+    ("?toolsets=catalog,metrics,concepts,query,metric_query,feedback,questions", {}, ALL_TOOLS),
     ("?read_only=true", {}, READ_ONLY_TOOLS),
     ("?read_only=false", {}, ALL_TOOLS),
     ("?read_only=true&toolsets=catalog,feedback", {}, TOOLSETS["catalog"]),

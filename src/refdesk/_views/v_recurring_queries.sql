@@ -16,6 +16,7 @@ SELECT
   ROUND(AVG(IF(empty_result, 1, 0)), 3) AS empty_rate
 FROM `{billing_project}.{telemetry_dataset}.v_events`
 WHERE event = 'query'
+  AND question_id IS NULL  -- get_question evidence is not demand
   AND NULLIF(sql_fingerprint, '') IS NOT NULL
   AND timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 28 DAY)
 GROUP BY client, sql_fingerprint

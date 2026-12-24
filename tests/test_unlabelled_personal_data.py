@@ -363,6 +363,8 @@ def test_inspect_counts_only_the_declaration_the_gateway_serves(tmp_path, capsys
         "id": "dataset:commerce/orders_daily", "columns": [
             {"name": "order_date", "type": "DATE", "personal_data": "none", "description": "UTC order date"},
             {"name": "orders", "type": "INT64", "personal_data": "none", "description": "Orders"},
+            # The executable net_revenue metric reads it.
+            {"name": "net_revenue_eur", "type": "NUMERIC", "personal_data": "none", "description": "Net revenue"},
             promo,
         ],
     }]

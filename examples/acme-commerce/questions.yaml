@@ -1,0 +1,80 @@
+# Questions the data team asks business groups (schemas/questions.v1.schema.json). Served by list_questions and
+# get_question to callers in a question's audience_groups (or its owner) who may read every table and metric it names.
+refdesk_questions_version: 1
+entries:
+  - id: q_orders_zz_country_spike
+    status: open
+    created_at: "2026-10-16"
+    owner: "group:default/analytics"
+    audience_groups:
+      - "group:default/marketing"
+      - "group:default/analytics"
+    who_can_answer: "Marketing Ops or Fulfilment Lead"
+    tables:
+      - "curated_mart.orders_daily"
+    metrics:
+      - "metric:commerce/net_revenue"
+    related_gap_ids: []
+    issue: 112
+    prompt: "Country code ZZ rose from 2% to 19% of net revenue on Oct 5-13; did a web-session GeoIP table refresh or a partner referral link change cause this?"
+    context:
+      glossary:
+        - term: "ZZ"
+          meaning: "Fallback country code in orders_daily when the order's web session has no resolved ISO-3166 alpha-2 country."
+    evidence:
+      metrics:
+        - id: zz_daily_revenue
+          title: "Daily net revenue for country ZZ (Sep 26-Oct 14)"
+          metric: "metric:commerce/net_revenue"
+          start_date: "2026-09-26"
+          end_date: "2026-10-14"
+          date_grain: day
+          filters:
+            - column: country
+              values: ["ZZ"]
+          max_rows: 25
+          missing_dates: zero
+          markers:
+            - {date: "2026-10-05", label: "GeoIP database refresh"}
+            - {date: "2026-10-13", label: "GeoIP rollback"}
+        - id: total_daily_revenue
+          title: "Total daily net revenue across all countries (Sep 26-Oct 14, denominator for share)"
+          metric: "metric:commerce/net_revenue"
+          start_date: "2026-09-26"
+          end_date: "2026-10-14"
+          date_grain: day
+          max_rows: 25
+          missing_dates: zero
+      tables:
+        - id: geoip_lookup_breakdown
+          title: "ZZ session share by web edge region (Oct 5-13 unserved edge check)"
+          as_of_date: "2026-10-16"
+          source_note: "Edge GeoIP resolver log check (outside served tables; reviewed for audience)"
+          columns: ["edge_region", "oct_05_13_sessions", "zz_share_pct"]
+          rows:
+            - ["eu-central", 48200, 34.8]
+            - ["eu-west", 31400, 1.9]
+            - ["us-east", 19800, 1.6]
+      facts:
+        - statement: "ZZ share rose from 2.1% (Sep 26-Oct 4) to 19.4% (Oct 5-13), then returned to 2.3% on Oct 14."
+          certainty: confirmed
+          as_of_date: "2026-10-16"
+          source_note: "curated_mart.orders_daily"
+        - statement: "eu-central web edge nodes loaded a truncated GeoIP database on Oct 5 that returned ZZ for IPv6 sessions."
+          certainty: likely
+          as_of_date: "2026-10-16"
+          source_note: "Edge GeoIP resolver check (reviewed for audience)"
+        - statement: "Whether ERP billing country is intact for backfilling those nine days."
+          certainty: unknown
+          as_of_date: "2026-10-16"
+    choices:
+      - id: geoip_bug_backfill
+        label: "Edge GeoIP bug - backfill country from ERP billing address"
+        what_it_changes: "Analytics backfills orders_daily for Oct 5-13 from ERP billing country and keeps country reporting intact."
+      - id: keep_zz_privacy_change
+        label: "Intentional IPv6 privacy masking - keep ZZ as unattributed"
+        what_it_changes: "Update orders_daily contract context.instructions to document ZZ for masked IPv6 sessions; no backfill."
+      - id: new_partner_referral_gap
+        label: "New partner referral proxy stripping client IP"
+        what_it_changes: "Open a data_gap in gaps.yaml for the partner proxy and exclude Oct 5-13 from country YoY comparisons."
+    allow_other: true

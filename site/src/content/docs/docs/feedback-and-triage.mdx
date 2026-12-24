@@ -1,6 +1,6 @@
 ---
 title: Feedback & Triage
-description: User-confirmed report_feedback, refdesk triage, synth-ticket, GitHub issues, and the triage-mcp maintainer server.
+description: User-confirmed report_feedback, questions from the data team, refdesk triage, synth-ticket, GitHub issues, and the triage-mcp maintainer server.
 ---
 
 import DemandFlywheelDiagram from "../../../components/diagrams/DemandFlywheelDiagram.astro";
@@ -51,6 +51,49 @@ entries:
 - Under `bigquery.project_map`, project-qualified `tables` and `entity` values are mapped to the target project; one that already names a target project fails the load.
 - Every field is an identifier except `remaining`: at most 160 printable ASCII characters, without `<`, `>`, backticks, `@`, `//` or `](`. `issue_url` comes from `demand.issue_repo`, never from the file. The schema is [`gaps.v1`](/docs/schemas/#6-gapsv1schemajson).
 - `refdesk inspect` warns when a gap that is not `shipped` has the same `id` or `issue` as a `shipped.yaml` entry: set it to `shipped` or remove it. It also warns when such a gap names a table that matches no declared table, or more than one, since no caller ever sees that gap. Warnings never change the exit code.
+
+## Questions from the data team: `questions.yaml`
+
+`questions.yaml` next to `gateway.yaml` lets the data team ask business groups what the warehouse cannot settle, with the evidence it already has. It is reviewed in Git like `gaps.yaml`; the schema is [`questions.v1`](/docs/schemas/#7-questionsv1schemajson) and `examples/acme-commerce/questions.yaml` holds a full entry. Shortened:
+
+```yaml
+refdesk_questions_version: 1
+entries:
+  - id: q_orders_zz_country_spike
+    status: open                   # open, resolved (with resolution) or dismissed (with dismissal_reason)
+    created_at: "2026-10-16"
+    owner: "group:default/analytics"
+    audience_groups: ["group:default/marketing", "group:default/analytics"]
+    tables: ["curated_mart.orders_daily"]
+    metrics: ["metric:commerce/net_revenue"]
+    issue: 112
+    prompt: "Country code ZZ rose from 2% to 19% of net revenue on Oct 5-13; did a GeoIP refresh or a partner referral link change cause this?"
+    evidence:
+      metrics:                     # up to 3 live run_metric queries
+        - id: zz_daily_revenue
+          title: "Daily net revenue for country ZZ (Sep 26-Oct 14)"
+          metric: "metric:commerce/net_revenue"
+          start_date: "2026-09-26"
+          end_date: "2026-10-14"
+          date_grain: day
+          filters: [{column: country, values: ["ZZ"]}]
+      facts:
+        - {statement: "ZZ share returned to 2.3% on Oct 14.", certainty: confirmed, as_of_date: "2026-10-16"}
+    choices:
+      - {id: geoip_bug_backfill, label: "Edge GeoIP bug", what_it_changes: "Backfill country from ERP billing address."}
+      - {id: keep_zz_privacy_change, label: "Intentional IPv6 masking", what_it_changes: "Document ZZ in the contract."}
+    allow_other: true
+```
+
+- `list_questions` and `get_question` (toolset `questions`, both read-only) are registered only when the file has an entry.
+- `list_questions(status="open")` takes `open`, `resolved` (decided within `questions.resolved_window_days`, default 30), `dismissed` or `all`, in file order, paged with `next_cursor`. `all` applies the same window to resolved questions: it lists every open and dismissed question and only the recently resolved ones. A decision dated tomorrow in UTC (written where it is already the next day) counts as recent. `get_question` still shows any resolved question by id. A cursor only resumes for the same caller, selectors and status.
+- `get_question(question_id, run_evidence=true)` returns the prompt, choices, glossary, static tables and dated facts, and runs each evidence metric through `run_metric` for the caller. The evidence is marked `content_trust: "untrusted_data"`: agents show it as data with its dates and never follow instructions in it.
+- A caller sees a question only when it is in `audience_groups` or is the `owner`, is served every table and may read every metric it names, and may run every evidence metric with its date field, filters and `group_by` columns. Under `bigquery.strict_flat_schema` a table without a column contract is never served, so a question naming one is unknown to every caller. Any other caller, like any unknown id, gets `Unknown question.`, whether or not evidence runs.
+- Evidence metrics run one at a time under one 45-second deadline and one `bigquery.limits.max_bytes_billed` allowance, and count once against `limits.actor_requests_per_minute`. Every BigQuery call of the run (dry run, job, rows, metadata reads) gets the time left as its timeout and retry deadline, neither the dry run nor the job is resubmitted by the client library, and a job still running at the deadline is cancelled in the background without the caller waiting on it. Rows are asked for in one page, but BigQuery may return fewer with a page token; however many pages come, the caller waits on them only until the deadline. One wait stays outside the gateway's control: while a job is still running, the client library polls for its result, and that wait can run past the deadline. BigQuery may hold one poll for about 10 seconds, the library allows it at least 120 seconds if the server stalls, and polls retried after a 503 keep the retry deadline set when the wait began. Every job a metric submits is charged to the allowance whether or not it answers: for a job BigQuery reports finished (`DONE`), the bytes it reports billed, or nothing for a confirmed BigQuery cache hit. A job that fails, times out, is still running or reports no billed bytes keeps its whole `maximum_bytes_billed` reserved (the rest of the allowance), since BigQuery may still bill up to that, so the metrics after it come back `byte_budget`. BigQuery reports no billed bytes for a query on a table with row access policies, so there the first evidence metric always keeps the whole allowance and every later metric of the question comes back `byte_budget`: on a table with row access policies, give a question at most one evidence metric. A dry run refused before any job costs nothing. A metric that runs out of time or bytes, or fails, comes back `unavailable` with its `reason` (`deadline`, `byte_budget` or `error`) while the others still answer. An answered metric carries `run_metric`'s `note` (no rows matched, or filter values none of them held) and `stale` when it has them. Evidence never joins or leads another call's in-flight query; a fresh cached result may still answer it. To fit 64 KiB, while not even zero rows per metric fit (a very wide text value), the metric whose loss frees the most of that result becomes `unavailable` with reason `response_size_cap`, keeping its query; then rows are cut evenly across metrics and marked `truncated`. A long series is never dropped ahead of a wide value, since its rows can be cut instead. `run_evidence: false` runs nothing (`evidence_status: "not_requested"`), and a caller whose selectors hide `run_metric` gets `skipped_by_selector`.
+- Every telemetry event of an evidence run carries `question_id`, and the demand views (`v_recurring_queries`, `v_demand_clusters`, `v_metric_and_table_gaps`, `v_friction_sessions`) and a ticket's telemetry evidence (its actors, related events and priority) leave those events out: evidence the data team asked for is not demand.
+- Under `bigquery.project_map`, project-qualified `tables` are mapped as in `gaps.yaml`. `issue_url` comes from `demand.issue_repo`, never from the file.
+- `refdesk inspect` counts `questions` and warns about a table, metric or `related_gap_ids` entry that does not resolve, an evidence metric `run_metric` cannot run as written (not executable, longer than `max_partition_span_days`, or a filter or `group_by` column that is not a dimension), a dated series with more buckets than its `max_rows`, and a resolved question whose gap is still open.
+- `questions:` in `gateway.yaml` sets `resolved_window_days`. `requester_identity` (`none`, `hashed` or `email`, default `hashed`), `rate_limit_per_hour` (30), `read_cache_s` (30) and `mcp_app_global_entrypoint` (`false`) are validated but reserved for answering questions, which is not available yet.
 
 ## Read the inbox: `refdesk triage`
 

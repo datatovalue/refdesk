@@ -108,9 +108,9 @@ def test_gaps_yaml_loads_into_config_without_changing_the_config_digest(estate):
     assert cfg.config_digest == replace(base, stringline_root=cfg.stringline_root).config_digest
 
 
-def test_gaps_is_the_last_gateway_config_field_so_positional_callers_keep_working():
+def test_gaps_and_questions_are_the_last_gateway_config_fields_so_positional_callers_keep_working():
     names = [field.name for field in dataclasses.fields(GatewayConfig)]
-    assert names[-3:] == ["project_map", "allow_invalid_metrics", "gaps"]
+    assert names[-5:] == ["project_map", "allow_invalid_metrics", "gaps", "questions_config", "questions"]
 
 
 BAD_DOCS = {
@@ -544,6 +544,8 @@ def _large_gaps_config(estate):
     cfg = replace(
         cfg, tables=tuple(replace(t, dataset=LONG_DATASET, table=LONG_TABLE) if t is orders else t for t in cfg.tables),
         allowed_datasets=(*cfg.allowed_datasets, ("acme-analytics", LONG_DATASET)),
+        # The renamed table leaves executable metrics without their source table: they stay discovery-only here.
+        metrics=tuple(replace(m, executable=False) for m in cfg.metrics),
     )
     rendered = [render_gap(entry, cfg.demand.issue_repo) for entry in cfg.gaps]
     assert 2 * len(json.dumps(rendered)) > MAX_RESULT_BYTES  # in both result copies, more than a result may hold

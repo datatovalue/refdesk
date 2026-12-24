@@ -1,9 +1,9 @@
 ---
 title: Open Schemas
-description: Field reference for Refdesk's JSON Schema 2020-12 contracts (telemetry.v1, feedback.v1, ticket.v1, spec.v1, shipped.v1, gaps.v1).
+description: Field reference for Refdesk's JSON Schema 2020-12 contracts (telemetry.v1, feedback.v1, ticket.v1, spec.v1, shipped.v1, gaps.v1, questions.v1).
 ---
 
-Refdesk publishes six warehouse-agnostic **JSON Schema 2020-12** contracts in `schemas/`, served at `https://refdesk.dev/schemas/`. The test suite validates every emitted telemetry event, feedback CloudEvent, ticket, spec, shipped log and gaps file against them.
+Refdesk publishes seven warehouse-agnostic **JSON Schema 2020-12** contracts in `schemas/`, served at `https://refdesk.dev/schemas/`. The test suite validates every emitted telemetry event, feedback CloudEvent, ticket, spec, shipped log, gaps file and questions file against them.
 
 | Schema | Canonical `$id` | Root |
 |---|---|---|
@@ -13,6 +13,7 @@ Refdesk publishes six warehouse-agnostic **JSON Schema 2020-12** contracts in `s
 | **Spec v1** | [`https://refdesk.dev/schemas/spec.v1.schema.json`](/schemas/spec.v1.schema.json) | Demand cluster spec (`refdesk spec`, the machine block of a spec issue) |
 | **Shipped v1** | [`https://refdesk.dev/schemas/shipped.v1.schema.json`](/schemas/shipped.v1.schema.json) | `shipped.yaml` next to `gateway.yaml` |
 | **Gaps v1** | [`https://refdesk.dev/schemas/gaps.v1.schema.json`](/schemas/gaps.v1.schema.json) | `gaps.yaml` next to `gateway.yaml` |
+| **Questions v1** | [`https://refdesk.dev/schemas/questions.v1.schema.json`](/schemas/questions.v1.schema.json) | `questions.yaml` next to `gateway.yaml` |
 
 ## 1. `telemetry.v1.schema.json`
 
@@ -22,6 +23,7 @@ Written to stdout on every request and tool call (except `GET /health`) and rout
 - **`event`:** `request_received`, `request`, `table_inspect`, `metric_lookup`, `concept_lookup`, `policy_denied`, `query`, `query_rejected`, `query_error`, `feedback`.
 - **Identity and correlation:** `rid` (per HTTP request), `trace_id` (from `X-Cloud-Trace-Context` or MCP `_meta.traceparent`), `mcp_session_id`, `client`, `actor_id` (`a_<32hex>` in OAuth mode), `actor_groups`.
 - **Query and cost:** `job_id`, `sql_fingerprint` (16 hex characters), `referenced_tables`, `referenced_columns`, `question_category` (`kpi_lookup` | `trend` | `breakdown` | `comparison` | `diagnostic` | `exploration` | `other`), `has_date_filter`, `dry_run_bytes`, `bytes_billed`, `cache_hit`, `slot_ms`, `query_duration_ms`, `rows_returned`, `total_rows`, `truncated`, `truncated_reason`, `empty_result`.
+- **Questions:** `question_id` (`^[a-z0-9][a-z0-9_-]{1,63}$`) on every event of a `get_question` evidence run. `v_recurring_queries`, `v_demand_clusters`, `v_metric_and_table_gaps` and `v_friction_sessions` leave those events out: evidence the data team asked for is not demand.
 - **`error_class` (19 values):** `blocked_function`, `non_select`, `outside_dataset`, `wildcard_or_metadata`, `policy_denied`, `select_star_restricted`, `uncontracted_column`, `unqualified_column`, `unsupported_construct`, `bytes_cap`, `missing_partition_filter`, `partition_span_exceeded`, `missing_column`, `missing_table`, `cte_shadowing`, `syntax_error`, `timeout`, `internal`, `other`.
 
 ## 2. `feedback.v1.schema.json`
@@ -81,3 +83,26 @@ Display text never comes from the file: Refdesk renders each entry from a fixed 
 - **Root:** `refdesk_gaps_version` (`1`) and `entries` (at most 200).
 - **Entry, required:** `id` (`^[a-z0-9][a-z0-9_-]{1,63}$`, unique in the file), `status` (`open` | `in_progress` | `partly_shipped` | `shipped`), `tables` (1–10 unique `DATASET.TABLE` or `PROJECT.DATASET.TABLE`).
 - **Entry, optional:** `entity` (the missing column or metric, `^[A-Za-z0-9_.-]{1,160}$`), `issue` (a positive issue number), `remaining` (only when `status` is `partly_shipped`: 1–160 printable ASCII characters without `<`, `>`, backticks, `@`, `//` or `](`).
+
+## 7. `questions.v1.schema.json`
+
+`questions.yaml` next to `gateway.yaml`, written by the data team and reviewed in Git. It feeds `list_questions` and `get_question`; see [Questions from the data team](/docs/feedback-and-triage/#questions-from-the-data-team-questionsyaml).
+
+- **Root:** `refdesk_questions_version` (`1`) and `entries` (at most 100). The file is at most 256 KiB.
+- **Entry, required:** `id` (`^[a-z0-9][a-z0-9_-]{1,63}$`, unique in the file), `status` (`open` | `resolved` | `dismissed`), `created_at` (date), `owner` (the asking group), `audience_groups` (1–20 groups), `tables` (1–10 unique `DATASET.TABLE` or `PROJECT.DATASET.TABLE`), `prompt` (10–300 characters), `choices` (2–6 `{id, label, what_it_changes}`; labels ≤ 120, `what_it_changes` ≤ 240 characters).
+- **Entry, optional:** `who_can_answer` (≤ 100), `metrics` (up to 10 metric names or `metric_id`s), `related_gap_ids` (`gaps.yaml` ids), `issue`, `context.glossary` (up to 10 `{term, meaning}`), `evidence`, `allow_other` (default `false`; the choice id `__other__` is reserved for it).
+- **Lifecycle:** `resolution` is required when `status` is `resolved` and refused otherwise: `decided_at`, `decided_by`, `summary` (≤ 300), `changed_refs` (1–20), optional `chosen_choice_id` (one of the choice ids, or `__other__` with `allow_other`) and `answer_ids`. `dismissal_reason` (5–240) is required when `dismissed` and refused otherwise.
+- **`evidence.metrics`:** up to 3 live `run_metric` queries: `id`, `title`, `metric` (an executable metric's exact name or `metric_id`), `start_date`, `end_date`, optional `filters`, `group_by` (up to 3), `date_grain` (`day` | `week` | `month`) and `max_rows` (1–100, default 25). With a `date_grain`, `missing_dates` (`zero` | `not_loaded`) and `markers` (up to 6 `{date, label}` inside the range) are display hints; the gateway never invents rows. `missing_dates` reads the dates between the rows returned: it does not apply to a series cut by `max_rows` (`truncated: true`), whose later dates are simply not in the result. `refdesk inspect` warns when a series without `group_by` has more day, ISO week or month buckets than `max_rows` allows.
+- **`evidence.tables`:** up to 2 reviewed static tables shown as is: `id`, `title`, `as_of_date`, `source_note`, `columns` (1–5) and `rows` (1–8, one cell per column: text up to 64 characters, a finite number or null).
+- **`evidence.facts`:** up to 8 `{statement, certainty, as_of_date}` (statement ≤ 240; `certainty` is `confirmed`, `likely` or `unknown`) with an optional `source_note` (≤ 160).
+
+Beyond the schema, the loader refuses:
+
+- a static-table cell YAML would retype: an unquoted `NO`, `yes` or date (quote it), NaN or infinity;
+- a plain number YAML 1.1 reads as something other than what is written, anywhere in the file: octal (`010` is 8, `issue: 0112` is 74), sexagesimal (`10:30` is 630), hex (`0x1F`), binary (`0b101`), underscored (`1_000`) or zero-padded (`007.50` is 7.5). Quote it, or write the number in plain decimal;
+- a string holding control, bidi or tag characters, or a secret, in any field (group names included);
+- an email address in any string except `owner` and `audience_groups`, which name groups and may be group addresses (`marketing-team@acme.example`). The check reads each string NFKC-folded and without invisible characters (every Unicode format character and default-ignorable code point: zero-width characters, soft hyphens, variation selectors, the combining grapheme joiner, Hangul fillers, tag characters), so a fullwidth `＠` or an invisible character cannot hide an address;
+- a date that is not on the calendar, or a marker outside its metric's range;
+- a question that takes more than 24 KiB as `get_question` returns it before any metric rows, checked again after `bigquery.project_map` rewrites its table names. Non-ASCII text counts up to 24 bytes per character (12 for CJK, 24 for an emoji), so live rows always have the rest of the 64 KiB.
+
+Each entry gets two derived hashes. `revision` is `rev_` plus 12 hex characters of SHA-256 over its canonical `prompt`, `choices` and `allow_other`: what an answer refers to. `question_digest` is `sha256:` over those plus `context` and `evidence`.

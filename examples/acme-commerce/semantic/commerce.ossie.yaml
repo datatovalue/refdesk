@@ -41,6 +41,8 @@ metrics:
           concept: "concept:commerce/net_revenue"
           owner: "group:default/analytics"
           source_tables: [acme-analytics.curated_mart.orders_daily]
+          executable: true
+          date_field: order_date
   - name: aov
     display_name: Average Order Value
     description: Net revenue in euros per non-cancelled order.

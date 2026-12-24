@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 from refdesk.config import ColumnSpec, GatewayConfig, TableSpec, canonical_type
 from refdesk.mcp_common import sanitize_control_and_bidi
+from refdesk.wire import INVISIBLE_CHARACTERS
 
 if TYPE_CHECKING:
     from refdesk.policy import PolicyEngine
@@ -56,15 +57,11 @@ def _inline_code(text: str) -> str:
     return f"`{_markdown_line(str(text).replace('`', ''))}`"
 
 
-# Zero-width and other invisible format characters: in a title they hide text, and alone they make an empty one.
-_INVISIBLE = re.compile("[\u00ad\u180e\u200b-\u200d\u2060-\u2064\ufeff]")
-
-
 def _code_span_text(text: str) -> str:
     """Untrusted `text` for the inside of a title's code span: one line, without backticks, controls, escapes, bidi
     or invisible characters, a mention-like `@` broken. Not entity-escaped: Markdown renders no HTML, entity or link
     inside a code span, and a `gh issue create --title` is plain text, so `R&D` and `> 100` stay as written."""
-    text = " ".join(_INVISIBLE.sub("", sanitize_control_and_bidi(text)).replace("`", "").split())
+    text = " ".join(INVISIBLE_CHARACTERS.sub("", sanitize_control_and_bidi(text)).replace("`", "").split())
     return re.sub(r"(?<![A-Za-z0-9])@(?=[A-Za-z0-9])|@(?=(?:channel|here|everyone)\b)", "@\u200b", text, flags=re.I)
 
 
@@ -628,7 +625,7 @@ def _first_sentence(summary: str) -> str:
     """The first sentence of an untrusted summary for a title: one line, without backticks, invisible characters or
     trailing punctuation, at most 100 characters (cut at a word unless that leaves under half). Empty when the
     summary holds no letter or digit, so a title never shows an empty or invisible span."""
-    text = _INVISIBLE.sub("", sanitize_control_and_bidi(summary)).replace("`", "").strip()
+    text = INVISIBLE_CHARACTERS.sub("", sanitize_control_and_bidi(summary)).replace("`", "").strip()
     end = next((m.start() for m in _SENTENCE_BREAK.finditer(text) if not _is_abbreviation(text, m)), len(text))
     first = " ".join(text[:end].split()).rstrip(_TRAILING_PUNCTUATION)
     if not any(ch.isalnum() for ch in first):

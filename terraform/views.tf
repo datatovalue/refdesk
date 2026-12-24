@@ -35,7 +35,8 @@ locals {
         SAFE_CAST(JSON_VALUE(j, '$.slot_ms') AS INT64) AS slot_ms,
         SAFE_CAST(JSON_VALUE(j, '$.dry_run_bytes') AS INT64) AS dry_run_bytes,
         SAFE_CAST(JSON_VALUE(j, '$.total_rows') AS INT64) AS total_rows,
-        JSON_VALUE(j, '$.question_category') AS question_category
+        JSON_VALUE(j, '$.question_category') AS question_category,
+        NULLIF(JSON_VALUE(j, '$.question_id'), '') AS question_id
       FROM (
         SELECT timestamp, TO_JSON_STRING(jsonPayload) AS j
         FROM `${var.billing_project_id}.mcp_telemetry.run_googleapis_com_stdout`
@@ -112,6 +113,7 @@ locals {
         ROUND(AVG(IF(empty_result, 1, 0)), 3) AS empty_rate
       FROM `${var.billing_project_id}.mcp_telemetry.v_events`
       WHERE event = 'query'
+        AND question_id IS NULL  -- get_question evidence is not demand
         AND NULLIF(sql_fingerprint, '') IS NOT NULL
         AND timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 28 DAY)
       GROUP BY client, sql_fingerprint
@@ -127,8 +129,9 @@ locals {
         COUNT(*) AS attempts,
         COUNT(DISTINCT actor_id) AS unique_actors
       FROM `${var.billing_project_id}.mcp_telemetry.v_events`
-      WHERE (event IN ('table_inspect', 'metric_lookup') AND found = FALSE)
-         OR event IN ('policy_denied', 'query_rejected', 'query_error')
+      WHERE ((event IN ('table_inspect', 'metric_lookup') AND found = FALSE)
+          OR event IN ('policy_denied', 'query_rejected', 'query_error'))
+        AND question_id IS NULL  -- get_question evidence is not demand
       GROUP BY 1, 2, 3, 4
     SQL
 
@@ -143,6 +146,7 @@ locals {
         ANY_VALUE(reason) AS sample_reason
       FROM `${var.billing_project_id}.mcp_telemetry.v_events`
       WHERE event IN ('query_error', 'query_rejected', 'policy_denied')
+        AND question_id IS NULL  -- get_question evidence is not demand
       GROUP BY 1, 2, 3, 4, 5
       HAVING failure_count >= 2
     SQL
@@ -367,6 +371,7 @@ locals {
         WHERE timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 28 DAY)
           AND event = 'policy_denied'
           AND policy_rule = 'contract.uncontracted_column'
+          AND question_id IS NULL
           AND REGEXP_CONTAINS(LOWER(denied_resource), r'^[a-z0-9_]+\.[a-z0-9_]+\.[a-z0-9_]+$')   -- drops "dataset.*"
       ),
       -- Every report of a cluster, and every report a follow-up reached on its chain, even when older than 28 days.

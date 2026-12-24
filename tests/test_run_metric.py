@@ -248,7 +248,10 @@ def test_new_fields_are_trailing_with_defaults_so_positional_construction_keeps_
     assert dataclasses.fields(QueryLimits)[-1].name == "actor_requests_per_minute"
     assert QueryLimits(2**30, 10, 5, 30.0, 1000, None, 7, 0).actor_requests_per_minute is None
     names = [f.name for f in dataclasses.fields(GatewayConfig)]
-    tail = ["disable_run_query", "strict_flat_schema", "project_map", "allow_invalid_metrics", "gaps"]
+    tail = [
+        "disable_run_query", "strict_flat_schema", "project_map", "allow_invalid_metrics", "gaps", "questions_config",
+        "questions",
+    ]
     assert names[names.index("disable_run_query"):] == tail
     old = [getattr(estate, f.name) for f in dataclasses.fields(GatewayConfig)[:names.index("disable_run_query")]]
     assert GatewayConfig(*old).disable_run_query is False
@@ -673,7 +676,9 @@ def test_the_metric_query_toolset_alone(version):
 
 
 def test_run_metric_is_registered_only_when_a_metric_is_executable():
-    rt = GatewayRuntime(ACME, bq_client=FakeBQClient())
+    discovery_only = dataclasses.replace(ACME, metrics=tuple(dataclasses.replace(m, executable=False) for m in ACME.metrics))
+    assert "run_metric" in GatewayRuntime(ACME, bq_client=FakeBQClient()).semantic.configured_tools
+    rt = GatewayRuntime(discovery_only, bq_client=FakeBQClient())
     assert "run_metric" not in rt.semantic.configured_tools and "run_query" in rt.semantic.configured_tools
     assert "run_metric" not in rt.semantic.build_server_instructions()
     assert "run_metric" not in rt.semantic.export_claude_skill()

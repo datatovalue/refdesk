@@ -35,7 +35,7 @@ const SELECTOR_HEADERS = new Set(["x-mcp-readonly", "x-mcp-toolsets"]);
 // Refdesk's own answer to a selector it cannot apply: the allowed values only, never what the caller sent.
 const INVALID_SELECTOR = {
   error: "invalid_selector",
-  allowed: { read_only: ["true", "false"], toolsets: ["catalog", "metrics", "concepts", "query", "metric_query", "feedback"] },
+  allowed: { read_only: ["true", "false"], toolsets: ["catalog", "metrics", "concepts", "query", "metric_query", "feedback", "questions"] },
 };
 const GROUP = /^[\x21-\x7e]{1,128}$/; // Refdesk caps groups at 128 characters.
 const SUBJECT = /^[\x21-\x7e]{1,255}$/;

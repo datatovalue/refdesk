@@ -106,6 +106,7 @@ signals AS (
   WHERE timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 28 DAY)
     AND event = 'policy_denied'
     AND policy_rule = 'contract.uncontracted_column'
+    AND question_id IS NULL
     AND REGEXP_CONTAINS(LOWER(denied_resource), r'^[a-z0-9_]+\.[a-z0-9_]+\.[a-z0-9_]+$')   -- drops "dataset.*"
 ),
 -- Every report of a cluster, and every report a follow-up reached on its chain, even when older than 28 days.

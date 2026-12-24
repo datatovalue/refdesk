@@ -681,9 +681,9 @@ def test_new_fields_are_trailing_with_defaults_so_positional_construction_keeps_
     assert dataclasses.fields(S.ProbedColumn)[-1].name == "policy_tags"
     assert S.ProbedColumn("p", "d", "t", "c", "INT64").policy_tags is None  # unknown, never clear, by default
     names = [f.name for f in dataclasses.fields(GatewayConfig)]
-    # 0.3.3 added project_map after it, 0.4 allow_invalid_metrics and gaps.
+    # 0.3.3 added project_map after it, 0.4 allow_invalid_metrics and gaps, 0.5 questions_config and questions.
     assert names[names.index("strict_flat_schema"):] == [
-        "strict_flat_schema", "project_map", "allow_invalid_metrics", "gaps",
+        "strict_flat_schema", "project_map", "allow_invalid_metrics", "gaps", "questions_config", "questions",
     ]
     config = strict_config(tmp_path, strict=False)
     old = [getattr(config, f.name) for f in dataclasses.fields(GatewayConfig)[:names.index("strict_flat_schema")]]
@@ -884,6 +884,8 @@ def test_verify_tags_checks_a_gateway_yaml_overlay_over_a_stringline_table(tmp_p
         "columns": [
             {"name": "order_date", "personal_data": "none", "type": "DATE", "description": "UTC order date"},
             {"name": "orders", "personal_data": "none", "type": "INT64", "description": "Orders", "expected_policy_tag": TAG},
+            # The executable net_revenue metric reads it.
+            {"name": "net_revenue_eur", "personal_data": "none", "type": "NUMERIC", "description": "Net revenue"},
         ],
     }]
     # Under the strict profile the Stringline declaration qualifies on its own, so it must not shadow the overlay.
@@ -1216,7 +1218,11 @@ def test_a_tagged_overlay_supersedes_its_contract_in_every_export(tmp_path):
             {"name": "orders", "personal_data": "none", "type": "INT64", "description": "Orders"},
         ],
     }]
-    config = load_gateway_config(acme_estate(tmp_path, strict=True, tables=overlay))
+    path = acme_estate(tmp_path, strict=True, tables=overlay)
+    # The overlay leaves net_revenue without its column and tags its date field: it cannot stay executable here.
+    ossie = path.parent / "semantic" / "commerce.ossie.yaml"
+    ossie.write_text(ossie.read_text(encoding="utf-8").replace("executable: true", "executable: false"), encoding="utf-8")
+    config = load_gateway_config(path)
     assert [t.fq_name for t in config.tables].count(ACME_ORDERS) == 2  # the Stringline contract and its overlay
     engine = semantic.SemanticEngine(config, PolicyEngine(config))
     assert [t.fq_name for t in engine.policy_engine.visible_tables(ANALYTICS)].count(ACME_ORDERS) == 1
