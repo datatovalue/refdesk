@@ -50,6 +50,7 @@ from mcp_types.version import MODERN_PROTOCOL_VERSIONS
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, create_model
 from pydantic.json_schema import GenerateJsonSchema
 
+from refdesk.feedback import INPUT_PATTERN_ERRORS
 from refdesk.telemetry import current_visible_tools
 from refdesk.wire import _compact_json, estimate_tool_result_bytes, result_bytes
 from refdesk.wire import sanitize_control_and_bidi as sanitize_control_and_bidi  # re-exported for the servers
@@ -261,17 +262,21 @@ def _error_envelope(server: MCPServer, version: str, text: str) -> dict[str, Any
 
 
 def _argument_errors(tool: Tool, exc: ValidationError) -> str:
-    """Field-level messages for declared arguments; unknown keys only as a count. No caller key or value is echoed."""
+    """Field-level messages for declared arguments; unknown keys only as a count. No caller key or value is echoed,
+    and a pattern listed in `INPUT_PATTERN_ERRORS` is described in words instead of quoted."""
     fields = tool.fn_metadata.arg_model.model_fields
     declared = [info.alias or name for name, info in fields.items()]
     problems: list[str] = []
     unknown = 0
-    for error in exc.errors(include_input=False, include_url=False, include_context=False):
+    for error in exc.errors(include_input=False, include_url=False):  # `ctx` is read for the pattern only
         loc = error.get("loc") or ()
         if error.get("type") == "extra_forbidden" or not loc or loc[0] not in declared:
             unknown += 1
             continue
-        message = f"{'.'.join(str(part) for part in loc)}: {error.get('msg', 'invalid value')}"
+        where = ".".join(str(part) for part in loc)
+        pattern = (error.get("ctx") or {}).get("pattern") if error.get("type") == "string_pattern_mismatch" else None
+        described = INPUT_PATTERN_ERRORS.get(pattern) if isinstance(pattern, str) else None
+        message = f"{where} {described}" if described else f"{where}: {error.get('msg', 'invalid value')}"
         if message not in problems:
             problems.append(message)
     if unknown:

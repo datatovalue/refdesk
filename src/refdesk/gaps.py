@@ -91,14 +91,20 @@ def load_gaps(path: str | Path, *, missing_ok: bool = True) -> tuple[GapEntry, .
     return parse_gaps(doc, source=path.name)
 
 
-def _unique_table(config: GatewayConfig, name: str, visible_fq: set[str] | None = None) -> TableSpec | None:
-    """The one declared table `name` (`dataset.table` or `project.dataset.table`, any case) names; with `visible_fq`,
-    only those tables count, so a hidden table neither resolves nor makes a visible one ambiguous."""
+def _matching_tables(config: GatewayConfig, name: str, visible_fq: set[str] | None = None) -> list[TableSpec]:
+    """The served declarations `name` (`dataset.table` or `project.dataset.table`, any case) names: a `gateway.yaml`
+    overlay and the contract it supersedes are one table. With `visible_fq`, only those tables count."""
     key = name.strip().strip("`").lower()
-    matches = [
-        t for t in config.tables
+    return [
+        t for t in config.physical_tables().values()
         if key in (t.fq_name.lower(), t.short_name.lower()) and (visible_fq is None or t.fq_name.lower() in visible_fq)
     ]
+
+
+def _unique_table(config: GatewayConfig, name: str, visible_fq: set[str] | None = None) -> TableSpec | None:
+    """The one declared table `name` names; with `visible_fq`, a hidden table neither resolves nor makes a visible one
+    ambiguous."""
+    matches = _matching_tables(config, name, visible_fq)
     return matches[0] if len(matches) == 1 else None
 
 
@@ -239,6 +245,32 @@ def stale_gap_warnings(gaps: Iterable[GapEntry], shipped: Iterable[Any]) -> list
             warnings.append(
                 f"gaps.yaml entry `{gap.id}` is `{gap.status}` but shipped.yaml has an entry with the same "
                 f"{' and '.join(reasons)}. Remove it from gaps.yaml or set its status to `shipped`."
+            )
+    return warnings
+
+
+def undeclared_table_warnings(config: GatewayConfig) -> list[str]:
+    """One warning per table an active gap names that resolves to no declared table, or to more than one: no caller
+    can see that gap. Quiet when the config declares no tables."""
+    if not config.tables:
+        return []
+    warnings = []
+    for gap in config.gaps:
+        if not gap.active:
+            continue
+        for name in gap.tables:
+            matches = len(_matching_tables(config, name))
+            if matches == 1:
+                continue
+            problem, fix = (
+                ("is not a declared table", "Name a declared table (`dataset.table` or `project.dataset.table`) or "
+                 "remove the entry.")
+                if matches == 0 else
+                (f"matches {matches} declared tables", "Name it as `project.dataset.table`.")
+            )
+            warnings.append(
+                f"gaps.yaml entry `{gap.id}` names table `{name}`, which {problem}, so list_tables and report_feedback "
+                f"never show the gap. {fix}"
             )
     return warnings
 
