@@ -24,9 +24,11 @@ their addresses map to the same Slack user.
 
 Every address is looked up in Slack (`users.lookupByEmail`) once, before the first DM goes out. A lookup that fails
 (bad token, missing scope, transport, a rate limit that outlasts the retries) sends no DM at all. Slack's HTTP 429 is
-retried after its `Retry-After`: at most twice per call, 30 seconds per wait, 120 seconds per run. A post that fails
-is counted and the others still go. When the rate limit outlasts its retries, delivery stops, and the DMs not yet
-posted count as `not attempted` (`dms_not_attempted`).
+retried after its `Retry-After`: at most twice per call, 60 seconds per wait, 300 seconds per run. A post that fails
+is counted (`dms_failed`) and the others still go. When the rate limit outlasts its retries, delivery stops, and the
+DMs not yet posted count as `not attempted` (`dms_not_attempted`). A failed lookup is a reason (`lookup_failed`), not
+a DM: every DM it stops counts as not attempted. Each recipient is counted once, so `recipients_found` is `dms_sent`
+plus `dms_skipped`, `dms_failed` and `dms_not_attempted`.
 
 ## What a DM says
 

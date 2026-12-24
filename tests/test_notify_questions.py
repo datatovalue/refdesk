@@ -475,9 +475,10 @@ def test_a_failed_lookup_stops_every_dm_and_exits_nonzero(estate, monkeypatch, c
     output = capsys.readouterr().out
     assert exc.value.code == 1
     result = json.loads(output)
-    assert result["status"] == "partial_failure" and result["dms_failed"] == 1 and result["dms_sent"] == 0
+    assert result["status"] == "partial_failure" and result["dms_failed"] == 0 and result["dms_sent"] == 0
     assert result["reasons"]["lookup_failed"] == 1 and "@" not in output
     assert result["dms_not_attempted"] == result["recipients_found"] == 5
+    assert_dm_counts_add_up(result)
     assert len(slack.calls) == 1  # nobody else was looked up
 
 
@@ -607,6 +608,17 @@ def test_deeply_nested_questions_yaml_is_a_one_line_error(estate, monkeypatch):
         notify_questions._parse_questions_bytes(data, "q at 0123")
 
 
+def test_a_deeply_nested_gateway_yaml_at_head_is_a_one_line_error(estate):
+    # The first read of the head gateway.yaml (its layout, before the config loads) meets the YAML parser's recursion.
+    estate.gateway.write_text("server:\n  instructions: " + "[" * 5000 + "]" * 5000 + "\n")
+    head = estate.commit()
+    with pytest.raises(
+        notify.NotifyError, match=r"^estate/gateway\.yaml at the head commit is nested too deeply\. Nothing was sent\.$"
+    ):
+        with notify.config_at_commit(estate.gateway, head):
+            pass
+
+
 # ---------------------------------------------------------------------------
 # Which billing project and which repository
 # ---------------------------------------------------------------------------
@@ -715,6 +727,12 @@ class LimitedSlack(FakeSlack):
         return super().__call__(method, url, headers=headers, body=body)
 
 
+def assert_dm_counts_add_up(result: dict) -> None:
+    """Every recipient is counted once, as a DM sent, skipped, failed or not attempted."""
+    counted = result["dms_sent"] + result["dms_skipped"] + result["dms_failed"] + result["dms_not_attempted"]
+    assert counted == result["recipients_found"], result
+
+
 def _crowd(count: int = 30):
     people = [f"person{i:02d}@example.com" for i in range(count)]
     rows = [{"question_id": question, "requester_email": email} for question in (QA, QE) for email in people]
@@ -733,8 +751,9 @@ def test_each_address_is_looked_up_once_and_a_failed_lookup_sends_nothing(estate
     sleeps: list[float] = []
     result = run(estate, bq_client=FakeBigQuery(rows), http=slack, sleep=sleeps.append)
     assert sleeps == [] and slack.posts() == [] and len(slack.calls) == 20
-    assert (result["status"], result["dms_sent"], result["dms_failed"]) == ("partial_failure", 0, 1)
+    assert (result["status"], result["dms_sent"], result["dms_failed"]) == ("partial_failure", 0, 0)
     assert result["dms_not_attempted"] == result["recipients_found"] == 60
+    assert_dm_counts_add_up(result)
     assert (result["reasons"]["lookup_failed"], result["reasons"]["rate_limited"]) == (1, 1)
 
 
@@ -744,15 +763,16 @@ def test_http_429_is_retried_after_its_retry_after_for_lookups_and_posts(estate,
     slack = LimitedSlack(SLACK_USERS, lambda name, n: n == 1, retry_after="2")  # the first lookup and the first post
     sleeps: list[float] = []
     result = run(estate, bq_client=FakeBigQuery(_rows()), http=slack, sleep=sleeps.append)
+    assert_dm_counts_add_up(result)
     assert sleeps == [2, 2] and [p["channel"] for p in slack.posts()] == ["U0000ALICE", "U0000ALICE", "U00000BOB"]
     assert (result["status"], result["dms_sent"], result["dms_failed"], result["dms_not_attempted"]) == ("sent", 2, 0, 0)
     assert result["reasons"]["rate_limited"] == 0
 
 
 @pytest.mark.parametrize(("retry_after", "total", "sleeps"), [
-    (None, 120, []),     # no Retry-After: not retried
-    ("soon", 120, []),   # not whole seconds
-    ("31", 120, []),     # longer than MAX_RETRY_WAIT_S
+    (None, 300, []),     # no Retry-After: not retried
+    ("soon", 300, []),   # not whole seconds
+    ("61", 300, []),     # longer than MAX_RETRY_WAIT_S
     ("2", 3, [2]),       # the second wait would take the run past MAX_TOTAL_WAIT_S
 ])
 def test_rate_limit_waits_are_bounded(estate, monkeypatch, retry_after, total, sleeps):
@@ -764,6 +784,34 @@ def test_rate_limit_waits_are_bounded(estate, monkeypatch, retry_after, total, s
     result = run(estate, bq_client=FakeBigQuery(_rows()), http=slack, sleep=waited.append)
     assert waited == sleeps and slack.posts() == []
     assert (result["reasons"]["lookup_failed"], result["reasons"]["rate_limited"], result["dms_not_attempted"]) == (1, 1, 4)
+    assert result["dms_failed"] == 0 and result["status"] == "partial_failure"
+    assert_dm_counts_add_up(result)
+
+
+@pytest.mark.parametrize(("retry_after", "waited", "sent"), [("55", [55], 2), ("65", [], 0)])
+def test_slack_may_ask_for_a_wait_of_up_to_a_minute(estate, monkeypatch, retry_after, waited, sent):
+    # Slack's lookup tier is about 50 a minute: the 51st lookup is told to wait up to a minute.
+    commit(estate, entry(QA, "resolved"))
+    monkeypatch.setenv("SLACK_BOT_TOKEN", TOKEN)
+    slack = LimitedSlack(SLACK_USERS, lambda name, n: name == "users.lookupByEmail" and n == 1, retry_after)
+    sleeps: list[float] = []
+    result = run(estate, bq_client=FakeBigQuery(_rows()), http=slack, sleep=sleeps.append)
+    assert (sleeps, result["dms_sent"], result["status"]) == (waited, sent, "sent" if sent else "partial_failure")
+    assert_dm_counts_add_up(result)
+
+
+def test_a_run_waits_five_minutes_at_most(estate, monkeypatch):
+    commit(estate, entry(QA, "resolved"), entry(QE, "resolved"))
+    monkeypatch.setenv("SLACK_BOT_TOKEN", TOKEN)
+    rows, users = _crowd(6)
+    # Every address's first lookup gets a 55 s wait: five are waited out (275 s); a sixth would pass 300 s.
+    slack = LimitedSlack(users, lambda name, n: name == "users.lookupByEmail" and n % 2 == 1, retry_after="55")
+    sleeps: list[float] = []
+    result = run(estate, bq_client=FakeBigQuery(rows), http=slack, sleep=sleeps.append)
+    assert sleeps == [55] * 5 and slack.posts() == []
+    assert (result["reasons"]["lookup_failed"], result["reasons"]["rate_limited"]) == (1, 1)
+    assert (result["dms_failed"], result["dms_not_attempted"], result["status"]) == (0, 12, "partial_failure")
+    assert_dm_counts_add_up(result)
 
 
 def test_a_post_rate_limit_past_its_bounds_stops_delivery_and_counts_the_rest(estate, monkeypatch):
@@ -775,6 +823,7 @@ def test_a_post_rate_limit_past_its_bounds_stops_delivery_and_counts_the_rest(es
     assert sleeps == [1, 1] and len(slack.posts()) == 4  # the first post, then one post tried three times
     assert (result["dms_sent"], result["dms_skipped"], result["dms_failed"], result["dms_not_attempted"]) == (1, 2, 1, 1)
     assert result["recipients_found"] == 5 and result["reasons"]["rate_limited"] == 1
+    assert_dm_counts_add_up(result)
     assert result["status"] == "partial_failure"
 
 

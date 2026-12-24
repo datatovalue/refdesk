@@ -312,8 +312,13 @@ def _appended(old_text: str, old_doc: dict[str, Any], entry: dict[str, Any]) -> 
 
 def _open_dir(path: Path) -> int:
     """A descriptor of directory `path`, opened one component at a time from the root without following a symlink:
-    every later read, write and rename happens in that directory and no other."""
-    parts = Path(os.path.abspath(path)).parts  # `..` collapsed as written, nothing followed
+    every later read, write and rename happens in that directory and no other. A `..` component is refused, never
+    folded away: the config loader resolves it after the symlink before it, so folding it could name another estate."""
+    if ".." in Path(path).parts:
+        raise DraftError(
+            "the path to questions.yaml has a `..` component; pass its direct path, or add the printed entry by hand."
+        )
+    parts = Path(os.path.abspath(path)).parts  # with no `..`, only `.` and repeated slashes go; nothing is followed
     fd = os.open(parts[0], os.O_RDONLY | os.O_DIRECTORY)
     try:
         for part in parts[1:]:
@@ -329,6 +334,26 @@ def _open_dir(path: Path) -> int:
         os.close(fd)
         raise
     return fd
+
+
+def open_estate(config_path: str | Path) -> tuple[Path, int]:
+    """For `--write`, before the config loads: the absolute gateway.yaml path and a descriptor of its directory
+    (`_open_dir`). Also refused: a gateway.yaml that is a symlink or not a regular file, which the loader would follow
+    into another estate. The path has no `..` and no symlink, so the config loaded from it describes the directory the
+    descriptor holds, and `write_draft(..., dir_fd=)` writes there: the estate checked is the estate written. The
+    caller closes the descriptor."""
+    path = Path(config_path)
+    dir_fd = _open_dir(path.parent)
+    try:
+        if not stat.S_ISREG(os.stat(path.name, dir_fd=dir_fd, follow_symlinks=False).st_mode):
+            raise DraftError(
+                f"{path.name} is a symlink or not a regular file; pass the estate's own file, or add the printed "
+                "entry by hand."
+            )
+    except BaseException:
+        os.close(dir_fd)
+        raise
+    return Path(os.path.abspath(path)), dir_fd
 
 
 def _lock(dir_fd: int) -> None:
@@ -367,21 +392,34 @@ def _read_at(dir_fd: int, name: str) -> tuple[bytes | None, os.stat_result | Non
 
 
 def _identity(status: os.stat_result | None) -> tuple[int, ...] | None:
-    return None if status is None else (status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns)
+    """What the final check compares: a changed mode, owner or link count moves `st_ctime_ns` even when the bytes and
+    `st_mtime_ns` stay the same."""
+    if status is None:
+        return None
+    return (status.st_dev, status.st_ino, status.st_mode, status.st_size, status.st_mtime_ns, status.st_ctime_ns)
 
 
-def write_draft(path: Path, entry: dict[str, Any], *, issue_repo: str = "") -> None:
+def _writable(dir_fd: int, name: str, status: os.stat_result) -> None:
+    if not stat.S_IMODE(status.st_mode) & stat.S_IWUSR or not os.access(name, os.W_OK, dir_fd=dir_fd):
+        raise DraftError(f"{name} is read-only; nothing was changed.")
+
+
+def write_draft(path: Path, entry: dict[str, Any], *, issue_repo: str = "", dir_fd: int | None = None) -> None:
     """Add `entry` to questions.yaml at `path`, or create the file with it, and replace the file atomically (a
     temporary file in the same directory, then `os.replace`): only when the complete result passes
     `questions.parse_questions`, so a duplicate id or a full list leaves the file as it was. Earlier text, comments
-    and line endings included, is kept byte for byte.
+    and line endings included, is kept byte for byte. With `dir_fd` (`open_estate`), the file `path.name` in that
+    directory, whatever `path` names by then.
 
-    Refused, the file unchanged: a path through a symlinked directory or to a symlink, a file that is not writable,
-    and a file changed by someone else while the entry was added. Cooperating writers take turns: each holds a lock
-    on the directory from the read to the replace (`_lock`)."""
+    Refused, the file unchanged: a path with `..`, through a symlinked directory or to a symlink, a file that is not
+    writable, and a file changed by someone else while the entry was added (its bytes, mode or other metadata).
+    Cooperating writers take turns: each holds a lock on the directory from the read to the replace (`_lock`). A
+    writer that ignores the lock can still change the file between the last check and the rename."""
     path = Path(path)
     name = path.name
-    dir_fd = _open_dir(path.parent)
+    owned = dir_fd is None
+    if owned:
+        dir_fd = _open_dir(path.parent)
     try:
         _lock(dir_fd)
         old, before = _read_at(dir_fd, name)
@@ -389,8 +427,7 @@ def write_draft(path: Path, entry: dict[str, Any], *, issue_repo: str = "") -> N
             text = f"refdesk_questions_version: {q.QUESTIONS_VERSION}\nentries:\n{render_yaml(entry)}"
             mode = None  # a new file gets 0o666 less the umask, as `open` creates it
         else:
-            if not stat.S_IMODE(before.st_mode) & stat.S_IWUSR or not os.access(name, os.W_OK, dir_fd=dir_fd):
-                raise DraftError(f"{name} is read-only; nothing was changed.")
+            _writable(dir_fd, name, before)
             try:
                 old_text = old.decode("utf-8")
             except UnicodeDecodeError:
@@ -409,25 +446,33 @@ def write_draft(path: Path, entry: dict[str, Any], *, issue_repo: str = "") -> N
             raise DraftError(f"{name} would be {problem(exc, prefix='')}") from None
         _replace(dir_fd, name, data, mode, old, before)
     finally:
-        os.close(dir_fd)
+        if owned:
+            os.close(dir_fd)
 
 
 def _replace(dir_fd: int, name: str, data: bytes, mode: int | None, old: bytes | None,
              before: os.stat_result | None) -> None:
     """Write `data` to a new temporary file in the directory, then rename it over `name`, unless `name` no longer holds
-    `old` (as `before` described it)."""
+    `old` (as `before` described it) or is no longer writable.
+
+    The copy of an existing file is created 0o600 and takes the file's `mode` only just before the rename: a ledger
+    only its owner can read is never readable by others while its copy fills. A new file gets 0o666 less the umask,
+    as `open` creates it."""
     tmp = f".{name}.{secrets.token_hex(8)}.tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o666, dir_fd=dir_fd)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    fd = os.open(tmp, flags, 0o666 if mode is None else 0o600, dir_fd=dir_fd)
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
             handle.flush()
+            os.fsync(handle.fileno())
+            now, after = _read_at(dir_fd, name)
+            if before is not None and after is not None:
+                _writable(dir_fd, name, after)
+            if now != old or _identity(after) != _identity(before):
+                raise DraftError(f"{name} changed while the entry was being added; nothing was changed, run it again.")
             if mode is not None:
                 os.fchmod(handle.fileno(), mode)
-            os.fsync(handle.fileno())
-        now, after = _read_at(dir_fd, name)
-        if now != old or _identity(after) != _identity(before):
-            raise DraftError(f"{name} changed while the entry was being added; nothing was changed, run it again.")
         os.replace(tmp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
     except BaseException:
         with contextlib.suppress(FileNotFoundError):

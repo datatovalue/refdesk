@@ -206,6 +206,8 @@ def config_at_commit(
             config_dir, estate_rel, gateway_doc = spec_mod.estate_layout(root, sha, config_rel, label="head")
         except spec_mod.SpecCheckError as exc:
             raise NotifyError(f"{exc} Nothing was sent.") from None
+        except RecursionError:  # the YAML parser, on a deeply nested document
+            raise NotifyError(f"{config_rel} at the head commit is nested too deeply. Nothing was sent.") from None
         server = gateway_doc.get("server", {})
         instructions = server.get("instructions_file") if isinstance(server, dict) else None
         paths = spec_mod.tree_paths(config_dir, estate_rel)

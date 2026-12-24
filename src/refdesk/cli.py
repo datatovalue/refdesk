@@ -606,9 +606,10 @@ def cmd_notify_question_resolved(args: argparse.Namespace) -> int:
     return 1 if result["status"] == "partial_failure" else 0
 
 
-def _estate_for_draft(args: argparse.Namespace):
-    """The estate `question-draft` checks a draft against. A load failure becomes a DraftError naming a field path and
-    reason code, a YAML line, or the error type: never the files' text, which can hold addresses or secrets."""
+def _estate_for_draft(args: argparse.Namespace, config_path: str | Path):
+    """The estate at `config_path` that `question-draft` checks a draft against. A load failure becomes a DraftError
+    naming a field path and reason code, a YAML line, or the error type: never the files' text or a file name they
+    give (an `instructions_file`, say), which can hold addresses or secrets."""
     import yaml
 
     from refdesk import question_draft
@@ -616,7 +617,7 @@ def _estate_for_draft(args: argparse.Namespace):
 
     hint = f"run `refdesk inspect --config {args.config}` to see why"
     try:
-        return _load_config(args, allow_invalid_metrics=True)
+        return load_gateway_config(config_path, allow_invalid_metrics=True)
     except questions_mod.QuestionsError as exc:
         raise question_draft.DraftError(
             f"questions.yaml is {question_draft.problem(exc, prefix='')[:-1]}; fix it before adding a question."
@@ -627,7 +628,9 @@ def _estate_for_draft(args: argparse.Namespace):
         raise question_draft.DraftError(f"an estate file is not valid YAML{line}; {hint}.") from None
     except RecursionError:
         raise question_draft.DraftError(f"an estate file is nested too deeply; {hint}.") from None
-    except ValueError as exc:  # its message can quote a line of the file
+    # A ValueError can quote a line of a file, an OSError a file name the estate gives, and a KeyError or TypeError is
+    # a required field that is missing or of the wrong type (`bigquery: {}`).
+    except (OSError, ValueError, KeyError, TypeError) as exc:
         raise question_draft.DraftError(f"the estate does not load ({type(exc).__name__}); {hint}.") from None
 
 
@@ -637,6 +640,7 @@ def cmd_question_draft(args: argparse.Namespace) -> int:
     one-line error, and no file changed, when anything refuses it."""
     from refdesk import question_draft
 
+    dir_fd = None
     try:
         params = question_draft.read_params(args.from_json) if args.from_json else {}
         flags = {
@@ -646,15 +650,21 @@ def cmd_question_draft(args: argparse.Namespace) -> int:
             "allow_other": True if args.allow_other else None,
         }
         params.update({key: value for key, value in flags.items() if value is not None})
-        cfg = _estate_for_draft(args)
+        config_path = args.config
+        if args.write:  # one directory, checked before the config loads: the estate checked is the estate written
+            config_path, dir_fd = question_draft.open_estate(args.config)
+        cfg = _estate_for_draft(args, config_path)
         result = question_draft.draft_question(cfg, params)
-        if args.write:
-            path = Path(args.config).parent / "questions.yaml"
-            question_draft.write_draft(path, result["entry"], issue_repo=cfg.demand.issue_repo)
+        if dir_fd is not None:
+            path = Path(args.config).with_name("questions.yaml")
+            question_draft.write_draft(path, result["entry"], issue_repo=cfg.demand.issue_repo, dir_fd=dir_fd)
             result["written"] = str(path)
     except (OSError, ValueError) as exc:
         print(f"Error: {' '.join(str(exc).split())}", file=sys.stderr)
         return 1
+    finally:
+        if dir_fd is not None:
+            os.close(dir_fd)
     if args.format == "json":
         sys.stdout.write(json.dumps(result, indent=2) + "\n")
         return 0

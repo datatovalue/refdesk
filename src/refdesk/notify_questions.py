@@ -78,8 +78,8 @@ REASONS = (
 # after a longer wait than MAX_RETRY_WAIT_S, and a run waits MAX_TOTAL_WAIT_S at most; past that it counts as
 # `rate_limited` and the request as failed.
 MAX_RETRIES = 2
-MAX_RETRY_WAIT_S = 30
-MAX_TOTAL_WAIT_S = 120
+MAX_RETRY_WAIT_S = 60  # Slack's lookup tier allows 50+ a minute: the lookup after a burst can be told to wait ~a minute
+MAX_TOTAL_WAIT_S = 300
 
 
 @dataclass(frozen=True)
@@ -320,7 +320,7 @@ def deliver(
     scope, a rate limit past its retry bounds, transport) sends nothing at all. A failed post is counted and the rest
     go on, unless Slack's rate limit outlasted its retry bounds. Recipients whose DM was never attempted because
     delivery stopped count as `not_attempted`, so `recipients` always equals sent + no_slack_user +
-    duplicate_slack_user + post_failed + not_attempted."""
+    duplicate_slack_user + post_failed + not_attempted. A failed lookup is a reason (`lookup_failed`), never a DM."""
     paced = _Paced(http, sleep)
     users: dict[str, str | None] = {}
     for email in (address for addresses in recipients.values() for address in addresses):
@@ -442,13 +442,13 @@ def notify_question_resolved(
         "recipients_found": counts["recipients"],
         "dms_sent": counts["sent"],
         "dms_skipped": counts["no_slack_user"] + counts["duplicate_slack_user"],
-        "dms_failed": counts["post_failed"] + counts["lookup_failed"],
+        "dms_failed": counts["post_failed"],  # posts only: a failed lookup leaves every DM not attempted
         "dms_not_attempted": counts["not_attempted"],
         "reasons": {reason: counts[reason] for reason in REASONS},
     }
     if dry_run:
         result["messages"] = [{"question_id": question_id, "text": text} for question_id, text in messages.items()]
-    if result["dms_failed"] or result["dms_not_attempted"]:
+    if result["dms_failed"] or result["dms_not_attempted"] or counts["lookup_failed"]:
         result["status"] = "partial_failure"
     return result
 

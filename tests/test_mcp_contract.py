@@ -491,11 +491,32 @@ def test_every_tool_is_titled_annotated_described_and_closed(surface):
 
 def _finite_pattern(pattern: str) -> bool:
     """A pattern that alone caps a string's length: anchored at both ends (`^...$`, or `^...(?![\\s\\S])` as
-    questions.v1 writes it) and repeating nothing without an upper bound (`*`, `+`, `{n,}`)."""
+    questions.v1 writes it), with no top-level `|` (in `^a|b$` each branch has only one anchor) and repeating nothing
+    without an upper bound (`*`, `+`, `{n,}`)."""
     return (
         pattern.startswith("^") and pattern.endswith(("$", r"(?![\s\S])"))
+        and not _top_level_alternation(pattern)
         and re.search(r"(?<!\\)[*+]|\{[0-9]*,\}", pattern) is None
     )
+
+
+def _top_level_alternation(pattern: str) -> bool:
+    """Whether `pattern` has a `|` outside every group and character class."""
+    depth, in_class, escaped = 0, False, False
+    for char in pattern:
+        if escaped:
+            escaped = False
+        elif char == "\\":
+            escaped = True
+        elif in_class:
+            in_class = char != "]"
+        elif char == "[":
+            in_class = True
+        elif char in "()":
+            depth += 1 if char == "(" else -1
+        elif char == "|" and depth == 0:
+            return True
+    return False
 
 
 def _assert_bounded(node: dict, where: tuple) -> None:
@@ -522,7 +543,9 @@ def _assert_bounded(node: dict, where: tuple) -> None:
 def test_only_a_finite_anchored_pattern_bounds_a_string():
     assert _finite_pattern(r"^[a-z0-9][a-z0-9_-]{1,63}(?![\s\S])")  # a questions.v1 slug
     assert _finite_pattern(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
-    for unbounded in (r"[a-z]{1,8}", r"^[a-z]{1,8}", r"^[a-z]+$", r"^[a-z]*$", r"^[a-z]{2,}$", r"^a(?![\s\S])b+"):
+    assert _finite_pattern(r"^(?:a|b)[|]\|$")  # alternation in a group; a `|` in a class or escaped is literal
+    for unbounded in (r"[a-z]{1,8}", r"^[a-z]{1,8}", r"^[a-z]+$", r"^[a-z]*$", r"^[a-z]{2,}$", r"^a(?![\s\S])b+",
+                      r"^a|b$", r"^(a)|b$"):
         assert not _finite_pattern(unbounded), unbounded
 
 

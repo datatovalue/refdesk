@@ -540,6 +540,25 @@ def test_an_estate_that_does_not_load_is_a_one_line_error_without_its_text(
     assert "zoe" not in err and "acme.example" not in err
 
 
+@pytest.mark.parametrize("change, error", [
+    (lambda doc: doc["server"].update(instructions_file="zoe@acme.example.md"), "FileNotFoundError"),
+    (lambda doc: doc.update(bigquery={}), "KeyError"),
+    (lambda doc: doc["server"].update(instructions_file=5), "TypeError"),
+], ids=["missing-instructions-file", "empty-bigquery", "instructions-file-not-text"])
+def test_a_gateway_that_does_not_load_is_a_one_line_error_without_its_values(estate, monkeypatch, capsys, change, error):
+    for name in ("REFDESK_BILLING_PROJECT", "REFDESK_DEFAULT_DATASET"):
+        monkeypatch.delenv(name, raising=False)
+    doc = yaml.safe_load(estate.read_text(encoding="utf-8"))
+    change(doc)
+    estate.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+    questions_before = (estate.parent / "questions.yaml").read_bytes()
+    for extra in ((), ("--write",)):
+        code, out, err = run(monkeypatch, capsys, [*cli_args(estate), *extra])
+        assert_one_line_error(code, out, err, f"the estate does not load ({error}); run `refdesk inspect --config ")
+        assert "zoe" not in out + err and "acme.example" not in out + err
+    assert (estate.parent / "questions.yaml").read_bytes() == questions_before
+
+
 def test_deeply_nested_input_is_a_one_line_error(estate, monkeypatch, capsys):
     nested = b'{"facts": ' + b"[" * 20_000 + b"]" * 20_000 + b"}"
     code, out, err = run(monkeypatch, capsys, ["question-draft", "--config", str(estate), "--from-json", "-"],
@@ -564,6 +583,95 @@ def test_write_refuses_a_symlinked_directory_and_leaves_the_target_untouched(est
     assert_one_line_error(code, out, err, "a directory on the path to questions.yaml is a symlink")
     assert (external / "questions.yaml").read_bytes() == before
     assert sorted(p.name for p in (external / "nested").iterdir()) == []
+
+
+def _tree(root: Path) -> dict[str, bytes]:
+    """Every regular file under `root` by relative path, without following a symlink."""
+    return {
+        os.path.relpath(os.path.join(folder, name), root): Path(folder, name).read_bytes()
+        for folder, _, names in os.walk(root) for name in names if not os.path.islink(os.path.join(folder, name))
+    }
+
+
+def test_write_checks_and_writes_one_estate_whatever_path_reaches_it(tmp_path, monkeypatch, capsys):
+    # Two estates. `one/alias/../estate` is one's estate as written and two's once the alias (a symlink to two/inner)
+    # is followed: the config loader follows it. Three's gateway.yaml is a symlink to two's.
+    one, two, three = (tmp_path / name for name in ("one", "two", "three"))
+    for root in (one, two, three):
+        shutil.copytree(ACME_DIR, root / "estate")
+    (two / "inner").mkdir()
+    (one / "alias").symlink_to(two / "inner", target_is_directory=True)
+    (three / "estate" / "gateway.yaml").unlink()
+    (three / "estate" / "gateway.yaml").symlink_to(two / "estate" / "gateway.yaml")
+    through_alias = one / "alias" / ".." / "estate" / "gateway.yaml"
+    assert through_alias.resolve() == (two / "estate" / "gateway.yaml").resolve()
+    before = _tree(tmp_path)
+    for config, needle in (
+        (through_alias, "the path to questions.yaml has a `..` component"),
+        (three / "estate" / "gateway.yaml", "gateway.yaml is a symlink or not a regular file"),
+    ):
+        code, out, err = run(monkeypatch, capsys, [*cli_args(config), "--write"])
+        assert_one_line_error(code, out, err, needle)
+    with pytest.raises(question_draft.DraftError, match="has a `..` component"):
+        question_draft.write_draft(through_alias.with_name("questions.yaml"), draft(one / "estate" / "gateway.yaml")["entry"])
+    assert _tree(tmp_path) == before
+
+
+def test_the_copy_of_a_private_ledger_is_private_while_it_fills(estate, monkeypatch):
+    path = estate.parent / "questions.yaml"
+    path.chmod(0o600)
+    entry = draft(estate)["entry"]
+    seen: list[tuple[int, int]] = []
+    real_fsync, real_fchmod = os.fsync, os.fchmod
+
+    def watch(fd):
+        status = os.fstat(fd)
+        if stat.S_ISREG(status.st_mode):  # the temporary copy, not the directory
+            seen.append((stat.S_IMODE(status.st_mode), status.st_size))
+
+    def fsync(fd):
+        watch(fd)
+        real_fsync(fd)
+
+    def fchmod(fd, mode):
+        watch(fd)
+        real_fchmod(fd, mode)
+
+    monkeypatch.setattr(question_draft.os, "fsync", fsync)
+    monkeypatch.setattr(question_draft.os, "fchmod", fchmod)
+    umask = os.umask(0o022)
+    try:
+        question_draft.write_draft(path, entry)
+    finally:
+        os.umask(umask)
+    monkeypatch.undo()
+    assert seen and set(seen) == {(0o600, path.stat().st_size)}, seen  # every byte written, never readable by others
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+@pytest.mark.parametrize("mode, match", [
+    (0o444, "questions.yaml is read-only; nothing was changed."),
+    (0o640, "questions.yaml changed while the entry was being added"),
+], ids=["made-read-only", "mode-changed"])
+def test_write_refuses_a_permission_change_meanwhile_and_keeps_it(estate, monkeypatch, mode, match):
+    path = estate.parent / "questions.yaml"
+    path.chmod(0o644)
+    old = path.read_bytes()
+    entry = draft(estate)["entry"]
+    real = questions.parse_questions
+
+    def chmod_then_parse(doc, **kwargs):
+        path.chmod(mode)  # the bytes and mtime stay the same
+        return real(doc, **kwargs)
+
+    monkeypatch.setattr(questions, "parse_questions", chmod_then_parse)
+    try:
+        with pytest.raises(question_draft.DraftError, match=match):
+            question_draft.write_draft(path, entry)
+        assert path.read_bytes() == old and stat.S_IMODE(path.stat().st_mode) == mode
+        assert not [p for p in path.parent.iterdir() if p.name.startswith(".questions.yaml.")]
+    finally:
+        path.chmod(0o644)
 
 
 def test_write_refuses_a_read_only_file_and_leaves_it_unchanged(estate, monkeypatch, capsys):
