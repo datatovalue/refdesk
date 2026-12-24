@@ -34,13 +34,13 @@ jobs:
         with:
           python-version: "3.12"
 
-      # Exact PyPI release. For a strict lock, commit a requirements file holding refdesk==0.4.0 --hash=sha256:<digest>
+      # Exact PyPI release. For a strict lock, commit a requirements file holding refdesk==0.5.0 --hash=sha256:<digest>
       # and every dependency with its hash, and install it with --require-hashes; or pin the Git source,
-      # git+https://github.com/datatovalue/refdesk@<full commit sha of v0.4.0>.
-      - name: Install refdesk 0.4.0
+      # git+https://github.com/datatovalue/refdesk@<full commit sha of v0.5.0>.
+      - name: Install refdesk 0.5.0
         run: |
           python -m venv "$RUNNER_TEMP/refdesk"
-          "$RUNNER_TEMP/refdesk/bin/pip" install --disable-pip-version-check "refdesk==0.4.0"
+          "$RUNNER_TEMP/refdesk/bin/pip" install --disable-pip-version-check "refdesk==0.5.0"
 
       - name: Announce new entries
         env:
@@ -88,10 +88,10 @@ jobs:
   #       with:
   #         workload_identity_provider: projects/123456789012/locations/global/workloadIdentityPools/github/providers/commerce-estate
   #         service_account: refdesk-notify@acme-analytics-mcp.iam.gserviceaccount.com
-  #     - name: Install refdesk 0.4.0
+  #     - name: Install refdesk 0.5.0
   #       run: |
   #         python -m venv "$RUNNER_TEMP/refdesk"
-  #         "$RUNNER_TEMP/refdesk/bin/pip" install --disable-pip-version-check "refdesk==0.4.0"
+  #         "$RUNNER_TEMP/refdesk/bin/pip" install --disable-pip-version-check "refdesk==0.5.0"
   #     - name: DM requesters
   #       env:
   #         SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}

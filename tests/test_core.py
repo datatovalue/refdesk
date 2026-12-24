@@ -599,7 +599,7 @@ def test_cli_version_flag_prints_the_package_version(capsys, flag):
     with pytest.raises(SystemExit) as exc:
         main([flag])
     assert exc.value.code == 0
-    assert capsys.readouterr().out == f"refdesk {__version__}\n" == "refdesk 0.4.0\n"
+    assert capsys.readouterr().out == f"refdesk {__version__}\n" == "refdesk 0.5.0\n"
 
 
 def test_docs_site_ships_crawl_share_and_not_found_settings():
