@@ -12,7 +12,7 @@ body:
     attributes:
       label: Refdesk version
       description: Output of refdesk --version, plus the tag or commit you installed.
-      placeholder: refdesk 0.3.3 (v0.3.3)
+      placeholder: refdesk 0.4.0 (v0.4.0)
     validations:
       required: true
   - type: dropdown

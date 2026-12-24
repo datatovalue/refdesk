@@ -86,7 +86,7 @@ From the Refdesk repository root, place your estate directory inside the build c
 gcloud builds submit \
   --project=acme-analytics-mcp \
   --config=cloudbuild.yaml \
-  --substitutions=_REGION=europe-west4,_REPO=refdesk,_IMAGE=gateway,_TAG=v0.3.3,_ESTATE_DIR=./estate
+  --substitutions=_REGION=europe-west4,_REPO=refdesk,_IMAGE=gateway,_TAG=v0.4.0,_ESTATE_DIR=./estate
 ```
 
 Deploy Cloud Run with that image, run the smoke test, then send one permitted `run_query` and one `report_feedback` so Cloud Logging creates both sink tables:
@@ -94,7 +94,7 @@ Deploy Cloud Run with that image, run the smoke test, then send one permitted `r
 ```bash
 cd terraform
 terraform apply -var-file=terraform.tfvars \
-  -var="gateway_image_uri=europe-west4-docker.pkg.dev/acme-analytics-mcp/refdesk/gateway:v0.3.3"
+  -var="gateway_image_uri=europe-west4-docker.pkg.dev/acme-analytics-mcp/refdesk/gateway:v0.4.0"
 
 export REFDESK_URL="$(terraform output -raw mcp_endpoint_url)"
 REFDESK_KEY="<smoke-test-key>" ../scripts/smoke_test.py   # static-key smoke test
@@ -129,7 +129,7 @@ After 1–2 minutes, Cloud Logging has created `mcp_telemetry.run_googleapis_com
 
 ```bash
 terraform apply -var-file=terraform.tfvars \
-  -var="gateway_image_uri=europe-west4-docker.pkg.dev/acme-analytics-mcp/refdesk/gateway:v0.3.3" \
+  -var="gateway_image_uri=europe-west4-docker.pkg.dev/acme-analytics-mcp/refdesk/gateway:v0.4.0" \
   -var="create_ri_views=true"
 ```
 
@@ -203,7 +203,9 @@ oauth_require_group_map = true
 
 ## Upgrading to 0.4
 
-Refresh the views when you upgrade: `v_feedback`, `v_feedback_inbox` and `v_feedback_requesters` project the new [`follows_up`](/docs/feedback-and-triage/#follow-ups) column, and `v_demand_clusters` counts a follow-up and its root report as one request. `v_feedback_requesters` also gains `cluster_key`: the cluster `v_demand_clusters` gives each report with an email, a follow-up keyed by its root report, which `notify-shipped --dm-requesters` checks before using an address. Re-apply Stage 3, or run the output of `refdesk views --print`. Until then the feedback inbox (`refdesk triage`, `list_feedback_inbox`) stops with a message that names the missing `follows_up` column, `notify-shipped --dm-requesters` with one that names `cluster_key`, and demand keeps working on the old view but counts each follow-up as its own request. [`gaps.yaml`](/docs/feedback-and-triage/#known-gaps-gapsyaml) is optional; without it nothing changes.
+1. **Refresh the four changed BigQuery views** (`v_feedback`, `v_feedback_inbox`, `v_feedback_requesters`, `v_demand_clusters`). `v_feedback`, `v_feedback_inbox` and `v_feedback_requesters` project the new [`follows_up`](/docs/feedback-and-triage/#follow-ups) column, and `v_demand_clusters` counts a follow-up and its root report as one request. `v_feedback_requesters` also gains `cluster_key`: the cluster `v_demand_clusters` gives each report with an email, a follow-up keyed by its root report, which `notify-shipped --dm-requesters` checks before using an address. Update `v_feedback` before the other three (which select `follows_up` from it): re-apply Stage 3, or run `refdesk views --config gateway.yaml --print` and apply its `CREATE OR REPLACE VIEW` statements in order. Until then the feedback inbox (`refdesk triage`, `list_feedback_inbox`) stops with a message naming the missing `follows_up` column, `notify-shipped --dm-requesters` stops with one naming `cluster_key`, and demand keeps working on the old view while counting each follow-up as its own request.
+2. **Run `refdesk inspect --config gateway.yaml`** before deploying. It now loads leniently (exit `0`) and lists `invalid_executable_metrics`, `excluded_metric_dimensions`, missing `shipped.yaml` when `whats_new` is configured, and stale `gaps.yaml` entries; `refdesk serve` still fails closed on any invalid executable metric.
+3. **Optional additions:** `whats_new.max_entries` now defaults to `10` (was `5`); [`gaps.yaml`](/docs/feedback-and-triage/#known-gaps-gapsyaml) and ODCS `semanticType: dimension` columns are optional and change nothing until added.
 
 ## Upgrading to 0.3.3
 
