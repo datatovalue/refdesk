@@ -95,6 +95,25 @@ entries:
 - `refdesk inspect` counts `questions` and warns about a table, metric or `related_gap_ids` entry that does not resolve, an evidence metric `run_metric` cannot run as written (not executable, longer than `max_partition_span_days`, or a filter or `group_by` column that is not a dimension), a dated series with more buckets than its `max_rows`, and a resolved question whose gap is still open.
 - `questions:` in `gateway.yaml` sets `resolved_window_days`, and for answers `requester_identity` (`none`, `hashed` or `email`, default `hashed`, apart from `feedback.requester_identity`), `rate_limit_per_hour` (30), `read_cache_s` (30, `0` for no cache), `dataset` (`mcp_questions`) and `read_dataset` (`mcp_questions_read`). Both datasets must stay out of `bigquery.allowed_datasets` and `authorized_view_upstream_datasets`, or the config fails to load, with or without `questions.yaml` (answers recorded earlier stay in them). `bigquery.billing_project` (or `REFDESK_BILLING_PROJECT`) must be a GCP project ID, since the answers reads name tables in it. `mcp_app_global_entrypoint` (`false`) adds a Claude entry point to the [questions app](#the-questions-app).
 
+### Draft an entry: `refdesk question-draft`
+
+`refdesk question-draft` builds one entry from flags or a JSON object, checks it as the gateway loads `questions.yaml` and against the estate, and prints YAML to paste under `entries:`. It changes no file unless you pass `--write`.
+
+```bash
+refdesk question-draft --config gateway.yaml --id q_returns_day \
+  --owner "group:default/analytics" --audience "group:default/marketing" \
+  --table curated_mart.orders_daily \
+  --prompt "Should returns count on the order day or the return day?" \
+  --choice "order_day|Order day|Net revenue keeps returns on the order day." \
+  --choice "return_day|Return day|Net revenue books returns on the return day."
+```
+
+- `--choice` takes `id|label|what_it_changes` (repeat it for 2 to 6 choices); `--audience`, `--table` and `--metric` repeat too. `--who-can-answer`, `--issue` and `--allow-other` set the other simple fields. The entry is `open` and dated today in UTC.
+- `--from-json draft.json` (`-` reads stdin) takes a JSON object with the fields the [`draft_question`](#maintainer-mcp-refdesk-triage-mcp) tool takes: `question_id`, `owner`, `audience_groups`, `tables`, `prompt` and `choices`, and optionally `who_can_answer`, `metrics`, `related_gap_ids`, `issue`, `allow_other`, `created_at`, `glossary`, `evidence_metrics`, `evidence_tables` and `facts`. Flags on the command line win.
+- It refuses, with a one-line error and exit 1, whatever the loader refuses (the schema, a control, bidi or tag character, a secret, an email address outside `owner` and `audience_groups`, the reserved `__other__` id, duplicate choice ids, more than 24 KiB as `get_question` returns it, also after `bigquery.project_map`), an id `questions.yaml` already has, and an evidence metric that is not a valid executable metric. What `refdesk inspect` would warn about (a table or metric that does not resolve, a filter or `group_by` column that is not a dimension) goes to stderr as a warning, and the draft still prints.
+- Every string is double-quoted, so `NO`, `yes`, `01` and `2026-10-16` stay text, and the YAML loads back as the same entry with the same `revision` and `question_digest`. `--format json` prints `yaml`, `entry`, `revision`, `question_digest`, `authored_bytes` and `warnings`.
+- `--write` adds the entry to the `questions.yaml` next to `gateway.yaml`, or creates that file. Every earlier byte stays, comments included; the complete file is validated first and replaced atomically (a temporary file in the same directory, then a rename). A duplicate id, a file whose `entries` list is not its last block, or a symlinked file is left unchanged: add the printed entry by hand.
+
 ### Answering: `answer_question`
 
 `answer_question(question_id, revision, choice_id, explanation, respondent_name="")` records one answer to a question the caller may see (`readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False`). The agent shows the user the exact choice, explanation and name and calls it only once the user confirms; the [`review_open_questions`](#answers-in-list_questions-and-get_question) prompt walks through that.
@@ -279,7 +298,7 @@ Triage from Claude Code, Cursor or another local agent with the stdio MCP server
 refdesk triage-mcp --config gateway.yaml
 ```
 
-The default `triage` toolset exposes six read-only tools and needs only BigQuery access. None reads table rows, `days` is bounded to `1`–`365` and `limit` to `1`–`100`, and feedback text is flagged as untrusted data. Arguments are checked before any query: an unknown key, a value of the wrong JSON type, a `feedback_id` other than `fb_<16 hex>` or a `cluster_key` other than `dc_<16 hex>` is refused ([Tool inputs](/docs/security-and-limits/#tool-inputs)).
+The default `triage` toolset exposes seven read-only tools and needs only BigQuery access: six BigQuery reads and `draft_question`, which runs local checks only. None reads table rows, `days` is bounded to `1`–`365` and `limit` to `1`–`100`, and feedback text is flagged as untrusted data. Arguments are checked before any query: an unknown key, a value of the wrong JSON type, a `feedback_id` other than `fb_<16 hex>` or a `cluster_key` other than `dc_<16 hex>` is refused ([Tool inputs](/docs/security-and-limits/#tool-inputs)).
 
 - `list_feedback_inbox(days=7, limit=20)` — recent `mcp_feedback` submissions.
 - `get_gap_summary(days=7, limit=25)` — top missed tables, missed metrics and policy denials from `mcp_telemetry.v_metric_and_table_gaps`.
@@ -287,12 +306,13 @@ The default `triage` toolset exposes six read-only tools and needs only BigQuery
 - `list_dashboard_candidates(limit=10, include_sql=False)` — recurring query fingerprints from `mcp_telemetry.v_recurring_queries`, ranked by actors × active days, then estimated cost, each with `signals` (`high_adoption`, `high_cost`, `slow_uncached`, `high_truncation`, `high_empty_rate`). `include_sql=True` adds each sample job's SQL (first 4,000 characters) from `INFORMATION_SCHEMA.JOBS_BY_PROJECT`; it may hold filter literals and is untrusted data. Without `roles/bigquery.resourceViewer`, rows carry `sample_sql: null` and a `sql_note`.
 - `list_demand_clusters(limit=20, demand_type="")` — 28-day demand clusters from `mcp_telemetry.v_demand_clusters`, ranked by `demand_score`. `sample_summary` and `target` come from feedback: untrusted data.
 - `draft_cluster_spec(cluster_key, live_bq=True)` returns the cluster key, the identifier-only `spec.v1` with its deterministic `risk_tier`, and the issue body as Markdown.
+- `draft_question(question_id, owner, audience_groups, tables, prompt, choices, ...)` returns the draft [`refdesk question-draft`](#draft-an-entry-refdesk-question-draft) prints (`yaml`, `entry`, `revision`, `question_digest`, `authored_bytes`, `warnings`), checked against the estate as loaded at startup. It queries nothing, writes no file and touches no repository: commit the YAML yourself, or run the CLI with `--write`. A result past 64 KiB (text dense with quotes or backslashes) names the CLI instead.
 
 Follow `next_cursor` on list responses with the same arguments to finish reading the requested window.
 
-Use `--enable-github-preview` to add `issues.preview` (seven tools total). Its `preview_spec_issue(cluster_key, live_bq=True)` reads GitHub and returns the repository, title, labels, body, any existing issue and a `preview_digest`.
+Use `--enable-github-preview` to add `issues.preview` (eight tools total). Its `preview_spec_issue(cluster_key, live_bq=True)` reads GitHub and returns the repository, title, labels, body, any existing issue and a `preview_digest`.
 
-Use `--enable-issue-writes` to add both `issues.preview` and `issues.publish` (eight tools total). After the user approves the preview, call `create_spec_issue(cluster_key, preview_digest, confirm=True, live_bq=True)` with the approved digest and the same `live_bq` value. Refdesk rebuilds the spec before contacting GitHub. If the payload or probe mode changes, get a fresh preview and approval. A digest binds those inputs and can be reproduced without human approval. The caller must obtain explicit approval before passing `confirm=True`. A matching issue is reused. A new issue may require creating missing `refdesk:*` labels. Both GitHub flags require `demand.issue_repo` and local GitHub CLI credentials for the selected operations.
+Use `--enable-issue-writes` to add both `issues.preview` and `issues.publish` (nine tools total). After the user approves the preview, call `create_spec_issue(cluster_key, preview_digest, confirm=True, live_bq=True)` with the approved digest and the same `live_bq` value. Refdesk rebuilds the spec before contacting GitHub. If the payload or probe mode changes, get a fresh preview and approval. A digest binds those inputs and can be reproduced without human approval. The caller must obtain explicit approval before passing `confirm=True`. A matching issue is reused. A new issue may require creating missing `refdesk:*` labels. Both GitHub flags require `demand.issue_repo` and local GitHub CLI credentials for the selected operations.
 
 Use `--read-only` for a process that may only expose read tools. It can include GitHub previews and rejects `--enable-issue-writes`. Use `--toolsets` with a comma-separated list to narrow the enabled tools at startup. For example, `--enable-github-preview --read-only --toolsets issues.preview` exposes only the preview tool. Selecting `issues.publish` requires selecting `issues.preview` as well. See [Demand & Factory](/docs/demand-and-factory/).
 

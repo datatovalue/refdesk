@@ -146,6 +146,7 @@ refdesk shipped-add --config gateway.yaml --spec spec.json --issue 42
 refdesk spec-check --config gateway.yaml --spec spec.json --stage post --base <base-sha>
 refdesk notify-shipped --config gateway.yaml --base HEAD~1 --head HEAD --dry-run
 refdesk notify-question-resolved --config gateway.yaml --base HEAD~1 --head HEAD --dry-run
+refdesk question-draft --config gateway.yaml --from-json draft.json --write
 ```
 
 Only `tier_a_safe` specs reach automation, and only after a maintainer adds `refdesk:factory-ready`. See [Demand & Factory](https://refdesk.dev/docs/demand-and-factory/).

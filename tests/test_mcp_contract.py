@@ -89,10 +89,10 @@ OPTIONAL_GATEWAY_TOOLS = (
 )
 TRIAGE_TOOLS = (
     "list_feedback_inbox", "get_gap_summary", "synthesize_ticket", "list_dashboard_candidates", "list_demand_clusters",
-    "draft_cluster_spec", "preview_spec_issue", "create_spec_issue",
+    "draft_cluster_spec", "draft_question", "preview_spec_issue", "create_spec_issue",
 )
 TRIAGE_TOOLSETS = {
-    "triage": TRIAGE_TOOLS[:6],
+    "triage": TRIAGE_TOOLS[:7],
     "issues.preview": ("preview_spec_issue",),
     "issues.publish": ("create_spec_issue",),
 }
@@ -119,6 +119,15 @@ VALID_ARGS = {
     "list_dashboard_candidates": {"limit": 5, "include_sql": False},
     "list_demand_clusters": {"limit": 5, "demand_type": "query"},
     "draft_cluster_spec": {"cluster_key": CLUSTER_KEY, "live_bq": False},
+    "draft_question": {
+        "question_id": "q_contract_probe", "owner": "group:default/analytics",
+        "audience_groups": ["group:default/marketing"], "tables": ["curated_mart.orders_daily"],
+        "prompt": "Which team owns the country backfill decision?",
+        "choices": [
+            {"id": "marketing", "label": "Marketing", "what_it_changes": "Marketing owns the backfill."},
+            {"id": "analytics", "label": "Analytics", "what_it_changes": "Analytics owns the backfill."},
+        ],
+    },
     "preview_spec_issue": {"cluster_key": CLUSTER_KEY, "live_bq": False},
     "create_spec_issue": {
         "cluster_key": CLUSTER_KEY, "live_bq": False, "confirm": True, "preview_digest": "sha256:" + "0" * 64,
@@ -238,15 +247,15 @@ class Surface:
 
 
 TRIAGE_PROFILES = {
-    "default": ((), TRIAGE_TOOLS[:6]),
-    "preview": (("--enable-github-preview",), TRIAGE_TOOLS[:7]),
+    "default": ((), TRIAGE_TOOLS[:7]),
+    "preview": (("--enable-github-preview",), TRIAGE_TOOLS[:8]),
     "issue_writes": (("--enable-issue-writes",), TRIAGE_TOOLS),
-    "read_only": (("--enable-github-preview", "--read-only"), TRIAGE_TOOLS[:7]),
-    "triage_only": (("--enable-issue-writes", "--toolsets", "triage"), TRIAGE_TOOLS[:6]),
+    "read_only": (("--enable-github-preview", "--read-only"), TRIAGE_TOOLS[:8]),
+    "triage_only": (("--enable-issue-writes", "--toolsets", "triage"), TRIAGE_TOOLS[:7]),
     "preview_only": (
         ("--enable-github-preview", "--read-only", "--toolsets", "issues.preview"), ("preview_spec_issue",),
     ),
-    "issues_only": (("--enable-issue-writes", "--toolsets", "issues.preview,issues.publish"), TRIAGE_TOOLS[6:]),
+    "issues_only": (("--enable-issue-writes", "--toolsets", "issues.preview,issues.publish"), TRIAGE_TOOLS[7:]),
 }
 
 # Extend the existing stdio launcher with a mutable warehouse row. A separate CLI invocation uses the same
@@ -471,13 +480,15 @@ def test_every_tool_is_titled_annotated_described_and_closed(surface):
             elif kind == "integer":
                 assert "minimum" in spec and "maximum" in spec, (name, prop)
             elif kind == "array" and spec["items"].get("type") == "object":
-                # run_metric's filters: closed objects whose every string is bounded and every array capped.
+                # run_metric's filters and draft_question's lists: closed objects whose every string is bounded (by
+                # maxLength, an anchored pattern such as a questions.v1 slug or date, or an enum) and every array capped.
                 items = spec["items"]
                 assert "maxItems" in spec and items["additionalProperties"] is False and items["required"], (name, prop)
                 for sub in items["properties"].values():
                     node = sub["items"] if sub.get("type") == "array" else sub
                     assert sub.get("type") != "array" or "maxItems" in sub, (name, prop)
-                    assert "string" not in node["type"] or "maxLength" in node, (name, prop)
+                    assert "type" in node or "enum" in node, (name, prop)
+                    assert "string" not in node.get("type", "") or {"maxLength", "pattern", "enum"} & set(node), (name, prop)
             elif kind == "array":
                 assert "maxItems" in spec and spec["items"].get("type") == "string", (name, prop)
             else:

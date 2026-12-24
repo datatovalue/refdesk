@@ -29,7 +29,7 @@ from refdesk.evidence import (
 )
 from refdesk.gaps import stale_gap_warnings
 from refdesk.policy import PolicyEngine
-from refdesk.questions import question_warnings
+from refdesk.questions import MAX_AUTHORED_BYTES, question_warnings
 from refdesk.query_guard import (
     DryRunFacts,
     QueryRejected,
@@ -606,6 +606,45 @@ def cmd_notify_question_resolved(args: argparse.Namespace) -> int:
     return 1 if result["status"] == "partial_failure" else 0
 
 
+def cmd_question_draft(args: argparse.Namespace) -> int:
+    """Print one questions.yaml entry checked as the loader and the estate check it (YAML, or JSON with its revision,
+    digest, size and warnings); with --write, also add it to the questions.yaml next to gateway.yaml. Exit 1 with a
+    one-line error, and no file changed, when anything refuses it."""
+    from refdesk import question_draft
+
+    try:
+        params = question_draft.read_params(args.from_json) if args.from_json else {}
+        flags = {
+            "question_id": args.id, "owner": args.owner, "audience_groups": args.audience, "tables": args.table,
+            "prompt": args.prompt, "who_can_answer": args.who_can_answer, "metrics": args.metric, "issue": args.issue,
+            "choices": [question_draft.parse_choice(text) for text in args.choice] if args.choice else None,
+            "allow_other": True if args.allow_other else None,
+        }
+        params.update({key: value for key, value in flags.items() if value is not None})
+        cfg = _load_config(args, allow_invalid_metrics=True)
+        result = question_draft.draft_question(cfg, params)
+        if args.write:
+            path = Path(args.config).parent / "questions.yaml"
+            question_draft.write_draft(path, result["entry"], issue_repo=cfg.demand.issue_repo)
+            result["written"] = str(path)
+    except (OSError, ValueError) as exc:
+        print(f"Error: {' '.join(str(exc).split())}", file=sys.stderr)
+        return 1
+    if args.format == "json":
+        sys.stdout.write(json.dumps(result, indent=2) + "\n")
+        return 0
+    sys.stdout.write(result["yaml"])
+    print(
+        f"Question `{result['entry']['id']}`: {result['revision']}, {result['authored_bytes']} of "
+        f"{MAX_AUTHORED_BYTES} authored bytes.", file=sys.stderr,
+    )
+    for warning in result["warnings"]:
+        print(f"Warning: {warning}", file=sys.stderr)
+    if "written" in result:
+        print(f"Added it to {result['written']}.", file=sys.stderr)
+    return 0
+
+
 def _non_negative_int(value: str) -> int:
     number = int(value)
     if number < 0:
@@ -784,6 +823,28 @@ def main(argv: list[str] | None = None) -> None:
         "reads no answers",
     )
     p_q.set_defaults(func=cmd_questions)
+
+    p_qd = sub.add_parser(
+        "question-draft",
+        help="Print a questions.yaml entry checked as the gateway loads it and against the estate (--write adds it)",
+    )
+    p_qd.add_argument("--config", required=True)
+    p_qd.add_argument("--from-json", metavar="PATH", help="A JSON object of draft fields (- reads stdin); flags win")
+    p_qd.add_argument("--id", help="The new question id")
+    p_qd.add_argument("--owner", help="The group that asks")
+    p_qd.add_argument("--audience", action="append", help="A group asked to answer (repeat for more)")
+    p_qd.add_argument("--table", action="append", help="A declared table the question is about (repeat for more)")
+    p_qd.add_argument("--prompt", help="The question, 10-300 characters")
+    p_qd.add_argument("--choice", action="append", metavar="ID|LABEL|WHAT_IT_CHANGES",
+                      help="An answer (repeat for 2-6)")
+    p_qd.add_argument("--who-can-answer", help="Who should answer, e.g. a role")
+    p_qd.add_argument("--metric", action="append", help="A metric the question is about (repeat for more)")
+    p_qd.add_argument("--issue", type=_positive_int, help="Tracking issue number")
+    p_qd.add_argument("--allow-other", action="store_true", help="Also accept an answer that is none of the choices")
+    p_qd.add_argument("--write", action="store_true",
+                      help="Also add the entry to questions.yaml next to gateway.yaml (atomic, validated first)")
+    p_qd.add_argument("--format", choices=("yaml", "json"), default="yaml")
+    p_qd.set_defaults(func=cmd_question_draft)
 
     p_spec = sub.add_parser("spec", help="Build the spec v1 of a demand cluster or a feedback report")
     p_spec.add_argument("--config", required=True)

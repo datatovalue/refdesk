@@ -1000,7 +1000,7 @@ def test_triage_dashboard_binds_only_the_read_only_local_server():
             return {tool.name: tool.annotations.read_only_hint for tool in (await client.list_tools()).tools}
 
     tools = asyncio.run(listed())
-    assert set(tools) == READ_ONLY_TOOLS | {"synthesize_ticket"} and all(tools.values())
+    assert set(tools) == READ_ONLY_TOOLS | {"synthesize_ticket", "draft_question"} and all(tools.values())
 
 
 def test_triage_dashboard_never_enables_writes_and_promotes_by_key_only():

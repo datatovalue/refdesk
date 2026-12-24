@@ -19,7 +19,7 @@ TOOLS = {
     "refdesk": {"list_tables", "describe_table", "gateway_context", "list_metrics", "get_metric", "get_concept", "run_query",
                 "report_feedback", "list_questions", "get_question", "answer_question"},
     "refdesk-triage": {"list_feedback_inbox", "get_gap_summary", "synthesize_ticket", "list_dashboard_candidates",
-                       "list_demand_clusters", "draft_cluster_spec"},
+                       "list_demand_clusters", "draft_cluster_spec", "draft_question"},
 }
 # Read the baseline visibility contract even while M04 alters the serving method.
 _metric_visible = SemanticEngine.is_metric_visible
