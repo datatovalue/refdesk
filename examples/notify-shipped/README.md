@@ -45,19 +45,14 @@ The commented `dm-requesters` job messages the people whose feedback led to an e
 
 - Requester email turned on: `feedback.requester_identity: email` in `gateway.yaml` and the OAuth Worker's
   `FORWARD_REQUESTER_EMAIL: "true"` (see Requester email in the Refdesk Authentication docs).
-- A service account that can read the requester rows, with `roles/bigquery.jobUser` on the billing project. The
-  command reads `<billing project>.mcp_feedback.v_feedback_requesters`, and that view reads `v_feedback`, which
-  reads the feedback sink table, all in `mcp_feedback`. A grant on the one view alone is not enough, because
-  BigQuery requires every view in a chain to be authorized on the dataset it reads. Choose one:
-  - **Simplest:** grant the account `roles/bigquery.dataViewer` on `mcp_feedback`. It can then read every stored
-    report, not only the requester rows.
-  - **Least access:** authorize every view in the chain, `v_feedback_requesters` and `v_feedback`, on
-    `mcp_feedback`, and grant the account `roles/bigquery.dataViewer` on `v_feedback_requesters` only. Google
-    recommends keeping authorized views in a separate dataset in the same location as their source; the command
-    always reads the view from `mcp_feedback`, so that layout is not available yet. Add the view entries with
-    `google_bigquery_dataset_access`. The `google_bigquery_dataset_iam_*` resources remove authorized-view entries
-    from a dataset, and the Refdesk Terraform grants the feedback sink writer and `triage_viewers` on `mcp_feedback`
-    with `google_bigquery_dataset_iam_member`, so move those grants to `google_bigquery_dataset_access` too.
+- A service account with `roles/bigquery.dataViewer` on `mcp_feedback` and `roles/bigquery.jobUser` on the
+  billing project. The command reads `<billing project>.mcp_feedback.v_feedback_requesters`, which reads
+  `v_feedback` and the feedback sink table in the same dataset, so the account can read every feedback report in
+  `mcp_feedback`, not only the requester rows. Isolating `v_feedback_requesters` with authorized views needs the
+  read view in a separate dataset in the same location, which `notify-shipped` cannot read from yet. If authorized
+  views are ever added to `mcp_feedback`, move its `google_bigquery_dataset_iam_member` grants (the Refdesk
+  Terraform's feedback sink writer and `triage_viewers`) to `google_bigquery_dataset_access`: the dataset IAM
+  resources remove authorized-view entries.
 - Workload Identity Federation, so no key file exists. Restrict the provider to this repository and the `main`
   branch. Only this job gets `id-token: write`.
 - A Slack bot token (`SLACK_BOT_TOKEN` in the same environment) with `users:read`, `users:read.email`
