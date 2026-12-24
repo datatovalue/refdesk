@@ -47,10 +47,12 @@ import datetime
 import decimal
 import functools
 import hashlib
+import json
 import re
 import zoneinfo
-from collections.abc import Container, Iterator
+from collections.abc import Container
 from dataclasses import dataclass, field
+from typing import Any
 
 import sqlglot
 from sqlglot import exp
@@ -58,7 +60,17 @@ from sqlglot.errors import SqlglotError
 from sqlglot.optimizer.scope import Scope, traverse_scope, walk_in_scope
 from sqlglot.tokens import Token, TokenType
 
-from refdesk.config import GatewayConfig, MetricSpec, TableSpec, dataset_key, is_flat_scalar_type, physical_key
+from refdesk._metric_sql import metric_columns
+from refdesk.config import (
+    ColumnSpec,
+    GatewayConfig,
+    MetricSpec,
+    TableSpec,
+    canonical_type,
+    dataset_key,
+    is_flat_scalar_type,
+    physical_key,
+)
 from refdesk.policy import PolicyEngine
 from refdesk.telemetry import tool_visible
 
@@ -81,6 +93,10 @@ _BLOCKED_FUNCTIONS = re.compile(
 )
 # A BigQuery system variable (`@@project_id`, `@@session_id`, `@@script.job_id`): the job's environment, not data.
 _SYSTEM_VARIABLE = re.compile(r"@\s*@")
+# A named (`@start_date`, `@`p0``, `@1`) or positional (`?`) query parameter, on the view with strings, comments and
+# quoted names blanked. Only run_metric's compiled queries carry any, with values the gateway binds; a run_query call
+# has no way to bind one, so it is refused here rather than by BigQuery.
+_QUERY_PARAMETER = re.compile(r"@\s*[A-Za-z0-9_]|\?")
 _IDENT_CHAR = re.compile(r"[A-Za-z0-9_]")
 _EOL = re.compile(r"[\r\n]")
 _UNSAFE_CHAR = re.compile(r"[^\t\n\r\x20-\x7e]")
@@ -230,8 +246,9 @@ def _check_chars(segment: str, where: str) -> None:
         )
 
 
-def code_view(sql: str, max_chars: int = 100_000) -> str:
-    """GoogleSQL lexer view: comments -> space, string/bytes literals -> '', backticks unquoted."""
+def code_view(sql: str, max_chars: int = 100_000, *, blank_names: bool = False) -> str:
+    """GoogleSQL lexer view: comments -> space, string/bytes literals -> '', backticks unquoted. `blank_names`: each
+    backtick-quoted name -> `_`, so only what is SQL syntax is left (an `@` inside a quoted alias is no parameter)."""
     if len(sql) > max_chars:
         raise QueryRejected(f"The query is longer than {max_chars:,} characters.", error_class="syntax_error")
 
@@ -264,7 +281,7 @@ def code_view(sql: str, max_chars: int = 100_000) -> str:
             if "\\" in name or "\n" in name or "\r" in name:
                 raise QueryRejected("Backslashes and line breaks are not allowed in backtick-quoted names.", error_class="syntax_error")
             _check_chars(name, "backtick-quoted names")
-            out.append(f" {name} ")
+            out.append(" _ " if blank_names else f" {name} ")
             i = j + 1
             prev_was_literal = False
         elif c in ("'", '"') or (
@@ -337,8 +354,16 @@ def _system_variable_error() -> QueryRejected:
     )
 
 
-def check_sql_text(sql: str, max_chars: int = 100_000) -> str:
-    """Layer 1 text/lexer check. Returns `code_view` for downstream fingerprinting."""
+def _query_parameter_error() -> QueryRejected:
+    return QueryRejected(
+        "Query parameters (`@name`, `?`) are not allowed: write the values into the query.",
+        error_class="unsupported_construct",
+    )
+
+
+def check_sql_text(sql: str, max_chars: int = 100_000, *, allow_parameters: bool = False) -> str:
+    """Layer 1 text/lexer check. Returns `code_view` for downstream fingerprinting. `allow_parameters`: run_metric's
+    compiled query, whose `@p0`, `@p1`, ... the gateway binds."""
     if not (sql or "").strip():
         raise QueryRejected("SQL cannot be empty.", error_class="non_select")
     code = code_view(sql, max_chars=max_chars)
@@ -350,8 +375,12 @@ def check_sql_text(sql: str, max_chars: int = 100_000) -> str:
     blocked = _BLOCKED_FUNCTIONS.search(code)
     if blocked:
         raise _blocked_function_error((blocked.group(1) or blocked.group(2)).upper())
-    if _SYSTEM_VARIABLE.search(code):
+    # `@` and `?` are syntax only outside quoted names: `amount@source` in backticks is an alias, not a parameter.
+    syntax = code_view(sql, max_chars=max_chars, blank_names=True)
+    if _SYSTEM_VARIABLE.search(syntax):
         raise _system_variable_error()
+    if not allow_parameters and _QUERY_PARAMETER.search(syntax):
+        raise _query_parameter_error()
     return code
 
 
@@ -388,11 +417,14 @@ def _bare_current_user_as_column(tree: exp.Expr) -> None:
             node.replace(exp.column(exp.to_identifier("current_user", quoted=True)))
 
 
-def _reject_blocked_calls(tree: exp.Expr) -> None:
-    """Independent AST check for the Layer 1 function families and system variables, plus table-valued functions."""
+def _reject_blocked_calls(tree: exp.Expr, allow_parameters: bool = False) -> None:
+    """Independent AST check for the Layer 1 function families, system variables and (unless `allow_parameters`)
+    query parameters, plus table-valued functions."""
     for node in tree.walk():
         if isinstance(node, exp.Parameter) and isinstance(node.this, exp.Parameter):  # `@@name`
             raise _system_variable_error()
+        if isinstance(node, (exp.Parameter, exp.Placeholder)) and not allow_parameters:  # `@name`, `?`
+            raise _query_parameter_error()
         if isinstance(node, exp.Dot) and isinstance(node.expression, exp.Func):
             for part in _dotted_names(node.this):
                 if part.upper() in _NAMESPACED_FUNCTION_FAMILIES:
@@ -936,8 +968,11 @@ class _Analyzer:
         )
 
 
-def analyze_sql_ast(sql: str, default_project: str, default_dataset: str) -> AstFacts:
-    """Layer 2: scope-aware extraction of real tables, per-table columns, whole-row reads and partition predicates."""
+def analyze_sql_ast(
+    sql: str, default_project: str, default_dataset: str, *, allow_parameters: bool = False,
+) -> AstFacts:
+    """Layer 2: scope-aware extraction of real tables, per-table columns, whole-row reads and partition predicates.
+    `allow_parameters`: run_metric's compiled query, whose `@p0`, `@p1`, ... the gateway binds."""
     try:
         statements = sqlglot.parse(sql, read="bigquery")
     except Exception as exc:
@@ -956,7 +991,7 @@ def analyze_sql_ast(sql: str, default_project: str, default_dataset: str) -> Ast
         )
 
     _bare_current_user_as_column(tree)
-    _reject_blocked_calls(tree)
+    _reject_blocked_calls(tree, allow_parameters)
     try:
         scopes = traverse_scope(tree)
         if not scopes:
@@ -1728,108 +1763,136 @@ def check_flat_output(fields: tuple[tuple[str, str, str], ...] | None, stage: st
 # ---------------------------------------------------------------------------
 
 METRIC_VALUE_COLUMN = "metric_value"
-_METRIC_AGGREGATES = (exp.Sum, exp.Count, exp.CountIf, exp.Min, exp.Max, exp.Avg)
-# Every node type an executable metric expression may hold, with the arguments it may set (None, False and [] count
-# as unset, so `IGNORE NULLS`, `ORDER BY`, `OVER`, a string literal or a qualified column fails). Exact types only: a
-# subclass is not trusted by inheritance.
-_METRIC_BINARY = frozenset({"this", "expression"})
-_METRIC_NODE_ARGS: dict[type, frozenset[str]] = {
-    exp.Sum: frozenset({"this"}), exp.Count: frozenset({"this", "big_int"}), exp.CountIf: frozenset({"this"}),
-    exp.Min: frozenset({"this"}), exp.Max: frozenset({"this"}), exp.Avg: frozenset({"this"}),
-    exp.Distinct: frozenset({"expressions"}), exp.Star: frozenset(),
-    exp.SafeDivide: _METRIC_BINARY, exp.Nullif: _METRIC_BINARY, exp.Coalesce: frozenset({"this", "expressions"}),
-    exp.Round: frozenset({"this", "decimals"}), exp.Abs: frozenset({"this"}),
-    exp.Add: _METRIC_BINARY, exp.Sub: _METRIC_BINARY, exp.Mul: _METRIC_BINARY, exp.Div: _METRIC_BINARY,
-    exp.Neg: frozenset({"this"}), exp.Paren: frozenset({"this"}),
-    exp.Cast: frozenset({"this", "to"}), exp.DataType: frozenset({"this"}),
-    exp.Column: frozenset({"this"}), exp.Identifier: frozenset({"this", "quoted"}), exp.Literal: frozenset({"this"}),
-}
-_METRIC_CAST_TYPES = frozenset({exp.DataType.Type.DOUBLE, exp.DataType.Type.DECIMAL, exp.DataType.Type.BIGINT})
-_METRIC_COLUMN = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,299}")
-# No string literal or identifier of a valid metric can hold these, so each one is a comment or a statement list.
-_METRIC_FORBIDDEN_TEXT = ("--", "/*", "*/", "#", ";")
-
-
-def _metric_node_label(node: exp.Expr) -> str:
-    if isinstance(node, exp.Anonymous):
-        return f"{node.name.upper()}()"
-    if isinstance(node, exp.Func):
-        return f"{node.sql_name()}()"
-    return {exp.Select: "a query", exp.Subquery: "a subquery", exp.Window: "a window (OVER)"}.get(type(node), type(node).__name__)
+# The range variable every compiled metric query reads its table through (`__refdesk_src_1`, `_2`, ... when a
+# contract column has that name, letter case aside). BigQuery resolves a bare name that is also its table's name to
+# the whole row, a STRUCT, so `COUNT(daily) FROM ds.daily` would count rows instead of the column: every column of a
+# compiled query is qualified with this alias.
+METRIC_SOURCE_ALIAS = "__refdesk_src"
+# Constructs Stringline's metric SQL never holds. sqlglot finding one in text that definition accepted means the two
+# read it differently, so the metric fails closed.
+_METRIC_FOREIGN_NODES = (
+    exp.Query, exp.Subquery, exp.Table, exp.Window, exp.Parameter, exp.Placeholder, exp.Anonymous, exp.Dot,
+)
 
 
 def parse_metric_aggregate(sql: str) -> tuple[exp.Expr, tuple[str, ...]]:
-    """One deterministic aggregate expression and the lowercased columns it reads; ValueError for anything else.
+    """One executable metric expression and the lowercased columns it reads, sorted; ValueError naming what is not
+    allowed.
 
-    Accepted: SUM, COUNT (with `*` or one DISTINCT argument), COUNTIF, MIN, MAX and AVG, combined with `+ - * /`,
-    unary minus, parentheses, SAFE_DIVIDE, COALESCE, IFNULL, NULLIF, ROUND(x[, integer]), ABS, numeric literals and
-    CAST(... AS FLOAT64|NUMERIC|INT64). Every column is unqualified and inside exactly one aggregate, and there is at
-    least one aggregate. Refused: statement lists, comments, queries, subqueries, CTEs, windows, string literals,
-    nested aggregates, aggregate modifiers and every other function (UDFs, APPROX_*, RAND, ...).
+    What is allowed is Stringline's metric SQL (`_metric_sql.metric_columns`, vendored with its conformance cases):
+    the text is checked as written first, because sqlglot repairs text outside that definition (`COUNT()`, `SUM(,a)`,
+    `a::INT64`, `NVL(...)`, a CASE without THEN, an out-of-range number, ...) and so never decides what is allowed.
+    sqlglot then parses the accepted text for compilation; it must read exactly the same columns, all bare, and no
+    construct outside the definition, or the metric fails closed.
     """
-    text = sql if isinstance(sql, str) else ""
-    if not text.strip():
-        raise ValueError("the SQL expression is empty")
-    if _UNSAFE_CHAR.search(text):
-        raise ValueError("the SQL expression must be printable ASCII")
-    if any(token in text for token in _METRIC_FORBIDDEN_TEXT):
-        raise ValueError("comments and semicolons are not allowed")
+    columns = metric_columns(sql)
     try:
-        statements = [s for s in sqlglot.parse(text, read="bigquery") if s is not None]
+        tree = sqlglot.parse_one(sql, read="bigquery")
     except (SqlglotError, RecursionError) as exc:
-        raise ValueError(f"the SQL expression does not parse ({type(exc).__name__})") from None
-    if len(statements) != 1:
-        raise ValueError("the SQL must be exactly one expression")
-    tree = statements[0]
-    aggregates, columns = 0, []
-    for node in tree.walk():
-        kind, parent = type(node), node.parent
-        allowed = _METRIC_NODE_ARGS.get(kind)
-        if allowed is None:
-            raise ValueError(f"{_metric_node_label(node)} is not allowed")
-        if any(key not in allowed and value not in (None, False, []) for key, value in node.args.items()):
-            raise ValueError(
-                "string literals are not allowed" if kind is exp.Literal
-                else "qualified columns are not allowed: write the bare column name" if kind is exp.Column
-                else f"{_metric_node_label(node)} takes no modifiers or extra arguments here"
-            )
-        in_aggregate = any(isinstance(a, _METRIC_AGGREGATES) for a in _ancestors(node))
-        if kind in _METRIC_AGGREGATES:
-            aggregates += 1
-            if in_aggregate:
-                raise ValueError("nested aggregates are not allowed")
-        elif kind is exp.Distinct:
-            if not (type(parent) is exp.Count and node.arg_key == "this" and len(node.expressions) == 1):
-                raise ValueError("DISTINCT is allowed only as COUNT(DISTINCT column)")
-        elif kind is exp.Star:
-            if not (type(parent) is exp.Count and node.arg_key == "this"):
-                raise ValueError("`*` is allowed only as COUNT(*)")
-        elif kind is exp.DataType:
-            if not (type(parent) is exp.Cast and node.arg_key == "to" and node.this in _METRIC_CAST_TYPES):
-                raise ValueError("CAST is allowed only to FLOAT64, NUMERIC or INT64")
-        elif kind is exp.Identifier:
-            if not (type(parent) is exp.Column and node.arg_key == "this"):
-                raise ValueError(f"`{node.name}` is not a column reference")
-        elif kind is exp.Column:
-            if not in_aggregate:
-                raise ValueError(f"column `{node.name}` must sit inside an aggregate")
-            if not _METRIC_COLUMN.fullmatch(node.name):
-                raise ValueError("column names must be [A-Za-z_][A-Za-z0-9_]*")
-            columns.append(node.name.lower())
-        elif kind is exp.Round:
-            decimals = node.args.get("decimals")
-            if decimals is not None and _integer(decimals) is None:
-                raise ValueError("ROUND takes an integer literal number of decimals")
-    if not aggregates:
-        raise ValueError("the expression must aggregate (SUM, COUNT, COUNTIF, MIN, MAX or AVG)")
-    return tree, tuple(dict.fromkeys(columns))
+        raise ValueError(f"refdesk cannot compile it ({type(exc).__name__})") from None
+    read = list(tree.find_all(exp.Column))
+    if (
+        any(isinstance(node, _METRIC_FOREIGN_NODES) for node in tree.walk())
+        or any(isinstance(node, exp.Star) and type(node.parent) is not exp.Count for node in tree.walk())
+        or any(len(node.parts) != 1 for node in read)
+        or sorted({node.name.lower() for node in read}) != columns
+    ):
+        raise ValueError("refdesk's SQL compiler reads it differently from the metric SQL definition")
+    return tree, tuple(columns)
 
 
-def _ancestors(node: exp.Expr) -> Iterator[exp.Expr]:
-    parent = node.parent
-    while parent is not None:
-        yield parent
-        parent = parent.parent
+def _metric_source_alias(table: TableSpec) -> str:
+    """`METRIC_SOURCE_ALIAS`, or the first numbered variant no contract column of `table` is named, letter case aside:
+    BigQuery resolves `a.b` to the range variable `a` before a column `a`, but no compiled query relies on that."""
+    taken = {column.name.lower() for column in table.columns}
+    alias, number = METRIC_SOURCE_ALIAS, 0
+    while alias.lower() in taken:
+        number += 1
+        alias = f"{METRIC_SOURCE_ALIAS}_{number}"
+    return alias
+
+
+# run_metric's scalar query also counts the rows it aggregated, so an empty filter match reads as one.
+METRIC_MATCHED_ROWS_COLUMN = "_refdesk_matched_rows"
+# Each multi-value filter's match bitmask column (`MetricFilterMask`): `_refdesk_fmask_0`, `_refdesk_fmask_1`, ...,
+# numbered by filter, or `_refdesk_fmask1_0`, ... when a group_by dimension already has one of those names.
+METRIC_FILTER_MASK_PREFIX = "_refdesk_fmask"
+METRIC_DATE_BUCKET_COLUMN = "date_bucket"
+# `date_grain` -> the DATE_TRUNC part: weeks start on Monday (ISO 8601 weeks), never BigQuery's default Sunday.
+METRIC_DATE_GRAINS = {"day": "DAY", "week": "WEEK(MONDAY)", "month": "MONTH"}
+# The types a dimension may have (agreed with Stringline): categorical flat scalars a typed parameter can hold.
+METRIC_DIMENSION_TYPES = ("STRING", "INT64", "BOOL", "DATE")
+MAX_METRIC_FILTERS = 10
+MAX_METRIC_FILTER_VALUES = 50
+MAX_METRIC_GROUP_BY = 3
+MAX_METRIC_STRING_VALUE_CHARS = 512
+# A refusal lists at most this many dimensions or enum values, then how many more there are.
+MAX_LISTED_CHOICES = 25
+_ISO_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", re.ASCII)
+
+
+@dataclass(frozen=True)
+class MetricFilter:
+    """One checked run_metric filter: a caller-allowed dimension (its contract spelling and canonical type) and the
+    values, each checked against that type and the dimension's enum. `many`: given as `values` (`IN`), else `value`."""
+
+    column: str
+    data_type: str
+    values: tuple[str | int | bool, ...]
+    many: bool
+
+    def echo(self) -> dict[str, Any]:
+        return {"column": self.column, **({"values": list(self.values)} if self.many else {"value": self.values[0]})}
+
+
+@dataclass(frozen=True)
+class MetricRequest:
+    """What a run_metric call adds to the metric's own query: filters, groups (contract spellings) and a date grain."""
+
+    filters: tuple[MetricFilter, ...] = ()
+    group_by: tuple[str, ...] = ()
+    date_grain: str | None = None
+
+    @property
+    def grouped(self) -> bool:
+        return bool(self.group_by) or self.date_grain is not None
+
+
+@dataclass(frozen=True)
+class MetricFilterMask:
+    """Which values of one multi-value filter matched any aggregated row, read in the same query: the INT64 column
+    `name` has bit k set when a row held `values[k]`. `values` are the filter's distinct values in the caller's order,
+    and `offsets` each one's first position in the query parameter `parameter`."""
+
+    column: str
+    name: str
+    parameter: str
+    values: tuple[str | int | bool, ...]
+    offsets: tuple[int, ...]
+
+    def unmatched(self, mask: int) -> list[str | int | bool]:
+        """The values whose bit `mask` lacks, in the caller's order."""
+        return [value for bit, value in enumerate(self.values) if not mask >> bit & 1]
+
+
+@dataclass(frozen=True)
+class MetricParameter:
+    """One BigQuery query parameter of a compiled metric query: `= @name` with one value, or `IN UNNEST(@name)`."""
+
+    name: str
+    data_type: str
+    values: tuple[str | int | bool, ...]
+    array: bool
+
+    def typed_values(self) -> list[str | int | bool | datetime.date]:
+        """The values as BigQuery's client sends them: DATE values as dates."""
+        if self.data_type == "DATE":
+            return [datetime.date.fromisoformat(value) for value in self.values]
+        return list(self.values)
+
+    def cache_material(self) -> list[Any]:
+        """Name, type, shape and each value tagged with its Python type, so `1`, `"1"` and `true` never collide."""
+        return [self.name, self.data_type, self.array, [[type(value).__name__, value] for value in self.values]]
 
 
 @dataclass(frozen=True)
@@ -1840,27 +1903,103 @@ class ExecutableMetric:
     table: TableSpec
     date_field: str              # the contract's spelling
     columns: tuple[str, ...]     # the contract spelling of every column the expression reads
-    expression_sql: str          # the expression with every column quoted in its contract spelling
+    expression_sql: str          # the expression, each column quoted in its contract spelling and `source_alias`-qualified
+    source_alias: str = METRIC_SOURCE_ALIAS  # the table's range variable (`_metric_source_alias`)
 
     @property
     def table_key(self) -> TableKey:
         return (self.table.project, self.table.dataset, self.table.table)
 
+    def column_sql(self, name: str) -> str:
+        """`name` (a contract spelling) as the compiled query reads it: quoted and qualified with `source_alias`."""
+        return exp.column(name, table=self.source_alias, quoted=True).sql(dialect="bigquery")
+
     def sql(self, start: datetime.date, end: datetime.date) -> str:
-        """The one query `run_metric` runs for start..end, both days included. Dates are emitted as typed DATE literals
-        from date objects and every identifier is the operator's own, quoted; no caller text reaches the SQL."""
+        """The scalar query `run_metric` runs for start..end with no filters (`query`)."""
+        return self.query(start, end)[0]
+
+    def filter_masks(self, request: MetricRequest) -> tuple[MetricFilterMask, ...]:
+        """One match bitmask for each filter of `request` with at least two distinct values (`MetricFilterMask`), named
+        so that no group_by dimension shares the name, letter case aside."""
+        taken = {name.lower() for name in request.group_by}
+        candidates = [
+            (number, item, list(dict.fromkeys((type(value), value) for value in item.values)))
+            for number, item in enumerate(request.filters)
+        ]
+        candidates = [(number, item, distinct) for number, item, distinct in candidates if len(distinct) >= 2]
+        prefix, attempt = f"{METRIC_FILTER_MASK_PREFIX}_", 0
+        while any(f"{prefix}{number}".lower() in taken for number, _, _ in candidates):
+            attempt += 1
+            prefix = f"{METRIC_FILTER_MASK_PREFIX}{attempt}_"
+        return tuple(
+            MetricFilterMask(
+                column=item.column, name=f"{prefix}{number}", parameter=f"p{number}",
+                values=tuple(value for _, value in distinct),
+                offsets=tuple(
+                    next(i for i, value in enumerate(item.values) if (type(value), value) == key) for key in distinct
+                ),
+            )
+            for number, item, distinct in candidates
+        )
+
+    def _mask_sql(self, mask: MetricFilterMask) -> str:
+        """`mask` as a projection: each row's bit for the value it holds, OR-ed over the rows aggregated (0 for none).
+        A simple CASE names the column once, so ten 50-value filters on long column names stay far below
+        `max_sql_chars`. It stops at the first equal value, so on a case-insensitive collated column two spellings of
+        one value set only the first bit (accepted: such columns are rare, and the metric value is unaffected)."""
+        cases = " ".join(
+            f"WHEN @{mask.parameter}[OFFSET({offset})] THEN {1 << bit}" for bit, offset in enumerate(mask.offsets)
+        )
+        name = exp.to_identifier(mask.name, quoted=True).sql(dialect="bigquery")
+        return f"COALESCE(BIT_OR(CASE {self.column_sql(mask.column)} {cases} ELSE 0 END), 0) AS {name}"
+
+    def query(
+        self, start: datetime.date, end: datetime.date, request: MetricRequest | None = None, *,
+        include_masks: bool = True,
+    ) -> tuple[str, tuple[MetricParameter, ...]]:
+        """The one query `run_metric` runs for start..end, both days included, and its query parameters.
+
+        Dates are emitted as typed DATE literals from date objects and every identifier is the operator's own, quoted;
+        caller values reach BigQuery only as typed query parameters (`= @p0`, `IN UNNEST(@p1)`), never as SQL text.
+        The table is read through `source_alias`, and every column is qualified with it. Without `group_by` or
+        `date_grain` the query returns one row, the value and the number of rows it aggregated; with them, one row per
+        group, ordered by the groups. Each filter with two or more distinct values adds its match bitmask
+        (`filter_masks`), computed from the rows already read: no column or byte more. `include_masks=False` leaves
+        them out (the same query otherwise)."""
         for day in (start, end):
             if type(day) is not datetime.date:
                 raise TypeError(f"run_metric dates must be datetime.date (got {type(day).__name__})")
+        request = request or MetricRequest()
         table = exp.Table(
             this=exp.to_identifier(self.table.table, quoted=True),
             db=exp.to_identifier(self.table.dataset, quoted=True),
             catalog=exp.to_identifier(self.table.project, quoted=True),
+            alias=exp.TableAlias(this=exp.to_identifier(self.source_alias, quoted=True)),
         ).sql(dialect="bigquery")
-        field = exp.column(self.date_field, quoted=True).sql(dialect="bigquery")
+        field = self.column_sql(self.date_field)
+        where = [f"{field} >= DATE '{start.isoformat()}'", f"{field} <= DATE '{end.isoformat()}'"]
+        parameters: list[MetricParameter] = []
+        for number, item in enumerate(request.filters):
+            parameter = MetricParameter(f"p{number}", item.data_type, item.values, item.many)
+            operator = f"IN UNNEST(@{parameter.name})" if item.many else f"= @{parameter.name}"
+            where.append(f"{self.column_sql(item.column)} {operator}")
+            parameters.append(parameter)
+        source = f"FROM {table} WHERE {' AND '.join(where)}"
+        masks = "".join(f", {self._mask_sql(mask)}" for mask in self.filter_masks(request)) if include_masks else ""
+        if not request.grouped:
+            return (
+                f"SELECT {self.expression_sql} AS {METRIC_VALUE_COLUMN}, COUNT(*) AS {METRIC_MATCHED_ROWS_COLUMN}{masks} "
+                f"{source}",
+                tuple(parameters),
+            )
+        keys = [(self.column_sql(column), column) for column in request.group_by]
+        if request.date_grain is not None:
+            keys.insert(0, (f"DATE_TRUNC({field}, {METRIC_DATE_GRAINS[request.date_grain]})", METRIC_DATE_BUCKET_COLUMN))
+        selected = ", ".join(f"{key} AS {exp.to_identifier(name, quoted=True).sql(dialect='bigquery')}" for key, name in keys)
         return (
-            f"SELECT {self.expression_sql} AS {METRIC_VALUE_COLUMN} FROM {table} "
-            f"WHERE {field} >= DATE '{start.isoformat()}' AND {field} <= DATE '{end.isoformat()}'"
+            f"SELECT {selected}, {self.expression_sql} AS {METRIC_VALUE_COLUMN}{masks} {source} "
+            f"GROUP BY {', '.join(key for key, _ in keys)} ORDER BY {', '.join(f'{key} ASC' for key, _ in keys)}",
+            tuple(parameters),
         )
 
 
@@ -1878,7 +2017,10 @@ def executable_metric(metric: MetricSpec, config: GatewayConfig) -> ExecutableMe
             f"run_metric reads exactly one source table (it declares {len(metric.source_tables)}); a multi-table "
             "metric is never joined implicitly."
         )
-    table = config.find_table(metric.source_tables[0])
+    found = config.find_table(metric.source_tables[0])
+    # The effective declaration of that physical table, as Layer 3 enforces it: a `gateway.yaml` overlay with another
+    # `id` supersedes the contract the metric's source names, for its columns, dimensions and policy tags alike.
+    table = config.find_physical(found.project, found.dataset, found.table) if found is not None else None
     if table is None or not table.columns:
         raise fail(f"its source table `{metric.source_tables[0]}` is not a declared table with a column contract.")
     if dataset_key(table.project, table.dataset) not in {dataset_key(p, d) for p, d in config.allowed_datasets}:
@@ -1913,12 +2055,15 @@ def executable_metric(metric: MetricSpec, config: GatewayConfig) -> ExecutableMe
     for column in (date_column, *(contract[name] for name in columns)):
         if (denied := engine.gateway_denial(table, column)) is not None:
             raise fail(f"it reads `{column.name}`, which this gateway never serves ({denied.rule_id}).")
+    alias = _metric_source_alias(table)
     tree = tree.copy()
     for column in tree.find_all(exp.Column):
         column.set("this", exp.to_identifier(contract[column.name.lower()].name, quoted=True))
+        column.set("table", exp.to_identifier(alias, quoted=True))
     compiled = ExecutableMetric(
         metric=metric, table=table, date_field=date_column.name,
         columns=tuple(contract[column].name for column in columns), expression_sql=tree.sql(dialect="bigquery"),
+        source_alias=alias,
     )
     # Layers 1-2 depend on neither the caller nor the dates (every date prints 10 characters), so they run here once:
     # a metric they would refuse fails the load, not a request.
@@ -1930,25 +2075,215 @@ def executable_metric(metric: MetricSpec, config: GatewayConfig) -> ExecutableMe
         raise fail(f"its compiled query fails the SQL guard: {exc}") from None
     if [physical_key(*key) for key in facts.direct_tables] != [physical_key(*compiled.table_key)]:
         raise fail("its compiled query does not read exactly its source table.")
+    # Layer 2 must resolve every name to a column of that table through the alias: never the whole row, a correlated
+    # or alias-shadowed name, or a column the expression and date_field do not account for.
+    expected = {date_column.name.lower(), *columns}
+    if set(facts.table_columns.get(facts.direct_tables[0], ())) != expected or (
+        facts.star_tables or facts.conditional_refs or facts.using_sides
+    ):
+        raise fail("its compiled query does not read exactly its declared columns.")
     return compiled
 
 
-def check_executable_metrics(config: GatewayConfig) -> dict[str, ExecutableMetric]:
-    """Every executable metric of `config` by metric_id, checked (`executable_metric`); ValueError on the first that
-    fails, or whose name or metric_id also names another metric, so `run_metric`'s exact lookup is never ambiguous."""
+def validate_executable_metrics(
+    config: GatewayConfig,
+) -> tuple[dict[str, ExecutableMetric], list[tuple[MetricSpec, str]]]:
+    """Every executable metric of `config` checked (`executable_metric`), without stopping at the first that fails:
+    (the valid ones by metric_id, `(metric, reason)` for each invalid one, in config order). A metric whose name or
+    metric_id also names another metric is invalid, so `run_metric`'s exact lookup is never ambiguous."""
     metrics = config.metrics
-    out: dict[str, ExecutableMetric] = {}
+    valid: dict[str, ExecutableMetric] = {}
+    invalid: list[tuple[MetricSpec, str]] = []
     for index, metric in enumerate(metrics):
         if not metric.executable:
             continue
         own = {metric.name.lower(), metric.metric_id.lower()}
         if any(i != index and {m.name.lower(), m.metric_id.lower()} & own for i, m in enumerate(metrics)):
-            raise ValueError(
+            invalid.append((metric, (
                 f"Metric `{metric.name}` is marked executable, but its name or metric_id also names another metric; "
                 "run_metric needs a unique exact name."
+            )))
+            continue
+        try:
+            valid[metric.metric_id] = executable_metric(metric, config)
+        except ValueError as exc:
+            invalid.append((metric, str(exc)))
+    return valid, invalid
+
+
+def check_executable_metrics(config: GatewayConfig) -> dict[str, ExecutableMetric]:
+    """Every executable metric of `config` by metric_id, checked (`validate_executable_metrics`); ValueError naming the
+    first that fails. Serving (`SemanticEngine`, so `GatewayRuntime` and `refdesk serve`) and `spec-check` call this
+    whatever the config was loaded with: no server starts, and no spec passes, with a broken executable metric."""
+    valid, invalid = validate_executable_metrics(config)
+    if invalid:
+        raise ValueError(invalid[0][1])
+    return valid
+
+
+def metric_dimension_problem(column: ColumnSpec) -> str | None:
+    """Why `column`, declared `semantic_type: dimension`, is not one run_metric may filter or group by (None: it is).
+
+    An eligible dimension is a STRING, INT64, BOOL or DATE column labelled `personal_data: none`, with no BigQuery
+    policy tag, whose enum (if any) holds only values of that type. Any other dimension is left out, never a load
+    failure; `refdesk inspect` reports it."""
+    kind = canonical_type(column.data_type)
+    if kind not in METRIC_DIMENSION_TYPES:
+        return f"its type {column.data_type or '(none)'} is not STRING, INT64, BOOL or DATE"
+    if column.personal_data.strip().lower() != "none":
+        return f"it is labelled personal_data {column.personal_data.strip() or '(unlabelled)'}, not none"
+    if column.expected_policy_tag:
+        return "it carries a BigQuery policy tag"
+    for value in column.enum_values:
+        if metric_value_problem(kind, value) is not None:
+            return f"its enum value {_shown(value)} is not a {kind} value"
+    return None
+
+
+def metric_dimensions(table: TableSpec) -> tuple[ColumnSpec, ...]:
+    """The eligible dimensions of `table` (`metric_dimension_problem`), in contract order, before any caller policy."""
+    return tuple(
+        column for column in table.columns
+        if column.semantic_type == "dimension" and metric_dimension_problem(column) is None
+    )
+
+
+def metric_value_problem(kind: str, value: Any) -> str | None:
+    """What a filter value on a `kind` dimension must be, when `value` is not one (None: it is)."""
+    if kind == "STRING":
+        ok = isinstance(value, str) and len(value) <= MAX_METRIC_STRING_VALUE_CHARS and _is_unicode(value)
+        return None if ok else f"valid Unicode text of at most {MAX_METRIC_STRING_VALUE_CHARS} characters"
+    if kind == "INT64":
+        return None if type(value) is int and -(2**63) <= value < 2**63 else "a whole number within INT64"
+    if kind == "BOOL":
+        return None if type(value) is bool else "true or false"
+    if kind == "DATE":
+        if isinstance(value, str) and _ISO_DATE.fullmatch(value):
+            try:
+                datetime.date.fromisoformat(value)
+                return None
+            except ValueError:
+                pass
+        return "a calendar date written YYYY-MM-DD"
+    return "a value of a supported dimension type"  # unreachable: eligible dimensions have one of the four types
+
+
+def _is_unicode(text: str) -> bool:
+    """Whether `text` is valid Unicode: a lone UTF-16 surrogate (`"\\ud800"`) can be decoded from JSON but never
+    encoded as UTF-8, so BigQuery could not receive it as a STRING parameter."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _shown(value: Any) -> str:
+    """`value` as JSON, so the text `"1"`, the number `1` and `true` read differently in a message. Anything JSON
+    cannot write (a Python `set` from a direct caller) is shown as its text."""
+    return json.dumps(value, default=str)[:80]
+
+
+def _listed(items: list[str]) -> str:
+    """`items` joined for a refusal, at most MAX_LISTED_CHOICES of them, then how many more there are."""
+    shown = ", ".join(items[:MAX_LISTED_CHOICES])
+    more = len(items) - MAX_LISTED_CHOICES
+    return f"{shown} and {more} more" if more > 0 else shown
+
+
+class MetricRequestError(ValueError):
+    """A refused run_metric request. `code` says which check refused it without quoting the caller's text, for
+    telemetry: bad_shape, bad_date_grain, unknown_dimension, reserved_name, bad_value or too_large."""
+
+    def __init__(self, message: str, code: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def metric_request(
+    compiled: ExecutableMetric,
+    dimensions: tuple[ColumnSpec, ...] | list[ColumnSpec],
+    filters: Any = None,
+    group_by: Any = None,
+    date_grain: Any = None,
+) -> MetricRequest:
+    """`filters`, `group_by` and `date_grain` of one run_metric call, checked; MetricRequestError (a ValueError) with
+    the caller's answer.
+
+    `dimensions` are the dimensions this caller may use (eligible, and readable by its groups): a name outside them
+    is refused with one message that lists only those and never repeats the name, the same whether the column is
+    missing, not a dimension, not eligible or denied to the caller. Each value must have the dimension's type exactly
+    (`true` is never `1`) and be one of its enum values when it declares some."""
+    allowed = {column.name.lower(): column for column in dimensions}
+
+    def refuse(message: str, code: str) -> MetricRequestError:
+        return MetricRequestError(message, code)
+
+    if date_grain is not None and (not isinstance(date_grain, str) or date_grain not in METRIC_DATE_GRAINS):
+        raise refuse("`date_grain` must be day, week (weeks start on Monday) or month.", "bad_date_grain")
+    if filters is None:
+        filters = []
+    if not isinstance(filters, list) or len(filters) > MAX_METRIC_FILTERS:
+        raise refuse(f"`filters` must be a list of at most {MAX_METRIC_FILTERS} filters.", "bad_shape")
+    if group_by is None:
+        group_by = []
+    if not isinstance(group_by, list) or len(group_by) > MAX_METRIC_GROUP_BY or any(
+        not isinstance(name, str) or not name for name in group_by
+    ):
+        raise refuse(f"`group_by` must be a list of at most {MAX_METRIC_GROUP_BY} dimension names.", "bad_shape")
+    if len({name.lower() for name in group_by}) != len(group_by):
+        raise refuse("`group_by` names a dimension more than once.", "bad_shape")
+    for item in filters:
+        keys = set(item) if isinstance(item, dict) else set()
+        if keys not in ({"column", "value"}, {"column", "values"}) or not isinstance(item["column"], str):
+            raise refuse(
+                'Each filter must be {"column": "<dimension>", "value": <value>} or '
+                '{"column": "<dimension>", "values": [<value>, ...]}, with no other keys.',
+                "bad_shape",
             )
-        out[metric.metric_id] = executable_metric(metric, config)
-    return out
+        if "values" in item and (
+            not isinstance(item["values"], list) or not 1 <= len(item["values"]) <= MAX_METRIC_FILTER_VALUES
+        ):
+            raise refuse(f"A filter's `values` must be a list of 1 to {MAX_METRIC_FILTER_VALUES} values.", "bad_shape")
+    if len({item["column"].lower() for item in filters}) != len(filters):
+        raise refuse("`filters` names a dimension more than once; use `values` for several values.", "bad_shape")
+    if any(name.lower() not in allowed for name in [item["column"] for item in filters] + group_by):
+        usable = [f"`{column.name}`" for column in sorted(dimensions, key=lambda c: c.name.lower())]
+        raise refuse(
+            f"A name in `filters` or `group_by` is not a dimension you can filter or group `{compiled.metric.name}` by. "
+            f"Its dimensions you can use: {_listed(usable) or 'none'}.",
+            "unknown_dimension",
+        )
+    if date_grain is not None and METRIC_DATE_BUCKET_COLUMN in {name.lower() for name in group_by}:
+        raise refuse(
+            f"`{METRIC_DATE_BUCKET_COLUMN}` names the date bucket column, so it cannot also be a `group_by` dimension "
+            "with `date_grain`.",
+            "reserved_name",
+        )
+    if METRIC_VALUE_COLUMN in {name.lower() for name in group_by}:
+        raise refuse(
+            f"`{METRIC_VALUE_COLUMN}` names the result column, so it cannot be a `group_by` dimension.", "reserved_name",
+        )
+
+    checked: list[MetricFilter] = []
+    for item in filters:
+        column = allowed[item["column"].lower()]
+        kind = canonical_type(column.data_type) or ""
+        values = tuple(item["values"]) if "values" in item else (item["value"],)
+        for value in values:
+            if (expected := metric_value_problem(kind, value)) is not None:
+                raise refuse(f"A filter value for `{column.name}` must be {expected} (got {_shown(value)}).", "bad_value")
+            if column.enum_values and not any(
+                type(value) is type(choice) and value == choice for choice in column.enum_values
+            ):
+                choices = _listed([_shown(choice) for choice in column.enum_values])
+                raise refuse(
+                    f"A filter value for `{column.name}` must be one of: {choices} (got {_shown(value)}).", "bad_value",
+                )
+        checked.append(MetricFilter(column.name, kind, values, "values" in item))
+    return MetricRequest(
+        filters=tuple(checked), group_by=tuple(allowed[name.lower()].name for name in group_by), date_grain=date_grain,
+    )
 
 
 def check_table_name(name: str) -> str:

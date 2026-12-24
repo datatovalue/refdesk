@@ -563,6 +563,6 @@ def test_export_skill_without_policies_needs_no_warning(monkeypatch, capsys):
     from dataclasses import replace
 
     config = replace(load_gateway_config(GATEWAY), policies=())
-    monkeypatch.setattr("refdesk.cli.load_gateway_config", lambda _: config)
+    monkeypatch.setattr("refdesk.cli.load_gateway_config", lambda _, **__: config)
     assert run_cli("export-skill") == 0
     assert capsys.readouterr().err == ""

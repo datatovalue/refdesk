@@ -72,6 +72,9 @@ def _clean_ticket(ticket: dict[str, Any]) -> dict[str, Any]:
         "demand_evidence": {
             **_clean_text_fields(demand, ("impact", "goal", "suggested_grain")),
             "summary_quotes": [sanitize_control_and_bidi(quote) for quote in demand.get("summary_quotes", [])],
+            # Validated on write, but a row written another way reaches here as the reporter typed it.
+            **({"related_tables": [sanitize_control_and_bidi(str(name)) for name in demand["related_tables"]]}
+               if "related_tables" in demand else {}),
         },
         "proposed_changes": [_clean_text_fields(change, ("action", "snippet")) for change in ticket["proposed_changes"]],
     }

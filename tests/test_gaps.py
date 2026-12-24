@@ -109,7 +109,7 @@ def test_gaps_yaml_loads_into_config_without_changing_the_config_digest(estate):
 
 def test_gaps_is_the_last_gateway_config_field_so_positional_callers_keep_working():
     names = [field.name for field in dataclasses.fields(GatewayConfig)]
-    assert names[-2:] == ["project_map", "gaps"]
+    assert names[-3:] == ["project_map", "allow_invalid_metrics", "gaps"]
 
 
 BAD_DOCS = {
