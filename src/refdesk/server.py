@@ -165,6 +165,7 @@ from refdesk.question_answers import (
     parse_own_snapshot,
     parse_summary,
     prior_answers,
+    records_email,
     summary_max_rows,
     summary_sql,
     with_own_answer,
@@ -1056,6 +1057,7 @@ class GetQuestionOutput(_Output):
     allow_other: bool
     can_answer: bool
     caller_identity_basis: Literal["oauth", "shared_key", "anonymous"]
+    records_email: bool
     resolution: dict[str, Any] | None = None
     dismissal_reason: str | None = None
     evidence: dict[str, Any] = Field(
@@ -2905,8 +2907,9 @@ class GatewayRuntime:
 
     def get_question(self, question_id: str, run_evidence: bool = True) -> dict[str, Any]:
         """One question this caller may see, with its answer state and evidence; `Unknown question.` for any other id,
-        whether or not evidence runs. `can_answer` (`_can_answer`) and `caller_identity_basis` (how an answer from this
-        caller would be recorded: `oauth`, `shared_key` or `anonymous`) follow its choices.
+        whether or not evidence runs. `can_answer` (`_can_answer`), `caller_identity_basis` (how an answer from this
+        caller would be recorded: `oauth`, `shared_key` or `anonymous`) and `records_email` (whether it would record
+        the caller's verified sign-in email) follow its choices.
 
         Answers: the live state of `answer_state`, up to PRIOR_ANSWERS_LIMIT newest answers as `prior_answers` (never
         an explanation), and for an OAuth caller its own newest answer with its explanation (`caller_latest_answer`,
@@ -2926,11 +2929,11 @@ class GatewayRuntime:
         entry = next((q for q in self.config.questions if q.id == question_id), None)
         if entry is None or not self._question_visible(entry, groups, served_tables(self.config, self.policy, groups)):
             raise ToolError(UNKNOWN_QUESTION)
+        mode, actor = self.config.questions_config.requester_identity, current_actor_id.get()
         offer = {
             "can_answer": self._can_answer(entry),
-            "caller_identity_basis": identity_basis(
-                self.config.questions_config.requester_identity, current_actor_id.get(),
-            ),
+            "caller_identity_basis": identity_basis(mode, actor),
+            "records_email": records_email(mode, actor, current_requester_email.get()),
         }
         result: dict[str, Any] = {}
         for key, value in render_question(entry, self.config.demand.issue_repo).items():

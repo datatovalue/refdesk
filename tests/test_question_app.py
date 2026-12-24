@@ -5,11 +5,13 @@ questions.yaml has an entry and the caller sees both read tools; tool results ne
 supports apps; a hidden app reads exactly like an unknown resource; `?read_only=true` keeps the app and turns answering
 off. Statically: the document is one self-contained file with a strict CSP and no markup sink, network API or
 external URL, and the wheel ships it. Dynamically: tests/js/question_app_harness.js runs the app's script under Node
-against a scripted host (handshake, rendering, hostile strings in every field, read-only, the two-step confirm).
+against a scripted host (handshake, rendering, hostile strings in every field, read-only, the two-step confirm,
+charts that never invent a value, saved/refused/unconfirmed answers, navigation races, display-only hosts).
 """
 from __future__ import annotations
 
 import copy
+import datetime as dt
 import json
 import re
 import shutil
@@ -20,6 +22,7 @@ from typing import Any
 
 import pytest
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from test_mcp_scoping import ACME, ALL_TOOLS, KEYS, MODERN, MODERN_META, VERSIONS, Reply, Wire, gateway
 from test_question_readback import salted
 from test_questions import MARKETING, NOW, QID, RESOLUTION, as_caller, entry, load
@@ -28,7 +31,7 @@ from test_server_and_triage import ROOT
 import refdesk.server
 from evals.warehouse.client import LocalBigQueryClient
 from refdesk.mcp_common import Scoping, apply_contract
-from refdesk.question_answers import explanation_wire_bytes
+from refdesk.question_answers import AnswerDeliveryUncertain, AnswerNotRecorded, explanation_wire_bytes
 from refdesk.question_app import questions_app_html
 from refdesk.server import GatewayRuntime
 from refdesk.wire import result_bytes
@@ -321,8 +324,9 @@ def test_the_script_calls_only_the_question_tools():
     script = _script()
     named = {tool for tool in ALL_TOOLS if re.search(rf"\b{tool}\b", script)}
     assert named == {"list_questions", "get_question", "answer_question"}
-    assert set(re.findall(r'callTool\("([a-z_]+)"', script)) == named
-    assert script.count('request("tools/call"') == 1  # every call goes through callTool
+    assert set(re.findall(r'callTool\("([a-z_]+)"', script)) == {"list_questions", "get_question"}
+    # callTool, and answer_question's own request, which keeps listening past the timeout for a late outcome
+    assert script.count('request("tools/call"') == 2 and script.count('name: "answer_question"') == 1
 
 
 def test_the_wheel_ships_the_app(tmp_path):
@@ -406,6 +410,132 @@ def answered(question: dict[str, Any]) -> dict[str, Any]:
     return question
 
 
+# --- Scripted sessions (the harness's `steps` scenario): boot options, then host, user and clock steps ---------------
+
+EXPLANATION = "The ZZ orders come from a GeoIP lookup failure at the edge."
+ANSWER_ID = "ans_0123456789abcdef01234567"
+RECEIPT = {"answer_id": ANSWER_ID, "sync_status": "submitted_pending_warehouse_sync",
+           "submitted_at_utc": "2026-10-16T12:00:00Z"}
+UNCONFIRMED = "We could not confirm whether your answer was saved."
+EMAIL_NOTE = "Your verified sign-in email will be recorded with this answer."
+DISPLAY_ONLY = ("This host shows results only, so live actions (filtering, opening a question, answering) are "
+                "unavailable here.")
+INIT = {"protocolVersion": "2026-01-26", "hostInfo": {"name": "harness-host", "version": "0"},
+        "hostCapabilities": {"serverTools": {}}, "hostContext": {"theme": "light"}}
+
+
+def session(steps: list[dict[str, Any]], **boot: Any) -> dict[str, Any]:
+    return run_app("steps", {"boot": boot, "steps": steps})
+
+
+def host_result(payload: Any) -> dict[str, Any]:
+    """The host delivers the result of the tool call that opened the view."""
+    return {"op": "result", "payload": payload}
+
+
+def reply(payload: Any = None, call: int = -1, raw: dict[str, Any] | None = None) -> dict[str, Any]:
+    """The host answers the app's tools/call number `call` (counted from the end when negative)."""
+    return {"op": "respond", "call": call, **({"raw": raw} if raw is not None else {"payload": payload})}
+
+
+def tool_error(text: str, call: int = -1) -> dict[str, Any]:
+    return reply(call=call, raw={"isError": True, "content": [{"type": "text", "text": text}]})
+
+
+def rpc_error(message: str, call: int = -1) -> dict[str, Any]:
+    return {"op": "respondError", "call": call, "error": {"code": -32000, "message": message}}
+
+
+def click(action: str, index: int = 0, where: dict[str, str] | None = None) -> dict[str, Any]:
+    return {"op": "click", "action": action, "index": index, "where": where or {}}
+
+
+def advance(ms: int) -> dict[str, Any]:
+    return {"op": "advance", "ms": ms}
+
+
+def snap(name: str) -> dict[str, Any]:
+    return {"op": "snap", "name": name}
+
+
+def drafted(question: dict[str, Any], choice: str = "", name: str | None = None) -> list[dict[str, Any]]:
+    """The user picks `choice` (default the first), explains, gives a name when asked, and opens the review."""
+    steps = [{"op": "choose", "value": choice or question["choices"][0]["id"]},
+             {"op": "type", "id": "explanation", "value": EXPLANATION}]
+    if name is not None:
+        steps.append({"op": "type", "id": "respondent-name", "value": name})
+    return [*steps, click("review")]
+
+
+def oauth(live: dict[str, Any], **fields: Any) -> dict[str, Any]:
+    """The live question as a signed-in caller reads it: the name is optional."""
+    return {**copy.deepcopy(live["question"]), "caller_identity_basis": "oauth", **fields}
+
+
+def answer_calls(got: dict[str, Any]) -> list[dict[str, Any]]:
+    return [call["arguments"] for call in got["calls"] if call["name"] == "answer_question"]
+
+
+def series(*points: tuple[str, Any], **fields: Any) -> dict[str, Any]:
+    """A live daily metric of (date, value) rows over the dates given; missing dates read as zero unless overridden."""
+    dates = [day for day, _ in points] or ["2026-10-01"]
+    return {"id": "rate", "title": "Refund rate", "metric": "refund_rate", "status": "ok", "date_grain": "day",
+            "start_date": min(dates), "end_date": max(dates), "missing_dates": "zero",
+            "columns": ["date_bucket", "metric_value"],
+            "rows": [{"date_bucket": day, "metric_value": value} for day, value in points], **fields}
+
+
+def with_metrics(live: dict[str, Any], *metrics: dict[str, Any]) -> dict[str, Any]:
+    question = oauth(live)
+    question["evidence"] = {**question["evidence"], "metrics": list(metrics)}
+    return question
+
+
+def shown(question: dict[str, Any]) -> dict[str, Any]:
+    snapshot = session([host_result(question), snap("shown")])["snaps"]["shown"]
+    clean(snapshot)
+    return snapshot
+
+
+def titles(snapshot: dict[str, Any]) -> list[str]:
+    return [circle["title"] for circle in snapshot["chart"]["circles"]]
+
+
+@pytest.fixture(scope="module")
+def words(live) -> dict[str, str]:
+    """answer_question's stale-revision refusal, its not-recorded refusal and its uncertain delivery, worded by the
+    gateway itself, so the app is tested against what the server really says."""
+    question = live["question"]
+    arguments = {"question_id": QID, "revision": question["revision"], "choice_id": question["choices"][0]["id"],
+                 "explanation": EXPLANATION, "respondent_name": "Ana"}
+    warehouse = LocalBigQueryClient(now_utc=NOW)
+
+    def refusal(**overrides: Any) -> str:
+        with as_caller(MARKETING), pytest.raises(ToolError) as caught:
+            rt.answer_question(**{**arguments, **overrides})
+        return str(caught.value)
+
+    def failing(error: Exception):
+        def emit(_record: Any) -> None:
+            raise error
+        return emit
+
+    try:
+        rt = GatewayRuntime(ACME, bq_client=warehouse)
+        found = {"stale": refusal(revision="rev_000000000000")}
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(refdesk.server, "emit_answer_line", failing(AnswerNotRecorded("disk full")))
+            found["not_recorded"] = refusal()
+            patch.setattr(refdesk.server, "emit_answer_line", failing(AnswerDeliveryUncertain("flush failed")))
+            found["uncertain"] = refusal()
+    finally:
+        warehouse.close()
+    assert found["stale"].startswith("Answer refused: Stale revision: ")
+    assert found["not_recorded"] == "The answer could not be recorded, so nothing was saved; try again in a minute."
+    assert re.search(r"Saving answer ans_[0-9a-f]{24} may have failed part-way", found["uncertain"])
+    return found
+
+
 def test_the_handshake_follows_the_apps_protocol():
     host = {"theme": "light", "styles": {"variables": {
         "--color-background-primary": "#fafafa", "--font-sans": "system-ui", "--color-text-primary": "url(x)",
@@ -465,7 +595,7 @@ def test_the_detail_shows_evidence_answers_and_the_form(live):
     for fact in question["evidence"]["facts"]:
         assert fact["statement"] in text
     assert "Missing dates = 0" in text and "Missing dates = not loaded" in text
-    assert "1,234.5" in text  # the KPI card
+    assert "1234.5000" in shown["texts"]  # the KPI card: the value exactly as returned
     assert "This evidence is unavailable right now: it ran out of time." in text
     assert "\u201cAna\u201d (self-reported name)" in text and "Earlier revision" in text and "No name given" in text
     assert "Your latest answer" in text and "Checkout logs show a GeoIP outage." in text
@@ -524,35 +654,42 @@ def test_hostile_strings_in_every_field_render_as_text(live):
     resolved.update(status="resolved", can_answer=False, resolution={
         **RESOLUTION, "summary": bad(), "decided_by": bad(), "changed_refs": [bad()], "chosen_choice_id": bad(),
     })
-    data = {
-        "hostContext": {"theme": "dark", "styles": {"variables": {
-            "--color-background-primary": "red;}</style><script>window.pwned=1</script>",
-            "--font-sans": "url(javascript:alert(1))", "--color-text-primary": "expression(alert(1))",
-        }}},
-        "list": listing, "question": question, "resolved": resolved,
-        "explanation": "  " + bad() + " because the GeoIP lookup failed.  ", "name": bad(),
-        "receipt": {"answer_id": bad(), "sync_status": bad(), "submitted_at_utc": bad(), "note": bad()},
-        "errorText": bad(),
-    }
-    got = run_app("xss", data)
+    host = {"theme": "dark", "styles": {"variables": {
+        "--color-background-primary": "red;}</style><script>window.pwned=1</script>",
+        "--font-sans": "url(javascript:alert(1))", "--color-text-primary": "expression(alert(1))",
+    }}}
+    explanation, name = "  " + bad() + " because the GeoIP lookup failed.  ", bad()
+    receipt = {"answer_id": bad(), "sync_status": bad(), "submitted_at_utc": bad(), "note": bad()}
+    error_text = bad()
+    got = session([
+        host_result(listing), snap("list"),
+        click("open"), reply(question),
+        {"op": "choose", "value": question["choices"][0]["id"]},
+        {"op": "type", "id": "explanation", "value": explanation},
+        {"op": "type", "id": "respondent-name", "value": name},
+        click("review"), snap("review"),
+        click("confirm"), reply(receipt), snap("receipt"),
+        click("back"), reply(listing), click("open"), reply(resolved), snap("resolved"),
+        click("back"), click("open"), tool_error(error_text), snap("error"),
+    ], hostContext=host)
     seen: set[str] = set()
     for key in ("list", "review", "receipt", "resolved", "error"):
-        snap = got[key]
-        clean(snap)
-        assert snap["styleProps"] == {}  # no hostile variable applied
-        for text in snap["texts"]:
+        snapshot = got["snaps"][key]
+        clean(snapshot)
+        assert snapshot["styleProps"] == {}  # no hostile variable applied
+        for text in snapshot["texts"]:
             for n in TAG.findall(text):
                 assert made[int(n)] in text  # whole, as text, never parsed
                 seen.add(made[int(n)])
     for value in (question["prompt"], listing["questions"][0]["prompt"], question["glossary"][0]["meaning"],
                   question["evidence"]["tables"][0]["rows"][0][0], question["choices"][0]["label"],
                   question["caller_latest_answer"]["explanation"], question["prior_answers"][0]["self_reported_name"],
-                  data["receipt"]["note"], data["errorText"], resolved["resolution"]["summary"],
-                  resolved["resolution"]["changed_refs"][0], data["name"]):
+                  receipt["note"], error_text, resolved["resolution"]["summary"],
+                  resolved["resolution"]["changed_refs"][0], name):
         assert value in seen, value
     assert len(seen) > 40
-    arguments = got["answerCall"]["arguments"]
-    assert arguments["explanation"] == data["explanation"].strip() and arguments["respondent_name"] == data["name"]
+    (arguments,) = answer_calls(got)
+    assert arguments["explanation"] == explanation.strip() and arguments["respondent_name"] == name
     assert arguments["choice_id"] == question["choices"][0]["id"]
 
 
@@ -608,19 +745,7 @@ def test_the_app_sends_exactly_the_answer_tool_inputs(version):
     (schema,) = [tool["inputSchema"] for tool in tools if tool["name"] == "answer_question"]
     sent = {"question_id", "revision", "choice_id", "explanation", "respondent_name"}
     assert set(schema.get("required", ())) <= sent <= set(schema["properties"])
-    assert len(re.findall(r'callTool\("answer_question"', _script())) == 1
-
-
-def test_a_refused_answer_keeps_the_review_and_says_why(live):
-    got = run_app("refused", {"question": dict(live["question"], caller_identity_basis="oauth"),
-                              "toolError": "`explanation` holds an email address.", "rpcError": "Host is offline."})
-    assert "The answer was not recorded: `explanation` holds an email address." in got["toolError"]["text"]
-    assert "confirm" in got["toolError"]["actions"]
-    assert "The answer was not recorded: Host is offline." in got["rpcError"]["text"]
-    assert got["listCall"] == {"name": "list_questions", "arguments": {"status": "open"}}
-    assert "Host is offline." in got["listError"]["text"]
-    for key in ("toolError", "rpcError", "listError"):
-        clean(got[key])
+    assert _script().count('name: "answer_question"') == 1
 
 
 def test_only_the_host_window_is_heard(live):
@@ -672,3 +797,371 @@ def test_the_explanation_counter_counts_bytes_as_the_server_does():
                "\x80\u00e9\u6570", "\U0001f4c8 emoji \U0001f600", "\u2028\u2029", "x" * 2000, "\u00e9" * 2000]
     got = run_app("wirebytes", {"samples": samples})
     assert got["counts"] == [explanation_wire_bytes(sample) for sample in samples]
+
+
+# --- Charts: never a value the result did not return --------------------------------------------------------------
+
+def test_a_cut_series_is_never_zero_filled_and_ends_at_its_last_returned_date(live):
+    cut = series(("2026-10-01", "5"), ("2026-10-03", "6"), ("2026-10-04", "7"),
+                 end_date="2026-10-10", truncated=True, total_rows=10)  # a max_rows cut: 2026-10-02 is not a zero
+    trimmed = {**series(truncated=True, total_rows=4), "id": "trimmed", "title": "Refunds, trimmed", "rows": []}
+    snapshot = shown(with_metrics(live, cut, trimmed))
+    text = snapshot["text"]
+    assert "Missing dates = 0" not in text and text.count("Truncated") == 2
+    assert "drawn as 0" not in text and "(missing date)" not in text and "missing dates are" not in text
+    assert "The result was cut, so the chart ends at its last returned date." in text
+    assert "Showing 3 of 10 rows." in text
+    assert titles(snapshot) == ["2026-10-01: 5", "2026-10-03: 6", "2026-10-04: 7"]
+    assert "2026-10-04" in snapshot["chart"]["axis"] and "2026-10-10" not in snapshot["chart"]["axis"]
+    assert len(snapshot["chart"]["polylines"]) == 1  # 10-03 to 10-04: 10-01 stands alone, unbridged
+    # A wire trim that left no row: nothing says the period was empty.
+    assert "No rows are shown: they were left out to fit the response size cap." in text
+    assert "No rows for this period." not in text
+
+
+def test_a_returned_null_or_nan_is_a_gap_even_when_missing_dates_are_zero(live):
+    metric = series(("2026-10-01", "5"), ("2026-10-02", None), ("2026-10-03", "NaN"), ("2026-10-05", "7"))
+    snapshot = shown(with_metrics(live, metric))
+    assert titles(snapshot) == ["2026-10-01: 5", "2026-10-04: 0 (missing date)", "2026-10-05: 7"]
+    assert len(snapshot["chart"]["polylines"]) == 1  # 10-04 to 10-05 only
+    assert "Missing dates = 0" in snapshot["text"] and "1 missing date is drawn as 0." in snapshot["text"]
+    assert {"\u2014", "NaN"} <= set(snapshot["texts"])  # the table shows what came back
+
+
+def test_small_rates_and_exact_values_are_never_rounded_away(live):
+    rates = series(("2026-10-01", "0.0042"), ("2026-10-02", "0.004"), ("2026-10-03", "-0.001"),
+                   missing_dates="not_loaded")
+    big = {"id": "big", "title": "Order count", "metric": "orders", "status": "ok", "value": "12345678901234567.89"}
+    tiny = {"id": "tiny", "title": "Chargeback rate", "metric": "chargebacks", "status": "ok", "value": 0.00042}
+    table = {"id": "nl", "title": "Rate by country", "metric": "refund_rate", "status": "ok",
+             "columns": ["country", "metric_value"], "rows": [{"country": "NL", "metric_value": "10.50"}]}
+    question = with_metrics(live, rates, big, tiny, table)
+    question["evidence"]["tables"] = [{"title": "Reviewed rates", "columns": ["rate", "share"],
+                                       "rows": [["1.10", "2.500"]]}]
+    snapshot = shown(question)
+    assert titles(snapshot) == ["2026-10-01: 0.0042", "2026-10-02: 0.004", "2026-10-03: -0.001"]
+    numbers = [label for label in snapshot["chart"]["axis"] if not re.match(r"\d{4}-\d{2}-\d{2}$", label)]
+    assert numbers[0] == "-0.001" and numbers[-1] == "0.0042" and not {"0", "-0"} & set(numbers)
+    # KPI cards exactly as returned; only live metric cells drop trailing zeros, authored cells stay as written.
+    assert {"12345678901234567.89", "0.00042", "10.5", "1.10", "2.500"} <= set(snapshot["texts"])
+
+
+def test_series_are_keyed_by_their_typed_group_values(live):
+    def grouped(group_by: list[str], rows: list[tuple[Any, ...]], **fields: Any) -> dict[str, Any]:
+        return {**series(("2026-10-01", "0"), ("2026-10-02", "0"), missing_dates="not_loaded"), **fields,
+                "group_by": group_by, "columns": ["date_bucket", *group_by, "metric_value"],
+                "rows": [dict(zip(["date_bucket", *group_by, "metric_value"], row, strict=True)) for row in rows]}
+
+    nulls = grouped(["country"], [("2026-10-01", None, "1"), ("2026-10-02", None, "2"),
+                                  ("2026-10-01", "null", "3"), ("2026-10-02", "null", "4")])
+    joined = grouped(["a", "b"], [("2026-10-01", "x \u00b7 y", "z", "1"), ("2026-10-02", "x \u00b7 y", "z", "2"),
+                                  ("2026-10-01", "x", "y \u00b7 z", "3"), ("2026-10-02", "x", "y \u00b7 z", "4")],
+                     id="joined")
+    snapshot = shown(with_metrics(live, nulls, joined))
+    assert len(snapshot["chart"]["polylines"]) == 4  # four series, none merged
+    assert snapshot["chart"]["legend"] == ["null", "\u2014", "x \u00b7 y \u00b7 z", "x \u00b7 y \u00b7 z (2)"]
+
+
+def test_every_isolated_observation_gets_a_dot_on_a_long_axis(live):
+    start = dt.date(2026, 8, 1)
+    days = [(start + dt.timedelta(days=n)).isoformat() for n in range(70)]  # more than 62 buckets
+    metric = series(*[(day, str(n)) for n, day in enumerate(days) if n not in (30, 32)], missing_dates="not_loaded")
+    snapshot = shown(with_metrics(live, metric))
+    assert titles(snapshot) == ["2026-09-01: 31"]  # the lone point between two gaps
+    assert len(snapshot["chart"]["polylines"]) == 2
+
+
+def test_extreme_magnitudes_scale_without_overflow(live):
+    metric = series(("2026-10-01", "1e308"), ("2026-10-02", "-1e308"), ("2026-10-03", "1.5e308"),
+                    missing_dates="not_loaded")
+    snapshot = shown(with_metrics(live, metric))
+    assert len(snapshot["chart"]["polylines"]) == 1
+    assert titles(snapshot) == ["2026-10-01: 1.000e+308", "2026-10-02: -1.000e+308", "2026-10-03: 1.500e+308"]
+    for _, name, value in snapshot["attributes"]:
+        assert "NaN" not in value and "Infinity" not in value, name
+
+
+# --- Answer outcomes: saved, refused, or not confirmed ------------------------------------------------------------
+
+def test_the_app_reads_outcomes_in_the_gateway_s_own_words(words):
+    script = _script()
+    assert '"may or may not have been recorded"' in script and "may or may not have been recorded" in words["uncertain"]
+    assert '"Stale revision:"' in script and "Stale revision:" in words["stale"]
+
+
+@pytest.mark.parametrize("kind", ["rejected", "not_recorded"])
+def test_a_definite_refusal_shows_the_gateway_s_words_and_keeps_confirm(live, words, kind):
+    refusal = "Answer refused: `explanation` holds an email address." if kind == "rejected" else words["not_recorded"]
+    question = oauth(live)
+    got = session([host_result(question), *drafted(question), click("confirm"), tool_error(refusal), snap("refused"),
+                   click("confirm"), snap("again")])
+    refused = got["snaps"]["refused"]
+    clean(refused)
+    assert refusal in refused["texts"]  # verbatim, with no prefix of the app's own
+    assert "The answer was not recorded" not in refused["text"] and UNCONFIRMED not in refused["text"]
+    assert "confirm" in refused["actions"] and "confirm" not in refused["disabledActions"]
+    assert "reload" not in refused["actions"] and refused["live"] == refusal
+    assert len(answer_calls(got)) == 2
+
+
+def test_a_lost_host_is_unconfirmed_and_resubmitting_takes_an_extra_step(live):
+    question = oauth(live)
+    got = session([host_result(question), *drafted(question), click("confirm"), rpc_error("Host is offline."),
+                   snap("uncertain"), click("submit-anyway"), snap("review"), click("confirm"), reply(RECEIPT),
+                   snap("done")])
+    uncertain = got["snaps"]["uncertain"]
+    clean(uncertain)
+    assert UNCONFIRMED in uncertain["texts"] and "Host is offline." in uncertain["texts"]
+    assert "not recorded" not in uncertain["text"].lower() and "nothing was saved" not in uncertain["text"]
+    assert "confirm" not in uncertain["actions"] and {"check", "submit-anyway"} <= set(uncertain["actions"])
+    assert uncertain["live"] == UNCONFIRMED
+    assert "confirm" in got["snaps"]["review"]["actions"]  # only after "Submit again anyway"
+    assert len(answer_calls(got)) == 2 and "Answer accepted" in got["snaps"]["done"]["text"]
+
+
+@pytest.mark.parametrize("late", ["receipt", "refusal"])
+def test_a_timed_out_answer_still_takes_its_late_reply(live, late):
+    question = oauth(live)
+    refusal = "Answer refused: `explanation` holds an email address."
+    got = session([host_result(question), *drafted(question), click("confirm"), advance(120_000), snap("timeout"),
+                   reply(RECEIPT) if late == "receipt" else tool_error(refusal), snap("late")])
+    timeout, after = got["snaps"]["timeout"], got["snaps"]["late"]
+    assert UNCONFIRMED in timeout["texts"] and "The host did not answer tools/call in time." in timeout["texts"]
+    assert "confirm" not in timeout["actions"]
+    if late == "receipt":
+        assert "Answer accepted" in after["text"] and ANSWER_ID in after["texts"] and UNCONFIRMED not in after["text"]
+    else:
+        assert refusal in after["texts"] and "confirm" in after["actions"] and UNCONFIRMED not in after["text"]
+    assert len(answer_calls(got)) == 1
+    clean(after)
+
+
+@pytest.mark.parametrize("raw", [
+    {"content": [{"type": "text", "text": "Saved, probably."}]},
+    {"content": [{"type": "text", "text": "{}"}], "structuredContent": {"sync_status": "submitted_pending_warehouse_sync"}},
+])
+def test_a_malformed_receipt_is_unconfirmed(live, raw):
+    question = oauth(live)
+    got = session([host_result(question), *drafted(question), click("confirm"), reply(raw=raw), snap("uncertain")])
+    uncertain = got["snaps"]["uncertain"]
+    assert UNCONFIRMED in uncertain["texts"] and "Answer accepted" not in uncertain["text"]
+    assert "The answer's receipt was malformed, so it is not known whether the answer was saved." in uncertain["texts"]
+    assert "confirm" not in uncertain["actions"]
+
+
+def test_a_delivery_the_gateway_cannot_vouch_for_can_be_checked(live, words):
+    question = oauth(live)
+    (answer_id,) = re.findall(r"ans_[0-9a-f]{24}", words["uncertain"])
+    recorded = copy.deepcopy(question)
+    recorded["caller_latest_answer"] = {
+        "answer_id": answer_id, "choice_id": question["choices"][0]["id"], "explanation": EXPLANATION,
+        "self_reported_name": "", "answered_at_utc": "2026-10-16T12:00:00Z", "stale_for_current_revision": False,
+    }
+    got = session([host_result(question), *drafted(question), click("confirm"), tool_error(words["uncertain"]),
+                   snap("uncertain"), click("check"), snap("checking"), reply(question), snap("missing"),
+                   click("check"), reply(recorded), snap("found")])
+    uncertain, missing, found = (got["snaps"][key] for key in ("uncertain", "missing", "found"))
+    assert UNCONFIRMED in uncertain["texts"] and words["uncertain"] in uncertain["texts"]
+    assert answer_id in uncertain["texts"]  # the ID to look for stays on screen
+    assert "confirm" not in uncertain["actions"]
+    assert "check" in got["snaps"]["checking"]["disabledActions"]
+    assert got["calls"][1:] == [{"name": "get_question", "arguments": {"question_id": QID}}] * 2
+    assert "Not found among the recorded answers yet." in missing["text"] and UNCONFIRMED in missing["texts"]
+    assert "confirm" not in missing["actions"]
+    assert "Answer accepted" in found["text"] and answer_id in found["texts"]
+    assert "found_in_recorded_answers" in found["texts"] and "Your latest answer" in found["texts"]
+    assert len(answer_calls(got)) == 1
+    for snapshot in (uncertain, missing, found):
+        clean(snapshot)
+
+
+def test_back_waits_for_an_answer_in_flight(live):
+    question = oauth(live)
+    got = session([host_result(question), *drafted(question), click("confirm"), snap("busy"), click("back"),
+                   snap("still")])
+    busy = got["snaps"]["busy"]
+    assert {"back", "back-to-edit", "confirm"} <= set(busy["disabledActions"])
+    assert "Submitting\u2026" in got["snaps"]["still"]["text"]
+    assert [call["name"] for call in got["calls"]] == ["answer_question"]
+
+
+@pytest.mark.parametrize("kept", [True, False])
+def test_a_stale_revision_reloads_the_question_and_keeps_the_draft(live, words, kept):
+    question = oauth(live)
+    choice = question["choices"][1]["id"]
+    current = copy.deepcopy(question)
+    current.update(revision="rev_000000000002", prompt="Is the ZZ spike a GeoIP failure (reworded)?")
+    if not kept:
+        current["choices"] = [option for option in current["choices"] if option["id"] != choice]
+    steps = [host_result(question), *drafted(question, choice), click("confirm"), tool_error(words["stale"]),
+             snap("stale"), click("reload"), reply(current), snap("reloaded")]
+    if kept:
+        steps += [click("review"), click("confirm")]
+    got = session(steps)
+    stale, reloaded = got["snaps"]["stale"], got["snaps"]["reloaded"]
+    assert words["stale"] in stale["texts"] and "reload" in stale["actions"] and "confirm" not in stale["actions"]
+    assert got["calls"][1] == {"name": "get_question", "arguments": {"question_id": QID}}
+    assert current["prompt"] in reloaded["texts"] and reloaded["fields"]["explanation"] == EXPLANATION
+    assert reloaded["checked"] == ([choice] if kept else [])
+    assert ("This question changed since you opened it." in reloaded["text"]) is kept
+    assert ("your choice is no longer offered" in reloaded["text"]) is not kept
+    assert "review" in reloaded["actions"] and "confirm" not in reloaded["actions"]  # a fresh review first
+    if kept:
+        (_, again) = answer_calls(got)
+        assert again["revision"] == "rev_000000000002" and again["choice_id"] == choice
+    clean(reloaded)
+
+
+@pytest.mark.parametrize("records", [True, False])
+def test_the_email_disclosure_shows_on_the_form_and_the_review(live, records):
+    question = oauth(live, records_email=records)
+    got = session([host_result(question), snap("form"), *drafted(question), snap("review")])
+    assert (EMAIL_NOTE in got["snaps"]["form"]["texts"]) is records
+    assert ("Your verified sign-in email is recorded with this answer." in got["snaps"]["review"]["texts"]) is records
+
+
+# --- Navigation: a late reply never takes the screen back ---------------------------------------------------------
+
+def test_navigation_that_overtakes_load_more_never_leaves_the_list_loading(live):
+    item = live["list"]["questions"][0]
+    late = {"questions": [dict(item, id="q_late", prompt="A late page?")]}
+    got = session([host_result({"questions": [item], "next_cursor": "c_1"}), click("more"), click("open"),
+                   reply(live["question"]), click("back"), snap("back"), reply(late, call=0), snap("late")])
+    back = got["snaps"]["back"]
+    assert back["busy"] == "false" and "Loading questions" not in back["text"] and "more" in back["actions"]
+    assert [call["name"] for call in got["calls"]] == ["list_questions", "get_question"]  # the list shown is reused
+    assert "A late page?" not in got["snaps"]["late"]["text"]
+
+
+def test_the_question_loading_view_has_a_way_back(live):
+    got = session([host_result(live["list"]), click("open"), snap("loading"), click("back"), snap("back"),
+                   reply(live["question"]), snap("late")])
+    assert "back" in got["snaps"]["loading"]["actions"] and "Loading question\u2026" in got["snaps"]["loading"]["text"]
+    for key in ("back", "late"):
+        assert "open" in got["snaps"][key]["actions"] and "Answers so far" not in got["snaps"][key]["text"]
+    assert [call["name"] for call in got["calls"]] == ["get_question"]
+
+
+def test_a_failed_list_offers_retry_and_never_claims_it_is_empty(live):
+    got = session([advance(1500), rpc_error("Host is offline."), snap("failed"), click("retry"), reply(live["list"]),
+                   snap("retried")])
+    failed, retried = got["snaps"]["failed"], got["snaps"]["retried"]
+    assert "Host is offline." in failed["texts"] and "retry" in failed["actions"]
+    assert "No open questions" not in failed["text"] and "No questions" not in failed["text"]
+    assert live["list"]["questions"][0]["prompt"] in retried["texts"] and "retry" not in retried["actions"]
+    assert got["calls"] == [{"name": "list_questions", "arguments": {"status": "open"}}] * 2
+
+
+def test_after_an_answer_back_refreshes_the_list_and_the_older_answer_says_so(live):
+    question = dict(answered(live["question"]), caller_identity_basis="oauth")
+    got = session([host_result(live["list"]), click("open"), reply(question), *drafted(question), click("confirm"),
+                   reply(RECEIPT), snap("done"), click("back"), snap("back")])
+    done = got["snaps"]["done"]
+    assert "Your earlier answer (before this submission)" in done["texts"] and "Your latest answer" not in done["texts"]
+    assert [call["name"] for call in got["calls"]] == ["get_question", "answer_question", "list_questions"]
+    assert got["snaps"]["back"]["busy"] == "true"
+
+
+def test_a_replayed_host_result_never_replaces_a_draft_or_a_receipt(live):
+    question = oauth(live)
+    replayed = dict(question, prompt="A replayed prompt?")
+    choice = question["choices"][1]["id"]
+    got = session([
+        {"op": "input", "arguments": {"question_id": QID}}, host_result(question),
+        {"op": "choose", "value": choice}, {"op": "type", "id": "explanation", "value": EXPLANATION},
+        {"op": "input", "arguments": {"question_id": "q_other"}}, host_result(replayed), snap("draft"),
+        click("review"), click("confirm"), reply(RECEIPT), host_result(replayed), snap("receipt"),
+    ])
+    draft, receipt = got["snaps"]["draft"], got["snaps"]["receipt"]
+    assert draft["fields"]["explanation"] == EXPLANATION and draft["checked"] == [choice]
+    assert "A replayed prompt?" not in draft["text"] + receipt["text"]
+    assert "Answer accepted" in receipt["text"]
+
+
+def test_a_late_initial_result_never_replaces_where_the_user_went(live):
+    got = session([advance(1500), reply(live["list"]), click("open"), reply(live["question"]),
+                   host_result({"questions": []}), snap("detail")])
+    assert "Answers so far" in got["snaps"]["detail"]["text"]
+
+
+def test_the_initial_result_takes_over_from_the_fallback_list(live):
+    got = session([advance(1500), host_result(live["question"]), snap("shown"), reply(live["list"], call=0),
+                   snap("after"), click("back")])
+    for key in ("shown", "after"):
+        assert "Answers so far" in got["snaps"][key]["text"]
+    # The fallback load it overtook is read again on the way back.
+    assert got["calls"] == [{"name": "list_questions", "arguments": {"status": "open"}}] * 2
+
+
+# --- Hosts: protocol, capabilities, context -----------------------------------------------------------------------
+
+def test_a_host_without_server_tools_gets_a_display_only_view(live):
+    display = {**INIT, "hostCapabilities": {}}
+    listing = session([advance(5000), snap("idle"), host_result(live["list"]), snap("list")], initResult=display)
+    detail = session([host_result(oauth(live)), snap("detail"), advance(120_000)], initResult=display)
+    idle, shown_list, shown_detail = listing["snaps"]["idle"], listing["snaps"]["list"], detail["snaps"]["detail"]
+    for snapshot in (idle, shown_list, shown_detail):
+        assert DISPLAY_ONLY in snapshot["texts"]
+        assert not {"status", "open", "more", "retry", "back", "review", "edit-own"} & set(snapshot["actions"])
+        clean(snapshot)
+    assert live["list"]["questions"][0]["prompt"] in shown_list["texts"]
+    assert "Answering is unavailable in this host." in shown_detail["texts"]
+    assert listing["calls"] == [] and detail["calls"] == []
+    assert {"method": "ui/notifications/initialized", "jsonrpc": "2.0", "params": {}} in listing["messages"]
+
+
+@pytest.mark.parametrize("version", ["2025-11-21", None])
+def test_a_host_on_another_apps_protocol_is_refused(version):
+    init = {key: value for key, value in INIT.items() if key != "protocolVersion"}
+    if version:
+        init["protocolVersion"] = version
+    got = session([advance(5000), snap("fatal")], initResult=init)
+    expected = (f"it speaks MCP Apps protocol {version}, and this app needs 2026-01-26." if version
+                else "it named no MCP Apps protocol version.")
+    assert "The host did not start this app: " + expected in got["snaps"]["fatal"]["texts"]
+    assert not [m for m in got["messages"] if m.get("method") == "ui/notifications/initialized"]
+    assert got["calls"] == []
+
+
+def test_host_style_values_that_could_load_an_image_are_dropped():
+    variables = {
+        "--color-background-primary": "image-set(\"x.png\" 1x)", "--color-background-secondary": "-webkit-image-set(x 1x)",
+        "--color-text-primary": "IMAGE(\"x.png\")", "--color-text-secondary": "Cross-Fade(red, blue)",
+        "--color-border-primary": "src(\"x.png\")", "--color-ring-primary": "URL (x)", "--font-sans": "system-ui",
+    }
+    got = session([snap("styled")], hostContext={"theme": "light", "styles": {"variables": variables}})
+    assert got["snaps"]["styled"]["styleProps"] == {"--font-sans": "system-ui"}
+
+
+def test_a_fixed_container_size_is_cleared_when_the_host_makes_it_flexible():
+    changed = {"jsonrpc": "2.0", "method": "ui/notifications/host-context-changed",
+               "params": {"containerDimensions": {"maxHeight": 600}}}
+    got = session([snap("fixed"), {"op": "notify", "message": changed}, snap("flexible")],
+                  hostContext={"theme": "light", "containerDimensions": {"height": 400, "width": 300}})
+    assert got["snaps"]["fixed"]["sizing"] == {"height": "100vh", "width": "100vw", "maxHeight": "", "maxWidth": ""}
+    assert got["snaps"]["flexible"]["sizing"] == {"height": "", "width": "", "maxHeight": "600px", "maxWidth": ""}
+
+
+def test_prototype_names_from_the_warehouse_render_as_plain_text(live):
+    item = dict(live["list"]["questions"][0], status="toString", runtime_state="constructor")
+    question = answered(live["question"])
+    question["runtime_state"] = "__proto__"
+    question["prior_answers"][0]["identity_basis"] = "hasOwnProperty"
+    next(m for m in question["evidence"]["metrics"] if m["id"] == "late")["reason"] = "valueOf"
+    listed = session([host_result({"questions": [item]}), snap("list")])["snaps"]["list"]
+    detail = shown(question)
+    assert {"toString", "constructor"} <= set(listed["texts"])
+    assert {"__proto__", "hasOwnProperty"} <= set(detail["texts"])
+    assert "This evidence is unavailable right now: it could not be run." in detail["texts"]
+    for text in listed["texts"] + detail["texts"]:
+        assert "native code" not in text and "[object" not in text
+
+
+def test_status_messages_go_to_a_dedicated_live_region(live):
+    html = _app()
+    assert re.search(r"<main[^>]*>", html).group(0) == '<main id="app">'  # the whole view is not a live region
+    assert html.count('<p id="live-status" class="sr-only" role="status" aria-live="polite"></p>') == 1
+    snapshot = session([host_result(live["list"]), snap("list")])["snaps"]["list"]
+    count = len(live["list"]["questions"])
+    assert snapshot["live"] == f"{count} {'question' if count == 1 else 'questions'} shown."
+    assert not [name for tag, name, _ in snapshot["attributes"] if tag == "main" and name == "aria-live"]

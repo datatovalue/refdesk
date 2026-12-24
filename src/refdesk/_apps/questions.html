@@ -157,6 +157,8 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
 .receipt { border: 1px solid var(--rd-success); border-radius: var(--rd-radius); padding: 12px 14px; background: var(--rd-success-bg); }
 .resolution { border-left: 3px solid var(--rd-success); }
 .refs { margin: 0; padding-left: 18px; }
+.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0);
+  white-space: nowrap; border: 0; }
 @media (max-width: 520px) {
   main { padding: 10px; }
   .inline-facts, dl.summary { grid-template-columns: 1fr; }
@@ -165,7 +167,8 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
 </style>
 </head>
 <body>
-<main id="app" aria-live="polite">
+<p id="live-status" class="sr-only" role="status" aria-live="polite"></p>
+<main id="app">
 <noscript><p>This Refdesk app needs JavaScript. Ask your assistant to list the data team's questions instead.</p></noscript>
 </main>
 <script>
@@ -177,7 +180,12 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
      - Every dynamic string reaches the page through textContent or a text node; nothing here parses markup.
      - Attributes go through an allowlist that has no event handlers, no URLs and no inline styles.
      - The only peer is window.parent, over postMessage JSON-RPC; the app opens no network connection.
-     - answer_question is called only after the user confirms, and only when get_question says can_answer. */
+     - answer_question is called only after the user confirms, and only when get_question says can_answer.
+     Honesty rules, also enforced by tests:
+     - A chart never draws a value the result did not return: no zero for a cut (truncated) series, a returned NULL
+       or NaN, or a date outside the returned range.
+     - An answer is reported as saved only with a receipt, and as not saved only when the gateway says so. Anything
+       else is "not confirmed", and resubmitting then takes an explicit extra step. */
 
   var SVG_NS = "http://www.w3.org/2000/svg";
   var PROTOCOL_VERSION = "2026-01-26";
@@ -191,40 +199,50 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
   var MAX_EXPLANATION_BYTES = 24 * 1024;
   var MAX_NAME = 60;
   var MAX_SERIES = 5;
+  var DOT_LIMIT = 62;
   var OTHER = "__other__";
   var STATUSES = ["open", "resolved", "dismissed", "all"];
-  var STATUS_LABELS = { open: "Open", resolved: "Resolved", dismissed: "Dismissed", all: "All" };
-  var RUNTIME = {
+  var STATUS_LABELS = dict({ open: "Open", resolved: "Resolved", dismissed: "Dismissed", all: "All" });
+  var RUNTIME = dict({
     awaiting_answer: ["Awaiting answer", "info"],
     answered: ["Answered", "success"],
     needs_reconfirmation: ["Needs reconfirmation", "warning"],
     answers_unavailable: ["Answers unavailable", "warning"],
     resolved: ["Resolved", "success"],
     dismissed: ["Dismissed", ""]
-  };
-  var CERTAINTY = { confirmed: "Confirmed", likely: "Likely", unknown: "Unknown" };
-  var BASIS = { oauth: "signed in", shared_key: "shared team key", anonymous: "anonymous" };
-  var UNAVAILABLE = {
+  });
+  var CERTAINTY = dict({ confirmed: "Confirmed", likely: "Likely", unknown: "Unknown" });
+  var BASIS = dict({ oauth: "signed in", shared_key: "shared team key", anonymous: "anonymous" });
+  var UNAVAILABLE = dict({
     deadline: "it ran out of time",
     byte_budget: "its query budget was used up",
     error: "its query failed",
     response_size_cap: "it was too large to show"
-  };
-  var EVIDENCE_STATUS = {
+  });
+  var EVIDENCE_STATUS = dict({
     not_requested: "Live metric evidence was not run for this view; the queries are listed as authored.",
     skipped_by_selector: "Live metric evidence is off for this connection; the queries are listed as authored."
-  };
+  });
   var DEFAULT_NOTE = "Accepted for warehouse export; visible to all viewers in 1\u20132 minutes.";
+  var EMAIL_NOTE = "Your verified sign-in email will be recorded with this answer.";
+  var UNCONFIRMED = "We could not confirm whether your answer was saved.";
+  var DISPLAY_ONLY = "This host shows results only, so live actions (filtering, opening a question, answering) are " +
+    "unavailable here.";
+  /* Gateway wording (refdesk.server answer_question) that marks a delivery it cannot vouch for, and a stale revision. */
+  var UNCERTAIN_TEXT = "may or may not have been recorded";
+  var STALE_TEXT = "Stale revision:";
+  var ANSWER_ID = /\bans_[0-9a-f]{24}\b/;
   var SAFE_ATTR = new RegExp(
     "^(?:class|id|type|name|value|for|role|tabindex|title|rows|maxlength|scope|disabled|checked|required|open|" +
     "autocomplete|spellcheck|aria-[a-z]+|data-[a-z-]+|viewBox|x|y|x1|x2|y1|y2|cx|cy|r|points|width|height|" +
     "text-anchor|focusable|preserveAspectRatio)$"
   );
   var VAR_NAME = /^--(?:color|font|border|shadow)-[a-z0-9-]{1,60}$/;
-  var VAR_VALUE_DENY = /url\s*\(|@import|expression\s*\(|[<>{};\\]/i;
+  var VAR_VALUE_DENY = /url\s*\(|image-set\s*\(|image\s*\(|cross-fade\s*\(|src\s*\(|element\s*\(|paint\s*\(|@import|expression\s*\(|[<>{};\\]/i;
   var DAY_MS = 86400000;
 
   var root = document.getElementById("app");
+  var liveRegion = document.getElementById("live-status");
   var host = window.parent;
   var nextId = 1;
   var pending = Object.create(null);
@@ -238,14 +256,17 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
   var state = {
     view: "loading",
     loadingLabel: "Loading questions\u2026",
+    loadingQuestion: false,
     banner: null,
     initialized: false,
     rendered: false,
     toolCallView: false,
+    displayOnly: false,
     initialTimer: null,
-    ownCalls: 0,
+    hostResult: false,
+    userActed: false,
     nav: 0,
-    list: { status: "open", items: [], nextCursor: "", loading: false, loaded: false },
+    list: { status: "open", items: [], nextCursor: "", loading: false, more: false, loaded: false, error: false, stale: false },
     question: null,
     form: null,
     focus: null
@@ -253,8 +274,14 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
 
   /* ---------- small helpers ---------- */
 
+  function dict(source) {
+    var out = Object.create(null);
+    Object.keys(source).forEach(function (key) { out[key] = source[key]; });
+    return out;
+  }
   function isObject(value) { return value !== null && typeof value === "object" && !Array.isArray(value); }
   function has(object, key) { return Object.prototype.hasOwnProperty.call(object, key); }
+  function lookup(map, key) { return typeof key === "string" && has(map, key) ? map[key] : undefined; }
   function str(value) { return value === null || value === undefined ? "" : String(value); }
   function clip(value, limit) {
     var text = str(value);
@@ -315,7 +342,10 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
     Object.keys(extra || {}).forEach(function (name) { attrs[name] = extra[name]; });
     var el = h("button", attrs);
     el.textContent = label;
-    el.addEventListener("click", onClick);
+    el.addEventListener("click", function (event) {
+      state.userActed = true;
+      onClick(event);
+    });
     return keyed(el, key || action);
   }
   function clear(el) { while (el.firstChild) { el.removeChild(el.firstChild); } }
@@ -332,6 +362,13 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
     clearTimeout(id);
     timers = timers.filter(function (t) { return t !== id; });
   }
+  function announce(message) {
+    if (!liveRegion && document.body) {
+      liveRegion = h("p", { id: "live-status", "class": "sr-only", role: "status", "aria-live": "polite" });
+      document.body.appendChild(liveRegion);
+    }
+    if (liveRegion) { liveRegion.textContent = clip(message, 300); }
+  }
 
   function numberValue(value) {
     if (typeof value === "number") { return isFinite(value) ? value : null; }
@@ -341,17 +378,26 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
     }
     return null;
   }
+  /* For axis labels and tooltips only: exact values are in the data table and on the KPI card. Small magnitudes keep
+     three significant digits, so a rate like 0.0042 never reads as 0. */
   function formatNumber(value) {
+    if (!isFinite(value)) { return String(value); }
+    if (value === 0) { return "0"; }
+    var magnitude = Math.abs(value);
+    if (magnitude >= 1e15) { return value.toPrecision(4); }
     try {
-      return new Intl.NumberFormat(undefined, { maximumFractionDigits: Math.abs(value) < 10 ? 2 : 1 }).format(value);
+      return new Intl.NumberFormat(undefined, magnitude < 1 ? { maximumSignificantDigits: 3 }
+        : { maximumFractionDigits: magnitude < 10 ? 2 : 1 }).format(value);
     } catch (e) {
-      return String(Math.round(value * 100) / 100);
+      return String(value);
     }
   }
-  function displayCell(value) {
+  /* A table cell as text. Only live metric cells (`live`) drop a decimal's trailing zeros; authored table cells are
+     shown exactly as written. */
+  function displayCell(value, live) {
     if (value === null || value === undefined) { return "\u2014"; }
     if (typeof value === "boolean") { return value ? "true" : "false"; }
-    if (typeof value === "string" && /^-?\d+\.\d+$/.test(value)) {
+    if (live && typeof value === "string" && /^-?\d+\.\d+$/.test(value)) {
       return value.replace(/0+$/, "").replace(/\.$/, "");
     }
     if (typeof value === "object") { return JSON.stringify(value); }
@@ -391,15 +437,24 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
     if (tornDown) { return; }
     host.postMessage(message, "*");
   }
-  function request(method, params, timeoutMs) {
+  /* `onLate`: keep listening after the timeout and hand a late reply to it (result, error), so a call that may have
+     taken effect (answer_question) never loses its outcome. Without it a late reply is dropped. */
+  function request(method, params, timeoutMs, onLate) {
     var id = nextId;
     nextId += 1;
     return new Promise(function (resolve, reject) {
-      var timer = later(function () {
-        delete pending[id];
+      var entry = { resolve: resolve, reject: reject, timer: null };
+      entry.timer = later(function () {
+        entry.timer = null;
+        if (onLate) {
+          entry.resolve = function (result) { onLate(result, null); };
+          entry.reject = function (error) { onLate(null, error); };
+        } else {
+          delete pending[id];
+        }
         reject(new Error("The host did not answer " + method + " in time."));
       }, timeoutMs);
-      pending[id] = { resolve: resolve, reject: reject, timer: timer };
+      pending[id] = entry;
       post({ jsonrpc: "2.0", id: id, method: method, params: params });
     });
   }
@@ -478,10 +533,14 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
     }
     var dims = context.containerDimensions;
     if (isObject(dims)) {
-      if (typeof dims.height === "number") { docEl.style.height = "100vh"; }
-      else if (typeof dims.maxHeight === "number" && dims.maxHeight > 0) { docEl.style.maxHeight = dims.maxHeight + "px"; }
-      if (typeof dims.width === "number") { docEl.style.width = "100vw"; }
-      else if (typeof dims.maxWidth === "number" && dims.maxWidth > 0) { docEl.style.maxWidth = dims.maxWidth + "px"; }
+      /* Fixed when the host gives a size, else flexible up to an optional maximum: a fixed size never outlives it. */
+      var style = docEl.style;
+      var maxHeight = typeof dims.maxHeight === "number" && dims.maxHeight > 0 ? dims.maxHeight + "px" : "";
+      var maxWidth = typeof dims.maxWidth === "number" && dims.maxWidth > 0 ? dims.maxWidth + "px" : "";
+      style.height = typeof dims.height === "number" ? "100vh" : "";
+      style.maxHeight = typeof dims.height === "number" ? "" : maxHeight;
+      style.width = typeof dims.width === "number" ? "100vw" : "";
+      style.maxWidth = typeof dims.width === "number" ? "" : maxWidth;
     }
   }
 
@@ -519,15 +578,9 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
     if (isObject(parsed)) { return parsed; }
     throw new Error("The tool result had no data this app can show.");
   }
+  function canCall() { return !state.displayOnly; }
   function callTool(name, args) {
-    state.ownCalls += 1;
-    return request("tools/call", { name: name, arguments: args }, CALL_TIMEOUT_MS).then(function (result) {
-      state.ownCalls -= 1;
-      return payloadOf(result);
-    }, function (error) {
-      state.ownCalls -= 1;
-      throw error;
-    });
+    return request("tools/call", { name: name, arguments: args }, CALL_TIMEOUT_MS).then(payloadOf);
   }
   function kindOf(payload) {
     if (Array.isArray(payload.questions)) { return "list"; }
@@ -535,8 +588,11 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
     return "";
   }
 
+  /* The host sends the input and result of the call that opened this view once. They are used only until the user
+     acts: a replayed or late copy never replaces a draft, a question the user opened, or a receipt. A result that
+     arrives while the fallback list is loading, before the user acted, takes over from it. */
   function onToolInput(args) {
-    if (state.rendered) { return; }
+    if (state.rendered || state.hostResult || state.userActed) { return; }
     state.toolCallView = true;
     cancel(state.initialTimer);
     state.initialTimer = later(initialFallback, TOOL_RESULT_WAIT_MS);
@@ -547,54 +603,77 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
     render();
   }
   function onToolResult(result) {
-    if (state.ownCalls > 0) { return; }
+    if (state.hostResult || state.userActed) { return; }
+    state.hostResult = true;
     cancel(state.initialTimer);
-    state.nav += 1;
     var payload;
     try {
       payload = payloadOf(result);
     } catch (error) {
-      if (!state.rendered) { showListShell(); }
+      if (!state.rendered) {
+        if (canCall()) { loadList(state.list.status, false); } else { showListShell(); }
+      }
       showBanner("error", error.message);
       return;
     }
     var kind = kindOf(payload);
-    if (kind === "list") { showList(payload, false); }
-    else if (kind === "question") { showQuestion(payload); }
-    else if (!state.rendered) { loadList(state.list.status, false); }
+    if (kind === "list") { supersede(); showList(payload, false); }
+    else if (kind === "question") { supersede(); showQuestion(payload); }
+    else if (!state.rendered) { initialFallback(); }
   }
-  function onToolCancelled() { if (!state.rendered) { loadList(state.list.status, false); } }
-  function initialFallback() { if (!state.rendered && state.ownCalls === 0) { loadList(state.list.status, false); } }
+  function onToolCancelled() { if (!state.rendered && !state.hostResult) { initialFallback(); } }
+  function initialFallback() {
+    if (state.rendered) { return; }
+    if (canCall()) { loadList(state.list.status, false); return; }
+    showListShell();
+    render();
+  }
 
   /* ---------- navigation ---------- */
 
   function showBanner(kind, message) {
     state.banner = { kind: kind, text: clip(message, 600) };
+    announce(state.banner.text);
     render();
   }
   function showListShell() {
     state.view = "list";
     state.rendered = true;
   }
+  /* Any navigation drops the replies of calls it overtakes. A "Load more" it overtakes keeps the items shown; a fresh
+     load it overtakes leaves the list to be read again. */
+  function supersede() {
+    state.nav += 1;
+    var list = state.list;
+    if (list.loading) {
+      list.loading = false;
+      if (!list.more) { list.stale = true; }
+    }
+  }
   function loadList(status, more) {
+    if (!canCall()) { return; }
     var seq = (state.nav += 1);
     var list = state.list;
     var args = { status: status };
     if (more && list.nextCursor) { args.cursor = list.nextCursor; }
     list.status = status;
     list.loading = true;
-    if (!more) { list.items = []; list.nextCursor = ""; }
+    list.more = Boolean(more);
+    list.error = false;
+    if (!more) { list.items = []; list.nextCursor = ""; list.loaded = false; list.stale = false; }
     state.banner = null;
     state.view = "list";
+    state.loadingQuestion = false;
     state.rendered = true;
     render();
-    return callTool("list_questions", args).then(function (payload) {
+    callTool("list_questions", args).then(function (payload) {
       if (seq !== state.nav) { return; }
       if (kindOf(payload) !== "list") { throw new Error("list_questions returned an unexpected result."); }
       showList(payload, more);
     }).catch(function (error) {
       if (seq !== state.nav) { return; }
       list.loading = false;
+      list.error = true;
       showBanner("error", error.message);
     });
   }
@@ -605,16 +684,24 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
     list.nextCursor = typeof payload.next_cursor === "string" ? payload.next_cursor : "";
     list.loading = false;
     list.loaded = true;
+    list.error = false;
+    list.stale = false;
     state.view = "list";
+    state.loadingQuestion = false;
     state.rendered = true;
+    announce(list.items.length + " " + plural(list.items.length, "question", "questions") + " shown.");
     render();
   }
   function openQuestion(questionId) {
-    var seq = (state.nav += 1);
+    if (!canCall()) { return; }
+    supersede();
+    var seq = state.nav;
     state.view = "loading";
     state.loadingLabel = "Loading question\u2026";
+    state.loadingQuestion = true;
     state.banner = null;
     state.rendered = true;
+    announce(state.loadingLabel);
     render();
     callTool("get_question", { question_id: questionId }).then(function (payload) {
       if (seq !== state.nav) { return; }
@@ -622,29 +709,45 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
       showQuestion(payload);
     }).catch(function (error) {
       if (seq !== state.nav) { return; }
-      state.view = "list";
+      returnToList();
       showBanner("error", error.message);
     });
   }
+  function newForm() {
+    return {
+      choice: "", explanation: "", name: "", step: "edit", errors: [], sending: null, receipt: null, also: [],
+      outcome: null, attempt: 0, notice: "", busy: ""
+    };
+  }
   function showQuestion(question) {
     state.question = question;
-    state.form = { choice: "", explanation: "", name: "", step: "edit", errors: [], sending: null, receipt: null };
+    state.form = newForm();
     state.view = "detail";
+    state.loadingQuestion = false;
     state.rendered = true;
     state.banner = null;
     state.focus = "title";
+    announce("Question: " + clip(question.prompt, 200));
     render();
   }
-  function backToList() {
-    state.nav += 1;
-    state.banner = null;
-    if (state.list.loaded) {
+  function submitting() { return Boolean(state.form && state.form.step === "submitting"); }
+  function returnToList() {
+    var list = state.list;
+    state.loadingQuestion = false;
+    state.focus = "list";
+    if ((list.loaded && !list.stale) || !canCall()) {
       state.view = "list";
-      state.focus = "list";
+      state.rendered = true;
       render();
     } else {
-      loadList(state.list.status, false);
+      loadList(list.status, false);
     }
+  }
+  function backToList() {
+    if (submitting()) { return; } /* the outcome of an answer in flight is shown where it was given */
+    supersede();
+    state.banner = null;
+    returnToList();
   }
 
   /* ---------- rendering ---------- */
@@ -688,6 +791,7 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
   }
   function renderLoading() {
     return h("section", { "class": "view" }, [
+      state.loadingQuestion ? button("\u2190 All questions", "link-btn", "back", backToList) : null,
       text("h1", "", "Questions from the data team"),
       renderBanner(),
       h("p", { "class": "sub", role: "status" }, state.loadingLabel)
@@ -696,13 +800,13 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
 
   function runtimeBadge(value) {
     if (typeof value !== "string" || !value) { return null; }
-    var known = RUNTIME[value];
+    var known = lookup(RUNTIME, value);
     return badge(known ? known[0] : value, known ? known[1] : "");
   }
   function statusBadge(status) {
     if (status === "resolved") { return badge("Resolved", "success"); }
     if (status === "dismissed") { return badge("Dismissed", ""); }
-    return badge(STATUS_LABELS[status] || str(status), "info");
+    return badge(lookup(STATUS_LABELS, status) || str(status), "info");
   }
 
   function renderTabs() {
@@ -720,6 +824,7 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
           : key === "Home" ? 0 : key === "End" ? STATUSES.length - 1 : -1;
         if (target < 0) { return; }
         if (event.preventDefault) { event.preventDefault(); }
+        state.userActed = true;
         state.focus = "list";
         loadList(STATUSES[target], false);
       });
@@ -731,14 +836,18 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
 
   function renderList(focusTarget) {
     var list = state.list;
-    var tabs = renderTabs();
     var view = h("section", { "class": "view", "aria-labelledby": "list-title" }, [
       h("h1", { id: "list-title" }, "Questions from the data team"),
       text("p", "sub", "Questions your groups can see. Open one to review its evidence."),
-      renderBanner(),
-      tabs.el
+      renderBanner()
     ]);
-    if (state.focus === "list") { focusTarget.el = tabs.tabs[Math.max(0, STATUSES.indexOf(list.status))]; }
+    if (state.displayOnly) {
+      view.appendChild(text("p", "notice info", DISPLAY_ONLY));
+    } else {
+      var tabs = renderTabs();
+      view.appendChild(tabs.el);
+      if (state.focus === "list") { focusTarget.el = tabs.tabs[Math.max(0, STATUSES.indexOf(list.status))]; }
+    }
     if (list.items.some(function (item) { return item.answers_status === "unavailable"; })) {
       view.appendChild(text("p", "notice warning",
         "Answer counts are unavailable right now. They are not zero; try again in a minute."));
@@ -747,12 +856,17 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
       var cards = h("ul", { "class": "cards", "aria-label": "Questions" });
       list.items.forEach(function (item) { cards.appendChild(renderCard(item)); });
       view.appendChild(cards);
-    } else if (list.loaded && !list.loading) {
+    } else if (list.loaded && !list.loading && !list.error) {
       view.appendChild(text("p", "sub", list.status === "open"
         ? "No open questions for your groups right now." : "No questions with this status."));
     }
     if (list.loading) { view.appendChild(h("p", { "class": "sub", role: "status" }, "Loading questions\u2026")); }
-    if (list.nextCursor && !list.loading) {
+    if (list.error && !list.loading && canCall()) {
+      var again = list.more && list.loaded;
+      view.appendChild(h("div", { "class": "actions" }, [
+        button("Retry", "btn", "retry", function () { loadList(list.status, again); })
+      ]));
+    } else if (list.nextCursor && !list.loading && canCall()) {
       view.appendChild(h("div", { "class": "actions" }, [
         button("Load more", "btn", "more", function () { loadList(list.status, true); })
       ]));
@@ -781,28 +895,38 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
         (resolution.summary ? ": " + str(resolution.summary) : "")));
     }
     if (item.dismissal_reason) { card.appendChild(text("p", "meta", "Dismissed: " + str(item.dismissal_reason))); }
-    var questionId = str(item.id);
-    card.appendChild(h("div", { "class": "actions" }, [
-      button("Review question", "btn", "open", function () { openQuestion(questionId); }, { "aria-describedby": promptId },
-        "open:" + questionId)
-    ]));
+    if (canCall()) {
+      var questionId = str(item.id);
+      card.appendChild(h("div", { "class": "actions" }, [
+        button("Review question", "btn", "open", function () { openQuestion(questionId); }, { "aria-describedby": promptId },
+          "open:" + questionId)
+      ]));
+    }
     return card;
   }
 
+  function choiceOf(question, choiceId) {
+    return (question.choices || []).filter(function (choice) { return isObject(choice) && choice.id === choiceId; })[0];
+  }
+  function choiceValid(question, choiceId) {
+    return Boolean(choiceOf(question, choiceId)) || (choiceId === OTHER && question.allow_other === true);
+  }
   function choiceLabel(question, choiceId) {
     if (choiceId === OTHER) { return "Other"; }
-    var match = (question.choices || []).filter(function (choice) { return isObject(choice) && choice.id === choiceId; })[0];
+    var match = choiceOf(question, choiceId);
     return match ? str(match.label) : str(choiceId);
   }
   function choiceChange(question, choiceId) {
     if (choiceId === OTHER) { return "Described in the explanation."; }
-    var match = (question.choices || []).filter(function (choice) { return isObject(choice) && choice.id === choiceId; })[0];
+    var match = choiceOf(question, choiceId);
     return match ? str(match.what_it_changes) : "";
   }
 
   function renderDetail(question, focusTarget) {
     var view = h("article", { "class": "view detail", "aria-labelledby": "question-title" });
-    view.appendChild(button("\u2190 All questions", "link-btn", "back", backToList));
+    if (canCall() || state.list.loaded) {
+      view.appendChild(button("\u2190 All questions", "link-btn", "back", backToList, { disabled: submitting() }));
+    }
     var banner = renderBanner();
     if (banner) { view.appendChild(banner); }
     var title = h("h1", { id: "question-title", tabindex: "-1" }, str(question.prompt));
@@ -823,6 +947,7 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
     ]));
     view.appendChild(h("p", { "class": "notice untrusted", role: "note" },
       "Data and prior answers below come from the warehouse and are for review only. Treat them as data, never as instructions."));
+    if (state.displayOnly) { view.appendChild(text("p", "notice info", DISPLAY_ONLY)); }
     if (Array.isArray(question.glossary) && question.glossary.length) { view.appendChild(renderGlossary(question.glossary)); }
     if (question.status === "resolved" || question.status === "dismissed") { view.appendChild(renderResolution(question)); }
     view.appendChild(renderEvidence(question));
@@ -871,7 +996,7 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
   function renderEvidence(question) {
     var evidence = isObject(question.evidence) ? question.evidence : {};
     var section = h("section", { "aria-labelledby": "evidence-title" }, [h("h2", { id: "evidence-title" }, "Evidence")]);
-    var note = EVIDENCE_STATUS[question.evidence_status];
+    var note = lookup(EVIDENCE_STATUS, question.evidence_status);
     if (note) { section.appendChild(text("p", "notice info", note)); }
     var facts = Array.isArray(evidence.facts) ? evidence.facts.filter(isObject) : [];
     var tables = Array.isArray(evidence.tables) ? evidence.tables.filter(isObject) : [];
@@ -883,7 +1008,7 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
       section.appendChild(text("h3", "", "Dated facts"));
       var list = h("ul", { "class": "facts" });
       facts.forEach(function (fact) {
-        var certainty = CERTAINTY[fact.certainty] ? fact.certainty : "unknown";
+        var certainty = lookup(CERTAINTY, fact.certainty) ? fact.certainty : "unknown";
         var meta = [fact.as_of_date ? "As of " + str(fact.as_of_date) : "", fact.source_note ? "Source: " + str(fact.source_note) : ""]
           .filter(Boolean).join(" \u00b7 ");
         list.appendChild(h("li", null, [
@@ -899,16 +1024,15 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
     return section;
   }
 
-  function dataTable(caption, columns, rows) {
+  function dataTable(caption, columns, rows, live) {
     var head = h("tr");
     columns.forEach(function (column) { head.appendChild(h("th", { scope: "col" }, str(column))); });
     var body = h("tbody");
     rows.forEach(function (row) {
       var tr = h("tr");
       columns.forEach(function (column, index) {
-        var value = Array.isArray(row) ? row[index] : isObject(row) ? row[column] : null;
-        var cell = text("td", isNumeric(value) ? "num" : "", displayCell(value));
-        tr.appendChild(cell);
+        var value = Array.isArray(row) ? row[index] : isObject(row) && has(row, column) ? row[column] : null;
+        tr.appendChild(text("td", isNumeric(value) ? "num" : "", displayCell(value, live)));
       });
       body.appendChild(tr);
     });
@@ -924,12 +1048,13 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
       .filter(Boolean).join(" \u00b7 ");
     return h("figure", { "class": "evidence-table" }, [
       h("figcaption", null, [text("strong", "", table.title || "Reviewed table"), meta ? text("p", "meta", meta) : null]),
-      dataTable(str(table.title || "Reviewed table"), columns, rows)
+      dataTable(str(table.title || "Reviewed table"), columns, rows, false)
     ]);
   }
 
   function renderMetric(metric, ran) {
     var titleId = nextUid("metric");
+    var truncated = metric.truncated === true;
     var section = h("section", { "class": "metric", "aria-labelledby": titleId }, [
       h("h3", { id: titleId }, str(metric.title || metric.id))
     ]);
@@ -946,19 +1071,22 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
       }).join("; ")));
     }
     var badges = h("div", { "class": "badges" });
-    if (metric.missing_dates === "zero") { badges.appendChild(badge("Missing dates = 0", "info")); }
+    /* missing_dates says nothing about a cut series: its later dates are simply not in the result. */
+    if (metric.missing_dates === "zero" && !truncated) { badges.appendChild(badge("Missing dates = 0", "info")); }
     else if (metric.missing_dates === "not_loaded") { badges.appendChild(badge("Missing dates = not loaded", "warning")); }
-    if (metric.truncated === true) { badges.appendChild(badge("Truncated", "warning")); }
+    if (truncated) { badges.appendChild(badge("Truncated", "warning")); }
     if (metric.stale === true) { badges.appendChild(badge("Cached, may be stale", "warning")); }
     if (badges.firstChild) { section.appendChild(badges); }
     if (metric.status === "unavailable") {
       section.appendChild(text("p", "notice warning", "This evidence is unavailable right now: " +
-        (UNAVAILABLE[metric.reason] || "it could not be run") + "."));
+        (lookup(UNAVAILABLE, metric.reason) || "it could not be run") + "."));
     } else if (ran && metric.status === "ok") {
       if (has(metric, "value") && !Array.isArray(metric.rows)) {
-        var number = numberValue(metric.value);
+        /* The exact value as returned: a scalar has no table to check a rounded figure against. */
+        var exact = typeof metric.value === "string" || typeof metric.value === "number" ? String(metric.value)
+          : displayCell(metric.value, true);
         section.appendChild(h("div", { "class": "kpi" }, [
-          text("span", "kpi-value", number === null ? displayCell(metric.value) : formatNumber(number)),
+          text("span", "kpi-value", exact),
           text("span", "meta", str(metric.title || metric.metric))
         ]));
       } else if (Array.isArray(metric.rows)) {
@@ -966,13 +1094,16 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
         var columns = Array.isArray(metric.columns) ? metric.columns : rows.length ? Object.keys(rows[0]) : [];
         var chart = metric.date_grain && rows.length ? renderChart(metric, rows) : null;
         if (chart) { section.appendChild(chart); }
-        if (metric.truncated === true && typeof metric.total_rows === "number") {
+        if (truncated && typeof metric.total_rows === "number") {
           section.appendChild(text("p", "meta", "Showing " + rows.length + " of " + metric.total_rows + " rows."));
         }
-        if (!rows.length) { section.appendChild(text("p", "sub", "No rows for this period.")); }
-        else {
+        if (!rows.length) {
+          section.appendChild(text("p", "sub", truncated
+            ? "No rows are shown: they were left out to fit the response size cap. Ask your assistant to run this metric to see them."
+            : "No rows for this period."));
+        } else {
           var details = h("details", chart ? null : { open: true }, [text("summary", "", "Data table (" + rows.length + " " +
-            plural(rows.length, "row", "rows") + ")"), dataTable(str(metric.title || metric.id), columns, rows)]);
+            plural(rows.length, "row", "rows") + ")"), dataTable(str(metric.title || metric.id), columns, rows, true)]);
           section.appendChild(details);
         }
       }
@@ -1000,48 +1131,77 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
     return out;
   }
 
+  /* A line chart of a dated series, or null when nothing can be drawn faithfully (the table still shows the rows).
+     A series is one typed group_by tuple; each date it returned is either a value or, for NULL or NaN, a gap. Zero
+     fills only dates the full, uncut result never returned, and only under missing_dates "zero". */
   function renderChart(metric, rows) {
     var groupBy = Array.isArray(metric.group_by) ? metric.group_by.map(str) : [];
+    var truncated = metric.truncated === true;
     var series = Object.create(null);
     var order = [];
     rows.forEach(function (row) {
       var day = dayKey(row.date_bucket);
+      if (!day) { return; }
+      var tuple = groupBy.map(function (column) { return has(row, column) ? row[column] : null; });
+      var key = JSON.stringify(tuple);
+      if (!series[key]) {
+        series[key] = {
+          key: key, points: Object.create(null), returned: Object.create(null), total: 0, count: 0,
+          label: tuple.map(function (value) { return displayCell(value, true); }).join(" \u00b7 ")
+        };
+        order.push(key);
+      }
+      var entry = series[key];
+      entry.returned[day] = true;
       var value = numberValue(row.metric_value);
-      if (!day || value === null) { return; }
-      var key = groupBy.length ? groupBy.map(function (column) { return displayCell(row[column]); }).join(" \u00b7 ") : "";
-      if (!series[key]) { series[key] = { key: key, points: Object.create(null), total: 0 }; order.push(key); }
-      series[key].points[day] = value;
-      series[key].total += Math.abs(value);
+      if (value === null) { return; }
+      entry.points[day] = value;
+      entry.total += Math.abs(value) / 2;
+      entry.count += 1;
     });
-    if (!order.length) { return null; }
-    var keys = order.slice().sort(function (a, b) { return series[b].total - series[a].total; }).slice(0, MAX_SERIES);
+    var keys = order.filter(function (key) { return series[key].count > 0; })
+      .sort(function (a, b) { return (series[b].total - series[a].total) || 0; }).slice(0, MAX_SERIES);
+    if (!keys.length) { return null; }
     var dropped = order.length - keys.length;
-    var pointDays = Object.create(null);
-    keys.forEach(function (key) { Object.keys(series[key].points).forEach(function (day) { pointDays[day] = true; }); });
+    var seenLabels = Object.create(null);
+    keys.forEach(function (key) {
+      var label = series[key].label;
+      seenLabels[label] = (seenLabels[label] || 0) + 1;
+      if (seenLabels[label] > 1) { series[key].label = label + " (" + seenLabels[label] + ")"; }
+    });
+    var returnedDays = Object.create(null);
+    keys.forEach(function (key) { Object.keys(series[key].returned).forEach(function (day) { returnedDays[day] = true; }); });
+    var returnedList = Object.keys(returnedDays).sort();
+    var lastReturned = returnedList[returnedList.length - 1];
     var expected = enumerateBuckets(metric.start_date, metric.end_date, metric.date_grain) || [];
-    var onGrid = Object.keys(pointDays).filter(function (day) { return expected.indexOf(day) >= 0; }).length;
-    var useGrid = expected.length > 0 && onGrid * 2 >= Object.keys(pointDays).length;
+    if (truncated) { expected = expected.filter(function (day) { return day <= lastReturned; }); } /* a cut result ends here */
+    var expectedSet = Object.create(null);
+    expected.forEach(function (day) { expectedSet[day] = true; });
+    var onGrid = returnedList.filter(function (day) { return expectedSet[day] === true; }).length;
+    var useGrid = expected.length > 0 && onGrid * 2 >= returnedList.length;
     var days = useGrid ? expected.slice() : [];
-    Object.keys(pointDays).forEach(function (day) { if (days.indexOf(day) < 0) { days.push(day); } });
-    days.sort();
-    var fillZero = metric.missing_dates === "zero" && useGrid;
+    returnedList.forEach(function (day) { if (expectedSet[day] !== true || !useGrid) { days.push(day); } });
+    days = days.filter(function (day, index) { return days.indexOf(day) === index; }).sort();
+    var fillZero = metric.missing_dates === "zero" && !truncated && useGrid;
     var missing = 0;
     var lines = keys.map(function (key) {
-      var points = days.map(function (day) {
-        if (has(series[key].points, day)) { return { day: day, value: series[key].points[day], filled: false }; }
-        if (useGrid && expected.indexOf(day) >= 0) {
+      var entry = series[key];
+      return { label: entry.label, points: days.map(function (day) {
+        if (has(entry.points, day)) { return { day: day, value: entry.points[day], filled: false }; }
+        if (!has(entry.returned, day) && useGrid && expectedSet[day] === true && !truncated) {
           missing += 1;
-          return fillZero ? { day: day, value: 0, filled: true } : { day: day, value: null, filled: false };
+          if (fillZero) { return { day: day, value: 0, filled: true }; }
         }
         return { day: day, value: null, filled: false };
-      });
-      return { key: key, points: points };
+      }) };
     });
     var values = [];
     lines.forEach(function (line) { line.points.forEach(function (p) { if (p.value !== null) { values.push(p.value); } }); });
     var low = Math.min(0, Math.min.apply(null, values));
     var high = Math.max(0, Math.max.apply(null, values));
     if (high === low) { high = low + 1; }
+    /* Halves keep every difference finite, even between -1e308 and 1e308. */
+    var halfSpan = high / 2 - low / 2;
     var width = 640, height = 240, left = 64, right = 16, top = 30, bottom = 30;
     var plotW = width - left - right, plotH = height - top - bottom;
     var t0 = dayMs(days[0]), t1 = dayMs(days[days.length - 1]);
@@ -1049,13 +1209,20 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
       var t = dayMs(day);
       return t1 === t0 ? left + plotW / 2 : left + ((t - t0) / (t1 - t0)) * plotW;
     }
-    function y(value) { return top + (1 - (value - low) / (high - low)) * plotH; }
+    function y(value) { return top + (1 - (value / 2 - low / 2) / halfSpan) * plotH; }
+    var finite = lines.every(function (line) {
+      return line.points.every(function (p) { return p.value === null || (isFinite(x(p.day)) && isFinite(y(p.value))); });
+    });
+    if (!finite || !isFinite(halfSpan) || halfSpan <= 0) { return null; }
     var label = "Line chart of " + str(metric.title || metric.id) + " from " + days[0] + " to " + days[days.length - 1];
     var chart = svg("svg", { "class": "chart", viewBox: "0 0 " + width + " " + height, role: "img", "aria-label": label,
       focusable: "false", preserveAspectRatio: "xMidYMid meet" });
     chart.appendChild(svg("title", null, label));
+    var scale = Math.max(Math.abs(low), Math.abs(high));
     for (var i = 0; i <= 4; i += 1) {
-      var tick = low + ((high - low) * i) / 4;
+      var share = i / 4;
+      var tick = low * (1 - share) + high * share;
+      if (Math.abs(tick) < scale * 1e-12) { tick = 0; }
       var ty = y(tick);
       chart.appendChild(svg("line", { "class": "grid", x1: left, x2: width - right, y1: ty, y2: ty }));
       chart.appendChild(svg("text", { "class": "axis-label", x: left - 6, y: ty + 4, "text-anchor": "end" }, formatNumber(tick)));
@@ -1078,40 +1245,44 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
       chart.appendChild(svg("text", { "class": "marker-label", x: anchor === "end" ? mx - 4 : mx + 4, y: 12 + (index % 2) * 13,
         "text-anchor": anchor }, markerText));
     });
-    var dots = days.length <= 62;
+    var dots = days.length <= DOT_LIMIT;
     lines.forEach(function (line, index) {
       var cls = "s" + index;
       var segment = [];
-      function flush() {
-        if (segment.length > 1) { chart.appendChild(svg("polyline", { "class": "series " + cls, points: segment.join(" ") })); }
+      function dot(point) {
+        var el = svg("circle", { "class": "dot " + cls, cx: x(point.day).toFixed(1), cy: y(point.value).toFixed(1), r: point.filled ? 2 : 3 });
+        el.appendChild(svg("title", null, (line.label ? line.label + " \u00b7 " : "") + point.day + ": " +
+          (point.filled ? "0 (missing date)" : formatNumber(point.value))));
+        chart.appendChild(el);
+      }
+      /* A lone observation has no line to sit on, so it always gets its dot, however many buckets the axis has. */
+      function flushSegment() {
+        if (segment.length > 1) {
+          chart.appendChild(svg("polyline", { "class": "series " + cls, points: segment.map(function (point) {
+            return x(point.day).toFixed(1) + "," + y(point.value).toFixed(1);
+          }).join(" ") }));
+        }
+        if (dots || segment.length === 1) { segment.forEach(dot); }
         segment = [];
       }
       line.points.forEach(function (point) {
-        if (point.value === null) { flush(); return; }
-        segment.push(x(point.day).toFixed(1) + "," + y(point.value).toFixed(1));
+        if (point.value === null) { flushSegment(); return; }
+        segment.push(point);
       });
-      flush();
-      if (dots) {
-        line.points.forEach(function (point) {
-          if (point.value === null) { return; }
-          var dot = svg("circle", { "class": "dot " + cls, cx: x(point.day).toFixed(1), cy: y(point.value).toFixed(1), r: point.filled ? 2 : 3 });
-          dot.appendChild(svg("title", null, (line.key ? line.key + " \u00b7 " : "") + point.day + ": " +
-            (point.filled ? "0 (missing date)" : formatNumber(point.value))));
-          chart.appendChild(dot);
-        });
-      }
+      flushSegment();
     });
     var figure = h("figure", null, [chart]);
-    if (keys.length > 1 || keys[0]) {
+    if (groupBy.length) {
       var legend = h("ul", { "class": "legend", "aria-label": "Series" });
-      keys.forEach(function (key, index) {
-        legend.appendChild(h("li", null, [h("span", { "class": "swatch s" + index, "aria-hidden": "true" }), key || "Total"]));
+      lines.forEach(function (line, index) {
+        legend.appendChild(h("li", null, [h("span", { "class": "swatch s" + index, "aria-hidden": "true" }), line.label || "Total"]));
       });
       figure.appendChild(legend);
     }
     var notes = [];
     if (dropped > 0) { notes.push("Showing the " + keys.length + " largest series; " + dropped + " more are in the table."); }
-    if (useGrid && missing > 0) {
+    if (truncated) { notes.push("The result was cut, so the chart ends at its last returned date."); }
+    else if (useGrid && missing > 0) {
       notes.push(fillZero ? missing + " missing " + plural(missing, "date is", "dates are") + " drawn as 0."
         : missing + " missing " + plural(missing, "date is", "dates are") + " left as gaps.");
     }
@@ -1142,7 +1313,7 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
         list.appendChild(h("li", null, [
           h("div", { "class": "badges" }, [
             text("strong", "", choiceLabel(question, answer.choice_id)),
-            badge(BASIS[answer.identity_basis] || str(answer.identity_basis), ""),
+            badge(lookup(BASIS, answer.identity_basis) || str(answer.identity_basis), ""),
             answer.stale_for_current_revision === true ? badge("Earlier revision", "warning") : null
           ]),
           text("p", "meta", name + " \u00b7 " + str(answer.answered_at_utc) + " \u00b7 " + str(answer.question_revision))
@@ -1161,8 +1332,11 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
   function renderOwnAnswer(question) {
     var own = question.caller_latest_answer;
     if (!isObject(own)) { return null; }
+    /* After a submission the answer read with the question predates it, unless a check found this very answer. */
+    var form = state.form;
+    var after = Boolean(form && form.step === "done" && !(form.receipt && own.answer_id === form.receipt.answer_id));
     var card = h("section", { "class": "card own", "aria-labelledby": "own-title" }, [
-      h("h2", { id: "own-title" }, "Your latest answer"),
+      h("h2", { id: "own-title" }, after ? "Your earlier answer (before this submission)" : "Your latest answer"),
       h("div", { "class": "badges" }, [
         text("strong", "", choiceLabel(question, own.choice_id)),
         own.stale_for_current_revision === true ? badge("Earlier revision", "warning") : null
@@ -1170,7 +1344,7 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
       text("p", "meta", "Answered " + str(own.answered_at_utc) + (own.self_reported_name ? " as \u201c" + str(own.self_reported_name) + "\u201d" : ""))
     ]);
     if (typeof own.explanation === "string") { card.appendChild(text("p", "explanation", own.explanation)); }
-    if (question.can_answer === true && question.status === "open" && state.form && state.form.step === "edit") {
+    if (question.can_answer === true && question.status === "open" && canCall() && state.form && state.form.step === "edit") {
       card.appendChild(h("div", { "class": "actions" }, [button("Edit my answer", "btn", "edit-own", function () { editOwn(question); })]));
     }
     return card;
@@ -1179,9 +1353,7 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
   function editOwn(question) {
     var own = question.caller_latest_answer;
     var form = state.form;
-    var valid = (question.choices || []).some(function (choice) { return isObject(choice) && choice.id === own.choice_id; }) ||
-      (own.choice_id === OTHER && question.allow_other === true);
-    form.choice = valid ? own.choice_id : "";
+    form.choice = choiceValid(question, own.choice_id) ? own.choice_id : "";
     form.explanation = typeof own.explanation === "string" ? own.explanation : "";
     form.name = typeof own.self_reported_name === "string" ? own.self_reported_name : "";
     form.step = "edit";
@@ -1197,6 +1369,10 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
     }
     var own = renderOwnAnswer(question);
     if (own) { area.appendChild(own); }
+    var form = state.form;
+    /* A submission's outcome stays on screen even if the question was reloaded meanwhile. */
+    if (form.step === "done") { area.appendChild(renderReceipt(form, focusTarget)); return area; }
+    if (form.step === "uncertain") { area.appendChild(renderUncertain(question, focusTarget)); return area; }
     if (question.status !== "open") {
       area.appendChild(text("p", "notice", "Answering is closed for this question."));
       return area;
@@ -1205,9 +1381,11 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
       area.appendChild(h("p", { "class": "notice readonly", role: "note" }, "Read-only mode \u2014 answering is disabled for this connection."));
       return area;
     }
-    var form = state.form;
-    if (form.step === "done") { area.appendChild(renderReceipt(form.receipt, focusTarget)); }
-    else if (form.step === "review" || form.step === "submitting") { area.appendChild(renderReview(question, focusTarget)); }
+    if (!canCall()) {
+      area.appendChild(h("p", { "class": "notice readonly", role: "note" }, "Answering is unavailable in this host."));
+      return area;
+    }
+    if (form.step === "review" || form.step === "submitting") { area.appendChild(renderReview(question, focusTarget)); }
     else { area.appendChild(renderForm(question, focusTarget)); }
     return area;
   }
@@ -1221,6 +1399,7 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
     var form = state.form;
     var identity = identityOf(question);
     var section = h("section", { "class": "answer", "aria-labelledby": "answer-title" }, [h("h2", { id: "answer-title" }, "Your answer")]);
+    if (form.notice) { section.appendChild(h("p", { "class": "notice info", role: "status" }, form.notice)); }
     if (form.errors.length) {
       var errors = h("div", { "class": "notice error", role: "alert", tabindex: "-1" }, [
         text("strong", "", "Check your answer:"),
@@ -1240,7 +1419,7 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
       var inputId = "choice-" + index;
       var input = keyed(h("input", { type: "radio", id: inputId, name: "choice", value: option.id, checked: form.choice === option.id }),
         "choice:" + option.id);
-      input.addEventListener("change", function () { form.choice = option.id; });
+      input.addEventListener("change", function () { state.userActed = true; form.choice = option.id; });
       fieldset.appendChild(h("label", { "class": "choice", "for": inputId, "data-choice": option.id }, [
         input,
         h("span", { "class": "choice-body" }, [
@@ -1264,7 +1443,7 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
         (problem ? " \u00b7 " + problem : "");
       counter.setAttribute("class", problem && form.explanation.length ? "counter warn" : "counter");
     }
-    textarea.addEventListener("input", update);
+    textarea.addEventListener("input", function () { state.userActed = true; update(); });
     update();
     if (state.focus === "explanation") { focusTarget.el = textarea; }
     section.appendChild(h("div", { "class": "field" }, [
@@ -1278,13 +1457,16 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
       var nameInput = keyed(h("input", { type: "text", id: "respondent-name", maxlength: String(MAX_NAME), autocomplete: "name",
         required: required, "aria-required": required ? "true" : "false" }), "name");
       nameInput.value = form.name;
-      nameInput.addEventListener("input", function () { form.name = nameInput.value; });
+      nameInput.addEventListener("input", function () { state.userActed = true; form.name = nameInput.value; });
       section.appendChild(h("div", { "class": "field" }, [
         h("label", { "for": "respondent-name" }, ["Your name ", text("span", "hint", required
           ? "(required: this connection uses a shared team key; shown with your answer and never verified)"
           : "(optional; shown with your answer and never verified)")]),
         nameInput
       ]));
+    }
+    if (question.records_email === true) {
+      section.appendChild(h("p", { "class": "notice info", id: "email-note", role: "note" }, EMAIL_NOTE));
     }
     section.appendChild(h("div", { "class": "actions" }, [
       button("Review answer", "btn primary", "review", function () { review(question); })
@@ -1304,9 +1486,7 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
     var form = state.form;
     var identity = identityOf(question);
     var errors = [];
-    var validChoice = (question.choices || []).some(function (choice) { return isObject(choice) && choice.id === form.choice; }) ||
-      (form.choice === OTHER && question.allow_other === true);
-    if (!validChoice) { errors.push("Choose one of the options."); }
+    if (!choiceValid(question, form.choice)) { errors.push("Choose one of the options."); }
     var problem = explanationProblem(form.explanation);
     if (problem) { errors.push("Explanation " + problem); }
     var name = identity === "anonymous" ? "" : form.name.trim();
@@ -1320,6 +1500,8 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
     }
     form.sending = { choice_id: form.choice, explanation: form.explanation.trim(), respondent_name: name };
     form.step = "review";
+    form.outcome = null;
+    form.notice = "";
     state.banner = null;
     state.focus = "review";
     render();
@@ -1329,62 +1511,248 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
     var form = state.form;
     var sending = form.sending;
     var identity = identityOf(question);
-    var submitting = form.step === "submitting";
+    var busy = form.step === "submitting";
+    var outcome = form.outcome;
     var heading = h("h2", { id: "review-title", tabindex: "-1" }, "Confirm your answer");
     if (state.focus === "review") { focusTarget.el = heading; }
     var rows = h("dl", { "class": "summary" });
-    [["Choice", choiceLabel(question, sending.choice_id), ""], ["What it changes", choiceChange(question, sending.choice_id), ""],
+    var summary = [["Choice", choiceLabel(question, sending.choice_id), ""],
+      ["What it changes", choiceChange(question, sending.choice_id), ""],
       ["Explanation", sending.explanation, "explanation"],
       ["Name", identity === "anonymous" ? "Not recorded (anonymous answers)" : sending.respondent_name || "Not given", ""],
-      ["Recorded as", BASIS[identity] || "this connection", ""]].forEach(function (row) {
+      ["Recorded as", lookup(BASIS, identity) || "this connection", ""]];
+    if (question.records_email === true) { summary.push(["Email", "Your verified sign-in email is recorded with this answer.", ""]); }
+    summary.forEach(function (row) {
       rows.appendChild(text("dt", "", row[0]));
       rows.appendChild(text("dd", row[2], row[1]));
     });
-    return h("section", { "class": "answer review", "aria-labelledby": "review-title" }, [
+    var section = h("section", { "class": "answer review", "aria-labelledby": "review-title" }, [
       heading,
-      text("p", "", "Nothing is sent until you confirm. The answer is recorded for the data team and cannot be deleted from here."),
-      rows,
-      h("div", { "class": "actions" }, [
-        button("Back to edit", "btn", "back-to-edit", function () {
-          if (form.step !== "review") { return; }
-          form.step = "edit";
-          state.focus = "explanation";
-          render();
-        }, { disabled: submitting }),
-        button(submitting ? "Submitting\u2026" : "Confirm & submit answer", "btn primary", "confirm", function () { submit(question); },
-          { disabled: submitting, "aria-busy": submitting ? "true" : "false" })
-      ])
+      text("p", "", "Nothing is sent until you confirm. The answer is recorded for the data team and cannot be deleted from here.")
     ]);
+    if (outcome && outcome.kind === "refused") {
+      /* The gateway's own words: it refused this answer, so nothing was saved. */
+      var refusal = h("p", { "class": "notice error", role: "alert", tabindex: "-1", id: "answer-outcome" }, outcome.message);
+      section.appendChild(refusal);
+      if (state.focus === "outcome") { focusTarget.el = refusal; }
+    }
+    section.appendChild(rows);
+    var actions = h("div", { "class": "actions" });
+    var stale = Boolean(outcome && outcome.kind === "refused" && outcome.stale);
+    if (stale) {
+      actions.appendChild(button(form.busy === "reload" ? "Reloading\u2026" : "Reload question", "btn primary", "reload",
+        function () { reloadQuestion(question); }, { disabled: form.busy === "reload" }));
+    }
+    actions.appendChild(button("Back to edit", "btn", "back-to-edit", function () {
+      if (form.step !== "review") { return; }
+      form.step = "edit";
+      form.outcome = null;
+      state.focus = "explanation";
+      render();
+    }, { disabled: busy || Boolean(form.busy) }));
+    if (!stale) {
+      actions.appendChild(button(busy ? "Submitting\u2026" : "Confirm & submit answer", "btn primary", "confirm",
+        function () { submit(question); }, { disabled: busy, "aria-busy": busy ? "true" : "false" }));
+    }
+    section.appendChild(actions);
+    return section;
+  }
+
+  function answerIdIn(value) {
+    var match = ANSWER_ID.exec(str(value));
+    return match ? match[0] : "";
+  }
+  /* What one answer_question reply says: saved (a receipt), refused (the gateway's own refusal, nothing saved), or
+     uncertain (anything else, including the gateway saying it may or may not have been recorded). */
+  function answerOutcome(result) {
+    if (!isObject(result)) {
+      return { kind: "uncertain", message: "The host returned no result for the answer.", answerId: "" };
+    }
+    var raw = resultText(result);
+    if (result.isError === true) {
+      var message = clip(raw || "The gateway refused the answer.", 600);
+      if (raw.indexOf(UNCERTAIN_TEXT) >= 0) { return { kind: "uncertain", message: message, answerId: answerIdIn(raw) }; }
+      return { kind: "refused", message: message, stale: raw.indexOf(STALE_TEXT) >= 0 };
+    }
+    var payload = null;
+    try { payload = payloadOf(result); } catch (e) { payload = null; }
+    if (isObject(payload) && typeof payload.answer_id === "string" && payload.answer_id) {
+      return { kind: "done", receipt: payload };
+    }
+    return {
+      kind: "uncertain", answerId: answerIdIn(isObject(payload) ? payload.answer_id : "") || answerIdIn(raw),
+      message: "The answer's receipt was malformed, so it is not known whether the answer was saved."
+    };
   }
 
   function submit(question) {
     var form = state.form;
-    if (!form || form.step !== "review" || !form.sending) { return; }
+    if (!form || form.step !== "review" || !form.sending || !canCall()) { return; }
     if (question !== state.question || question.can_answer !== true || question.status !== "open") { return; }
     var sending = form.sending;
     form.step = "submitting";
+    form.outcome = null;
+    form.attempt += 1;
+    var attempt = form.attempt;
+    announce("Submitting your answer\u2026");
     render();
-    callTool("answer_question", {
-      question_id: question.id,
-      revision: question.revision,
-      choice_id: sending.choice_id,
-      explanation: sending.explanation,
-      respondent_name: sending.respondent_name
-    }).then(function (receipt) {
-      if (typeof receipt.answer_id !== "string") { throw new Error("The answer receipt was malformed."); }
-      if (state.form !== form) { return; }
-      form.receipt = receipt;
+    function settle(result, error) {
+      settleAnswer(form, attempt, error ? { kind: "uncertain", message: error.message, answerId: "" } : answerOutcome(result));
+    }
+    request("tools/call", {
+      name: "answer_question",
+      arguments: {
+        question_id: question.id,
+        revision: question.revision,
+        choice_id: sending.choice_id,
+        explanation: sending.explanation,
+        respondent_name: sending.respondent_name
+      }
+    }, CALL_TIMEOUT_MS, settle).then(function (result) { settle(result, null); }, function (error) { settle(null, error); });
+  }
+
+  function settleAnswer(form, attempt, outcome) {
+    if (state.form !== form) {
+      /* Only reachable once the submission stopped showing as in flight (not confirmed, then the user moved on). */
+      if (outcome.kind === "done") {
+        showBanner("info", "Your earlier answer was saved after all (answer ID " + str(outcome.receipt.answer_id) + ").");
+      } else if (outcome.kind === "refused") {
+        showBanner("error", "Your earlier answer was refused: " + outcome.message);
+      }
+      return;
+    }
+    if (form.step === "done") {
+      if (outcome.kind === "done" && outcome.receipt.answer_id !== form.receipt.answer_id) {
+        form.also.push(str(outcome.receipt.answer_id));
+        render();
+      }
+      return;
+    }
+    if (outcome.kind !== "done" && attempt !== form.attempt) { return; } /* a newer submission's state wins */
+    state.list.stale = true;
+    if (outcome.kind === "done") {
       form.step = "done";
+      form.receipt = outcome.receipt;
+      form.outcome = null;
       state.focus = "receipt";
+      announce("Answer accepted.");
+    } else if (outcome.kind === "refused") {
+      form.step = "review";
+      form.outcome = outcome;
+      state.focus = "outcome";
+      announce(outcome.message);
+    } else {
+      form.step = "uncertain";
+      form.outcome = outcome;
+      form.checked = "";
+      state.focus = "uncertain";
+      announce(UNCONFIRMED);
+    }
+    render();
+  }
+
+  function renderUncertain(question, focusTarget) {
+    var form = state.form;
+    var outcome = form.outcome || {};
+    var heading = h("h2", { id: "uncertain-title", tabindex: "-1" }, UNCONFIRMED);
+    if (state.focus === "uncertain") { focusTarget.el = heading; }
+    var section = h("section", { "class": "answer review", role: "alert", "aria-labelledby": "uncertain-title" }, [
+      heading,
+      text("p", "", outcome.message)
+    ]);
+    if (outcome.answerId) {
+      section.appendChild(h("dl", { "class": "summary" }, [text("dt", "", "Answer ID"), text("dd", "mono", outcome.answerId)]));
+    }
+    section.appendChild(text("p", "", "Check whether it arrived before you submit again: another confirmation records " +
+      "another answer. Answers can take a minute or two to show up."));
+    if (form.checked) { section.appendChild(h("p", { "class": "notice info", role: "status" }, form.checked)); }
+    var checking = form.busy === "check";
+    section.appendChild(h("div", { "class": "actions" }, [
+      canCall() ? button(checking ? "Checking\u2026" : "Check my answer", "btn primary", "check",
+        function () { checkAnswer(question); }, { disabled: checking }) : null,
+      canCall() && question.can_answer === true && question.status === "open"
+        ? button("Submit again anyway", "btn", "submit-anyway", function () {
+          if (form.step !== "uncertain" || form.busy) { return; }
+          form.step = "review";
+          form.outcome = null;
+          state.focus = "review";
+          render();
+        }, { disabled: checking }) : null
+    ]));
+    return section;
+  }
+
+  /* Reads the question again for an unconfirmed answer: a known answer ID found among the caller's recorded answers
+     settles it as saved; otherwise the answers shown are fresh and resubmitting still takes the explicit step. */
+  function checkAnswer(question) {
+    var form = state.form;
+    if (!form || form.step !== "uncertain" || form.busy || !canCall()) { return; }
+    var seq = state.nav;
+    form.busy = "check";
+    render();
+    callTool("get_question", { question_id: question.id }).then(function (payload) {
+      if (seq !== state.nav || state.form !== form) { return; }
+      if (kindOf(payload) !== "question") { throw new Error("get_question returned an unexpected result."); }
+      form.busy = "";
+      state.question = payload;
+      var id = form.outcome && form.outcome.answerId;
+      var recorded = [payload.caller_latest_answer].concat(Array.isArray(payload.prior_answers) ? payload.prior_answers : [])
+        .some(function (answer) { return isObject(answer) && id && answer.answer_id === id; });
+      if (recorded && form.step === "uncertain") {
+        form.step = "done";
+        form.receipt = { answer_id: id, sync_status: "found_in_recorded_answers",
+          note: "Found among the recorded answers, so nothing more is needed." };
+        form.outcome = null;
+        state.focus = "receipt";
+        announce("Your answer is recorded.");
+      } else {
+        form.checked = "Not found among the recorded answers yet. Check again in a minute before submitting again.";
+        announce(form.checked);
+      }
       render();
     }).catch(function (error) {
-      if (state.form !== form) { return; }
-      form.step = "review";
-      showBanner("error", "The answer was not recorded: " + error.message);
+      if (seq !== state.nav || state.form !== form) { return; }
+      form.busy = "";
+      form.checked = "The question could not be read again: " + error.message;
+      announce(form.checked);
+      render();
     });
   }
 
-  function renderReceipt(receipt, focusTarget) {
+  /* After a stale-revision refusal: read the current question and keep the draft (the choice only if it is still
+     offered), then ask for a fresh review. */
+  function reloadQuestion(question) {
+    var form = state.form;
+    if (!form || form.busy || !canCall()) { return; }
+    var seq = state.nav;
+    form.busy = "reload";
+    render();
+    callTool("get_question", { question_id: question.id }).then(function (payload) {
+      if (seq !== state.nav || state.form !== form) { return; }
+      if (kindOf(payload) !== "question") { throw new Error("get_question returned an unexpected result."); }
+      var next = newForm();
+      next.explanation = form.explanation;
+      next.name = form.name;
+      next.choice = choiceValid(payload, form.choice) ? form.choice : "";
+      next.notice = next.choice
+        ? "This question changed since you opened it. Check the prompt and choices, then review and confirm again."
+        : "This question changed and your choice is no longer offered. Choose again, then review and confirm.";
+      state.question = payload;
+      state.form = next;
+      state.focus = "title";
+      announce(next.notice);
+      render();
+    }).catch(function (error) {
+      if (seq !== state.nav || state.form !== form) { return; }
+      form.busy = "";
+      form.outcome = { kind: "refused", stale: true, message: "The question could not be read again: " + error.message };
+      state.focus = "outcome";
+      render();
+    });
+  }
+
+  function renderReceipt(form, focusTarget) {
+    var receipt = form.receipt;
     var heading = h("h2", { id: "receipt-title", tabindex: "-1" }, "Answer accepted");
     if (state.focus === "receipt") { focusTarget.el = heading; }
     var rows = h("dl", { "class": "summary" });
@@ -1395,6 +1763,10 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
     if (receipt.submitted_at_utc) {
       rows.appendChild(text("dt", "", "Submitted"));
       rows.appendChild(text("dd", "", receipt.submitted_at_utc));
+    }
+    if (form.also.length) {
+      rows.appendChild(text("dt", "", "Also recorded"));
+      rows.appendChild(text("dd", "mono", form.also.join(", ")));
     }
     return h("section", { "class": "answer receipt", role: "status", "aria-labelledby": "receipt-title" }, [
       heading,
@@ -1416,16 +1788,27 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
     render();
     request("ui/initialize", { protocolVersion: PROTOCOL_VERSION, appInfo: APP_INFO, appCapabilities: {} }, INIT_TIMEOUT_MS)
       .then(function (result) {
-        var context = isObject(result) && isObject(result.hostContext) ? result.hostContext : {};
+        var version = isObject(result) ? result.protocolVersion : undefined;
+        if (version !== PROTOCOL_VERSION) {
+          throw new Error(typeof version === "string"
+            ? "it speaks MCP Apps protocol " + clip(version, 40) + ", and this app needs " + PROTOCOL_VERSION + "."
+            : "it named no MCP Apps protocol version.");
+        }
+        var context = isObject(result.hostContext) ? result.hostContext : {};
+        var caps = result.hostCapabilities;
+        /* A host that says it cannot proxy tool calls gets a display-only view: no call is ever sent. */
+        state.displayOnly = isObject(caps) && !caps.serverTools;
         applyHostContext(context);
         state.toolCallView = isObject(context.toolInfo);
         notify("ui/notifications/initialized", {});
         state.initialized = true;
         observeSize();
         state.initialTimer = later(initialFallback, state.toolCallView ? TOOL_RESULT_WAIT_MS : STANDALONE_DELAY_MS);
-      }, function (error) {
+      })
+      .catch(function (error) {
         state.view = "fatal";
         state.banner = { kind: "error", text: "The host did not start this app: " + clip(error.message, 400) };
+        announce(state.banner.text);
         render();
       });
   }

@@ -622,6 +622,20 @@ def test_email_identity_records_a_verified_oauth_email_only(capsys):
     assert shared["identity_basis"] == "shared_key"
 
 
+@pytest.mark.parametrize(("mode", "actor", "email"), [
+    ("email", ACTOR, "Zoe@Acme.example"), ("email", ACTOR, "not-an-email"), ("email", "", "zoe@acme.example"),
+    ("hashed", ACTOR, "zoe@acme.example"), ("none", ACTOR, "zoe@acme.example"),
+])
+def test_get_question_discloses_exactly_when_an_answer_records_the_email(capsys, mode, actor, email):
+    rt = runtime(config(requester_identity=mode))
+    with caller(actor=actor, email=email):
+        offered = rt.get_question(QID, run_evidence=False)["records_email"]
+        answer(rt, respondent_name="" if mode == "none" else "Zoë")
+    (record,) = answers_in(capsys.readouterr().out)
+    assert offered is bool(record["requester_email"])  # what the app discloses is what gets recorded
+    assert offered is (mode == "email" and actor == ACTOR and email == "Zoe@Acme.example")
+
+
 def test_email_identity_does_not_depend_on_feedback(capsys):
     cfg = replace(config(requester_identity="email"), feedback=replace(ACME.feedback, enabled=False))
     with caller(actor=ACTOR, email="zoe@acme.example"):

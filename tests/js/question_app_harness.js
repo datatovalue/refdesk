@@ -255,9 +255,28 @@ function snapshot(env) {
   const texts = walk(env.document.documentElement).filter((n) => n instanceof Text).map((n) => n.data);
   const attributes = [];
   elements.forEach((e) => e.attributes.forEach((value, name) => attributes.push([e.localName, name, value])));
+  const svgTitle = (el) => el.childNodes.filter((n) => n instanceof Element && n.localName === "title")
+    .map((n) => n.textContent).join("");
+  const live = env.byId("live-status");
+  const style = env.document.documentElement.style;
+  const isText = (e) => e.localName === "textarea" || (e.localName === "input" && e.getAttribute("type") === "text");
   return {
     text: env.root().textContent,
     texts,
+    live: live ? live.textContent : null,
+    busy: env.root().getAttribute("aria-busy"),
+    disabledActions: elements.filter((e) => e.getAttribute("data-action") && e.disabled).map((e) => e.getAttribute("data-action")),
+    fields: Object.fromEntries(elements.filter(isText).map((e) => [e.getAttribute("id"), e.value])),
+    checked: elements.filter((e) => e.localName === "input" && e.getAttribute("type") === "radio" && e.checked)
+      .map((e) => e.getAttribute("value")),
+    chart: {
+      polylines: elements.filter((e) => e.localName === "polyline").map((e) => ({ cls: e.getAttribute("class"), points: e.getAttribute("points") })),
+      circles: elements.filter((e) => e.localName === "circle").map((e) => ({ cls: e.getAttribute("class"), title: svgTitle(e) })),
+      axis: elements.filter((e) => e.localName === "text").map((e) => e.textContent),
+      legend: elements.filter((e) => e.localName === "li" && e.parentNode && /legend/.test(e.parentNode.getAttribute("class") || ""))
+        .map((e) => e.textContent),
+    },
+    sizing: { height: style.height || "", width: style.width || "", maxHeight: style.maxHeight || "", maxWidth: style.maxWidth || "" },
     tags,
     createdTags,
     attributes,
@@ -385,31 +404,6 @@ const scenarios = {
     return { shown, svgNs, polylines, markerLines, edit };
   },
 
-  async xss(script, data) {
-    const env = await boot(script, { hostContext: data.hostContext });
-    env.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: toolResult(data.list) });
-    await flush();
-    const list = snapshot(env);
-    await showQuestion(env, data.question);
-    const radios = env.byTag("input").filter((e) => e.getAttribute("type") === "radio");
-    await env.click(radios[0]);
-    await env.type(env.byId("explanation"), data.explanation);
-    if (env.byId("respondent-name")) { await env.type(env.byId("respondent-name"), data.name); }
-    await env.click(env.byAction("review")[0]);
-    const review = snapshot(env);
-    await env.click(env.byAction("confirm")[0]);
-    const call = env.lastRequest("tools/call");
-    env.respond(call, toolResult(data.receipt));
-    await flush();
-    const receipt = snapshot(env);
-    await showQuestion(env, data.resolved);
-    const resolved = snapshot(env);
-    env.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { isError: true, content: [{ type: "text", text: data.errorText }] } });
-    await flush();
-    const error = snapshot(env);
-    return { list, review, receipt, resolved, error, answerCall: call.params };
-  },
-
   async readonly(script, data) {
     const env = await boot(script);
     await showQuestion(env, data.question);
@@ -464,29 +458,6 @@ const scenarios = {
       blank, invalid, counter, nameField, review, callsAfterReview, backToEdit, submitting, confirmDisabled,
       calls: calls.map((c) => c), receipt,
     };
-  },
-
-  async refused(script, data) {
-    const env = await boot(script);
-    await showQuestion(env, data.question);
-    const radios = env.byTag("input").filter((e) => e.getAttribute("type") === "radio");
-    await env.click(radios[0]);
-    await env.type(env.byId("explanation"), "A long enough explanation of the change.");
-    if (env.byId("respondent-name")) { await env.type(env.byId("respondent-name"), "Ana"); }
-    await env.click(env.byAction("review")[0]);
-    await env.click(env.byAction("confirm")[0]);
-    env.respond(env.lastRequest("tools/call"), { isError: true, content: [{ type: "text", text: data.toolError }] });
-    await flush();
-    const toolError = snapshot(env);
-    await env.click(env.byAction("confirm")[0]);
-    env.respondError(env.lastRequest("tools/call"), { code: -32000, message: data.rpcError });
-    await flush();
-    const rpcError = snapshot(env);
-    await env.click(env.byAction("back")[0]);
-    const listCall = env.lastRequest("tools/call");
-    env.respondError(listCall, { code: -32603, message: data.rpcError });
-    await flush();
-    return { toolError, rpcError, listCall: listCall.params, listError: snapshot(env) };
   },
 
   async guard(script, data) {
@@ -564,6 +535,66 @@ const scenarios = {
     env.respond(env.lastRequest("tools/call"), toolResult(data.list));
     await flush();
     return { waiting, afterCancel, snapshot: snapshot(env) };
+  },
+
+  /* A scripted session. data.boot: {initResult, hostContext, initialize, standalone}; data.steps run in order:
+     host to app: input {arguments} | result {payload or raw, textOnly} | notify {message};
+     host replies to the app's tools/call number `call` (negative counts from the end; default the last):
+       respond {call, payload or raw, textOnly} | respondError {call, error};
+     user: click {action, where: {attr: value}, index} | type {id, value} | choose {value};
+     clock and capture: advance {ms} | snap {name}. */
+  async steps(script, data) {
+    const options = data.boot || {};
+    const env = makeEnv({ standalone: options.standalone });
+    env.run(script);
+    await flush();
+    if (options.initialize !== false && !options.standalone) {
+      env.respond(env.lastRequest("ui/initialize"), options.initResult || INIT_RESULT(options.hostContext));
+      await flush();
+    }
+    const snaps = {};
+    const pick = (step) => {
+      const calls = env.toolCalls();
+      const index = step.call === undefined ? -1 : step.call;
+      const call = calls[index < 0 ? calls.length + index : index];
+      if (!call) { throw new Error("no tools/call for " + JSON.stringify(step)); }
+      return call;
+    };
+    for (const step of data.steps) {
+      if (step.op === "input") {
+        env.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-input", params: { arguments: step.arguments || {} } });
+      } else if (step.op === "result") {
+        env.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: step.raw || toolResult(step.payload, step) });
+      } else if (step.op === "notify") {
+        env.deliver(step.message);
+      } else if (step.op === "respond") {
+        env.respond(pick(step), step.raw || toolResult(step.payload, step));
+      } else if (step.op === "respondError") {
+        env.respondError(pick(step), step.error);
+      } else if (step.op === "click") {
+        const where = step.where || {};
+        const found = env.byAction(step.action).filter((e) => Object.keys(where).every((k) => e.getAttribute(k) === where[k]));
+        const el = found[step.index || 0];
+        if (!el) { throw new Error("nothing to click for " + JSON.stringify(step) + "; actions: " + snapshot(env).actions.join(",")); }
+        await env.click(el);
+      } else if (step.op === "type") {
+        const el = env.byId(step.id);
+        if (!el) { throw new Error("no field " + step.id); }
+        await env.type(el, step.value);
+      } else if (step.op === "choose") {
+        const el = env.byTag("input").find((e) => e.getAttribute("type") === "radio" && e.getAttribute("value") === step.value);
+        if (!el) { throw new Error("no choice " + step.value); }
+        await env.click(el);
+      } else if (step.op === "advance") {
+        await env.advance(step.ms);
+      } else if (step.op === "snap") {
+        snaps[step.name] = snapshot(env);
+      } else {
+        throw new Error("unknown step " + step.op);
+      }
+      await flush();
+    }
+    return { snaps, calls: env.toolCalls().map((c) => c.params), messages: env.messages() };
   },
 
   async wirebytes(script, data) {

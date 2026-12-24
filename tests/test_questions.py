@@ -622,6 +622,24 @@ def test_the_authored_budget_is_24_kib_whatever_the_script(monkeypatch):
         q.parse_questions(doc(entry(id="q_budget", evidence={"facts": facts_of(EMOJI * 1000)})))
 
 
+def test_the_authored_budget_prices_every_per_caller_field_at_its_longest():
+    """Every field get_question must add beside the authored question is in the estimate at its longest value (the
+    answer readback's two status words sit in AUTHORED_STAMP_RESERVE), so a new per-caller field cannot slip past the
+    24 KiB budget."""
+    from typing import get_args
+
+    from refdesk.server import GetQuestionOutput
+
+    q = _q()
+    (question,) = q.parse_questions(doc(entry()))
+    required = {name for name, field in GetQuestionOutput.model_fields.items() if field.is_required()}
+    added = required - set(q.render_question(question)) - {"evidence_status", "answers_status", "runtime_state"}
+    assert added == set(q._LONGEST_CALLER_FIELDS) == {"can_answer", "caller_identity_basis", "records_email"}
+    for name, value in q._LONGEST_CALLER_FIELDS.items():
+        values = get_args(GetQuestionOutput.model_fields[name].annotation) or (True, False)
+        assert len(json.dumps(value)) == max(len(json.dumps(v)) for v in values), name
+
+
 @pytest.mark.parametrize("version", VERSIONS)
 def test_a_question_at_the_budget_fits_24_kib_on_the_wire(tmp_path, version):
     q = _q()
