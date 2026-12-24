@@ -130,7 +130,7 @@
       "pattern": "^(?:(?=[A-Za-z0-9._%+-]{1,64}@)[A-Za-z0-9_%+-]+(?:\\.[A-Za-z0-9_%+-]+)*@(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\\.)+(?:[A-Za-z]{2,63}|[Xx][Nn]--[A-Za-z0-9][A-Za-z0-9-]{0,57}[A-Za-z0-9]))?(?![\\s\\S])"
     },
     "question_id": {
-      "description": "Set on every event of a get_question evidence query (questions.yaml id), so the demand and gap views leave that query out.",
+      "description": "Set on every event of a get_question evidence query or answers read (questions.yaml id), and to list_questions on a list_questions call the per-minute limit refuses, so the demand and gap views leave them out.",
       "type": "string",
       "pattern": "^[a-z0-9][a-z0-9_-]{1,63}$"
     },

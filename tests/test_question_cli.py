@@ -14,7 +14,9 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+import requests
 from google.api_core import exceptions as gexc
+from google.auth import exceptions as gauth_exc
 from test_questions import QID, RESOLUTION, entry, estate
 from test_verify_isolation import HASH1, MARKER, TABLE_IN_SQL, VIEW, IsolationWarehouse, _config
 
@@ -70,6 +72,8 @@ def run_cli(monkeypatch, capsys, argv: list[str], bq=None) -> tuple[int, str, st
     def client(project=None, location=None):
         if bq is None:
             raise AssertionError("no BigQuery client may be built")
+        if isinstance(bq, BaseException):  # building the client fails (no credentials, say)
+            raise bq
         return bq
 
     monkeypatch.setattr(cli.bigquery, "Client", client)
@@ -177,6 +181,29 @@ def test_refdesk_questions_reports_a_failed_read_in_one_line(tmp_path, monkeypat
     assert "Traceback" not in err and MARKER not in err
     if isinstance(error, gexc.Forbidden):
         assert "(Forbidden, accessDenied)" in err
+
+
+@pytest.mark.parametrize(("failure", "line"), [
+    # No application-default credentials: building the client fails.
+    (lambda: gauth_exc.DefaultCredentialsError(f"Your default credentials were not found {MARKER}"),
+     "refdesk questions: no usable Google credentials (DefaultCredentialsError); sign in with gcloud auth "
+     "application-default login and try again."),
+    # An expired login: the read fails refreshing the token.
+    (lambda: LatestBQ(error=gauth_exc.RefreshError(f"Reauthentication is needed {MARKER}")),
+     "refdesk questions: no usable Google credentials (RefreshError); sign in with gcloud auth "
+     "application-default login and try again."),
+    (lambda: LatestBQ(error=requests.ConnectionError(f"Max retries exceeded {MARKER}")),
+     "refdesk questions: reading the answers failed (ConnectionError); check the network and try again."),
+    (lambda: OSError(f"Network is unreachable {MARKER}"),
+     "refdesk questions: reading the answers failed (OSError); check the network and try again."),
+])
+def test_refdesk_questions_reports_credential_and_network_failures_in_one_line(
+    tmp_path, monkeypatch, capsys, failure, line
+):
+    code, out, err = run_cli(monkeypatch, capsys, ["questions", "--config", str(three_questions(tmp_path))],
+                             failure())
+    assert code == 1 and out == ""
+    assert err == line + "\n"
 
 
 def test_the_report_orders_answers_by_instant_and_shows_the_choice_label(tmp_path, monkeypatch, capsys):

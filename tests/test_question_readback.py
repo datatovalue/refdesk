@@ -85,6 +85,27 @@ OWN_SQL = (
     f"FROM `{PUBLIC}`\nWHERE question_id = @question_id AND owner_token = @owner_token\n"
     "ORDER BY timestamp DESC, answer_id DESC\nLIMIT 1"
 )
+OWN_AND_COUNTS_SQL = (
+    "WITH answers AS (\n"
+    "  SELECT timestamp, answer_id, question_revision, choice_id, self_reported_name, owner_token, explanation\n"
+    f"  FROM `{PUBLIC}`\n"
+    "  WHERE question_id = @question_id\n"
+    ")\n"
+    "SELECT 'count' AS row_kind, question_revision, COUNT(*) AS answer_count, CAST(NULL AS STRING) AS answer_id, "
+    "CAST(NULL AS STRING) AS choice_id, CAST(NULL AS STRING) AS self_reported_name, "
+    "CAST(NULL AS TIMESTAMP) AS timestamp, CAST(NULL AS STRING) AS explanation\n"
+    "FROM answers\n"
+    "GROUP BY question_revision\n"
+    "UNION ALL\n"
+    "SELECT 'own', question_revision, CAST(NULL AS INT64), answer_id, choice_id, self_reported_name, timestamp, "
+    "IF(owner_token = @owner_token, explanation, NULL)\n"
+    "FROM (\n"
+    "  SELECT * FROM answers\n"
+    "  WHERE owner_token = @owner_token\n"
+    "  ORDER BY timestamp DESC, answer_id DESC\n"
+    "  LIMIT 1\n"
+    ")"
+)
 LIVE_FIELDS = {"answers_status", "runtime_state", "answer_count", "caller_has_answered", "caller_answer_status"}
 PRIOR_FIELDS = {"answer_id", "choice_id", "self_reported_name", "identity_basis", "question_revision",
                 "answered_at_utc", "stale_for_current_revision"}
@@ -161,13 +182,16 @@ def summary_result(rows: list[dict[str, Any]], question_ids: list[str]) -> list[
 class AnswersBQ(FakeBQClient):
     """FakeBQClient answering every read of v_question_answers_public itself: query 1 over the view rows `summary`
     (`summary_result`), query 2 with the `own` rows under the asked owner token (its explanation masked to that
-    token, as the SQL masks it), query 3 with the ids of `summary` questions answered under the asked tokens, each
-    with NotFound when `missing`. Any other query (a metric) is FakeBQClient's. Each answers read is recorded."""
+    token, as the SQL masks it) and, in its partial-preview form, count rows per revision over the view rows `now`
+    (`summary` unless given) beside the newest such row, query 3 with the ids of `summary` questions answered under
+    the asked tokens, each with NotFound when `missing`. Any other query (a metric) is FakeBQClient's. Each answers
+    read is recorded."""
 
-    def __init__(self, summary=(), own=(), missing: bool = False, **kwargs: Any):
+    def __init__(self, summary=(), own=(), missing: bool = False, now=None, **kwargs: Any):
         kwargs.setdefault("referenced_tables", [ORDERS_REF])
         super().__init__(**kwargs)
         self.summary, self.own, self.missing = list(summary), list(own), missing
+        self.now = None if now is None else list(now)
         self.answer_reads: list[SimpleNamespace] = []
 
     def query(self, sql: str, job_config=None, **kwargs: Any):
@@ -183,6 +207,18 @@ class AnswersBQ(FakeBQClient):
                 row["question_id"] for row in self.summary
                 if row["question_id"] in params["question_ids"] and row["owner_token"] in params["owner_tokens"]
             })]
+        elif "'own'" in sql:
+            view = self.summary if self.now is None else self.now
+            counted = Counter(r["question_revision"] for r in view if r["question_id"] == params["question_id"])
+            nulls = dict.fromkeys(("answer_id", "choice_id", "self_reported_name", "timestamp", "explanation"))
+            rows = [{"row_kind": "count", "question_revision": revision, "answer_count": count, **nulls}
+                    for revision, count in counted.items()]
+            mine = sorted((r for r in self.own
+                           if r["owner_token"] == params["owner_token"] and r["question_id"] == params["question_id"]),
+                          key=lambda r: (_instant(r["timestamp"]), r["answer_id"]), reverse=True)
+            rows += [{"row_kind": "own", "answer_count": None,
+                      **{k: v for k, v in row.items() if k not in ("owner_token", "question_id", "identity_basis")}}
+                     for row in mine[:1]]
         elif "@owner_token" in sql:
             rows = [{k: v for k, v in row.items() if k != "owner_token"} for row in self.own
                     if row["owner_token"] == params["owner_token"] and row["question_id"] == params["question_id"]]
@@ -196,7 +232,7 @@ class AnswersBQ(FakeBQClient):
     def reads(self, which: str) -> list[SimpleNamespace]:
         kind = {"own": "@owner_token\n", "answered": "@owner_tokens"}
         if which == "summary":
-            return [read for read in self.answer_reads if "row_kind" in read.sql]
+            return [read for read in self.answer_reads if "row_kind" in read.sql and "@question_ids" in read.sql]
         return [read for read in self.answer_reads if kind[which] in read.sql]
 
 
@@ -469,6 +505,62 @@ def test_an_own_answer_older_than_a_partial_preview_is_not_counted_twice():
     assert (shown["answer_count"], shown["caller_has_answered"]) == (26, True)
 
 
+def test_a_partial_preview_reads_the_exact_counts_with_the_own_answer_in_one_statement():
+    """Past the preview, query 2 is one statement returning the question's counts per revision beside the caller's
+    own row, so both come from one snapshot; with no own row, the counts still come back."""
+    peers = [summary_row(actor=f"a_{n:032x}", minutes=n + 1) for n in range(22)]
+    bq = AnswersBQ(summary=peers, now=[*peers, summary_row(actor=PEER, revision=OLD_REVISION, minutes=90)])
+    with caller(actor=ACTOR):
+        shown = GatewayRuntime(salted(), bq_client=bq).get_question(QID, run_evidence=False)
+    (read,) = bq.reads("own")
+    assert read.sql == OWN_AND_COUNTS_SQL and _qa().own_answer_and_counts_sql(ACME) == OWN_AND_COUNTS_SQL
+    assert read.params == {"question_id": QID, "owner_token": token_of(QID, ACTOR)}
+    assert read.config.use_query_cache is False and read.kwargs["job_retry"] is None
+    assert (shown["answer_count"], shown["caller_has_answered"], shown["caller_answer_status"]) == (22, False, "ok")
+    assert shown["prior_answers_truncated"] is True and "caller_latest_answer" not in shown
+    small = AnswersBQ(summary=peers[:3])
+    with caller(actor=ACTOR):
+        GatewayRuntime(salted(), bq_client=small).get_question(QID, run_evidence=False)
+    assert [read.sql for read in small.reads("own")] == [OWN_SQL]  # a complete preview needs the own row alone
+
+
+def test_an_edit_of_an_answer_outside_a_partial_preview_is_never_counted_twice(warehouse):
+    """On DuckDB through the Terraform views: 21 newer peers push the caller's answer out of the cached preview;
+    its edit replaces it in the view, so the count stays 22, never 23."""
+    put(warehouse, actor=ACTOR, minutes=300, explanation="My first reading of the spike.")
+    for n in range(21):
+        put(warehouse, actor=f"a_{n:032x}", minutes=100 - n, choice=OTHER_CHOICE)
+    rt = GatewayRuntime(salted(), bq_client=warehouse)
+    with caller(actor=ACTOR):
+        before = rt.get_question(QID, run_evidence=False)
+        edit = put(warehouse, actor=ACTOR, minutes=1, explanation="Reconfirmed after the ERP backfill.")
+        after = rt.get_question(QID, run_evidence=False)
+    assert (before["answer_count"], before["caller_has_answered"]) == (22, True)
+    assert (after["answer_count"], after["caller_has_answered"]) == (22, True)
+    assert after["caller_latest_answer"]["answer_id"] == edit["answer_id"]
+    assert after["prior_answers"][0]["answer_id"] == edit["answer_id"]
+    view = warehouse.query(f"SELECT COUNT(*) AS n FROM `{PUBLIC}` WHERE question_id = '{QID}'").result()
+    assert [dict(row.items()) for row in view] == [{"n": 22}]
+
+
+def test_an_own_answer_synced_late_behind_a_partial_preview_is_counted_for_the_current_revision(warehouse):
+    """On DuckDB through the Terraform views: 22 answers to an earlier wording are cached; the caller's answer to the
+    current one, timestamped before all of them, becomes visible only afterwards. It reads `answered`, count 1,
+    never `needs_reconfirmation`, count 0, beside a current caller_latest_answer."""
+    for n in range(22):
+        put(warehouse, actor=f"a_{n:032x}", minutes=100 - n, revision=OLD_REVISION)
+    rt = GatewayRuntime(salted(), bq_client=warehouse)
+    with caller(actor=ACTOR):
+        before = rt.get_question(QID, run_evidence=False)
+        mine = put(warehouse, actor=ACTOR, minutes=500, explanation="Answered before the others, synced late.")
+        after = rt.get_question(QID, run_evidence=False)
+    assert (before["runtime_state"], before["answer_count"]) == ("needs_reconfirmation", 0)
+    assert (after["runtime_state"], after["answer_count"], after["caller_has_answered"]) == ("answered", 1, True)
+    assert after["caller_latest_answer"]["answer_id"] == mine["answer_id"]
+    assert after["caller_latest_answer"]["stale_for_current_revision"] is False
+    assert after["prior_answers_truncated"] is True
+
+
 class FailingOwn(AnswersBQ):
     """Query 2 (or query 3) fails; query 1 answers."""
 
@@ -636,7 +728,204 @@ def test_a_read_that_times_out_or_exhausts_its_retry_cancels_its_job(error):
     assert cancelled.wait(2)
 
 
+def new_answer_threads(before: set[threading.Thread]) -> list[threading.Thread]:
+    """The answers read threads started since `before` was taken."""
+    return [thread for thread in threading.enumerate() if thread not in before and thread.name == "refdesk-answers"]
+
+
+def test_a_late_job_handle_is_cancelled_and_never_polled_or_read(monkeypatch):
+    """The handle arrives after the caller has gone: the job is cancelled, and the thread neither polls it nor
+    fetches a row."""
+    import refdesk.server
+
+    monkeypatch.setattr(refdesk.server, "ANSWERS_READ_TIMEOUT_S", 0.3)
+    release, cancelled = threading.Event(), threading.Event()
+    touched: list[str] = []
+
+    class SlowSubmit(AnswersBQ):
+        def query(self, sql, job_config=None, **kwargs):
+            if "v_question_answers_public" not in sql:
+                return super().query(sql, job_config=job_config, **kwargs)
+            release.wait(10)  # the submission hangs past the deadline
+            job = super().query(sql, job_config=job_config, **kwargs)
+            inner = job.result
+
+            def result(**kw):
+                touched.append("result")
+
+                def rows():
+                    for row in inner(**kw):
+                        touched.append("row")
+                        yield SimpleNamespace(items=row.items)
+                return rows()
+            job.result = result
+            job.cancel = lambda **_: cancelled.set()
+            return job
+
+    rt = GatewayRuntime(salted(read_cache_s=0), bq_client=SlowSubmit(summary=[summary_row(actor=PEER)]))
+    before = set(threading.enumerate())
+    with caller():
+        assert rt.list_questions()[0]["answers_status"] == "unavailable"
+    readers = new_answer_threads(before)
+    release.set()
+    for thread in readers:
+        thread.join(5)
+    assert len(readers) == 1 and not readers[0].is_alive()
+    assert cancelled.wait(2) and touched == []
+
+
+def test_a_read_abandoned_between_rows_fetches_no_further_row(monkeypatch):
+    import refdesk.server
+
+    monkeypatch.setattr(refdesk.server, "ANSWERS_READ_TIMEOUT_S", 0.3)
+    first_row, fetched = threading.Event(), []
+
+    class SlowPages(AnswersBQ):
+        def query(self, sql, job_config=None, **kwargs):
+            job = super().query(sql, job_config=job_config, **kwargs)
+            if "v_question_answers_public" in sql:
+                inner = job.result
+
+                def result(**kw):
+                    def rows():
+                        for n, row in enumerate(inner(**kw)):
+                            if n == 0:
+                                first_row.wait(10)  # the first page arrives after the caller has gone
+                            fetched.append(n)
+                            yield SimpleNamespace(items=row.items)
+                    return rows()
+                job.result = result
+            return job
+
+    peers = [summary_row(actor=f"a_{n:032x}", minutes=n + 1) for n in range(5)]
+    rt = GatewayRuntime(salted(read_cache_s=0), bq_client=SlowPages(summary=peers))
+    before = set(threading.enumerate())
+    with caller():
+        assert rt.list_questions()[0]["answers_status"] == "unavailable"
+    readers = new_answer_threads(before)
+    first_row.set()
+    for thread in readers:
+        thread.join(5)
+    assert len(readers) == 1 and fetched == [0]  # the row in hand when it learned the caller had gone, no other
+
+
+def test_busy_answers_read_slots_fail_fast_and_free_up_when_their_threads_end(monkeypatch, caplog):
+    """Reads stuck in the client library hold their slots after their callers have gone; with every slot taken, a
+    read is unavailable at once and starts no thread, and once the stuck threads end, reads run again."""
+    import refdesk.server
+
+    monkeypatch.setattr(refdesk.server, "ANSWERS_READ_TIMEOUT_S", 0.3)
+    monkeypatch.setattr(refdesk.server, "MAX_CONCURRENT_ANSWER_READS", 2, raising=False)  # read when built
+    release = threading.Event()
+
+    class Stuck(AnswersBQ):
+        def query(self, sql, job_config=None, **kwargs):
+            job = super().query(sql, job_config=job_config, **kwargs)
+            if "v_question_answers_public" in sql and not release.is_set():
+                inner = job.result
+
+                def result(**kw):
+                    release.wait(10)  # a stalled HTTP read, whatever its timeout
+                    return inner(**kw)
+                job.result = result
+            return job
+
+    bq = Stuck(summary=[summary_row(actor=PEER)])
+    rt = GatewayRuntime(salted(read_cache_s=0), bq_client=bq)
+    before = set(threading.enumerate())
+    with caller():
+        for _ in range(2):
+            assert rt.list_questions()[0]["answers_status"] == "unavailable"
+        stuck = new_answer_threads(before)
+        started = time.monotonic()
+        assert rt.list_questions()[0]["answers_status"] == "unavailable"
+        assert time.monotonic() - started < 0.2  # at once, not after the 0.3 s deadline
+    assert len(stuck) == 2 and new_answer_threads(before) == stuck and len(bq.answer_reads) == 2
+    assert "Answers summary unavailable (AnswerReadsBusy)." in caplog.text
+    release.set()
+    for thread in stuck:
+        thread.join(5)
+    with caller():
+        assert rt.list_questions()[0]["answer_count"] == 1
+
+
 # --- One shared read, one admission ---------------------------------------------------------------------------------
+
+def test_two_cold_callers_spend_one_admission_on_one_read(monkeypatch):
+    """The leader is elected before it is admitted, so a caller that arrives while the leader's admission is still
+    pending waits for its read and is never charged."""
+    bq = AnswersBQ(summary=[summary_row(actor=PEER)])
+    rt = GatewayRuntime(_throttled(10), bq_client=bq)
+    admissions: list[str] = []
+    second = threading.Event()
+    real = rt._throttle
+
+    def slow_admission(*args: Any, **kwargs: Any) -> None:
+        admissions.append(telemetry.current_actor_id.get())
+        if len(admissions) == 2:
+            second.set()
+        second.wait(0.5)  # hold the admission open long enough for the other cold caller to arrive
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(rt, "_throttle", slow_admission)
+    start, counts = threading.Barrier(2), []
+
+    def ask(actor: str) -> None:
+        with caller(actor=actor):
+            start.wait(2)
+            counts.append(rt.list_questions()[0]["answer_count"])
+
+    threads = [threading.Thread(target=ask, args=(actor,)) for actor in (ACTOR, PEER)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(5)
+    assert counts == [1, 1] and len(admissions) == 1 and len(bq.reads("summary")) == 1
+
+
+def test_a_leader_refused_admission_hands_the_read_to_a_waiting_caller(monkeypatch):
+    bq = AnswersBQ(summary=[summary_row(actor=PEER)])
+    rt = GatewayRuntime(_throttled(1), bq_client=bq)
+    with caller(actor=ACTOR):
+        rt._throttle("other", None, {})  # the leader's one admission this minute is spent
+    waiter_started = threading.Event()
+    real = rt._throttle
+
+    def admission(*args: Any, **kwargs: Any) -> None:
+        if telemetry.current_actor_id.get() == ACTOR:
+            waiter_started.wait(2)
+            time.sleep(0.2)  # the waiter is waiting on this caller's flight
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(rt, "_throttle", admission)
+    outcome: dict[str, Any] = {}
+
+    def lead() -> None:
+        with caller(actor=ACTOR):
+            try:
+                rt.list_questions()
+            except ToolError as exc:
+                outcome["leader"] = str(exc)
+
+    leader = threading.Thread(target=lead)
+    leader.start()
+    deadline = time.monotonic() + 2
+    while rt._answers_flight is None:  # elected before its admission is decided
+        assert time.monotonic() < deadline, "the leader never took the flight before its admission"
+        time.sleep(0.005)
+    waiter = threading.Thread(target=lambda: outcome.update(waiter=ask_as(rt, PEER)))
+    waiter.start()
+    waiter_started.set()
+    for thread in (leader, waiter):
+        thread.join(5)
+    assert outcome["leader"].startswith("Rate limit: this server allows 1 queries per minute")
+    assert outcome["waiter"]["answer_count"] == 1 and len(bq.reads("summary")) == 1
+
+
+def ask_as(rt: GatewayRuntime, actor: str) -> dict[str, Any]:
+    with caller(actor=actor):
+        return rt.list_questions()[0]
+
 
 def test_concurrent_cold_callers_share_one_summary_read():
     release, entered = threading.Event(), threading.Event()
@@ -951,14 +1240,16 @@ def warehouse(_warehouse):
     _warehouse.clear_live_sink_rows()
 
 
-def put(wh, *, actor: str, minutes: float, choice: str = CHOICE, name: str = "",
+def put(wh, *, actor: str, minutes: float, choice: str = CHOICE, name: str = "", revision: str = REVISION,
         explanation: str = "Edge ops rolled back a truncated GeoIP table.") -> dict[str, Any]:
-    """One OAuth answer line as the gateway writes it, exported to the warehouse's answers sink table."""
+    """One OAuth answer line as the gateway writes it (to `revision`, an earlier wording's when not the current one),
+    exported to the warehouse's answers sink table."""
     record = _qa().build_answer(
         config=salted(), question=ACME.questions[0], revision=REVISION, choice_id=choice, explanation=explanation,
         respondent_name=name, client="claude_ai", actor_id=actor, actor_groups=(MARKETING,), rid="req_1",
         trace_id="tr_1",
     ).record
+    record = {**record, "question_revision": revision}
     with wh._lock:
         sink.insert_event(wh._con, wh.project, "mcp_questions", timestamp=NOW - dt.timedelta(minutes=minutes),
                           insert_id=f"live-{record['answer_id']}", payload=record)

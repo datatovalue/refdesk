@@ -390,10 +390,11 @@ def cmd_demand(args: argparse.Namespace) -> int:
 
 def cmd_questions(args: argparse.Namespace) -> int:
     """questions.yaml with every answer that counts (read as a triage viewer), or with --share a data-free nudge."""
-    from google.api_core.exceptions import GoogleAPICallError, NotFound, RetryError
+    from google.api_core.exceptions import GoogleAPIError, NotFound
+    from google.auth.exceptions import GoogleAuthError
 
     from refdesk import question_report
-    from refdesk.verify_tags import reason_code
+    from refdesk.verify_tags import _API_ERRORS, reason_code
 
     cfg = _load_config(args, allow_invalid_metrics=True)
     if not cfg.questions:
@@ -413,11 +414,16 @@ def cmd_questions(args: argparse.Namespace) -> int:
     except NotFound:
         print(f"refdesk questions: {question_report.missing_view_message(cfg)}", file=sys.stderr)
         return 1
-    except (GoogleAPICallError, RetryError, TimeoutError) as exc:  # one line naming the error, never a traceback
-        code = reason_code(exc)  # the BigQuery reason code, never the provider's message
-        reason = type(exc).__name__ if code == "unknown" else f"{type(exc).__name__}, {code}"
-        print(f"refdesk questions: reading the answers failed ({reason}); check access as a triage viewer and try "
-              "again.", file=sys.stderr)
+    except _API_ERRORS as exc:  # building the client or reading (RetryError and TimeoutError included): one line
+        name = type(exc).__name__  # with the error's type and BigQuery reason code, never its message or a traceback
+        if isinstance(exc, GoogleAuthError):
+            print(f"refdesk questions: no usable Google credentials ({name}); sign in with gcloud auth "
+                  "application-default login and try again.", file=sys.stderr)
+            return 1
+        code = reason_code(exc)
+        reason = name if code == "unknown" else f"{name}, {code}"
+        hint = "check access as a triage viewer" if isinstance(exc, GoogleAPIError) else "check the network"
+        print(f"refdesk questions: reading the answers failed ({reason}); {hint} and try again.", file=sys.stderr)
         return 1
     report = question_report.build_report(cfg, rows, args.status)
     if args.format == "json":

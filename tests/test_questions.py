@@ -1021,6 +1021,39 @@ def test_evidence_events_are_not_demand_in_the_views(wh):
     assert "actor-evidence-friction" not in friction
 
 
+def test_a_throttled_list_questions_is_neither_a_gap_nor_friction_in_the_views(tmp_path, wh, events):
+    """list_questions refused by actor_requests_per_minute logs query_rejected with question_id `list_questions`
+    (schema-valid), so v_metric_and_table_gaps and v_friction_sessions leave it out; an ordinary run_query refusal
+    still counts in both."""
+    cfg = load(tmp_path)
+    cfg = dataclasses.replace(
+        cfg, limits=dataclasses.replace(cfg.limits, actor_requests_per_minute=1),
+        questions_config=dataclasses.replace(cfg.questions_config, read_cache_s=0),  # every call reads, and is charged
+    )
+    rt = GatewayRuntime(cfg, bq_client=Scripted(wh))
+    reader, querier = "a_" + "1" * 32, "a_" + "2" * 32
+    with as_caller(MARKETING, actor=reader):
+        rt.list_questions()
+        for _ in range(2):
+            with pytest.raises(ToolError, match=r"^Rate limit"):
+                rt.list_questions()
+    with as_caller(MARKETING, actor=querier):
+        rt.run_query(f"SELECT order_date FROM {ORDERS} WHERE order_date = '2026-10-01' LIMIT 1")
+        for _ in range(2):
+            with pytest.raises(ToolError, match=r"^Rate limit"):
+                rt.run_query(f"SELECT order_date FROM {ORDERS} WHERE order_date = '2026-10-01' LIMIT 1")
+    rejected = [event for event in events if event["event"] == "query_rejected"]
+    assert sorted((e["actor_id"], e.get("tool"), e.get("question_id")) for e in rejected) == [
+        (reader, "list_questions", "list_questions")] * 2 + [(querier, None, None)] * 2
+    for n, event in enumerate(rejected, 1):
+        valid_telemetry(event)
+        _insert(wh, n, event, question=False)
+    gaps = _view(wh, f"SELECT * FROM {TELEMETRY}.v_metric_and_table_gaps` WHERE event = 'query_rejected'")
+    assert [(row["attempts"], row["unique_actors"]) for row in gaps] == [(2, 1)]  # the run_query refusals alone
+    friction = _view(wh, f"SELECT * FROM {TELEMETRY}.v_friction_sessions`")
+    assert [(row["actor_id"], row["failure_count"]) for row in friction] == [(querier, 2)]
+
+
 # --- refdesk inspect --------------------------------------------------------------------------------------------
 
 def test_inspect_warns_about_questions_no_caller_can_use(tmp_path, capsys):

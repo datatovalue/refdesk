@@ -26,7 +26,9 @@ Reading answers back, every read of `v_question_answers_public` parameterized an
   returned. A read that fails reads as `answers_unavailable`, never as zero answers.
 - Query 2 (`own_answer_sql`), never cached and only for an OAuth caller in get_question: its newest answer, the
   explanation masked in SQL to its own owner token (`caller_latest_answer`), however many colleagues answered since.
-  It is also the truth about that caller's own row in the summary (`with_own_answer`).
+  It is also the truth about that caller's own row in the summary (`with_own_answer`). When the cached preview of the
+  question is partial, so cannot show whether the caller's earlier answer was counted, query 2 is
+  `own_answer_and_counts_sql`, which also returns the question's exact counts per revision from the same statement.
 - Query 3 (`answered_sql`), never cached and only for an OAuth caller in list_questions: which of its questions with
   more answers than the preview holds it answered, as question ids alone.
 
@@ -45,6 +47,7 @@ import sys
 import threading
 import unicodedata
 import uuid
+import weakref
 from collections.abc import Iterable, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass, field
@@ -87,10 +90,16 @@ _LINE_JOIN = re.compile(r"[ \t]*[\n\u2028\u2029]\s*")
 # An email address in any script: a Unicode local part and domain, and a top-level domain of letters only, so a time
 # (`@10.30am`) or a version (`x@3.5`) never matches. feedback's ASCII pattern runs as well.
 _UNICODE_EMAIL = re.compile(r"[\w.%+-]+@[\w-]+(?:\.[\w-]+)*\.[^\W\d_]{2,}")
+# An ideographic full stop, which IDNA reads as a label dot (NFKC folds the halfwidth one to it).
+_LABEL_DOTS = str.maketrans({"\u3002": "."})
+# Blanks right after the @ of a local part (`jane@<tab>acme.example`); an @ after a blank (`meet @ 10am`) keeps them.
+_AFTER_AT = re.compile(r"(?<=[\w.%+-]@)\s+")
 # Bars a pasted table separates its columns with, counted after NFKC folding (which makes a fullwidth `｜` a `|`).
 _TABLE_BARS = "|\u00a6\u2223\u2502\u2503\u2506\u2507\u250a\u250b\u2551\u254e\u254f\u257d\u257f"
 _BLANK_BRAILLE = "\u2800"
 _EMIT_LOCK = threading.Lock()
+# Streams an answer record stopped part-way on, so they end inside a line until a newline closes it (`_EMIT_LOCK`).
+_BROKEN_LINES: weakref.WeakSet[Any] = weakref.WeakSet()
 
 
 class AnswerRejected(ValueError):
@@ -199,7 +208,14 @@ def _visible(text: str) -> list[str]:
 
 
 def _has_email(text: str) -> bool:
-    return bool(_EMAIL_RE.search(text) or _UNICODE_EMAIL.search(text))
+    """Whether `text` holds an email address: feedback's ASCII pattern, the Unicode one, and the Unicode one again
+    with combining marks removed (a Devanagari vowel sign is not `\\w`), an ideographic full stop read as a dot and
+    blanks right after the @ of a local part removed."""
+    unmarked = "".join(char for char in text if unicodedata.category(char)[0] != "M")
+    return bool(
+        _EMAIL_RE.search(text) or _UNICODE_EMAIL.search(text)
+        or _UNICODE_EMAIL.search(_AFTER_AT.sub("", unmarked.translate(_LABEL_DOTS)))
+    )
 
 
 def clean_explanation(raw: str) -> str:
@@ -207,9 +223,9 @@ def clean_explanation(raw: str) -> str:
     spaces. Refused when it looks like a pasted table (4 or more tabs, or 4 or more column bars of any kind, counted
     on the NFKC-folded text before white space is folded), takes more than MAX_EXPLANATION_WIRE_BYTES in a tool
     result, is longer than MAX_EXPLANATION_CHARS, has fewer than MIN_EXPLANATION_CHARS visible characters as stored
-    and as screened (or no letter or digit at all), or holds a secret or an email address in any script (checked
-    after folding, after removing invisible characters, and with line breaks removed so an address split over two
-    lines is still one)."""
+    and as screened (or no letter or digit at all), or holds a secret or an email address in any script (both
+    checked after folding, after removing invisible characters, and with line breaks removed so a token or an address
+    split over two lines is still one; `_has_email` lists the forms of an address it finds)."""
     if not isinstance(raw, str):
         raise AnswerRejected("`explanation` must be text.")
     folded = unicodedata.normalize("NFKC", raw)
@@ -236,10 +252,11 @@ def clean_explanation(raw: str) -> str:
             f"`explanation` needs at least {MIN_EXPLANATION_CHARS} visible characters, with letters or digits, "
             "saying why this choice fits."
         )
-    if _SECRET_RE.search(text) or _SECRET_RE.search(screened):
-        raise AnswerRejected("`explanation` appears to contain a secret or token; remove it and retry.")
     joined = _LINE_JOIN.sub("", sanitized)
-    if any(_has_email(variant) for variant in (text, screened, joined, _screened(joined))):
+    variants = (text, screened, joined, _screened(joined))
+    if any(_SECRET_RE.search(variant) for variant in variants):
+        raise AnswerRejected("`explanation` appears to contain a secret or token; remove it and retry.")
+    if any(_has_email(variant) for variant in variants):
         raise AnswerRejected("`explanation` appears to contain an email address; remove personal data and retry.")
     return text
 
@@ -393,9 +410,17 @@ def _handlers_on(stream: Any) -> list[logging.Handler]:
     return [found[key] for key in sorted(found)]
 
 
-def _write_all(fd: int, data: bytes) -> None:
+def _mark_broken(stream: Any) -> None:
+    """Remember that `stream` ends inside an unfinished line (a stream that takes no weak reference is not tracked)."""
+    try:
+        _BROKEN_LINES.add(stream)
+    except TypeError:
+        pass
+
+
+def _write_all(fd: int, data: bytes, stream: Any) -> None:
     """`data` written to `fd` in full with `os.write`, unbuffered. AnswerNotRecorded when not one byte was written,
-    AnswerDeliveryUncertain when only part of it was."""
+    AnswerDeliveryUncertain when only part of it was, and then `stream` is marked as ending inside a line."""
     written = 0
     while written < len(data):
         try:
@@ -403,14 +428,37 @@ def _write_all(fd: int, data: bytes) -> None:
         except OSError as exc:
             if not written:
                 raise AnswerNotRecorded(f"Writing the answer record failed ({type(exc).__name__}).") from exc
+            _mark_broken(stream)
             raise AnswerDeliveryUncertain(
                 f"Writing the answer record stopped after {written} of {len(data)} bytes ({type(exc).__name__})."
             ) from exc
         if count <= 0:
             if not written:
                 raise AnswerNotRecorded("Writing the answer record failed (no bytes written).")
+            _mark_broken(stream)
             raise AnswerDeliveryUncertain(f"Writing the answer record stopped after {written} of {len(data)} bytes.")
         written += count
+
+
+def _close_broken_line(stream: Any, fd: int | None) -> None:
+    """End the unfinished line an earlier partial write left on `stream` with a newline of its own, so the next record
+    starts a line of its own instead of being glued to that fragment. AnswerNotRecorded when the newline cannot be
+    written: nothing of the next record has been written then, and the stream stays marked."""
+    if stream not in _BROKEN_LINES:
+        return
+    if fd is not None:
+        try:
+            _write_all(fd, b"\n", stream)  # one byte: written whole or not at all
+        except AnswerNotRecorded as exc:
+            raise AnswerNotRecorded(f"Ending the earlier unfinished line failed: {exc}") from exc
+    else:
+        try:
+            count = stream.write("\n")
+        except (OSError, ValueError) as exc:
+            raise AnswerNotRecorded(f"Ending the earlier unfinished line failed ({type(exc).__name__}).") from exc
+        if isinstance(count, int) and not isinstance(count, bool) and count < 1:
+            raise AnswerNotRecorded("Ending the earlier unfinished line failed (nothing written).")
+    _BROKEN_LINES.discard(stream)
 
 
 def emit_answer_line(record: Mapping[str, Any]) -> None:
@@ -422,10 +470,14 @@ def emit_answer_line(record: Mapping[str, Any]) -> None:
     logging handler on that stream: no other answer or log line can land inside it, however long it is. A stream
     without one (a test's StringIO) is written and flushed as text.
 
-    Raises AnswerNotRecorded when the line certainly was not written (flushing the text before it failed, or not one
-    of its bytes was), and AnswerDeliveryUncertain when it may have been (only part of it was written, or the stream
-    took it and then failed to flush)."""
-    data = (json.dumps(record, ensure_ascii=True, separators=(",", ":"), allow_nan=False) + "\n").encode("ascii")
+    When an earlier record stopped part-way, the stream is remembered as ending inside a line, and the next record
+    first ends that line with a newline of its own; the mark is cleared only once that newline is written.
+
+    Raises AnswerNotRecorded when the line certainly was not written (flushing the text before it failed, ending an
+    earlier unfinished line failed, or not one of its bytes was), and AnswerDeliveryUncertain when it may have been
+    (only part of it was written, the stream reported taking only part of it, or the stream took it and then failed
+    to flush)."""
+    line = json.dumps(record, ensure_ascii=True, separators=(",", ":"), allow_nan=False) + "\n"
     stream = sys.stdout
     with _EMIT_LOCK, ExitStack() as held:
         for handler in _handlers_on(stream):
@@ -440,12 +492,19 @@ def emit_answer_line(record: Mapping[str, Any]) -> None:
                 stream.flush()
             except (OSError, ValueError) as exc:
                 raise AnswerNotRecorded(f"Flushing stdout before the answer record failed ({type(exc).__name__}).") from exc
-            _write_all(fd, data)
+            _close_broken_line(stream, fd)
+            _write_all(fd, line.encode("ascii"), stream)
             return
+        _close_broken_line(stream, None)
         try:
-            stream.write(data.decode("ascii"))
+            written = stream.write(line)
         except (OSError, ValueError) as exc:
             raise AnswerNotRecorded(f"Writing the answer record failed ({type(exc).__name__}).") from exc
+        if isinstance(written, int) and not isinstance(written, bool) and written < len(line):
+            if written <= 0:
+                raise AnswerNotRecorded("Writing the answer record failed (nothing written).")
+            _mark_broken(stream)
+            raise AnswerDeliveryUncertain(f"Writing the answer record stopped after {written} of {len(line)} characters.")
         try:
             stream.flush()
         except (OSError, ValueError) as exc:
@@ -494,7 +553,8 @@ def emit_schema_init(config: GatewayConfig) -> bool:
 # queries. The summary (query 1) is the same for every caller: it names no explanation, is cached for
 # `questions.read_cache_s`, and is filtered to the caller's visible questions afterwards; owner tokens are matched
 # here and never returned. The own-answer read (query 2) runs uncached for an OAuth caller alone and returns its own
-# explanation, masked in SQL by its owner token. The answered check (query 3) runs uncached for an OAuth caller whose
+# explanation, masked in SQL by its owner token, and the question's exact counts when the cached preview of it is
+# partial. The answered check (query 3) runs uncached for an OAuth caller whose
 # questions have more answers than the summary previews, and returns only question ids.
 
 PUBLIC_VIEW = "v_question_answers_public"
@@ -556,6 +616,47 @@ def own_answer_sql(config: GatewayConfig) -> str:
         f"FROM `{public_view(config)}`\nWHERE question_id = @question_id AND owner_token = @owner_token\n"
         "ORDER BY timestamp DESC, answer_id DESC\nLIMIT 1"
     )
+
+
+def own_answer_and_counts_sql(config: GatewayConfig) -> str:
+    """Query 2 when the cached preview of `@question_id` is partial: in one statement, so from one snapshot, the exact
+    number of its answers per revision (`count` rows) and the OAuth caller's newest answer (an `own` row, none when it
+    has none), explanation included only under its own token. Only this statement can tell whether the caller's
+    earlier answer, outside the preview, was among those counted."""
+    return (
+        "WITH answers AS (\n"
+        "  SELECT timestamp, answer_id, question_revision, choice_id, self_reported_name, owner_token, explanation\n"
+        f"  FROM `{public_view(config)}`\n"
+        "  WHERE question_id = @question_id\n"
+        ")\n"
+        "SELECT 'count' AS row_kind, question_revision, COUNT(*) AS answer_count, CAST(NULL AS STRING) AS answer_id, "
+        "CAST(NULL AS STRING) AS choice_id, CAST(NULL AS STRING) AS self_reported_name, "
+        "CAST(NULL AS TIMESTAMP) AS timestamp, CAST(NULL AS STRING) AS explanation\n"
+        "FROM answers\n"
+        "GROUP BY question_revision\n"
+        "UNION ALL\n"
+        "SELECT 'own', question_revision, CAST(NULL AS INT64), answer_id, choice_id, self_reported_name, timestamp, "
+        "IF(owner_token = @owner_token, explanation, NULL)\n"
+        "FROM (\n"
+        "  SELECT * FROM answers\n"
+        "  WHERE owner_token = @owner_token\n"
+        "  ORDER BY timestamp DESC, answer_id DESC\n"
+        "  LIMIT 1\n"
+        ")"
+    )
+
+
+def parse_own_and_counts(rows: Iterable[Mapping[str, Any]]) -> tuple[dict[str, int], Mapping[str, Any] | None]:
+    """`own_answer_and_counts_sql`'s rows as the exact count per revision (a malformed count row is skipped) and the
+    caller's own row (None when it has none)."""
+    counts: dict[str, int] = {}
+    own: Mapping[str, Any] | None = None
+    for row in rows:
+        if row.get("row_kind") == "count" and (counted := _revision_count(row)) is not None:
+            counts[counted[0]] = counts.get(counted[0], 0) + counted[1]
+        elif row.get("row_kind") == "own":
+            own = {key: value for key, value in row.items() if key not in ("row_kind", "answer_count")}
+    return counts, own
 
 
 def answered_sql(config: GatewayConfig) -> str:
@@ -658,6 +759,17 @@ class QuestionSummary:
         return self.total <= len(self.preview)
 
 
+def _revision_count(row: Mapping[str, Any]) -> tuple[str, int] | None:
+    """A count row's (revision, positive count), or None for a row of any other shape."""
+    revision, count = row.get("question_revision"), row.get("answer_count")
+    if (
+        isinstance(revision, str) and _REVISION.fullmatch(revision)
+        and isinstance(count, int) and not isinstance(count, bool) and count > 0
+    ):
+        return revision, count
+    return None
+
+
 def parse_summary(rows: Iterable[Mapping[str, Any]], question_ids: Iterable[str]) -> dict[str, QuestionSummary]:
     """Query 1's rows as one QuestionSummary per configured question (an empty one for a question nobody answered).
     A row of any other shape, or for another question, is skipped."""
@@ -668,12 +780,8 @@ def parse_summary(rows: Iterable[Mapping[str, Any]], question_ids: Iterable[str]
         if question_id not in counts:
             continue
         if row.get("row_kind") == "count":
-            revision, count = row.get("question_revision"), row.get("answer_count")
-            if (
-                isinstance(revision, str) and _REVISION.fullmatch(revision)
-                and isinstance(count, int) and not isinstance(count, bool) and count > 0
-            ):
-                counts[question_id][revision] = counts[question_id].get(revision, 0) + count
+            if (counted := _revision_count(row)) is not None:
+                counts[question_id][counted[0]] = counts[question_id].get(counted[0], 0) + counted[1]
         elif row.get("row_kind") == "preview" and (parsed := answer_row(row)) is not None:
             previews[question_id].append(parsed)
     return {
@@ -717,28 +825,39 @@ def caller_answered(summary: QuestionSummary, token: str) -> bool | None:
     return False if summary.complete else None
 
 
-def with_own_answer(summary: QuestionSummary, token: str, own: AnswerRow | None) -> QuestionSummary:
+def with_own_answer(
+    summary: QuestionSummary, token: str, own: AnswerRow | None, counts: Mapping[str, int] | None = None,
+) -> QuestionSummary:
     """`summary`, which may be up to `read_cache_s` old, with query 2's fresh read as the truth about the caller's own
-    answer (`own`, its newest; None: it has none). A cached row of the caller's is replaced by a newer answer (an edit,
-    perhaps to another revision) or removed when query 2 no longer finds it, and its revision's count follows. A new
-    answer is added and counted unless it is older than a partial preview's oldest row: then the summary already
-    counts it, outside the preview."""
+    answer (`own`, its newest; None: it has none).
+
+    With `counts`, the exact counts per revision query 2 read in the same statement as `own` (it does when the
+    preview is partial), those counts replace the cached ones, and the preview drops the caller's cached rows and shows
+    `own` when it is no older than the preview's oldest row.
+
+    Without, the preview is complete or empty, so it holds the caller's cached row if there is one: that row is
+    replaced by a newer answer (an edit, perhaps to another revision) or removed when query 2 no longer finds it, and
+    its revision's count follows; a new answer is added and counted."""
     mine = [row for row in summary.preview if row.owner_token == token]
+    if counts is not None:
+        preview = [row for row in summary.preview if row.owner_token != token]
+        if own is not None and (not summary.preview or own.order >= summary.preview[-1].order):
+            preview.append(own)
+        preview.sort(key=lambda r: r.order, reverse=True)
+        return QuestionSummary(dict(counts), tuple(preview))
     if own is not None and [row.answer_id for row in mine] == [own.answer_id]:
         return summary
-    counts = dict(summary.counts)
+    adjusted = dict(summary.counts)
     preview = [row for row in summary.preview if row.owner_token != token]
     for row in mine:
-        counts[row.revision] = counts.get(row.revision, 0) - 1
-        if counts[row.revision] <= 0:
-            del counts[row.revision]
-    if own is not None and (
-        mine or summary.complete or not summary.preview or own.order > summary.preview[-1].order
-    ):
+        adjusted[row.revision] = adjusted.get(row.revision, 0) - 1
+        if adjusted[row.revision] <= 0:
+            del adjusted[row.revision]
+    if own is not None:
         preview.append(own)
-        counts[own.revision] = counts.get(own.revision, 0) + 1
+        adjusted[own.revision] = adjusted.get(own.revision, 0) + 1
     preview.sort(key=lambda r: r.order, reverse=True)
-    return QuestionSummary(counts, tuple(preview))
+    return QuestionSummary(adjusted, tuple(preview))
 
 
 def prior_answers(question: QuestionEntry, summary: QuestionSummary) -> list[dict[str, Any]]:

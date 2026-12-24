@@ -309,6 +309,104 @@ def test_a_descriptor_write_that_stops_part_way_is_uncertain(monkeypatch):
         monkeypatch.setattr(os, "write", real_write)
 
 
+def descriptor_writes(monkeypatch, target: int, plan: list[Any]) -> None:
+    """os.write on `target` follows `plan`, one step per call (an int: write that many bytes of the data; an
+    exception: raise it), then writes normally; other descriptors are untouched."""
+    real_write = os.write
+
+    def planned(fd: int, data: bytes) -> int:
+        if fd != target or not plan:
+            return real_write(fd, data)
+        step = plan.pop(0)
+        if isinstance(step, BaseException):
+            raise step
+        return real_write(fd, data[:step])
+
+    monkeypatch.setattr(os, "write", planned)
+
+
+def whole_answers(text: str) -> list[dict[str, Any]]:
+    """The answer records among `text`'s lines that parse whole; a fragment left by a partial write does not."""
+    found = []
+    for line in text.splitlines():
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if record.get("event") == "question_answer":
+            found.append(record)
+    return found
+
+
+def test_the_answer_after_a_partial_write_starts_a_line_of_its_own(monkeypatch):
+    """Six bytes of one answer reach stdout before the write fails: that caller hears its delivery is uncertain, and
+    the next caller's receipt stands for a whole JSON line of its own, never one glued to the fragment."""
+    rt = runtime(config(rate_limit_per_hour=100))
+    with piped_stdout(monkeypatch) as (stream, received):
+        descriptor_writes(monkeypatch, stream.fileno(), [6, OSError(5, "Input/output error")])
+        with caller(client="claude_first"), pytest.raises(ToolError, match=r"^Saving answer ans_[0-9a-f]{24} may"):
+            answer(rt, respondent_name="Web Ops")
+        with caller(client="claude_second"):
+            second = answer(rt, respondent_name="Web Ops")
+        with caller(client="claude_third"):
+            third = answer(rt, respondent_name="Web Ops")
+    out = b"".join(received).decode()
+    assert out.splitlines()[0] == '{"logg'  # the fragment, ended on its own line
+    records = whole_answers(out)
+    assert [record["answer_id"] for record in records] == [second["answer_id"], third["answer_id"]]
+    assert out.count("\n") == 3  # the fragment's newline, then one per answer: the mark is cleared once closed
+
+
+def test_an_unfinished_line_that_cannot_be_closed_saves_nothing_and_gives_the_slot_back(monkeypatch):
+    """When the newline that ends an earlier fragment cannot be written, nothing of the next answer was: no receipt,
+    "nothing was saved", and its slot goes back, so a limit of one still takes the retry."""
+    rt = runtime(config(rate_limit_per_hour=1))
+    with piped_stdout(monkeypatch) as (stream, received):
+        descriptor_writes(
+            monkeypatch, stream.fileno(),
+            [6, OSError(5, "Input/output error"), BlockingIOError(11, "Resource temporarily unavailable")],
+        )
+        with caller(client="claude_first"), pytest.raises(ToolError, match=r"^Saving answer ans_[0-9a-f]{24} may"):
+            answer(rt, respondent_name="Web Ops")
+        with caller(client="claude_second"), pytest.raises(
+            ToolError, match=r"^The answer could not be recorded, so nothing was saved"
+        ):
+            answer(rt, respondent_name="Web Ops")
+        with caller(client="claude_second"):
+            retry = answer(rt, respondent_name="Web Ops")  # the refused attempt used none of the limit
+    out = b"".join(received).decode()
+    assert [record["answer_id"] for record in whole_answers(out)] == [retry["answer_id"]]
+    assert out == '{"logg\n' + out.split("\n", 1)[1] and out.count("\n") == 2
+
+
+class _ShortStdout(io.StringIO):
+    """A descriptorless stream whose first write reports taking only five characters."""
+
+    def __init__(self):
+        super().__init__()
+        self.short = True
+
+    def write(self, text):
+        if self.short:
+            self.short = False
+            return super().write(text[:5])
+        return super().write(text)
+
+
+def test_a_descriptorless_short_write_is_uncertain_and_the_next_line_stands_alone(monkeypatch):
+    stream = _ShortStdout()
+    monkeypatch.setattr("sys.stdout", stream)
+    rt = runtime(config(rate_limit_per_hour=100))
+    with caller(client="claude_first"), pytest.raises(ToolError, match=r"^Saving answer ans_[0-9a-f]{24} may"):
+        answer(rt, respondent_name="Web Ops")
+    with caller(client="claude_second"):
+        second = answer(rt, respondent_name="Web Ops")
+    out = stream.getvalue()
+    assert out.splitlines()[0] == '{"log'
+    assert [record["answer_id"] for record in whole_answers(out)] == [second["answer_id"]]
+    assert out.count("\n") == 2
+
+
 def test_a_closed_stdout_pipe_is_a_definite_failure(monkeypatch):
     read_fd, write_fd = os.pipe()
     os.close(read_fd)  # nobody reads: EPIPE on the first byte
@@ -588,6 +686,14 @@ def test_the_wire_cap_and_the_length_cap_each_refuse(capsys):
     ("Ask ivan@\u043f\u043e\u0447\u0442\u0430.\u0440\u0444 for the backfill.", "email address"),
     ("Ask zoe@\nacme.example for the backfill.", "email address"),
     ("Ask zoe.doe\n  @acme.example for the backfill.", "email address"),
+    # Combining marks (a Devanagari vowel sign is not a word character), an ideographic full stop, a tab after the @.
+    ("Ask \u0930\u093e\u092e@\u0909\u0926\u093e\u0939\u0930\u0923.\u092d\u093e\u0930\u0924 for the backfill.",
+     "email address"),
+    ("Ask jane@acme\u3002example for the backfill.", "email address"),
+    ("Ask jane@acme\uff61example for the backfill.", "email address"),
+    ("Ask jane@\tacme.example for the backfill.", "email address"),
+    # A token split over two lines is still one.
+    ("Use token ghp_ABCDEFGHIJKL\nMNOPQRSTUVWX for the API.", "secret or token"),
 ])
 def test_explanations_refuse_pii_secrets_tables_and_padding(explanation, message, capsys):
     with caller():
@@ -601,6 +707,10 @@ def test_explanations_refuse_pii_secrets_tables_and_padding(explanation, message
     "Ask the team @\nops review; the GeoIP table was truncated.",
     "Revenue per user (EUR) fell 12% after the release on Oct 13.",
     "Caf\u00e9 orders from M\u00fcnchen look right; only the GeoIP join broke.",
+    "We met @ acme.example's ops review; the GeoIP table was truncated.",
+    "\u0915\u0940\u092e\u0924 \u092c\u0922\u093c\u0940 \u0915\u094d\u092f\u094b\u0902\u0915\u093f GeoIP "
+    "\u0924\u093e\u0932\u093f\u0915\u093e \u091f\u0942\u091f \u0917\u0908\u3002 Orders look right.",
+    "The bearer\ntoken rotation on Oct 13 broke the ERP sync, not GeoIP.",
 ])
 def test_ordinary_explanations_are_not_mistaken_for_addresses_or_padding(explanation, capsys):
     with caller():
