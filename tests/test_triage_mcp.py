@@ -243,7 +243,7 @@ def test_triage_mcp_cli_runs_stdio(monkeypatch):
 
     server = Mock()
     create_server = Mock(return_value=server)
-    monkeypatch.setattr("refdesk.cli.load_gateway_config", lambda _: CONFIG)
+    monkeypatch.setattr("refdesk.cli.load_gateway_config", lambda _, **__: CONFIG)
     monkeypatch.setattr(triage_mcp, "create_triage_mcp_server", create_server)
     _run("triage-mcp", "--config", "unused")
     create_server.assert_called_once_with(CONFIG, cache_ttl_s=300)
@@ -639,7 +639,7 @@ def test_triage_mcp_cli_enables_issue_writes_only_on_request(monkeypatch):
     from refdesk import triage_mcp
 
     create_server = Mock(return_value=Mock())
-    monkeypatch.setattr("refdesk.cli.load_gateway_config", lambda _: CONFIG)
+    monkeypatch.setattr("refdesk.cli.load_gateway_config", lambda _, **__: CONFIG)
     monkeypatch.setattr(triage_mcp, "create_triage_mcp_server", create_server)
     _run("triage-mcp", "--config", "unused", "--enable-issue-writes")
     create_server.assert_called_once_with(CONFIG, enable_issue_writes=True, cache_ttl_s=300)
@@ -654,7 +654,7 @@ def test_triage_mcp_cli_passes_only_requested_scope_flags(monkeypatch):
     from refdesk import triage_mcp
 
     create_server = Mock(return_value=Mock())
-    monkeypatch.setattr("refdesk.cli.load_gateway_config", lambda _: CONFIG)
+    monkeypatch.setattr("refdesk.cli.load_gateway_config", lambda _, **__: CONFIG)
     monkeypatch.setattr(triage_mcp, "create_triage_mcp_server", create_server)
     _run("triage-mcp", "--config", "unused", "--enable-github-preview", "--read-only",
          "--toolsets", "issues.preview")
@@ -678,7 +678,7 @@ def test_triage_mcp_cli_passes_only_requested_scope_flags(monkeypatch):
 def test_triage_mcp_cli_rejects_invalid_scope(flags, message, monkeypatch, capsys):
     from refdesk.cli import main
 
-    monkeypatch.setattr("refdesk.cli.load_gateway_config", lambda _: CONFIG if message == "issue_repo" else _issue_config())
+    monkeypatch.setattr("refdesk.cli.load_gateway_config", lambda _, **__: CONFIG if message == "issue_repo" else _issue_config())
     with pytest.raises(SystemExit) as exc:
         main(["triage-mcp", "--config", "unused", *flags])
     assert exc.value.code == 2

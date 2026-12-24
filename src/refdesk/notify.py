@@ -36,6 +36,7 @@ from refdesk import spec as spec_mod
 from refdesk.config import GatewayConfig, load_gateway_config, load_schema, map_shipped_entries
 from refdesk.feedback import is_valid_requester_email
 from refdesk.policy import PolicyEngine
+from refdesk.query_guard import validate_executable_metrics
 from refdesk.semantic import SemanticEngine
 from refdesk.shipped import ShippedEntry
 
@@ -208,7 +209,8 @@ def config_at_commit(config_path: str | Path, sha: str) -> Iterator[GatewayConfi
         if problems:
             raise NotifyError(f"The estate at {sha[:12]} cannot be read from git ({problems[0]}). Nothing was sent.")
         try:
-            config = load_gateway_config(Path(tmp) / config_rel)
+            # Leniently: `entry_visible` never shows an executable metric run_metric cannot run.
+            config = load_gateway_config(Path(tmp) / config_rel, allow_invalid_metrics=True)
         except Exception as exc:
             # The exception message may quote file contents.
             raise NotifyError(
@@ -261,10 +263,17 @@ def entry_visible(config: GatewayConfig, entry: ShippedEntry, groups: tuple[str,
     groups = config.default_groups if groups is None else groups
     policy = PolicyEngine(config)
     visible_fq = {t.fq_name.lower() for t in policy.visible_tables(groups)}
-    return shipped_mod.entry_visible(
-        config, entry, groups, visible_fq, policy,
-        lambda metric: SemanticEngine(config, policy).is_metric_visible(metric, groups),
-    )
+
+    def metric_visible(metric) -> bool:
+        # A config loaded leniently may hold executable metrics run_metric cannot run: never visible, and judged
+        # without them so SemanticEngine (which refuses them) can judge the rest.
+        invalid = [bad for bad, _ in validate_executable_metrics(config)[1]]
+        if any(metric is bad for bad in invalid):
+            return False
+        valid = replace(config, metrics=tuple(m for m in config.metrics if not any(m is bad for bad in invalid)))
+        return SemanticEngine(valid, policy).is_metric_visible(metric, groups)
+
+    return shipped_mod.entry_visible(config, entry, groups, visible_fq, policy, metric_visible)
 
 
 def entry_message(config: GatewayConfig, entry: ShippedEntry, *, visible: bool) -> str:

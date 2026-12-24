@@ -35,7 +35,9 @@ from refdesk.query_guard import (
     check_sql_text,
     dry_run_output_fields,
     jsonable,
+    metric_dimension_problem,
     sql_fingerprint,
+    validate_executable_metrics,
 )
 from refdesk.semantic import SemanticEngine
 from refdesk.shipped import REVIEWED_CHANGE_TYPES as SHIPPED_REVIEWED_CHANGE_TYPES
@@ -48,15 +50,18 @@ def _billing_project_id(value: str) -> str:
     return value
 
 
-def _load_config(args: argparse.Namespace):
-    cfg = load_gateway_config(args.config)
+def _load_config(args: argparse.Namespace, *, allow_invalid_metrics: bool = False):
+    """The gateway config `args.config` names. Fails closed on an executable metric run_metric cannot run, unless
+    `allow_invalid_metrics`: the offline and triage commands that never serve a metric (inspect, triage, synth-ticket,
+    demand, spec) pass it, so one broken metric never stops unrelated work."""
+    cfg = load_gateway_config(args.config, allow_invalid_metrics=allow_invalid_metrics)
     bp = getattr(args, "billing_project", None)
     return replace(cfg, billing_project=bp) if bp else cfg
 
 
 def cmd_inspect(args: argparse.Namespace) -> int:
     # One read of gateway.yaml and shipped.yaml: the warnings describe the estate the rest of the output reports.
-    cfg, meta = load_gateway_config_with_meta(args.config)
+    cfg, meta = load_gateway_config_with_meta(args.config, allow_invalid_metrics=True)
     if billing_project := getattr(args, "billing_project", None):
         cfg = replace(cfg, billing_project=billing_project)
     pe = PolicyEngine(cfg)
@@ -80,6 +85,26 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         "names another environment's project, map it with `bigquery.project_map` or REFDESK_PROJECT_MAP."
         for t in cfg.physical_tables().values()
         if t.project.lower() != cfg.data_project.lower()
+    ]
+    # Loaded leniently: list every executable metric `refdesk serve` would refuse to start with, and why.
+    valid_metrics, invalid_metrics = validate_executable_metrics(cfg)
+    warnings += [
+        f"Executable metric `{metric.name}` ({metric.metric_id}) is invalid, so `refdesk serve` will not start with "
+        f"this config: {reason}"
+        for metric, reason in invalid_metrics
+    ]
+    # Declared dimensions run_metric leaves out; a warning where an executable metric reads the table.
+    excluded_dimensions = [
+        {"table": t.fq_name, "column": c.name, "reason": reason}
+        for t in cfg.physical_tables().values()
+        for c in t.columns
+        if c.semantic_type == "dimension" and (reason := metric_dimension_problem(c)) is not None
+    ]
+    metric_tables = {compiled.table.fq_name for compiled in valid_metrics.values()}
+    warnings += [
+        f"Dimension `{d['column']}` of `{d['table']}` is left out of run_metric's filters and group_by: {d['reason']}."
+        for d in excluded_dimensions
+        if d["table"] in metric_tables
     ]
     # The loader reads shipped.yaml beside the resolved config, and an absent file is valid: say so only when the
     # config sets `whats_new` itself, so a minimal config stays quiet.
@@ -115,6 +140,10 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         "tables": tables,
         "unlabelled_column_count": sum(len(t["unlabelled_columns"]) for t in tables),
         "metrics": [{"id": m.metric_id, "name": m.name, "synonyms": list(m.synonyms)} for m in cfg.metrics],
+        "invalid_executable_metrics": [
+            {"id": metric.metric_id, "name": metric.name, "reason": reason} for metric, reason in invalid_metrics
+        ],
+        "excluded_metric_dimensions": excluded_dimensions,
         "concepts": [c.concept_id for c in cfg.concepts],
         "policies": [r.rule_id for r in cfg.policies],
         "warnings": warnings,
@@ -247,7 +276,7 @@ def _read_feedback_json(path: str) -> tuple[FeedbackInput, TelemetryEvidence]:
 
 
 def cmd_triage(args: argparse.Namespace) -> int:
-    cfg = _load_config(args)
+    cfg = _load_config(args, allow_invalid_metrics=True)
     bq = bigquery.Client(project=cfg.billing_project, location=cfg.location)
     try:
         rows = list_feedback_inbox(bq, cfg, days=args.days, limit=args.limit)
@@ -265,7 +294,7 @@ def cmd_triage(args: argparse.Namespace) -> int:
 
 
 def cmd_synth_ticket(args: argparse.Namespace) -> int:
-    cfg = _load_config(args)
+    cfg = _load_config(args, allow_invalid_metrics=True)
     bq = None
     if args.live_bq or not args.feedback_json:
         bq = bigquery.Client(project=cfg.billing_project, location=cfg.location)
@@ -331,7 +360,7 @@ def _bq(cfg) -> bigquery.Client:
 
 
 def cmd_demand(args: argparse.Namespace) -> int:
-    cfg = _load_config(args)
+    cfg = _load_config(args, allow_invalid_metrics=True)
     try:
         rows = list_demand_clusters(_bq(cfg), cfg, limit=args.limit, demand_type=args.demand_type)
     except EvidenceUnavailable as exc:
@@ -352,7 +381,7 @@ def cmd_demand(args: argparse.Namespace) -> int:
 def cmd_spec(args: argparse.Namespace) -> int:
     from refdesk import issues
 
-    cfg = _load_config(args)
+    cfg = _load_config(args, allow_invalid_metrics=True)
     feedback = _read_feedback_json(args.feedback_json)[0] if args.feedback_json else None
     bq = _bq(cfg) if args.cluster_key or args.live_bq else None
     try:

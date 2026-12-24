@@ -125,7 +125,9 @@ class _NoTitleSchema(GenerateJsonSchema):
 
 
 def _is_allowed_annotation(annotation: Any) -> bool:
-    """`str`, `int`, `bool`, a `Literal` of strings or `list[str]`, each optionally `Annotated` with constraints.
+    """`str`, `int`, `bool`, a `Literal` of strings, `list[str]` or `list[dict[str, Any]]`, each optionally
+    `Annotated` with constraints. A list of objects carries JSON values unchanged (strict mode never coerces them);
+    the tool checks each object's keys and value types itself (run_metric's `filters`).
 
     No union and no `X | None`: for `str | None` the SDK turns the string "null" into None after validation.
     """
@@ -140,7 +142,7 @@ def _is_allowed_annotation(annotation: Any) -> bool:
         (item,) = get_args(annotation) or (None,)
         while get_origin(item) is Annotated:
             item = get_args(item)[0]
-        return item is str
+        return item is str or (get_origin(item) is dict and get_args(item) == (str, Any))
     return False
 
 

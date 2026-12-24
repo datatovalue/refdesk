@@ -255,7 +255,7 @@ def test_one_estate_inspects_queries_runs_metrics_and_verifies_isolation_in_the_
     assert len(bq.executed_sql) == sent  # refused before any BigQuery call
 
     # run_metric compiles against acme-dev.
-    bq = FakeBQClient(rows=[{"metric_value": 42}], referenced_tables=_refs(DEV_VIEW, DEV_BASE))
+    bq = FakeBQClient(rows=[{"metric_value": 42, "_refdesk_matched_rows": 1}], referenced_tables=_refs(DEV_VIEW, DEV_BASE))
     result = as_groups(ANALYTICS, GatewayRuntime(cfg, bq_client=bq).run_metric, "total_orders", *NOV)
     assert result["value"] == 42
     assert all("FROM `acme-dev`.`serving`.`v_orders_daily`" in sql for _, sql in bq.executed_sql)
@@ -753,7 +753,7 @@ def test_an_unqualified_overlay_follows_its_contract_when_terraform_sets_the_dat
 
 def test_project_map_is_trailing_digested_and_reviewed_by_spec_check(tmp_path, monkeypatch):
     names = [f.name for f in dataclasses.fields(GatewayConfig)]
-    assert names[-1] == "project_map" and "project_map" in config_mod._DIGEST_FIELDS
+    assert names[-2:] == ["project_map", "allow_invalid_metrics"] and "project_map" in config_mod._DIGEST_FIELDS
     base = load_gateway_config(standalone(tmp_path / "base"))
     old = [getattr(base, name) for name in names[:names.index("allow_static_keys_with_oauth")]]  # a 0.2.0 call
     assert GatewayConfig(*old).project_map == {}
