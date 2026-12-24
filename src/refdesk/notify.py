@@ -2,7 +2,8 @@
 
 New entries are the `shipped.yaml` ids at the head commit that are absent at the base commit, both read from git
 objects (never the working tree). Visibility is judged against the gateway config and estate of that same head
-commit, extracted from git, so a checkout with other policies cannot widen what an announcement names. Messages
+commit, extracted from git, so a checkout with other policies cannot widen what an announcement names; the REFDESK_*
+environment settings never apply to it, and only `--billing-project` overrides its billing project. Messages
 come from `shipped.render_entry_summary` over validated identifiers; an entry whose tables are not visible to
 `default_groups` gets a generic sentence instead. Requester DMs use the cluster key `v_feedback_requesters` resolves
 for each report from the stored feedback (a follow-up by its root report) and drop rows that do not match the entry,
@@ -21,7 +22,7 @@ import urllib.parse
 import urllib.request
 from collections import Counter
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from http.client import HTTPException
 from pathlib import Path
@@ -193,13 +194,12 @@ def _repo_paths(config_path: str | Path) -> tuple[Path, str]:
 
 @contextmanager
 def config_at_commit(
-    config_path: str | Path, sha: str, *, repo_paths: tuple[Path, str] | None = None, env_overrides: bool = True,
+    config_path: str | Path, sha: str, *, repo_paths: tuple[Path, str] | None = None,
 ) -> Iterator[GatewayConfig]:
     """The gateway config and Stringline estate as committed at `sha`, extracted from git objects with the same
-    bounded, blob-verified extraction as `spec-check --stage post`. The working tree is never read. The extracted
-    tree lives until the context exits. `repo_paths` is `_repo_paths(config_path)` already computed; with
-    `env_overrides=False` the REFDESK_* settings (billing project, location, project map...) come from the committed
-    files alone, never the environment."""
+    bounded, blob-verified extraction as `spec-check --stage post`. The working tree is never read, and neither are the
+    REFDESK_* environment settings (billing project, location, project map...): the committed files alone decide. The
+    extracted tree lives until the context exits. `repo_paths` is `_repo_paths(config_path)` already computed."""
     root, config_rel = repo_paths or _repo_paths(config_path)
     with tempfile.TemporaryDirectory(prefix="refdesk-notify-") as tmp:
         try:
@@ -227,7 +227,7 @@ def config_at_commit(
             raise NotifyError(f"The estate at {sha[:12]} cannot be read from git ({problems[0]}). Nothing was sent.")
         try:
             # Leniently: `entry_visible` never shows an executable metric run_metric cannot run.
-            with nullcontext() if env_overrides else spec_mod._without_config_env():
+            with spec_mod._without_config_env():
                 config = load_gateway_config(Path(tmp) / config_rel, allow_invalid_metrics=True)
         except Exception as exc:
             # The exception message may quote file contents.
@@ -488,8 +488,9 @@ def notify_shipped(
 ) -> dict[str, Any]:
     """Find new shipped entries and announce them. Raises NotifyRefused (exit 2) or NotifyError (exit 1).
 
-    More new entries than `max_posts` refuses the whole run rather than announcing an arbitrary subset. Visibility
-    and message text come from the config committed at the head commit, never from the working tree.
+    More new entries than `max_posts` refuses the whole run rather than announcing an arbitrary subset. Visibility,
+    message text and the requester read come from the config committed at the head commit, never from the working tree
+    or the REFDESK_* environment settings; `billing_project` alone overrides its billing project.
     """
     if isinstance(max_posts, bool) or not isinstance(max_posts, int) or max_posts < 1:
         raise NotifyError("--max-posts must be a positive whole number.")

@@ -497,9 +497,11 @@ def permitted_groups(config: GatewayConfig, table: TableSpec, engine: PolicyEngi
 
 
 def _unique_table(config: GatewayConfig, name: str) -> TableSpec | None:
-    """The declared table named `name` (short or fully qualified) if exactly one matches."""
+    """The served declaration named `name` (short or fully qualified) if exactly one matches. A `gateway.yaml` overlay
+    and the contract it supersedes are one table (`GatewayConfig.physical_tables`), resolving to the overlay, which
+    has no contract file for the factory to edit."""
     key = (name or "").strip().strip("`").lower()
-    matches = [t for t in config.tables if key in (t.short_name.lower(), t.fq_name.lower())]
+    matches = [t for t in config.physical_tables().values() if key in (t.short_name.lower(), t.fq_name.lower())]
     return matches[0] if len(matches) == 1 else None
 
 
@@ -537,12 +539,12 @@ class Classification:
 def _classify_column(cluster: ClusterEvidence, config: GatewayConfig, probe: ColumnProbe | None) -> Classification:
     reasons: list[str] = []
     table_name, _, column = cluster.target.rpartition(".")
-    matches = [t for t in config.tables if t.short_name.lower() == table_name.lower()]
-    duplicate_fq = len({t.fq_name.lower() for t in matches}) != len(matches)
+    # Served declarations: an overlay and its contract are one table; the same short name in two projects is two.
+    matches = [t for t in config.physical_tables().values() if t.short_name.lower() == table_name.lower()]
     target = matches[0] if len(matches) == 1 else None
     if not matches:
         reasons.append(R_TARGET_UNDECLARED)
-    elif target is None or duplicate_fq:
+    elif target is None:
         reasons.append(R_AMBIGUOUS)
     column_ok = bool(COLUMN_IDENTIFIER.fullmatch(column))
     if not column_ok:

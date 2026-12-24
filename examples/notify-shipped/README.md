@@ -46,7 +46,9 @@ The commented `dm-requesters` job messages the people whose feedback led to an e
 - Requester email turned on: `feedback.requester_identity: email` in `gateway.yaml` and the OAuth Worker's
   `FORWARD_REQUESTER_EMAIL: "true"` (see Requester email in the Refdesk Authentication docs).
 - A service account with `roles/bigquery.dataViewer` on `mcp_feedback` and `roles/bigquery.jobUser` on the
-  billing project. The command reads `<billing project>.mcp_feedback.v_feedback_requesters`, which reads
+  billing project. The command reads `<billing project>.mcp_feedback.v_feedback_requesters`, where the billing
+  project is `bigquery.billing_project` in the `gateway.yaml` committed at the head commit, or `--billing-project`
+  when you pass it (`REFDESK_BILLING_PROJECT` and the other `REFDESK_*` settings are ignored). That view reads
   `v_feedback` and the feedback sink table in the same dataset, so the account can read every feedback report in
   `mcp_feedback`, not only the requester rows. Isolating `v_feedback_requesters` with authorized views needs the
   read view in a separate dataset in the same location, which `notify-shipped` cannot read from yet. If authorized

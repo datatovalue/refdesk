@@ -271,9 +271,10 @@ def _announcement_key(entry: ShippedEntry, table_key: Callable[[str], str]) -> s
 
 
 def _entry_table(config: GatewayConfig, name: str) -> TableSpec | None:
-    """The one declared table an entry's `name` (fq or short) resolves to, case aside; None when none or several."""
+    """The one served declaration an entry's `name` (fq or short) resolves to, case aside; None when none or several.
+    A `gateway.yaml` overlay and the contract it supersedes are one table (`GatewayConfig.physical_tables`)."""
     key = name.lower()
-    matches = [t for t in config.tables if key in (t.fq_name.lower(), t.short_name.lower())]
+    matches = [t for t in config.physical_tables().values() if key in (t.fq_name.lower(), t.short_name.lower())]
     return matches[0] if len(matches) == 1 else None
 
 

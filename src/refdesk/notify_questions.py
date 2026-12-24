@@ -408,7 +408,7 @@ def notify_question_resolved(
     messages: dict[str, str] = {}
     if question_ids:
         token = "" if dry_run else _secret_from_env(slack_token_env, "--slack-token-env")
-        with config_at_commit(config_path, diff.head_sha, repo_paths=repo_paths, env_overrides=False) as config:
+        with config_at_commit(config_path, diff.head_sha, repo_paths=repo_paths) as config:
             if billing_project:
                 config = replace(config, billing_project=billing_project)
             if bq_client is None:
