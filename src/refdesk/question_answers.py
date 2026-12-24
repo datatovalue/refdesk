@@ -28,7 +28,8 @@ Reading answers back, every read of `v_question_answers_public` parameterized an
   explanation masked in SQL to its own owner token (`caller_latest_answer`), however many colleagues answered since.
   It is also the truth about that caller's own row in the summary (`with_own_answer`). When the cached preview of the
   question is partial, so cannot show whether the caller's earlier answer was counted, query 2 is
-  `own_answer_and_counts_sql`, which also returns the question's exact counts per revision from the same statement.
+  `own_answer_snapshot_sql`, which also returns the question's exact counts per revision and newest answers from the
+  same statement, in place of the cached ones.
 - Query 3 (`answered_sql`), never cached and only for an OAuth caller in list_questions: which of its questions with
   more answers than the preview holds it answered, as question ids alone.
 
@@ -98,8 +99,6 @@ _AFTER_AT = re.compile(r"(?<=[\w.%+-]@)\s+")
 _TABLE_BARS = "|\u00a6\u2223\u2502\u2503\u2506\u2507\u250a\u250b\u2551\u254e\u254f\u257d\u257f"
 _BLANK_BRAILLE = "\u2800"
 _EMIT_LOCK = threading.Lock()
-# Streams an answer record stopped part-way on, so they end inside a line until a newline closes it (`_EMIT_LOCK`).
-_BROKEN_LINES: weakref.WeakSet[Any] = weakref.WeakSet()
 
 
 class AnswerRejected(ValueError):
@@ -410,12 +409,53 @@ def _handlers_on(stream: Any) -> list[logging.Handler]:
     return [found[key] for key in sorted(found)]
 
 
+class _UnfinishedLines:
+    """The streams an answer record stopped part-way on, so they end inside a line until a newline closes it. Kept
+    by `id()` and matched with `is`, never hashed, so any stdout wrapper is tracked: unhashable, or slotted without a
+    weak reference. A stream that takes a weak reference is held weakly, and its entry leaves as it dies (before its
+    id can be reused); one that does not is held strongly, the newest few only. Changed under `_EMIT_LOCK`."""
+
+    MAX_STRONG = 8
+
+    def __init__(self) -> None:
+        self._weak: dict[int, weakref.ReferenceType[Any]] = {}
+        self._strong: dict[int, Any] = {}  # in insertion order: the oldest is dropped first
+
+    def __contains__(self, stream: Any) -> bool:
+        ref = self._weak.get(id(stream))
+        return (ref is not None and ref() is stream) or self._strong.get(id(stream), self) is stream
+
+    def add(self, stream: Any) -> None:
+        key = id(stream)
+        weak = self._weak
+
+        def forget(ref: weakref.ReferenceType[Any]) -> None:  # runs as the stream dies, so no lock: a dict op
+            if weak.get(key) is ref:
+                weak.pop(key, None)
+
+        try:
+            weak[key] = weakref.ref(stream, forget)
+        except TypeError:  # takes no weak reference
+            self._strong.pop(key, None)
+            self._strong[key] = stream
+            while len(self._strong) > self.MAX_STRONG:
+                del self._strong[next(iter(self._strong))]
+
+    def discard(self, stream: Any) -> None:
+        key = id(stream)
+        ref = self._weak.get(key)
+        if ref is not None and ref() is stream:
+            del self._weak[key]
+        if self._strong.get(key, self) is stream:
+            del self._strong[key]
+
+
+_BROKEN_LINES = _UnfinishedLines()
+
+
 def _mark_broken(stream: Any) -> None:
-    """Remember that `stream` ends inside an unfinished line (a stream that takes no weak reference is not tracked)."""
-    try:
-        _BROKEN_LINES.add(stream)
-    except TypeError:
-        pass
+    """Remember that `stream` ends inside an unfinished line."""
+    _BROKEN_LINES.add(stream)
 
 
 def _write_all(fd: int, data: bytes, stream: Any) -> None:
@@ -553,8 +593,8 @@ def emit_schema_init(config: GatewayConfig) -> bool:
 # queries. The summary (query 1) is the same for every caller: it names no explanation, is cached for
 # `questions.read_cache_s`, and is filtered to the caller's visible questions afterwards; owner tokens are matched
 # here and never returned. The own-answer read (query 2) runs uncached for an OAuth caller alone and returns its own
-# explanation, masked in SQL by its owner token, and the question's exact counts when the cached preview of it is
-# partial. The answered check (query 3) runs uncached for an OAuth caller whose
+# explanation, masked in SQL by its owner token, and the question's exact counts and newest answers when the cached
+# preview of it is partial. The answered check (query 3) runs uncached for an OAuth caller whose
 # questions have more answers than the summary previews, and returns only question ids.
 
 PUBLIC_VIEW = "v_question_answers_public"
@@ -618,25 +658,36 @@ def own_answer_sql(config: GatewayConfig) -> str:
     )
 
 
-def own_answer_and_counts_sql(config: GatewayConfig) -> str:
-    """Query 2 when the cached preview of `@question_id` is partial: in one statement, so from one snapshot, the exact
-    number of its answers per revision (`count` rows) and the OAuth caller's newest answer (an `own` row, none when it
-    has none), explanation included only under its own token. Only this statement can tell whether the caller's
-    earlier answer, outside the preview, was among those counted."""
+def own_answer_snapshot_sql(config: GatewayConfig) -> str:
+    """Query 2 when the cached preview of `@question_id` is partial: one statement, so one snapshot, returning the
+    exact number of its answers per revision (`count` rows), its PREVIEW_ROWS newest answers (`preview` rows, never an
+    explanation or owner token) and the OAuth caller's newest answer (an `own` row, none when it has none), explanation
+    included only under its own token. Only this statement can tell whether the caller's earlier answer, outside the
+    cached preview, is among those counted, and its preview always agrees with its counts."""
     return (
         "WITH answers AS (\n"
-        "  SELECT timestamp, answer_id, question_revision, choice_id, self_reported_name, owner_token, explanation\n"
+        "  SELECT timestamp, answer_id, question_revision, choice_id, self_reported_name, identity_basis, owner_token, "
+        "explanation\n"
         f"  FROM `{public_view(config)}`\n"
         "  WHERE question_id = @question_id\n"
         ")\n"
         "SELECT 'count' AS row_kind, question_revision, COUNT(*) AS answer_count, CAST(NULL AS STRING) AS answer_id, "
         "CAST(NULL AS STRING) AS choice_id, CAST(NULL AS STRING) AS self_reported_name, "
-        "CAST(NULL AS TIMESTAMP) AS timestamp, CAST(NULL AS STRING) AS explanation\n"
+        "CAST(NULL AS STRING) AS identity_basis, CAST(NULL AS TIMESTAMP) AS timestamp, "
+        "CAST(NULL AS STRING) AS explanation\n"
         "FROM answers\n"
         "GROUP BY question_revision\n"
         "UNION ALL\n"
-        "SELECT 'own', question_revision, CAST(NULL AS INT64), answer_id, choice_id, self_reported_name, timestamp, "
-        "IF(owner_token = @owner_token, explanation, NULL)\n"
+        "SELECT 'preview', question_revision, CAST(NULL AS INT64), answer_id, choice_id, self_reported_name, "
+        "identity_basis, timestamp, CAST(NULL AS STRING)\n"
+        "FROM (\n"
+        "  SELECT * FROM answers\n"
+        "  ORDER BY timestamp DESC, answer_id DESC\n"
+        f"  LIMIT {PREVIEW_ROWS}\n"
+        ")\n"
+        "UNION ALL\n"
+        "SELECT 'own', question_revision, CAST(NULL AS INT64), answer_id, choice_id, self_reported_name, "
+        "identity_basis, timestamp, IF(owner_token = @owner_token, explanation, NULL)\n"
         "FROM (\n"
         "  SELECT * FROM answers\n"
         "  WHERE owner_token = @owner_token\n"
@@ -646,17 +697,24 @@ def own_answer_and_counts_sql(config: GatewayConfig) -> str:
     )
 
 
-def parse_own_and_counts(rows: Iterable[Mapping[str, Any]]) -> tuple[dict[str, int], Mapping[str, Any] | None]:
-    """`own_answer_and_counts_sql`'s rows as the exact count per revision (a malformed count row is skipped) and the
-    caller's own row (None when it has none)."""
+def parse_own_snapshot(
+    rows: Iterable[Mapping[str, Any]], question_id: str,
+) -> tuple[QuestionSummary, Mapping[str, Any] | None]:
+    """`own_answer_snapshot_sql`'s rows as the question's summary of that snapshot (exact counts per revision, newest
+    answers first; a malformed row is skipped) and the caller's own row (None when it has none)."""
     counts: dict[str, int] = {}
+    preview: list[AnswerRow] = []
     own: Mapping[str, Any] | None = None
     for row in rows:
-        if row.get("row_kind") == "count" and (counted := _revision_count(row)) is not None:
+        kind = row.get("row_kind")
+        if kind == "count" and (counted := _revision_count(row)) is not None:
             counts[counted[0]] = counts.get(counted[0], 0) + counted[1]
-        elif row.get("row_kind") == "own":
+        elif kind == "preview" and (parsed := answer_row({**row, "question_id": question_id})) is not None:
+            preview.append(parsed)
+        elif kind == "own":
             own = {key: value for key, value in row.items() if key not in ("row_kind", "answer_count")}
-    return counts, own
+    preview.sort(key=lambda r: r.order, reverse=True)
+    return QuestionSummary(counts, tuple(preview[:PREVIEW_ROWS])), own
 
 
 def answered_sql(config: GatewayConfig) -> str:
@@ -825,26 +883,13 @@ def caller_answered(summary: QuestionSummary, token: str) -> bool | None:
     return False if summary.complete else None
 
 
-def with_own_answer(
-    summary: QuestionSummary, token: str, own: AnswerRow | None, counts: Mapping[str, int] | None = None,
-) -> QuestionSummary:
-    """`summary`, which may be up to `read_cache_s` old, with query 2's fresh read as the truth about the caller's own
-    answer (`own`, its newest; None: it has none).
-
-    With `counts`, the exact counts per revision query 2 read in the same statement as `own` (it does when the
-    preview is partial), those counts replace the cached ones, and the preview drops the caller's cached rows and shows
-    `own` when it is no older than the preview's oldest row.
-
-    Without, the preview is complete or empty, so it holds the caller's cached row if there is one: that row is
-    replaced by a newer answer (an edit, perhaps to another revision) or removed when query 2 no longer finds it, and
-    its revision's count follows; a new answer is added and counted."""
+def with_own_answer(summary: QuestionSummary, token: str, own: AnswerRow | None) -> QuestionSummary:
+    """`summary`, a complete or empty preview up to `read_cache_s` old (a partial one is replaced by query 2's own
+    snapshot, `parse_own_snapshot`), with query 2's fresh read as the truth about the caller's own answer (`own`, its
+    newest; None: it has none). The preview holds every answer, so the caller's cached row if there is one: that row
+    is replaced by a newer answer (an edit, perhaps to another revision) or removed when query 2 no longer finds it,
+    and its revision's count follows; a new answer is added and counted."""
     mine = [row for row in summary.preview if row.owner_token == token]
-    if counts is not None:
-        preview = [row for row in summary.preview if row.owner_token != token]
-        if own is not None and (not summary.preview or own.order >= summary.preview[-1].order):
-            preview.append(own)
-        preview.sort(key=lambda r: r.order, reverse=True)
-        return QuestionSummary(dict(counts), tuple(preview))
     if own is not None and [row.answer_id for row in mine] == [own.answer_id]:
         return summary
     adjusted = dict(summary.counts)

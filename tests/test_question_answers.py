@@ -407,6 +407,79 @@ def test_a_descriptorless_short_write_is_uncertain_and_the_next_line_stands_alon
     assert out.count("\n") == 2
 
 
+class _SlottedShortStdout:
+    """A slotted stdout proxy (no weak reference) whose first write takes five characters and reports just that."""
+
+    __slots__ = ("inner", "short")
+
+    def __init__(self):
+        self.inner, self.short = io.StringIO(), True
+
+    def write(self, text):
+        if self.short:
+            self.short = False
+            return self.inner.write(text[:5])
+        return self.inner.write(text)
+
+    def flush(self):
+        self.inner.flush()
+
+
+def test_a_slotted_stdout_proxy_still_gets_its_unfinished_line_closed(monkeypatch):
+    stream = _SlottedShortStdout()
+    monkeypatch.setattr("sys.stdout", stream)
+    rt = runtime(config(rate_limit_per_hour=100))
+    with caller(client="claude_first"), pytest.raises(ToolError, match=r"^Saving answer ans_[0-9a-f]{24} may"):
+        answer(rt, respondent_name="Web Ops")
+    with caller(client="claude_second"):
+        second = answer(rt, respondent_name="Web Ops")
+    out = stream.inner.getvalue()
+    assert out.splitlines()[0] == '{"log'
+    assert [record["answer_id"] for record in whole_answers(out)] == [second["answer_id"]]
+    assert out.count("\n") == 2
+
+
+class _UnhashableStdout:
+    """A healthy stdout wrapper that, like any class defining `__eq__` alone, cannot be hashed."""
+
+    __hash__ = None
+
+    def __init__(self):
+        self.inner = io.StringIO()
+
+    def write(self, text):
+        return self.inner.write(text)
+
+    def flush(self):
+        self.inner.flush()
+
+
+def test_an_unhashable_stdout_wrapper_takes_its_first_answer(monkeypatch):
+    stream = _UnhashableStdout()
+    monkeypatch.setattr("sys.stdout", stream)
+    with caller():
+        receipt = answer(runtime(config(rate_limit_per_hour=100)), respondent_name="Web Ops")
+    assert [record["answer_id"] for record in whole_answers(stream.inner.getvalue())] == [receipt["answer_id"]]
+
+
+def test_unfinished_lines_forget_dead_streams_and_keep_only_the_newest_strong_ones():
+    lines = _qa()._UnfinishedLines()
+    weak = io.StringIO()
+    lines.add(weak)
+    assert weak in lines and io.StringIO() not in lines
+    del weak  # its entry leaves as it dies
+    assert lines._weak == {}
+    slotted = [_SlottedShortStdout() for _ in range(lines.MAX_STRONG + 2)]
+    for stream in slotted:
+        lines.add(stream)
+    assert [stream in lines for stream in slotted] == [False] * 2 + [True] * lines.MAX_STRONG
+    unhashable = _UnhashableStdout()
+    lines.add(unhashable)
+    assert unhashable in lines
+    lines.discard(unhashable)
+    assert unhashable not in lines
+
+
 def test_a_closed_stdout_pipe_is_a_definite_failure(monkeypatch):
     read_fd, write_fd = os.pipe()
     os.close(read_fd)  # nobody reads: EPIPE on the first byte

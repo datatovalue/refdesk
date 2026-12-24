@@ -141,6 +141,7 @@ from refdesk.query_guard import (
 from refdesk.gaps import GapEntry, active_gaps, gap_visible, matching_gaps, render_gap
 from refdesk.question_answers import (
     CHOICE_ID_PATTERN,
+    PREVIEW_ROWS,
     REVISION_PATTERN,
     SUMMARY_MAX_COUNT_ROWS,
     AnswerDeliveryUncertain,
@@ -156,9 +157,9 @@ from refdesk.question_answers import (
     emit_answer_line,
     emit_schema_init,
     own_answer,
-    own_answer_and_counts_sql,
+    own_answer_snapshot_sql,
     own_answer_sql,
-    parse_own_and_counts,
+    parse_own_snapshot,
     parse_summary,
     prior_answers,
     summary_max_rows,
@@ -2921,9 +2922,10 @@ class GatewayRuntime:
         if token:
             # Query 2 for every OAuth caller, never from the cached summary: an answer synced since it was read shows,
             # and is counted. A partial preview cannot show whether the caller's earlier answer was counted, so then
-            # query 2 also reads the question's exact counts, in the same statement.
+            # query 2 also reads the question's exact counts and newest answers, in the same statement, and those
+            # replace the cached ones.
             partial = question_summary is not None and not question_summary.complete
-            found, own_row, fresh_counts = self._own_latest_answer(entry, token, call, with_counts=partial)
+            found, own_row, snapshot = self._own_latest_answer(entry, token, call, with_snapshot=partial)
             if found:
                 own = own_answer(entry, own_row) if own_row is not None else None
                 caller = {"caller_has_answered": own_row is not None, "caller_answer_status": "ok"}
@@ -2933,8 +2935,8 @@ class GatewayRuntime:
                     answer_row({**own_row, "question_id": entry.id, "identity_basis": "oauth", "owner_token": token})
                     if own_row is not None else None
                 )
-                if question_summary is not None and fresh_counts is not None:
-                    question_summary = with_own_answer(question_summary, token, own_summary_row, fresh_counts)
+                if snapshot is not None:  # counts, preview and own row of one snapshot
+                    question_summary = snapshot
                 elif question_summary is not None and (own_row is None or own_summary_row is not None):
                     question_summary = with_own_answer(question_summary, token, own_summary_row)
             else:
@@ -3025,8 +3027,9 @@ class GatewayRuntime:
         rows) runs on one daemon thread that the caller waits on only until the deadline, then a TimeoutError: no
         single call the client makes can hold it longer, whatever HTTP timeout that call uses. The job is cancelled in
         the background when the caller stops waiting (even when its handle arrives only afterwards) and when the read
-        ends in a TimeoutError or RetryError. A thread whose caller stopped waiting does no more work of its own: a
-        handle that arrives afterwards is never polled, and no row or page is fetched after that.
+        ends in a TimeoutError or RetryError. A thread whose caller stopped waiting does no more work of its own: once
+        the client is built it submits no job (nor once the deadline has passed), a handle that arrives afterwards is
+        never polled, and no row or page is fetched after that.
 
         At most MAX_CONCURRENT_ANSWER_READS such threads run per instance, each holding its slot until it ends; with
         every slot taken, AnswerReadsBusy at once and no thread is started."""
@@ -3052,10 +3055,13 @@ class GatewayRuntime:
 
         def read() -> None:
             try:
+                client = self.bq  # building the client (an ADC lookup, or another caller's build) may take a while
                 if abandoned.is_set():
-                    return
-                left = max(deadline - time.monotonic(), 0.001)
-                job = self.bq.query(
+                    return  # nobody waits: submit nothing
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise TimeoutError("no time left to submit the answers read")
+                job = client.query(
                     sql,
                     job_config=bigquery.QueryJobConfig(
                         query_parameters=parameters, use_query_cache=False,
@@ -3116,7 +3122,9 @@ class GatewayRuntime:
         With `questions.read_cache_s`, one read serves every caller: a fresh published read is returned as is; else
         one caller runs a new read (single flight) while the others wait for it only until their own deadline. A read
         is published for `read_cache_s` (a failure for at most ANSWERS_FAILURE_CACHE_S), never over a newer read and
-        never as a failure over a success still fresh. With `read_cache_s: 0` every call reads, and nothing is shared.
+        never as a failure over a success still fresh. A read refused because every read slot on this instance is taken
+        says nothing about the warehouse: it fails its own flight but is never published. With `read_cache_s: 0` every
+        call reads, and nothing is shared.
 
         Only the caller that runs a read admits its call against the rate limit, once it is elected to lead the flight
         and before it reads; callers that wait for that read or use a published one are never charged. A leader
@@ -3125,7 +3133,10 @@ class GatewayRuntime:
         ttl = self.config.questions_config.read_cache_s
         if not ttl:
             call.charge()
-            return self._read_summary(call.deadline)
+            try:
+                return self._read_summary(call.deadline)
+            except AnswerReadsBusy:
+                return None
         while True:
             with self._answers_lock:
                 entry = self._answers_entry
@@ -3149,11 +3160,13 @@ class GatewayRuntime:
             except BaseException:
                 self._abandon_flight(flight)
                 raise
-            summary = None
+            summary, publish = None, True
             try:
                 summary = self._read_summary(call.deadline)
+            except AnswerReadsBusy:
+                publish = False  # this instance is full, not the view broken: the next caller reads afresh
             finally:
-                self._publish_summary(flight, summary, ttl)
+                self._publish_summary(flight, summary, ttl, publish=publish)
             return summary
 
     def _abandon_flight(self, flight: _SummaryFlight) -> None:
@@ -3164,9 +3177,11 @@ class GatewayRuntime:
             flight.abandoned = True
         flight.done.set()
 
-    def _publish_summary(self, flight: _SummaryFlight, summary: dict[str, QuestionSummary] | None, ttl: float) -> None:
-        """End `flight` with `summary` and publish it, unless a newer read is published or it is a failure and the
-        published read a success still fresh."""
+    def _publish_summary(
+        self, flight: _SummaryFlight, summary: dict[str, QuestionSummary] | None, ttl: float, publish: bool = True,
+    ) -> None:
+        """End `flight` with `summary` and, with `publish`, publish it, unless a newer read is published or it is a
+        failure and the published read a success still fresh."""
         now = time.monotonic()
         with self._answers_lock:
             published = self._answers_entry
@@ -3174,7 +3189,7 @@ class GatewayRuntime:
             keeps_success = (
                 summary is None and published is not None and published.summary is not None and published.expires > now
             )
-            if not older and not keeps_success:
+            if publish and not older and not keeps_success:
                 lifetime = ttl if summary is not None else min(ttl, ANSWERS_FAILURE_CACHE_S)
                 self._answers_entry = _SummaryEntry(now + lifetime, flight.seq, summary)
             if self._answers_flight is flight:
@@ -3183,7 +3198,8 @@ class GatewayRuntime:
         flight.done.set()
 
     def _read_summary(self, deadline: float) -> dict[str, QuestionSummary] | None:
-        """One read of query 1, None when it fails or returns more rows than it may."""
+        """One read of query 1, None when it fails or returns more rows than it may. AnswerReadsBusy (every read slot
+        taken) is logged and raised, so the caller can keep it out of the shared cache."""
         ids = sorted(entry.id for entry in self.config.questions)
         cap = summary_max_rows(len(ids))
         try:
@@ -3194,32 +3210,35 @@ class GatewayRuntime:
             if len(raw) > cap:
                 raise OverflowError(f"the answers summary returned more than {cap} rows")
             return parse_summary(raw, ids)
+        except AnswerReadsBusy:
+            _answers_log.warning("Answers summary unavailable (AnswerReadsBusy).")
+            raise
         except Exception as exc:  # noqa: BLE001 - any failure reads as "unavailable", never as zero answers
             _answers_log.warning("Answers summary unavailable (%s).", type(exc).__name__)
             return None
 
     def _own_latest_answer(
-        self, entry: QuestionEntry, token: str, call: _AnswersCall, with_counts: bool,
-    ) -> tuple[bool, Mapping[str, Any] | None, dict[str, int] | None]:
+        self, entry: QuestionEntry, token: str, call: _AnswersCall, with_snapshot: bool,
+    ) -> tuple[bool, Mapping[str, Any] | None, QuestionSummary | None]:
         """Query 2, never cached: (True, the newest row under this OAuth caller's owner token or None when it has
-        none, and with `with_counts` the question's exact counts per revision read in the same statement), or
-        (False, None, None) when it cannot be read."""
+        none, and with `with_snapshot` the question's summary read in the same statement), or (False, None, None)
+        when it cannot be read."""
         call.charge()
         parameters = [bigquery.ScalarQueryParameter("question_id", "STRING", entry.id),
                       bigquery.ScalarQueryParameter("owner_token", "STRING", token)]
         try:
-            if not with_counts:
+            if not with_snapshot:
                 rows = self._read_answers(own_answer_sql(self.config), parameters, 1, call.deadline)
                 return True, (rows[0] if rows else None), None
-            cap = SUMMARY_MAX_COUNT_ROWS + 1  # every revision's count row and the own row
-            rows = self._read_answers(own_answer_and_counts_sql(self.config), parameters, cap + 1, call.deadline)
+            cap = SUMMARY_MAX_COUNT_ROWS + PREVIEW_ROWS + 1  # every revision's count row, the preview, the own row
+            rows = self._read_answers(own_answer_snapshot_sql(self.config), parameters, cap + 1, call.deadline)
             if len(rows) > cap:
                 raise OverflowError(f"the own answer read returned more than {cap} rows")
         except Exception as exc:  # noqa: BLE001 - the rest of get_question still answers
             _answers_log.warning("Own answer to %s unavailable (%s).", entry.id, type(exc).__name__)
             return False, None, None
-        counts, own = parse_own_and_counts(rows)
-        return True, own, counts
+        snapshot, own = parse_own_snapshot(rows, entry.id)
+        return True, own, snapshot
 
     def _answered_questions(self, question_ids: list[str], tokens: list[str], call: _AnswersCall) -> set[str] | None:
         """Query 3, never cached: which of `question_ids` this OAuth caller answered (`tokens`, its owner tokens for

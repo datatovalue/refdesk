@@ -85,20 +85,30 @@ OWN_SQL = (
     f"FROM `{PUBLIC}`\nWHERE question_id = @question_id AND owner_token = @owner_token\n"
     "ORDER BY timestamp DESC, answer_id DESC\nLIMIT 1"
 )
-OWN_AND_COUNTS_SQL = (
+OWN_SNAPSHOT_SQL = (
     "WITH answers AS (\n"
-    "  SELECT timestamp, answer_id, question_revision, choice_id, self_reported_name, owner_token, explanation\n"
+    "  SELECT timestamp, answer_id, question_revision, choice_id, self_reported_name, identity_basis, owner_token, "
+    "explanation\n"
     f"  FROM `{PUBLIC}`\n"
     "  WHERE question_id = @question_id\n"
     ")\n"
     "SELECT 'count' AS row_kind, question_revision, COUNT(*) AS answer_count, CAST(NULL AS STRING) AS answer_id, "
     "CAST(NULL AS STRING) AS choice_id, CAST(NULL AS STRING) AS self_reported_name, "
-    "CAST(NULL AS TIMESTAMP) AS timestamp, CAST(NULL AS STRING) AS explanation\n"
+    "CAST(NULL AS STRING) AS identity_basis, CAST(NULL AS TIMESTAMP) AS timestamp, "
+    "CAST(NULL AS STRING) AS explanation\n"
     "FROM answers\n"
     "GROUP BY question_revision\n"
     "UNION ALL\n"
-    "SELECT 'own', question_revision, CAST(NULL AS INT64), answer_id, choice_id, self_reported_name, timestamp, "
-    "IF(owner_token = @owner_token, explanation, NULL)\n"
+    "SELECT 'preview', question_revision, CAST(NULL AS INT64), answer_id, choice_id, self_reported_name, "
+    "identity_basis, timestamp, CAST(NULL AS STRING)\n"
+    "FROM (\n"
+    "  SELECT * FROM answers\n"
+    "  ORDER BY timestamp DESC, answer_id DESC\n"
+    "  LIMIT 21\n"
+    ")\n"
+    "UNION ALL\n"
+    "SELECT 'own', question_revision, CAST(NULL AS INT64), answer_id, choice_id, self_reported_name, "
+    "identity_basis, timestamp, IF(owner_token = @owner_token, explanation, NULL)\n"
     "FROM (\n"
     "  SELECT * FROM answers\n"
     "  WHERE owner_token = @owner_token\n"
@@ -182,10 +192,10 @@ def summary_result(rows: list[dict[str, Any]], question_ids: list[str]) -> list[
 class AnswersBQ(FakeBQClient):
     """FakeBQClient answering every read of v_question_answers_public itself: query 1 over the view rows `summary`
     (`summary_result`), query 2 with the `own` rows under the asked owner token (its explanation masked to that
-    token, as the SQL masks it) and, in its partial-preview form, count rows per revision over the view rows `now`
-    (`summary` unless given) beside the newest such row, query 3 with the ids of `summary` questions answered under
-    the asked tokens, each with NotFound when `missing`. Any other query (a metric) is FakeBQClient's. Each answers
-    read is recorded."""
+    token, as the SQL masks it) and, in its partial-preview form, count rows per revision and the 21 newest preview
+    rows over the view rows `now` (`summary` unless given) beside the newest own row, query 3 with the ids of
+    `summary` questions answered under the asked tokens, each with NotFound when `missing`. Any other query (a
+    metric) is FakeBQClient's. Each answers read is recorded."""
 
     def __init__(self, summary=(), own=(), missing: bool = False, now=None, **kwargs: Any):
         kwargs.setdefault("referenced_tables", [ORDERS_REF])
@@ -208,16 +218,22 @@ class AnswersBQ(FakeBQClient):
                 if row["question_id"] in params["question_ids"] and row["owner_token"] in params["owner_tokens"]
             })]
         elif "'own'" in sql:
-            view = self.summary if self.now is None else self.now
-            counted = Counter(r["question_revision"] for r in view if r["question_id"] == params["question_id"])
-            nulls = dict.fromkeys(("answer_id", "choice_id", "self_reported_name", "timestamp", "explanation"))
+            view = [r for r in (self.summary if self.now is None else self.now)
+                    if r["question_id"] == params["question_id"]]
+            counted = Counter(r["question_revision"] for r in view)
+            nulls = dict.fromkeys(("answer_id", "choice_id", "self_reported_name", "identity_basis", "timestamp",
+                                   "explanation"))
             rows = [{"row_kind": "count", "question_revision": revision, "answer_count": count, **nulls}
                     for revision, count in counted.items()]
+            newest = sorted(view, key=lambda r: (_instant(r["timestamp"]), r["answer_id"]), reverse=True)[:21]
+            rows += [{"row_kind": "preview", "answer_count": None, "explanation": None,
+                      **{k: v for k, v in row.items() if k not in ("owner_token", "question_id")}}
+                     for row in newest]
             mine = sorted((r for r in self.own
                            if r["owner_token"] == params["owner_token"] and r["question_id"] == params["question_id"]),
                           key=lambda r: (_instant(r["timestamp"]), r["answer_id"]), reverse=True)
             rows += [{"row_kind": "own", "answer_count": None,
-                      **{k: v for k, v in row.items() if k not in ("owner_token", "question_id", "identity_basis")}}
+                      **{k: v for k, v in row.items() if k not in ("owner_token", "question_id")}}
                      for row in mine[:1]]
         elif "@owner_token" in sql:
             rows = [{k: v for k, v in row.items() if k != "owner_token"} for row in self.own
@@ -513,7 +529,7 @@ def test_a_partial_preview_reads_the_exact_counts_with_the_own_answer_in_one_sta
     with caller(actor=ACTOR):
         shown = GatewayRuntime(salted(), bq_client=bq).get_question(QID, run_evidence=False)
     (read,) = bq.reads("own")
-    assert read.sql == OWN_AND_COUNTS_SQL and _qa().own_answer_and_counts_sql(ACME) == OWN_AND_COUNTS_SQL
+    assert read.sql == OWN_SNAPSHOT_SQL and _qa().own_answer_snapshot_sql(ACME) == OWN_SNAPSHOT_SQL
     assert read.params == {"question_id": QID, "owner_token": token_of(QID, ACTOR)}
     assert read.config.use_query_cache is False and read.kwargs["job_retry"] is None
     assert (shown["answer_count"], shown["caller_has_answered"], shown["caller_answer_status"]) == (22, False, "ok")
@@ -559,6 +575,23 @@ def test_an_own_answer_synced_late_behind_a_partial_preview_is_counted_for_the_c
     assert after["caller_latest_answer"]["answer_id"] == mine["answer_id"]
     assert after["caller_latest_answer"]["stale_for_current_revision"] is False
     assert after["prior_answers_truncated"] is True
+
+
+def test_a_partial_preview_emptied_since_it_was_cached_shows_no_stale_peers(warehouse):
+    """On DuckDB through the Terraform views: 22 answers are cached, then retention or an erasure empties the view.
+    Within the cache's lifetime, get_question's counts and prior answers both come from query 2's one snapshot: no
+    answers, and none of the 20 cached peers beside a count of zero."""
+    for n in range(22):
+        put(warehouse, actor=f"a_{n:032x}", minutes=100 - n)
+    rt = GatewayRuntime(salted(), bq_client=warehouse)
+    with caller(actor=ACTOR):
+        before = rt.get_question(QID, run_evidence=False)
+        warehouse.clear_live_sink_rows()  # every answer is gone from the view
+        after = rt.get_question(QID, run_evidence=False)
+    assert (before["runtime_state"], before["answer_count"], len(before["prior_answers"])) == ("answered", 22, 20)
+    assert (after["answers_status"], after["runtime_state"], after["answer_count"]) == ("ok", "awaiting_answer", 0)
+    assert after["prior_answers"] == [] and after["prior_answers_truncated"] is False
+    assert after["caller_has_answered"] is False and after["caller_answer_status"] == "ok"
 
 
 class FailingOwn(AnswersBQ):
@@ -774,6 +807,31 @@ def test_a_late_job_handle_is_cancelled_and_never_polled_or_read(monkeypatch):
     assert cancelled.wait(2) and touched == []
 
 
+def test_a_client_built_after_the_caller_has_gone_submits_no_job(monkeypatch):
+    """A cold runtime whose BigQuery client takes longer to build than the caller waits: once it is built, the
+    abandoned read submits nothing, so no late job can bill."""
+    import refdesk.server
+
+    monkeypatch.setattr(refdesk.server, "ANSWERS_READ_TIMEOUT_S", 0.3)
+    built, release = AnswersBQ(summary=[summary_row(actor=PEER)]), threading.Event()
+
+    def slow_client(project=None, location=None):
+        release.wait(10)  # an ADC lookup, say, that outlasts the caller
+        return built
+
+    monkeypatch.setattr(refdesk.server.bigquery, "Client", slow_client)
+    rt = GatewayRuntime(salted(read_cache_s=0))  # no client yet
+    before = set(threading.enumerate())
+    with caller():
+        assert rt.list_questions()[0]["answers_status"] == "unavailable"
+    readers = new_answer_threads(before)
+    release.set()
+    for thread in readers:
+        thread.join(5)
+    assert len(readers) == 1 and not readers[0].is_alive()
+    assert built.answer_reads == []
+
+
 def test_a_read_abandoned_between_rows_fetches_no_further_row(monkeypatch):
     import refdesk.server
 
@@ -847,6 +905,22 @@ def test_busy_answers_read_slots_fail_fast_and_free_up_when_their_threads_end(mo
         thread.join(5)
     with caller():
         assert rt.list_questions()[0]["answer_count"] == 1
+
+
+def test_a_read_refused_for_busy_slots_is_never_cached():
+    """Every read slot taken says this instance is full, not that the view is broken: the refusal is unavailable for
+    its own caller, but the next caller after a slot frees reads afresh instead of a cached failure."""
+    bq = AnswersBQ(summary=[summary_row(actor=PEER)])
+    rt = GatewayRuntime(salted(), bq_client=bq)  # read_cache_s 30: a cached failure would last 30 s
+    held = 0
+    while rt._answer_read_slots.acquire(blocking=False):
+        held += 1
+    with caller():
+        assert rt.list_questions()[0]["answers_status"] == "unavailable"
+        for _ in range(held):
+            rt._answer_read_slots.release()
+        assert rt.list_questions()[0]["answer_count"] == 1
+    assert len(bq.answer_reads) == 1
 
 
 # --- One shared read, one admission ---------------------------------------------------------------------------------
