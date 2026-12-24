@@ -16,6 +16,7 @@ CONFIG = GATEWAY_PROFILES["default"]
 # A fine-grained GitHub token is `github_pat_`, 22 characters, `_` and 59 characters; a GitLab one `glpat-` and 20.
 GITHUB_FINE_GRAINED = "github" + "_pat_" + "11AB2CD3E0x7Y8z9a1B2c3" + "_" + ("Q4r5S6t7U8v9W0" * 5)[:59]
 GITLAB_PERSONAL = "gl" + "pat-" + "Ab3-dE6_gH9jK2mN5pQ8"
+GITLAB_LEGACY_LOWERCASE = "gl" + "pat-" + "abcdefghij" + "klmnopqrst"  # 20 lowercase characters
 
 
 def _report(**fields) -> dict:
@@ -23,7 +24,8 @@ def _report(**fields) -> dict:
         return GatewayRuntime(CONFIG, bq_client=FakeBQClient()).report_feedback(kind="frustration", **fields)
 
 
-@pytest.mark.parametrize("token", [GITHUB_FINE_GRAINED, GITLAB_PERSONAL], ids=["github_pat", "glpat"])
+@pytest.mark.parametrize("token", [GITHUB_FINE_GRAINED, GITLAB_PERSONAL, GITLAB_LEGACY_LOWERCASE],
+                         ids=["github_pat", "glpat", "glpat_lowercase"])
 @pytest.mark.parametrize("field", ["summary", "goal", "expected_vs_actual"])
 def test_github_fine_grained_and_gitlab_personal_tokens_are_refused(token, field):
     fields = {"summary": "The deploy job failed on the orders export.", field: f"It used {token} to push."}
@@ -31,7 +33,8 @@ def test_github_fine_grained_and_gitlab_personal_tokens_are_refused(token, field
         _report(**fields)
 
 
-@pytest.mark.parametrize("token", [GITHUB_FINE_GRAINED, GITLAB_PERSONAL], ids=["github_pat", "glpat"])
+@pytest.mark.parametrize("token", [GITHUB_FINE_GRAINED, GITLAB_PERSONAL, GITLAB_LEGACY_LOWERCASE],
+                         ids=["github_pat", "glpat", "glpat_lowercase"])
 @pytest.mark.parametrize("wrap", ["_{}_", "__{}__", "*{}*", "`{}`"])
 def test_tokens_wrapped_in_markdown_emphasis_are_refused(token, wrap):
     with pytest.raises(ToolError, match="appears to contain a secret or token"):
@@ -44,7 +47,7 @@ def test_tokens_wrapped_in_markdown_emphasis_are_refused(token, wrap):
     "The github_pat_short value in the runbook is a placeholder.",
     "Add github_pat_expiration_notification to the alerts table.",   # snake_case identifiers, not tokens
     "We need github_pat_expiry_by_repository_daily for the audit.",
-    "See gl" + "pat-style-guide-reference before rotating anything.",  # kebab-case prose; split for scanners
+    "See the glpat-style-guide before rotating anything.",         # shorter than a token body
     "_github_pat_expiration_notification_ is the column we lack.",
 ])
 def test_prose_about_token_prefixes_is_not_a_secret(summary):

@@ -19,11 +19,10 @@ _SECRET_RE = re.compile(
     r"\b(?:bearer\s+[A-Za-z0-9._-]{16,}|sk-[A-Za-z0-9]{16,}|gh[pousr]_[A-Za-z0-9]{16,}"
     r"|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[0-9A-Za-z-]{10,}|AKIA[0-9A-Z]{16}"
     r"|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b"
-    # GitHub fine-grained (`github_pat_<id>_<secret>`) and GitLab personal access tokens, also inside Markdown
-    # `_..._`, where `\b` finds no boundary. Shaped so identifiers such as `github_pat_expiry_by_repository_daily`
-    # pass, and a GitLab token must hold a digit or a capital, so kebab-case prose such as `glpat-style-guide` passes.
-    r"|(?<![A-Za-z0-9])(?:github_pat_[A-Za-z0-9]{11,}_[A-Za-z0-9]{20,}"
-    r"|glpat-(?=(?-i:[a-z_-]*[0-9A-Z]))[A-Za-z0-9_-]{20,})"
+    # GitHub fine-grained (`github_pat_<id>_<secret>`) and GitLab personal access tokens (a legacy body can be 20
+    # lowercase characters), also inside Markdown `_..._`, where `\b` finds no boundary. The GitHub shape lets
+    # identifiers such as `github_pat_expiry_by_repository_daily` pass.
+    r"|(?<![A-Za-z0-9])(?:github_pat_[A-Za-z0-9]{11,}_[A-Za-z0-9]{20,}|glpat-[A-Za-z0-9_-]{20,})"
     r"|\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis)(?:\+\w+)?://[^\s]+"
     r")"
 )
