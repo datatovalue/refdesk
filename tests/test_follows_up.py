@@ -509,7 +509,7 @@ def test_only_an_identifier_is_echoed_from_the_error():
     ["synth-ticket", "--feedback-id", FB],
 ])
 def test_cli_commands_print_the_refresh_instead_of_a_traceback(monkeypatch, capsys, argv):
-    monkeypatch.setattr("refdesk.cli.load_gateway_config", lambda _: CONFIG)
+    monkeypatch.setattr("refdesk.cli.load_gateway_config", lambda _, **__: CONFIG)
     monkeypatch.setattr(bigquery, "Client", lambda **_: FakeBigQuery(_stale()))
     with pytest.raises(SystemExit) as exc:
         main([argv[0], "--config", "unused", *argv[1:]])
