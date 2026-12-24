@@ -89,10 +89,10 @@ OPTIONAL_GATEWAY_TOOLS = (
 )
 TRIAGE_TOOLS = (
     "list_feedback_inbox", "get_gap_summary", "synthesize_ticket", "list_dashboard_candidates", "list_demand_clusters",
-    "draft_cluster_spec", "preview_spec_issue", "create_spec_issue",
+    "draft_cluster_spec", "draft_question", "preview_spec_issue", "create_spec_issue",
 )
 TRIAGE_TOOLSETS = {
-    "triage": TRIAGE_TOOLS[:6],
+    "triage": TRIAGE_TOOLS[:7],
     "issues.preview": ("preview_spec_issue",),
     "issues.publish": ("create_spec_issue",),
 }
@@ -119,6 +119,15 @@ VALID_ARGS = {
     "list_dashboard_candidates": {"limit": 5, "include_sql": False},
     "list_demand_clusters": {"limit": 5, "demand_type": "query"},
     "draft_cluster_spec": {"cluster_key": CLUSTER_KEY, "live_bq": False},
+    "draft_question": {
+        "question_id": "q_contract_probe", "owner": "group:default/analytics",
+        "audience_groups": ["group:default/marketing"], "tables": ["curated_mart.orders_daily"],
+        "prompt": "Which team owns the country backfill decision?",
+        "choices": [
+            {"id": "marketing", "label": "Marketing", "what_it_changes": "Marketing owns the backfill."},
+            {"id": "analytics", "label": "Analytics", "what_it_changes": "Analytics owns the backfill."},
+        ],
+    },
     "preview_spec_issue": {"cluster_key": CLUSTER_KEY, "live_bq": False},
     "create_spec_issue": {
         "cluster_key": CLUSTER_KEY, "live_bq": False, "confirm": True, "preview_digest": "sha256:" + "0" * 64,
@@ -238,15 +247,15 @@ class Surface:
 
 
 TRIAGE_PROFILES = {
-    "default": ((), TRIAGE_TOOLS[:6]),
-    "preview": (("--enable-github-preview",), TRIAGE_TOOLS[:7]),
+    "default": ((), TRIAGE_TOOLS[:7]),
+    "preview": (("--enable-github-preview",), TRIAGE_TOOLS[:8]),
     "issue_writes": (("--enable-issue-writes",), TRIAGE_TOOLS),
-    "read_only": (("--enable-github-preview", "--read-only"), TRIAGE_TOOLS[:7]),
-    "triage_only": (("--enable-issue-writes", "--toolsets", "triage"), TRIAGE_TOOLS[:6]),
+    "read_only": (("--enable-github-preview", "--read-only"), TRIAGE_TOOLS[:8]),
+    "triage_only": (("--enable-issue-writes", "--toolsets", "triage"), TRIAGE_TOOLS[:7]),
     "preview_only": (
         ("--enable-github-preview", "--read-only", "--toolsets", "issues.preview"), ("preview_spec_issue",),
     ),
-    "issues_only": (("--enable-issue-writes", "--toolsets", "issues.preview,issues.publish"), TRIAGE_TOOLS[6:]),
+    "issues_only": (("--enable-issue-writes", "--toolsets", "issues.preview,issues.publish"), TRIAGE_TOOLS[7:]),
 }
 
 # Extend the existing stdio launcher with a mutable warehouse row. A separate CLI invocation uses the same
@@ -466,22 +475,78 @@ def test_every_tool_is_titled_annotated_described_and_closed(surface):
         for prop, spec in schema.get("properties", {}).items():
             assert spec.get("description", "").strip(), (name, prop)
             kind = spec.get("type")
-            if kind == "string":
-                assert {"maxLength", "pattern", "enum"} & set(spec), (name, prop)
-            elif kind == "integer":
-                assert "minimum" in spec and "maximum" in spec, (name, prop)
-            elif kind == "array" and spec["items"].get("type") == "object":
-                # run_metric's filters: closed objects whose every string is bounded and every array capped.
+            assert kind in ("string", "integer", "array", "boolean"), (name, prop, spec)
+            if kind == "array":
+                # A list of strings, or of closed objects with required fields (run_metric's filters, draft_question's
+                # lists), bounded at every depth.
                 items = spec["items"]
-                assert "maxItems" in spec and items["additionalProperties"] is False and items["required"], (name, prop)
-                for sub in items["properties"].values():
-                    node = sub["items"] if sub.get("type") == "array" else sub
-                    assert sub.get("type") != "array" or "maxItems" in sub, (name, prop)
-                    assert "string" not in node["type"] or "maxLength" in node, (name, prop)
-            elif kind == "array":
-                assert "maxItems" in spec and spec["items"].get("type") == "string", (name, prop)
-            else:
-                assert kind == "boolean", (name, prop, spec)
+                assert items.get("type") == "string" or (items.get("type") == "object" and items["required"]), (name, prop)
+            if (name, prop) in (("run_metric", "group_by"), ("report_feedback", "related_tables")):
+                # Client lists capped in number but not yet per item: dimension names run_metric matches against the
+                # metric, and an anchored table reference that white space may pad on either side.
+                assert "maxItems" in spec and spec["items"]["type"] == "string", (name, prop)
+                continue
+            _assert_bounded(spec, (name, prop))
+
+
+def _finite_pattern(pattern: str) -> bool:
+    """A pattern that alone caps a string's length: anchored at both ends (`^...$`, or `^...(?![\\s\\S])` as
+    questions.v1 writes it), with no top-level `|` (in `^a|b$` each branch has only one anchor) and repeating nothing
+    without an upper bound (`*`, `+`, `{n,}`)."""
+    return (
+        pattern.startswith("^") and pattern.endswith(("$", r"(?![\s\S])"))
+        and not _top_level_alternation(pattern)
+        and re.search(r"(?<!\\)[*+]|\{[0-9]*,\}", pattern) is None
+    )
+
+
+def _top_level_alternation(pattern: str) -> bool:
+    """Whether `pattern` has a `|` outside every group and character class."""
+    depth, in_class, escaped = 0, False, False
+    for char in pattern:
+        if escaped:
+            escaped = False
+        elif char == "\\":
+            escaped = True
+        elif in_class:
+            in_class = char != "]"
+        elif char == "[":
+            in_class = True
+        elif char in "()":
+            depth += 1 if char == "(" else -1
+        elif char == "|" and depth == 0:
+            return True
+    return False
+
+
+def _assert_bounded(node: dict, where: tuple) -> None:
+    """Every string under `node` bounded by maxLength, a finite enum or a `_finite_pattern`; every integer ranged;
+    every array capped; every object closed. At any depth."""
+    if "enum" in node:
+        assert isinstance(node["enum"], list) and 0 < len(node["enum"]) <= 64, where
+        return
+    kinds = node["type"] if isinstance(node.get("type"), list) else [node.get("type")]
+    assert set(kinds) <= {"string", "integer", "number", "boolean", "null", "array", "object"}, (where, node)
+    if "string" in kinds:
+        assert "maxLength" in node or _finite_pattern(node.get("pattern", "")), (where, node)
+    if kinds in (["integer"], ["number"]):  # a filter value's string | integer | boolean is bounded by its maxLength
+        assert "minimum" in node and "maximum" in node, (where, node)
+    if "array" in kinds:
+        assert "maxItems" in node, (where, node)
+        _assert_bounded(node["items"], (*where, "items"))
+    if "object" in kinds:
+        assert node.get("additionalProperties") is False, (where, node)
+        for prop, sub in node.get("properties", {}).items():
+            _assert_bounded(sub, (*where, prop))
+
+
+def test_only_a_finite_anchored_pattern_bounds_a_string():
+    assert _finite_pattern(r"^[a-z0-9][a-z0-9_-]{1,63}(?![\s\S])")  # a questions.v1 slug
+    assert _finite_pattern(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+    assert _finite_pattern(r"^(?:a|b)[|]\|$")  # alternation in a group; a `|` in a class or escaped is literal
+    for unbounded in (r"[a-z]{1,8}", r"^[a-z]{1,8}", r"^[a-z]+$", r"^[a-z]*$", r"^[a-z]{2,}$", r"^a(?![\s\S])b+",
+                      r"^a|b$", r"^(a)|b$"):
+        assert not _finite_pattern(unbounded), unbounded
 
 
 def _valid_call(surface: Surface, name: str) -> Reply:

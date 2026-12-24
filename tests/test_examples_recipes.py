@@ -36,6 +36,7 @@ PACK = FACTORY / ".archon" / "workflows" / "refdesk" / "refdesk-fulfill"
 WORKFLOW = PACK / "refdesk-fulfill.yaml"
 DASHBOARD = EXAMPLES / "triage-dashboard"
 NOTIFY = EXAMPLES / "notify-shipped" / "notify-shipped.yml"
+NOTIFY_RESOLVED = EXAMPLES / "notify-question-resolved" / "notify-question-resolved.yml"
 ACME = EXAMPLES / "acme-commerce" / "gateway.yaml"
 
 NODE_TYPES = {"command", "prompt", "bash", "script", "loop", "loop_group", "wait", "cancel", "include", "workflow"}
@@ -999,7 +1000,7 @@ def test_triage_dashboard_binds_only_the_read_only_local_server():
             return {tool.name: tool.annotations.read_only_hint for tool in (await client.list_tools()).tools}
 
     tools = asyncio.run(listed())
-    assert set(tools) == READ_ONLY_TOOLS | {"synthesize_ticket"} and all(tools.values())
+    assert set(tools) == READ_ONLY_TOOLS | {"synthesize_ticket", "draft_question"} and all(tools.values())
 
 
 def test_triage_dashboard_never_enables_writes_and_promotes_by_key_only():
@@ -1071,6 +1072,36 @@ def test_notify_shipped_runs_never_replace_each_other():
     assert "concurrency" not in doc
     assert all("concurrency" not in job for job in doc["jobs"].values())
     assert "concurrency" not in _commented_dm_job(NOTIFY.read_text(encoding="utf-8"))["dm-requesters"]
+
+
+def test_notify_question_resolved_workflow_is_least_privilege_pinned_and_never_replaced():
+    text = NOTIFY_RESOLVED.read_text(encoding="utf-8")
+    doc = yaml.safe_load(text)
+    assert _on(doc) == {"push": {"branches": ["main"], "paths": ["questions.yaml"]}}
+    assert doc["permissions"] == {} and "concurrency" not in doc
+    (job,) = doc["jobs"].values()
+    assert job["permissions"] == {"contents": "read", "id-token": "write"} and "concurrency" not in job
+    assert job["environment"] == "refdesk-notifications"
+    assert job["env"]["BASE"] == "${{ github.event.before }}" and job["env"]["HEAD"] == "${{ github.sha }}"
+    checkout = next(step for step in job["steps"] if step.get("uses", "").startswith("actions/checkout@"))
+    assert checkout["with"] == {"fetch-depth": 0, "persist-credentials": False}
+    uses = [step["uses"] for step in job["steps"] if "uses" in step]
+    assert uses and all(PINNED.match(u) for u in uses), uses
+    runs = "\n".join(step.get("run", "") for step in job["steps"])
+    assert "${{" not in runs and "git+" not in runs
+    assert f'pip" install --disable-pip-version-check "refdesk=={__version__}"' in runs
+    assert "notify-question-resolved --config" in runs and "--slack-token-env SLACK_BOT_TOKEN" in runs
+    assert "--allow-initial" not in runs and 'if [[ "$BASE" =~ ^0+$ ]]' in runs
+    # Nothing records what was sent: the first step, before any checkout or credential, refuses a re-run attempt
+    # unless the repository variable opts in.
+    assert job["env"]["RUN_ATTEMPT"] == "${{ github.run_attempt }}"
+    assert job["env"]["ALLOW_RERUN"] == "${{ vars.REFDESK_NOTIFY_ALLOW_RERUN }}"
+    guard = job["steps"][0]["run"]
+    assert 'if [[ "$RUN_ATTEMPT" != "1" && "$ALLOW_RERUN" != "true" ]]; then' in guard and "exit 1" in guard
+    readme = (NOTIFY_RESOLVED.parent / "README.md").read_text(encoding="utf-8")
+    assert "v_question_respondents" in readme and "requester_identity: email" in readme
+    assert "first ships in Refdesk 0.5.0" in readme and "REFDESK_NOTIFY_ALLOW_RERUN" in readme
+    assert "sends nothing again" not in readme
 
 
 # ---------------------------------------------------------------------------

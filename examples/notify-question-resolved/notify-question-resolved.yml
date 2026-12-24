@@ -1,0 +1,75 @@
+# DM the people who answered a data-team question once it is resolved on main.
+# Copy to .github/workflows/refdesk-notify-question-resolved.yml in the estate repository (gateway.yaml at its root).
+name: refdesk notify-question-resolved
+
+on:
+  push:
+    branches: [main]
+    paths: [questions.yaml]
+
+permissions: {}
+
+# No concurrency group: each push notifies for its own before..head range, so no run may replace or cancel another.
+# Nothing records what was sent, so re-running a run DMs the same people again: a re-run attempt is refused unless
+# the repository variable REFDESK_NOTIFY_ALLOW_RERUN is "true".
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    environment: refdesk-notifications  # protected: holds SLACK_BOT_TOKEN, deploys from main only
+    permissions:
+      contents: read
+      id-token: write  # only for the Workload Identity Federation token exchange
+    env:
+      CONFIG: gateway.yaml
+      BASE: ${{ github.event.before }}
+      HEAD: ${{ github.sha }}
+      RUN_ATTEMPT: ${{ github.run_attempt }}
+      ALLOW_RERUN: ${{ vars.REFDESK_NOTIFY_ALLOW_RERUN }}
+    steps:
+      # First, before any checkout or credential: a re-run attempt would send every DM of this range again.
+      - name: Refuse a re-run attempt
+        run: |
+          if [[ "$RUN_ATTEMPT" != "1" && "$ALLOW_RERUN" != "true" ]]; then
+            echo "Run attempt $RUN_ATTEMPT would DM everyone in this range again; set the repository variable" \
+              "REFDESK_NOTIFY_ALLOW_RERUN to true to send again on purpose." >&2
+            exit 1
+          fi
+
+      # Full history: the command reads questions.yaml at BASE and HEAD from git objects and refuses a base it
+      # cannot find, so a shallow clone would fail rather than notify for the wrong questions.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      # Keyless: the service account may read <questions.dataset>.v_question_respondents and run BigQuery jobs.
+      - uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
+        with:
+          workload_identity_provider: projects/123456789012/locations/global/workloadIdentityPools/github/providers/commerce-estate
+          service_account: refdesk-notify@acme-analytics-mcp.iam.gserviceaccount.com
+
+      # Exact PyPI release; notify-question-resolved first ships in refdesk 0.5.0. For a strict lock, commit a
+      # requirements file holding refdesk==0.4.0 --hash=sha256:<digest> and every dependency with its hash, and
+      # install it with --require-hashes.
+      - name: Install refdesk 0.4.0
+        run: |
+          python -m venv "$RUNNER_TEMP/refdesk"
+          "$RUNNER_TEMP/refdesk/bin/pip" install --disable-pip-version-check "refdesk==0.4.0"
+
+      - name: DM respondents
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ "$BASE" =~ ^0+$ ]]; then
+            # A new branch has no base: every resolved question would count as new. Send nothing.
+            echo "All-zero base; no DMs."
+            exit 0
+          fi
+          "$RUNNER_TEMP/refdesk/bin/refdesk" notify-question-resolved --config "$CONFIG" --base "$BASE" --head "$HEAD" \
+            --slack-token-env SLACK_BOT_TOKEN

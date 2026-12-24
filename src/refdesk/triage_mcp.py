@@ -1,6 +1,7 @@
-"""Maintainer tools for telemetry and feedback evidence, ticket and spec synthesis.
+"""Maintainer tools for telemetry and feedback evidence, ticket, spec and question drafting.
 
-Six BigQuery read tools by default. GitHub preview and confirmed issue publication are opt-in toolsets.
+Six BigQuery read tools and draft_question (local checks only, never a file write) by default. GitHub preview and
+confirmed issue publication are opt-in toolsets.
 
 The four list tools return an object (`reports`, `gaps`, `candidates`, `clusters`) paged within the response limit:
 a listing longer than one page is frozen in this process for 10 minutes, and `next_cursor` reads on from it.
@@ -19,7 +20,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp_types import CallToolResult, ToolAnnotations
 from pydantic import BaseModel, ConfigDict, Field
 
-from refdesk import evidence, issues
+from refdesk import evidence, issues, question_draft
 from refdesk import spec as spec_mod
 from refdesk.config import GatewayConfig
 from refdesk.mcp_common import (
@@ -124,6 +125,15 @@ class DraftClusterSpecOutput(_Output):
     cluster_key: str
     spec: dict[str, Any]
     markdown: str
+
+
+class DraftQuestionOutput(_Output):
+    yaml: str
+    entry: dict[str, Any]
+    revision: str
+    question_digest: str
+    authored_bytes: int
+    warnings: list[str]
 
 
 class IssuePreview(_Output):
@@ -248,6 +258,7 @@ def create_triage_mcp_server(
             "Use refdesk spec --config <gateway.yaml> --cluster-key <key> --create-issue --dry-run "
             "(add --live-bq unless live_bq was false)."
         ),
+        "draft_question": "Use refdesk question-draft --config <gateway.yaml> --from-json <file>.",
     }
 
     def triage_tool(*, title: str, description: str):
@@ -437,6 +448,76 @@ def create_triage_mcp_server(
             return {"cluster_key": cluster_key, "spec": build.spec, "markdown": spec_mod.render_issue(build.spec)}
 
         return tool_result(_cached(("draft_cluster_spec", cluster_key, live_bq), _cluster_spec))
+
+    @triage_tool(
+        title="Draft question",
+        description=(
+            "Draft one questions.yaml entry for review: checked as the gateway loads questions.yaml and against this "
+            "estate (as loaded at start). Returns its YAML, revision and warnings. Writes no file and touches no "
+            "repository."
+        ),
+    )
+    def draft_question(
+        question_id: Annotated[str, Field(
+            pattern=r"^[a-z0-9][a-z0-9_-]{1,63}$", max_length=64,
+            description="A new id: 2-64 lowercase letters, digits, _ or -. Never reuse one.",
+        )],
+        owner: Annotated[str, Field(
+            min_length=1, max_length=128, description="The group that asks; it always sees the question.",
+        )],
+        audience_groups: Annotated[list[Annotated[str, Field(min_length=1, max_length=128)]], Field(
+            min_length=1, max_length=20, description="Groups asked to answer.",
+        )],
+        tables: Annotated[list[Annotated[str, Field(min_length=1, max_length=256)]], Field(
+            min_length=1, max_length=10, description="Declared tables the question is about, as dataset.table.",
+        )],
+        prompt: Annotated[str, Field(min_length=10, max_length=300, description="The question, 10-300 characters.")],
+        choices: Annotated[list[dict[str, Any]], Field(
+            min_length=2, max_length=6, description="2-6 answers, each {id, label, what_it_changes}.",
+            json_schema_extra={"items": question_draft.item_schema("choices")},
+        )],
+        who_can_answer: Annotated[str, Field(
+            max_length=100, description="Who should answer, e.g. a role. Empty means not set.",
+        )] = "",
+        metrics: Annotated[list[Annotated[str, Field(min_length=1, max_length=160)]], Field(
+            max_length=10, description="Metrics the question is about, by name or metric_id.",
+        )] = [],
+        related_gap_ids: Annotated[list[Annotated[str, Field(min_length=2, max_length=64)]], Field(
+            max_length=10, description="ids of gaps.yaml entries the question is about.",
+        )] = [],
+        issue: Annotated[int, Field(ge=0, le=2_147_483_647, description="Tracking issue number. 0 means none.")] = 0,
+        allow_other: Annotated[bool, Field(description="Also accept an answer that is none of the choices.")] = False,
+        created_at: Annotated[str, Field(
+            pattern=r"^(?:[0-9]{4}-[0-9]{2}-[0-9]{2})?$", description="YYYY-MM-DD. Empty means today (UTC).",
+        )] = "",
+        glossary: Annotated[list[dict[str, Any]], Field(
+            max_length=10, description="Terms the prompt uses, each {term, meaning}.",
+            json_schema_extra={"items": question_draft.item_schema("glossary")},
+        )] = [],
+        evidence_metrics: Annotated[list[dict[str, Any]], Field(
+            max_length=3, description="Live run_metric queries shown with the question.",
+            json_schema_extra={"items": question_draft.item_schema("evidence_metrics")},
+        )] = [],
+        evidence_tables: Annotated[list[dict[str, Any]], Field(
+            max_length=2, description="Small reviewed static tables shown as is.",
+            json_schema_extra={"items": question_draft.item_schema("evidence_tables")},
+        )] = [],
+        facts: Annotated[list[dict[str, Any]], Field(
+            max_length=8, description="Dated facts, each with its certainty.",
+            json_schema_extra={"items": question_draft.item_schema("facts")},
+        )] = [],
+    ) -> Annotated[CallToolResult, DraftQuestionOutput]:
+        params = {
+            "question_id": question_id, "owner": owner, "audience_groups": audience_groups, "tables": tables,
+            "prompt": prompt, "choices": choices, "who_can_answer": who_can_answer, "metrics": metrics,
+            "related_gap_ids": related_gap_ids, "issue": issue, "allow_other": allow_other, "created_at": created_at,
+            "glossary": glossary, "evidence_metrics": evidence_metrics, "evidence_tables": evidence_tables,
+            "facts": facts,
+        }
+        try:
+            return tool_result(question_draft.draft_question(config, params))
+        except ValueError as exc:
+            return error_result(str(exc))
 
     repo = config.demand.issue_repo
 

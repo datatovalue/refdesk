@@ -29,7 +29,7 @@ from refdesk.evidence import (
 )
 from refdesk.gaps import stale_gap_warnings, undeclared_table_warnings
 from refdesk.policy import PolicyEngine
-from refdesk.questions import question_warnings
+from refdesk.questions import MAX_AUTHORED_BYTES, question_warnings
 from refdesk.query_guard import (
     DryRunFacts,
     QueryRejected,
@@ -580,6 +580,108 @@ def cmd_notify_shipped(args: argparse.Namespace) -> int:
     return 1 if result["status"] == "partial_failure" else 0
 
 
+def cmd_notify_question_resolved(args: argparse.Namespace) -> int:
+    """Exit 0 sent (or dry run, or nothing newly resolved), 2 refused, 1 error or a failed delivery. Prints counts,
+    question ids and reason codes, never addresses."""
+    from refdesk import notify, notify_questions
+
+    try:
+        result = notify_questions.notify_question_resolved(
+            args.config,
+            base=args.base,
+            head=args.head,
+            allow_initial=args.allow_initial,
+            max_posts=args.max_posts,
+            slack_token_env=args.slack_token_env,
+            repo_url=args.repo_url or "",
+            dry_run=args.dry_run,
+            billing_project=args.billing_project or "",
+        )
+    except notify.NotifyRefused as exc:
+        print(f"Refused: {exc}", file=sys.stderr)
+        return 2
+    except notify.NotifyError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    sys.stdout.write(json.dumps(result, indent=2) + "\n" if args.format == "json" else notify_questions.render_text(result))
+    return 1 if result["status"] == "partial_failure" else 0
+
+
+def _estate_for_draft(config_path: str | Path):
+    """The estate at `config_path` that `question-draft` checks a draft against. A load failure becomes a DraftError
+    naming a field path and reason code, a YAML line, or the error type: never the files' text, a file name they give
+    (an `instructions_file`, say) or the `--config` path itself, which can hold addresses or secrets."""
+    import yaml
+
+    from refdesk import question_draft
+    from refdesk import questions as questions_mod
+
+    hint = "run `refdesk inspect --config <gateway.yaml>` to see why"
+    try:
+        return load_gateway_config(config_path, allow_invalid_metrics=True)
+    except questions_mod.QuestionsError as exc:
+        raise question_draft.DraftError(
+            f"questions.yaml is {question_draft.problem(exc, prefix='')[:-1]}; fix it before adding a question."
+        ) from None
+    except yaml.YAMLError as exc:
+        mark = getattr(exc, "problem_mark", None)
+        line = f" (line {mark.line + 1})" if isinstance(getattr(mark, "line", None), int) else ""
+        raise question_draft.DraftError(f"an estate file is not valid YAML{line}; {hint}.") from None
+    except RecursionError:
+        raise question_draft.DraftError(f"an estate file is nested too deeply; {hint}.") from None
+    # A ValueError can quote a line of a file, an OSError a file name the estate gives, and a KeyError or TypeError is
+    # a required field that is missing or of the wrong type (`bigquery: {}`).
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise question_draft.DraftError(f"the estate does not load ({type(exc).__name__}); {hint}.") from None
+
+
+def cmd_question_draft(args: argparse.Namespace) -> int:
+    """Print one questions.yaml entry checked as the loader and the estate check it (YAML, or JSON with its revision,
+    digest, size and warnings); with --write, also add it to the questions.yaml next to gateway.yaml. Exit 1 with a
+    one-line error, and no file changed, when anything refuses it."""
+    from refdesk import question_draft
+
+    dir_fd = None
+    try:
+        params = question_draft.read_params(args.from_json) if args.from_json else {}
+        flags = {
+            "question_id": args.id, "owner": args.owner, "audience_groups": args.audience, "tables": args.table,
+            "prompt": args.prompt, "who_can_answer": args.who_can_answer, "metrics": args.metric, "issue": args.issue,
+            "choices": [question_draft.parse_choice(text) for text in args.choice] if args.choice else None,
+            "allow_other": True if args.allow_other else None,
+        }
+        params.update({key: value for key, value in flags.items() if value is not None})
+        config_path, identity = args.config, None
+        if args.write:  # one directory, checked before the config loads and after: the estate checked is the one written
+            config_path, dir_fd, identity = question_draft.open_estate(args.config)
+        cfg = _estate_for_draft(config_path)
+        result = question_draft.draft_question(cfg, params)
+        if dir_fd is not None:
+            question_draft.confirm_estate(config_path, identity)
+            path = Path(args.config).with_name("questions.yaml")
+            question_draft.write_draft(path, result["entry"], issue_repo=cfg.demand.issue_repo, dir_fd=dir_fd)
+            result["written"] = str(path)
+    except (OSError, ValueError) as exc:
+        print(f"Error: {' '.join(str(exc).split())}", file=sys.stderr)
+        return 1
+    finally:
+        if dir_fd is not None:
+            os.close(dir_fd)
+    if args.format == "json":
+        sys.stdout.write(json.dumps(result, indent=2) + "\n")
+        return 0
+    sys.stdout.write(result["yaml"])
+    print(
+        f"Question `{result['entry']['id']}`: {result['revision']}, {result['authored_bytes']} of "
+        f"{MAX_AUTHORED_BYTES} authored bytes.", file=sys.stderr,
+    )
+    for warning in result["warnings"]:
+        print(f"Warning: {warning}", file=sys.stderr)
+    if "written" in result:
+        print(f"Added it to {result['written']}.", file=sys.stderr)
+    return 0
+
+
 def _non_negative_int(value: str) -> int:
     number = int(value)
     if number < 0:
@@ -759,6 +861,28 @@ def main(argv: list[str] | None = None) -> None:
     )
     p_q.set_defaults(func=cmd_questions)
 
+    p_qd = sub.add_parser(
+        "question-draft",
+        help="Print a questions.yaml entry checked as the gateway loads it and against the estate (--write adds it)",
+    )
+    p_qd.add_argument("--config", required=True)
+    p_qd.add_argument("--from-json", metavar="PATH", help="A JSON object of draft fields (- reads stdin); flags win")
+    p_qd.add_argument("--id", help="The new question id")
+    p_qd.add_argument("--owner", help="The group that asks")
+    p_qd.add_argument("--audience", action="append", help="A group asked to answer (repeat for more)")
+    p_qd.add_argument("--table", action="append", help="A declared table the question is about (repeat for more)")
+    p_qd.add_argument("--prompt", help="The question, 10-300 characters")
+    p_qd.add_argument("--choice", action="append", metavar="ID|LABEL|WHAT_IT_CHANGES",
+                      help="An answer (repeat for 2-6)")
+    p_qd.add_argument("--who-can-answer", help="Who should answer, e.g. a role")
+    p_qd.add_argument("--metric", action="append", help="A metric the question is about (repeat for more)")
+    p_qd.add_argument("--issue", type=_positive_int, help="Tracking issue number")
+    p_qd.add_argument("--allow-other", action="store_true", help="Also accept an answer that is none of the choices")
+    p_qd.add_argument("--write", action="store_true",
+                      help="Also add the entry to questions.yaml next to gateway.yaml (atomic, validated first)")
+    p_qd.add_argument("--format", choices=("yaml", "json"), default="yaml")
+    p_qd.set_defaults(func=cmd_question_draft)
+
     p_spec = sub.add_parser("spec", help="Build the spec v1 of a demand cluster or a feedback report")
     p_spec.add_argument("--config", required=True)
     spec_source = p_spec.add_mutually_exclusive_group(required=True)
@@ -811,6 +935,29 @@ def main(argv: list[str] | None = None) -> None:
     p_ns.add_argument("--slack-token-env", metavar="ENV", help="Env var holding the Slack bot token for DMs")
     p_ns.add_argument("--dry-run", action="store_true", help="Show what would be sent; send nothing")
     p_ns.set_defaults(func=cmd_notify_shipped)
+
+    p_nq = sub.add_parser(
+        "notify-question-resolved",
+        help="DM the respondents of questions.yaml entries resolved between two commits (identifiers only)",
+    )
+    p_nq.add_argument("--config", required=True)
+    p_nq.add_argument("--base", required=True, help="Base commit (an all-zero SHA needs --allow-initial)")
+    p_nq.add_argument("--head", default="HEAD")
+    p_nq.add_argument("--allow-initial", action="store_true",
+                      help="Treat an all-zero base as having no resolved question")
+    p_nq.add_argument("--max-posts", type=_positive_int, default=10,
+                      help="Refuse the run when more questions are newly resolved than this")
+    p_nq.add_argument("--slack-token-env", "--slack-bot-token-env", dest="slack_token_env", metavar="ENV",
+                      default="SLACK_BOT_TOKEN", help="Env var holding the Slack bot token (default: SLACK_BOT_TOKEN)")
+    p_nq.add_argument("--repo-url", metavar="URL",
+                      help="https:// repository URL for issue links (default: demand.issue_repo on GitHub)")
+    p_nq.add_argument("--dry-run", action="store_true",
+                      help="Read the respondents and show the messages; send nothing")
+    p_nq.add_argument("--format", choices=("text", "json"), default="text")
+    p_nq.add_argument("--billing-project", type=_billing_project_id,
+                      help="Read respondents in this project instead of the head commit's bigquery.billing_project "
+                           "(REFDESK_BILLING_PROJECT is not read)")
+    p_nq.set_defaults(func=cmd_notify_question_resolved)
 
     p_tk = sub.add_parser("synth-ticket", help="Synthesize an engineering ticket from feedback + telemetry + BQ metadata")
     p_tk.add_argument("--config", required=True)
@@ -902,7 +1049,8 @@ def main(argv: list[str] | None = None) -> None:
     p_srv.add_argument("--port", type=int, default=8765)
     p_srv.set_defaults(func=cmd_serve)
 
-    for p_bq in (p_ins, p_chk, p_triage, p_triage_mcp, p_demand, p_q, p_spec, p_sc, p_ns, p_tk, p_vt, p_vi, p_views):
+    for p_bq in (p_ins, p_chk, p_triage, p_triage_mcp, p_demand, p_q, p_spec, p_sc, p_ns, p_tk, p_vt, p_vi,
+                 p_views):
         p_bq.add_argument(
             "--billing-project",
             type=_billing_project_id,

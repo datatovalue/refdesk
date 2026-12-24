@@ -68,7 +68,7 @@ def test_triage_mcp_read_only_tools_using_live_evidence():
             tools = {tool.name: tool.annotations for tool in listed}
             assert set(tools) == {
                 "list_feedback_inbox", "get_gap_summary", "synthesize_ticket", "list_dashboard_candidates",
-                "list_demand_clusters", "draft_cluster_spec",
+                "list_demand_clusters", "draft_cluster_spec", "draft_question",
             }
             descriptions = {tool.name: tool.description for tool in listed}
             for name in ("list_feedback_inbox", "synthesize_ticket", "list_dashboard_candidates"):
@@ -352,7 +352,7 @@ def test_issue_writes_are_off_by_default_and_need_a_repo():
             return {tool.name: tool for tool in (await client.list_tools()).tools}
 
     default = asyncio.run(tools(create_triage_mcp_server(_issue_config(), bq_client=FakeBigQuery())))
-    assert len(default) == 6 and "create_spec_issue" not in default
+    assert len(default) == 7 and "create_spec_issue" not in default
     gated = asyncio.run(tools(create_triage_mcp_server(_issue_config(), bq_client=FakeBigQuery(),
                                                        enable_issue_writes=True)))
     assert set(gated) == set(default) | {"preview_spec_issue", "create_spec_issue"}
@@ -777,3 +777,146 @@ def test_check_query_dry_run_qualifies_two_part_tables_on_split_billing_project(
     assert seen_sql and "`acme-observatory`.obs_curated.request_activity_daily" in seen_sql[0]
     out = json.loads(capsys.readouterr().out)
     assert out["status"] == "allowed_live_dry_run"
+
+
+# --- draft_question -------------------------------------------------------------------------------------------------
+
+DRAFT = {
+    "question_id": "q_returns_day", "owner": "group:default/analytics", "audience_groups": ["group:default/marketing"],
+    "tables": ["curated_mart.orders_daily"], "prompt": "Should returns count on the order day or the return day?",
+    "choices": [
+        {"id": "order_day", "label": "Order day", "what_it_changes": "Net revenue keeps returns on the order day."},
+        {"id": "return_day", "label": "Return day", "what_it_changes": "Net revenue books returns on the return day."},
+    ],
+    "created_at": "2026-12-24",
+}
+
+
+def _acme_copy(tmp_path):
+    import shutil
+
+    from refdesk.config import load_gateway_config
+
+    root = tmp_path / "estate"
+    shutil.copytree(ROOT / "examples" / "acme-commerce", root)
+    return root, load_gateway_config(root / "gateway.yaml")
+
+
+def _draft_call(config, arguments):
+    from refdesk.triage_mcp import create_triage_mcp_server
+
+    async def exercise():
+        async with Client(create_triage_mcp_server(config, bq_client=FakeBigQuery())) as client:
+            listed = {tool.name: tool for tool in (await client.list_tools()).tools}
+            return listed["draft_question"], await client.call_tool("draft_question", arguments)
+
+    return asyncio.run(exercise())
+
+
+def _facts(char, count):
+    text = char * count
+    return [{"statement": text[i:i + 240], "certainty": "confirmed", "as_of_date": "2026-10-16"}
+            for i in range(0, len(text), 240)]
+
+
+def _largest_draft(config, char, base=DRAFT):
+    """`base` with the most `char` in its facts the 24 KiB authored budget allows."""
+    from refdesk import question_draft
+
+    low, high = 1, 8 * 240
+    while low < high:
+        middle = (low + high + 1) // 2
+        try:
+            question_draft.draft_question(config, {**base, "facts": _facts(char, middle)})
+            low = middle
+        except question_draft.DraftError:
+            high = middle - 1
+    return {**base, "facts": _facts(char, low)}
+
+
+def test_draft_question_is_read_only_and_returns_the_cli_draft_without_writing(tmp_path):
+    from refdesk import question_draft
+
+    root, config = _acme_copy(tmp_path)
+    before = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
+    tool, result = _draft_call(config, DRAFT)
+    hints = tool.annotations
+    assert (hints.read_only_hint, hints.destructive_hint, hints.idempotent_hint, hints.open_world_hint) == (
+        True, False, True, False)
+    assert not result.is_error, result.content
+    assert result.structured_content == question_draft.draft_question(config, DRAFT)
+    assert json.loads(result.content[0].text) == result.structured_content
+    assert {path: path.read_bytes() for path in root.rglob("*") if path.is_file()} == before
+
+
+def test_draft_question_refusals_are_tool_errors(tmp_path):
+    _, config = _acme_copy(tmp_path)
+    _, duplicate = _draft_call(config, {**DRAFT, "question_id": "q_orders_zz_country_spike"})
+    assert duplicate.is_error and "already has a question `q_orders_zz_country_spike`" in duplicate.content[0].text
+    secret = "ghp_" + "Z9" * 12
+    _, leaked = _draft_call(config, {**DRAFT, "prompt": f"Rotate {secret} before the backfill?"})
+    assert leaked.is_error and "appears to contain a secret" in leaked.content[0].text
+    assert secret not in leaked.content[0].text
+    address = "ops-lead@acme.example"  # an address may be a group, but a schema refusal must not quote it back
+    _, repeated = _draft_call(config, {**DRAFT, "audience_groups": [address, address]})
+    assert repeated.is_error and "invalid at audience_groups (uniqueItems)" in repeated.content[0].text
+    assert "ops-lead" not in repeated.content[0].text
+    bad_metric = {"id": "rev", "title": "Revenue", "metric": "aov", "start_date": "2026-10-01", "end_date": "2026-10-14"}
+    _, refused = _draft_call(config, {**DRAFT, "evidence_metrics": [bad_metric]})
+    assert refused.is_error and "not a valid executable metric" in refused.content[0].text
+
+
+def test_draft_question_inputs_carry_the_questions_v1_bounds():
+    from refdesk import question_draft
+    from refdesk.config import load_gateway_config
+
+    tool, _ = _draft_call(load_gateway_config(ROOT / "examples" / "acme-commerce" / "gateway.yaml"), DRAFT)
+    props, schema = tool.input_schema["properties"], json.loads((ROOT / "schemas" / "questions.v1.schema.json").read_text())
+    entry = schema["$defs"]["entry"]["properties"]
+    assert tool.input_schema["required"] == list(question_draft.REQUIRED_FIELDS)
+    assert set(props) == {*question_draft.REQUIRED_FIELDS, *question_draft.OPTIONAL_FIELDS}
+    assert (props["prompt"]["minLength"], props["prompt"]["maxLength"]) == (entry["prompt"]["minLength"], entry["prompt"]["maxLength"])
+    assert props["who_can_answer"]["maxLength"] == entry["who_can_answer"]["maxLength"]
+    assert props["issue"]["maximum"] == entry["issue"]["maximum"]
+    group = schema["$defs"]["group"]
+    assert props["owner"]["maxLength"] == group["maxLength"]
+    for name, source in (("audience_groups", entry["audience_groups"]), ("tables", entry["tables"]),
+                         ("metrics", entry["metrics"]), ("related_gap_ids", entry["related_gap_ids"]),
+                         ("choices", entry["choices"]), ("glossary", entry["context"]["properties"]["glossary"])):
+        assert props[name]["maxItems"] == source["maxItems"], name
+        assert props[name].get("minItems", 0) == source.get("minItems", 0), name
+    assert props["audience_groups"]["items"]["maxLength"] == group["maxLength"]
+    assert props["tables"]["items"]["maxLength"] == schema["$defs"]["table"]["maxLength"]
+    assert props["metrics"]["items"]["maxLength"] == entry["metrics"]["items"]["maxLength"]
+    evidence = entry["evidence"]["properties"]
+    for name, kind in (("evidence_metrics", "metrics"), ("evidence_tables", "tables"), ("facts", "facts")):
+        assert props[name]["maxItems"] == evidence[kind]["maxItems"], name
+    for name in ("choices", "glossary", "evidence_metrics", "evidence_tables", "facts"):
+        assert props[name]["items"] == question_draft.item_schema(name), name
+        assert props[name]["items"]["additionalProperties"] is False
+
+
+def test_draft_question_results_stay_within_64_kib(tmp_path):
+    from refdesk.mcp_common import MAX_RESULT_BYTES, result_bytes
+
+    _, config = _acme_copy(tmp_path)
+    for char in ("a", "\u6570", "\U0001f4c8"):  # ASCII, CJK and astral text up to the authored budget
+        _, result = _draft_call(config, _largest_draft(config, char))
+        assert not result.is_error, (char, result.content[0].text)
+        assert result_bytes(result.model_dump(by_alias=True, mode="json", exclude_none=True)) <= MAX_RESULT_BYTES
+    # Text dense with quotes is escaped twice more in the YAML copy; past 64 KiB the result names the CLI instead.
+    quotes = {**DRAFT, "choices": [{"id": f"c{i}", "label": '"' * 120, "what_it_changes": '"' * 240} for i in range(6)]}
+    _, result = _draft_call(config, _largest_draft(config, '"', quotes))
+    assert result.is_error and result.content[0].text == (
+        "Response exceeds the 64 KiB limit. Use refdesk question-draft --config <gateway.yaml> --from-json <file>."
+    )
+
+
+def test_the_client_gateway_never_lists_draft_question():
+    from refdesk.config import load_gateway_config
+    from refdesk.server import create_mcp_server
+
+    server = create_mcp_server(load_gateway_config(ROOT / "examples" / "acme-commerce" / "gateway.yaml"),
+                               bq_client=FakeBigQuery())[0]
+    names = {tool.name for tool in server._tool_manager.list_tools()}
+    assert "draft_question" not in names and {"list_questions", "get_question", "answer_question"} <= names

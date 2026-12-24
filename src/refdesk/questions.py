@@ -112,6 +112,27 @@ class QuestionEntry:
     dismissal_reason: str = ""                   # dismissed only
 
 
+class QuestionsError(ValueError):
+    """An invalid questions document. `where` is the field path (schema field names and indices) and `code` a reason
+    code, so a caller can report the problem without quoting the file (`refdesk notify-question-resolved`)."""
+
+    def __init__(self, message: str, *, where: str = "(root)", code: str = "invalid") -> None:
+        super().__init__(message)
+        self.where = where
+        self.code = code
+
+
+_WHERE_PART = re.compile(r"[a-z_]{1,40}|[0-9]{1,6}|\(root\)")
+_REASON_CODE = re.compile(r"[A-Za-z_]{1,40}")
+
+
+def error_location(exc: QuestionsError) -> tuple[str, str]:
+    """`exc.where` and `exc.code` as they can be shown without quoting the document: schema field names, indices and
+    a word code. Any other path part becomes `?`, any other code `invalid`."""
+    where = "/".join(part if _WHERE_PART.fullmatch(part) else "?" for part in str(exc.where).split("/"))
+    return where, exc.code if _REASON_CODE.fullmatch(str(exc.code)) else "invalid"
+
+
 def _copy(value: Any) -> Any:
     """A deep copy of JSON data, so a rendered result never shares a list or mapping with the loaded config."""
     return json.loads(json.dumps(value))
@@ -149,12 +170,15 @@ def _check_static_cells(doc: Any, source: str) -> None:
                 for c, cell in enumerate(row if isinstance(row, list) else ()):
                     where = _where(("entries", e, "evidence", "tables", t, "rows", r, c))
                     if isinstance(cell, (bool, dt.date)):  # datetime is a date too
-                        raise ValueError(
+                        raise QuestionsError(
                             f"{source}: invalid at {where}: YAML read {cell!r} as a {type(cell).__name__}; quote this "
-                            "value so it stays text."
+                            "value so it stays text.", where=where, code="typed_cell",
                         )
                     if isinstance(cell, float) and not math.isfinite(cell):
-                        raise ValueError(f"{source}: invalid at {where}: a cell must be a finite number, text or null.")
+                        raise QuestionsError(
+                            f"{source}: invalid at {where}: a cell must be a finite number, text or null.",
+                            where=where, code="not_finite",
+                        )
 
 
 def _dates_as_text(value: Any) -> Any:
@@ -192,20 +216,29 @@ def _check_text(value: Any, path: tuple[Any, ...], source: str) -> None:
         for index, item in enumerate(value):
             _check_text(item, (*path, index), source)
     elif isinstance(value, str):
+        where = _where(path)
         if sanitize_control_and_bidi(value) != value:
-            raise ValueError(f"{source}: invalid at {_where(path)}: remove control, bidi or tag characters.")
+            raise QuestionsError(
+                f"{source}: invalid at {where}: remove control, bidi or tag characters.", where=where, code="control_char",
+            )
         screened = _screened(value)
         if _SECRET_RE.search(value) or _SECRET_RE.search(screened):
-            raise ValueError(f"{source}: invalid at {_where(path)}: it appears to contain a secret or token.")
+            raise QuestionsError(
+                f"{source}: invalid at {where}: it appears to contain a secret or token.", where=where, code="secret",
+            )
         if not _group_name(path) and _EMAIL_RE.search(screened):
-            raise ValueError(f"{source}: invalid at {_where(path)}: it appears to contain an email address.")
+            raise QuestionsError(
+                f"{source}: invalid at {where}: it appears to contain an email address.", where=where, code="email",
+            )
 
 
 def _day(text: str, where: str, source: str) -> dt.date:
     try:
         return dt.date.fromisoformat(text)
     except ValueError:
-        raise ValueError(f"{source}: invalid at {where}: {text!r} is not a calendar date.") from None
+        raise QuestionsError(
+            f"{source}: invalid at {where}: {text!r} is not a calendar date.", where=where, code="not_a_date",
+        ) from None
 
 
 def _check_entry(item: dict[str, Any], position: int, source: str) -> None:
@@ -213,35 +246,44 @@ def _check_entry(item: dict[str, Any], position: int, source: str) -> None:
     resolution's choice."""
     at = f"entries/{position}"
     if "issue" in item and type(item["issue"]) is not int:  # JSON Schema counts 12.0 as an integer
-        raise ValueError(f"{source}: invalid at {at}/issue: must be an integer.")
+        raise QuestionsError(f"{source}: invalid at {at}/issue: must be an integer.", where=f"{at}/issue",
+                             code="not_integer")
     _day(item["created_at"], f"{at}/created_at", source)
     choice_ids = [choice["id"] for choice in item["choices"]]
     if len(set(choice_ids)) != len(choice_ids):
-        raise ValueError(f"{source}: invalid at {at}/choices: choice ids must be unique.")
+        raise QuestionsError(f"{source}: invalid at {at}/choices: choice ids must be unique.", where=f"{at}/choices",
+                             code="duplicate_id")
     evidence = item.get("evidence", {})
     for kind in ("metrics", "tables"):
         ids = [part["id"] for part in evidence.get(kind, ())]
         if len(set(ids)) != len(ids):
-            raise ValueError(f"{source}: invalid at {at}/evidence/{kind}: ids must be unique.")
+            raise QuestionsError(f"{source}: invalid at {at}/evidence/{kind}: ids must be unique.",
+                                 where=f"{at}/evidence/{kind}", code="duplicate_id")
     for m, spec in enumerate(evidence.get("metrics", ())):
         where = f"{at}/evidence/metrics/{m}"
         if "max_rows" in spec and type(spec["max_rows"]) is not int:
-            raise ValueError(f"{source}: invalid at {where}/max_rows: must be an integer.")
+            raise QuestionsError(f"{source}: invalid at {where}/max_rows: must be an integer.",
+                                 where=f"{where}/max_rows", code="not_integer")
         start = _day(spec["start_date"], f"{where}/start_date", source)
         end = _day(spec["end_date"], f"{where}/end_date", source)
         if start > end:
-            raise ValueError(f"{source}: invalid at {where}: start_date must be on or before end_date.")
+            raise QuestionsError(f"{source}: invalid at {where}: start_date must be on or before end_date.",
+                                 where=where, code="date_order")
         for k, marker in enumerate(spec.get("markers", ())):
             if not start <= _day(marker["date"], f"{where}/markers/{k}/date", source) <= end:
-                raise ValueError(f"{source}: invalid at {where}/markers/{k}: the date is outside start_date..end_date.")
+                raise QuestionsError(
+                    f"{source}: invalid at {where}/markers/{k}: the date is outside start_date..end_date.",
+                    where=f"{where}/markers/{k}", code="date_range",
+                )
     for t, table in enumerate(evidence.get("tables", ())):
         where = f"{at}/evidence/tables/{t}"
         _day(table["as_of_date"], f"{where}/as_of_date", source)
         width = len(table["columns"])
         for r, row in enumerate(table["rows"]):
             if len(row) != width:
-                raise ValueError(
-                    f"{source}: invalid at {where}/rows/{r}: it has {len(row)} cells for {width} columns."
+                raise QuestionsError(
+                    f"{source}: invalid at {where}/rows/{r}: it has {len(row)} cells for {width} columns.",
+                    where=f"{where}/rows/{r}", code="row_width",
                 )
     for f, fact in enumerate(evidence.get("facts", ())):
         _day(fact["as_of_date"], f"{at}/evidence/facts/{f}/as_of_date", source)
@@ -251,9 +293,10 @@ def _check_entry(item: dict[str, Any], position: int, source: str) -> None:
         chosen = resolution.get("chosen_choice_id")
         allowed = set(choice_ids) | ({OTHER_CHOICE} if item.get("allow_other", False) else set())
         if chosen is not None and chosen not in allowed:
-            raise ValueError(
+            raise QuestionsError(
                 f"{source}: invalid at {at}/resolution/chosen_choice_id: name one of the question's choice ids"
-                + (f" or {OTHER_CHOICE}." if item.get("allow_other", False) else " (allow_other is false).")
+                + (f" or {OTHER_CHOICE}." if item.get("allow_other", False) else " (allow_other is false)."),
+                where=f"{at}/resolution/chosen_choice_id", code="unknown_choice",
             )
 
 
@@ -303,16 +346,21 @@ def parse_questions(doc: Any, *, source: str = "questions.yaml", issue_repo: str
     validator = jsonschema.Draft202012Validator(load_schema("questions.v1"))
     error = jsonschema.exceptions.best_match(validator.iter_errors(doc))
     if error is not None:
-        raise ValueError(f"{source}: invalid at {_where(error.absolute_path)}: {error.message[:300]}")
+        where, keyword = _where(error.absolute_path), str(error.validator)
+        raise QuestionsError(
+            f"{source}: invalid at {where}: {error.message[:300]}",
+            where=where, code=keyword if re.fullmatch(r"[A-Za-z]{1,40}", keyword) else "schema",
+        )
     if type(doc["refdesk_questions_version"]) is not int:
-        raise ValueError(f"{source}: invalid at refdesk_questions_version: must be the integer 1.")
+        raise QuestionsError(f"{source}: invalid at refdesk_questions_version: must be the integer 1.",
+                             where="refdesk_questions_version", code="not_integer")
     _check_text(doc, (), source)
     for position, item in enumerate(doc["entries"]):
         _check_entry(item, position, source)
     entries = tuple(_entry(item) for item in doc["entries"])
     ids = [entry.id for entry in entries]
     if len(set(ids)) != len(ids):
-        raise ValueError(f"{source}: entry ids must be unique.")
+        raise QuestionsError(f"{source}: entry ids must be unique.", where="entries", code="duplicate_id")
     check_authored_budget(entries, source=source, issue_repo=issue_repo)
     return entries
 
@@ -320,14 +368,14 @@ def parse_questions(doc: Any, *, source: str = "questions.yaml", issue_repo: str
 def check_authored_budget(entries: Iterable[QuestionEntry], *, source: str = "questions.yaml", issue_repo: str = "") -> None:
     """ValueError for the first entry that takes more than MAX_AUTHORED_BYTES as get_question returns it without live
     rows. The loader checks again once `bigquery.project_map` has rewritten the table names, which can lengthen them."""
-    for entry in entries:
+    for position, entry in enumerate(entries):
         size = authored_bytes(entry, issue_repo)
         if size > MAX_AUTHORED_BYTES:
-            raise ValueError(
+            raise QuestionsError(
                 f"{source}: question `{entry.id}` takes {size} bytes as get_question returns it before any metric "
                 f"rows; the limit is {MAX_AUTHORED_BYTES} (24 KiB), so live rows always fit. Shorten its prompt, "
                 "glossary, facts, static tables, choices or resolution (non-ASCII text counts up to 24 bytes per "
-                "character)."
+                "character).", where=f"entries/{position}", code="authored_budget",
             )
 
 
