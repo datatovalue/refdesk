@@ -1065,3 +1065,34 @@ def test_a_hidden_name_held_whole_is_a_denial_not_a_visible_one(version):
         assert result["isError"] is True and "your access group may not query" in result["content"][0]["text"]
         text = wire.result("resources/read", {"uri": f"metric://{quote(query)}"})["contents"][0]["text"]
         assert text == f"Metric `{query}` not found."
+
+
+HOURS_NAMED = [
+    ("how many hours did the team log", ("Hours", "Team size")),
+    ("hours 2025", ("Hours", "Revenue 2025")),
+    ("how many hours did the team log", ("Hours", "Team size", "Revenue 2025")),
+    ("hours by team", ("Hours", "Team size", "Revenue 2025")),
+    ("hours this week", ("Hours", "Orders this week")),
+    ("hours 2025", ("Hours worked", "Team size", "Budget 2025")),
+    ("how many hours did we work", ("Hours worked",)),
+]
+# Controls: `hour` after `per`, and a window counted in hours, still say when.
+HOUR_SAYS_WHEN = ("what is our revenue per hour", "revenue in the last 24 hours")
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_hours_names_what_is_counted_where_hour_says_when(version):
+    """`hours` is its own word, not the plural of `hour`, a word that says when: `how many hours did the team log` is
+    "Hours", never "Team size", nor `hours 2025` "Revenue 2025" on the year alone. `per hour` and `last 24 hours` still
+    say when: `revenue per hour` is "Net revenue" beside "Hours worked", and names the missing `hour` beside "Revenue"."""
+    for query, labels in HOURS_NAMED:
+        for order in dict.fromkeys((labels, labels[::-1])):
+            assert _answer(query, *order) == (labels[0], False), (query, order)
+            assert _answers(version, order, (query,)) == _all((query,), labels[0]), (query, order)
+    assert _answer("how many hours did the team log", "Hours worked", "Team size", "Budget 2025")[1] is True  # a tie
+    for order in (("Net revenue", "Hours worked"), ("Hours worked", "Net revenue")):
+        for query in HOUR_SAYS_WHEN:
+            assert _answer(query, *order) == ("Net revenue", False), (query, order)
+        assert _answers(version, order, HOUR_SAYS_WHEN) == _all(HOUR_SAYS_WHEN, "Net revenue"), order
+    assert _clarified(version, ("Revenue",), ("revenue per hour",)) == {"revenue per hour": (["hour"], ["hour"])}
+    assert _clarified(version, ("30d retention",), ("retention 30 hours",)) == {"retention 30 hours": (["hours"], ["hours"])}

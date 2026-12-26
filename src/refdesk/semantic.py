@@ -58,8 +58,9 @@ _GENERIC_WORDS = frozenset(
         "aantal", "gemiddeld", "gemiddelde", "totaal", "totale",
     }
 )
-# Without their `s` these are another word (`canvas` is not `Canva`, `vegas` not `Vega`).
-_NOT_PLURAL = frozenset({"news", "goods", "pos", "canvas", "atlas", "texas", "vegas", "claus", "terras"})
+# Without their `s` these are another word (`canvas` is not `Canva`, `vegas` not `Vega`): `hours` names what is
+# counted (`how many hours did the team log` is "Hours"), where `hour` says when (`revenue per hour`).
+_NOT_PLURAL = frozenset({"hours", "news", "goods", "pos", "canvas", "atlas", "texas", "vegas", "claus", "terras"})
 _U_PLURALS = frozenset({"skus", "menus", "cpus", "gpus", "daus", "maus", "waus"})  # the plural of a word in `u`
 # The plural of a generic word that names something: `days to ship`, `facebook shares`, `exchange rates`.
 _NAMING_PLURALS = frozenset({"days", "shares", "rates"})
@@ -406,15 +407,15 @@ def _match_label(question: _Words, label: _Words, description: set[str], *, whol
     `D7 this week` "Orders this week". A number or duration in common, alone or with them, is no match when both name
     something else: `7 day churn` is not "7d retention", nor `7 day churn this week` "7d retention this week". A word
     that says when names nothing else (`D7 this week` is "D7 retention"), nor does a generic word ("7 day average").
-    Words that say when count in full for a concept (`whole`: "Week" in `how do we define a week`) and in a label with a
-    generic word that the question writes out unbroken ("Total hours" in `total hours by team`, not in `total revenue
-    per hour`; "Current ratio" in `current ratio 2025`)."""
+    Words that say when count in full in a concept title (`whole`) or a label with a generic word that the question
+    writes out unbroken ("Week" in `how do we define a week`; "Current ratio" in `current ratio 2025`, not in `current
+    exchange rate`; "Total hours" in `total hours by team`, not in `total revenue per hour`)."""
     named = question.naming & label.naming
     if label.naming:
         if not named or whole and named != label.naming and named != question.naming:
             return None
         asked = question.naming - _ASIDE_KEYS
-        held = whole or bool(label.generic) and label.written in question.written
+        held = (whole or bool(label.generic)) and label.written in question.written
         aside = frozenset() if held else _ASIDE_KEYS
         if named <= aside and asked:
             return None

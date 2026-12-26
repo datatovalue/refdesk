@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from urllib.parse import quote
 
 import pytest
 import yaml
@@ -302,3 +303,44 @@ def test_a_concept_named_by_a_word_that_says_when_is_found_by_a_question_that_ho
         assert _found(query, *concepts) == "Week", query
         with gateway(_concept_estate(concepts)) as gw:
             assert _structured(Wire(gw.client, version).call("get_concept", {"query": query}))["title"] == "Week", query
+
+
+TITLED = {
+    title: ConceptSpec(concept_id=f"concept:acme/{slug}", title=title, description="", body_markdown=f"BODY {title}")
+    for slug, title in (
+        ("total-hours", "Total hours"), ("average-hours", "Average hours"), ("current-ratio", "Current ratio"),
+        ("revenue", "Revenue"), ("net-revenue", "Net revenue"), ("order-status", "Order status"), ("week", "Week"),
+    )
+}
+TITLES_HELD_OR_NOT = [
+    ("what is our total revenue per hour", ("Total hours", "Revenue"), "Revenue"),
+    ("total revenue per hour", ("Total hours", "Revenue"), "Revenue"),
+    ("how do we define average revenue per hour", ("Average hours", "Revenue"), "Revenue"),
+    ("what is our average revenue per hour", ("Average hours", "Revenue"), "Revenue"),
+    ("what is the current exchange rate", ("Current ratio", "Order status"), None),
+    ("what is current revenue", ("Current ratio", "Net revenue"), None),
+    ("what is our current budget in 2025", ("Current ratio", "Net revenue"), None),
+    # Controls: titles the question writes out whole.
+    ("how do we define a week", ("Week", "Order status"), "Week"),
+    ("what is total hours", ("Total hours", "Revenue"), "Total hours"),
+    ("what is current ratio", ("Current ratio", "Order status"), "Current ratio"),
+]
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_a_concept_title_counts_its_words_that_say_when_only_where_the_question_writes_it_whole(version):
+    """`total revenue per hour` is "Revenue", not "Total hours" on `hour` and the shared `total`; `current exchange rate`
+    is no concept, not "Current ratio" on `current` alone: by the runtime, `get_concept` and the `concept://` body."""
+    for query, titles, expected in TITLES_HELD_OR_NOT:
+        for order in (titles, titles[::-1]):
+            concepts = tuple(TITLED[title] for title in order)
+            assert _found(query, *concepts) == (expected or "not found"), (query, order)
+            with gateway(_concept_estate(concepts)) as gw:
+                wire = Wire(gw.client, version)
+                reply = wire.call("get_concept", {"query": query})
+                if expected:
+                    assert _structured(reply)["title"] == expected, (query, order)
+                else:
+                    assert reply.message["result"]["isError"] is True, (query, order)
+                text = wire.result("resources/read", {"uri": f"concept://{quote(query)}"})["contents"][0]["text"]
+                assert text == (f"BODY {expected}" if expected else f"Concept `{query}` not found."), (query, order)
