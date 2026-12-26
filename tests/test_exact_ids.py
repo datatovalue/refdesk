@@ -178,7 +178,7 @@ def test_an_id_as_written_finds_its_object_and_links_its_concept_beside_one_alik
         assert "names several business concepts equally" in _error_text(wire.call("get_concept", {"query": third}))
 
 
-MARKETING_TABLE = "acme-analytics.curated.marketing_daily"
+MARKETING_TABLE = "acme-analytics.curated.workshop_daily"
 LINK_KEYS = {
     "marketing": "test-key-exact-ids-marketing-0123", "finance": "test-key-exact-ids-finance-01234",
     "both": "test-key-exact-ids-both-01234567",
@@ -201,7 +201,7 @@ def _linked_config(pair) -> GatewayConfig:
     def linked(name: str, table: str, slug: str) -> MetricSpec:
         return dataclasses.replace(_metric(name, name.title(), table), concept_id=f"concept:acme/{slug}")
 
-    marketing_table, marketing_rule = table("marketing_daily", MARKETING)
+    marketing_table, marketing_rule = table("workshop_daily", MARKETING)
     finance_table, finance_rule = table("finance_daily", FINANCE)
     cfg = _estate(
         (linked("first_link", MARKETING_TABLE, pair[0][0]), linked("solo_link", MARKETING_TABLE, "SOLO"),

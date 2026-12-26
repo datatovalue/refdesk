@@ -19,7 +19,7 @@
 
 1. **Quote numbers, dates and yes/no words in `synonyms` and `tags` (behavioral change).** An unquoted `2025`, `2026-01-01`, `NO`, `YES`, `true` or `false` in `metrics[].synonyms` or `concepts[].tags` in `gateway.yaml`, in `ai_context.synonyms` in a Stringline Ossie file, or in `tags` in OKF frontmatter now fails the load. 0.5.0 turned such a value into text (`NO` became `False`) or, for OKF tags, which it did not read, ignored it, so an estate that started on 0.5.0 can now refuse to start. Quote each one (`"2025"`, `"NO"`), then run `refdesk inspect --config gateway.yaml` before deploying.
 2. **Keep `server.name` within 240 bytes as escaped JSON** (240 ASCII characters, 40 such as `界`, 20 such as `📊`). A longer name now fails the load; `refdesk inspect` shows it before you deploy.
-3. **Expect cached instructions in Claude Team custom connectors.** Existing chats may keep the old `server.instructions` for a while after you deploy, until users disconnect and reconnect the connector.
+3. **Expect cached instructions in Claude Team custom connectors.** New chats pick up updated `server.instructions` automatically within a few hours; disconnecting and reconnecting the connector may refresh it sooner.
 
 ## 0.5.0
 
