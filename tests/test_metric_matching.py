@@ -993,3 +993,35 @@ def test_a_word_that_says_when_is_no_other_subject_beside_a_shared_duration(vers
     for query in misses:
         assert _answer(query, "7d retention") is None, query
     assert _answers(version, ("7d retention",), misses) == _all(misses, None)
+
+
+RATE_QUESTIONS = ("what is our revenue per week, 30 days", "what is our revenue per week, 12 months")
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_a_shared_rate_unit_never_outweighs_the_subject_asked_about(version):
+    """`per week` says what a rate counts by: revenue per week shares nothing that matters with "Signups per week",
+    which is no answer alone and never comes before a metric of revenue."""
+    for labels, expected in (
+        (("Signups per week",), None),
+        (("Net revenue", "Signups per week"), "Net revenue"),
+        (("Net revenue", "Signups per week", "Revenue per week"), "Revenue per week"),
+    ):
+        for query in RATE_QUESTIONS:
+            assert _answer(query, *labels) == ((expected, False) if expected else None), (query, labels)
+        assert _answers(version, labels, RATE_QUESTIONS) == _all(RATE_QUESTIONS, expected), labels
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_words_that_say_when_never_outweigh_what_a_question_names(version):
+    """`this week` in common is no match for a question that names more (`D7`, `revenue`), nor is a duration beside it
+    when both name something else; `days` that names something still matches (`shipping days`)."""
+    for query, labels, expected in (
+        ("what is our D7 this week", ("D7 retention", "Orders this week"), "D7 retention"),
+        ("what is our D7 this week", ("Orders this week",), None),
+        ("what is our 7 day churn this week", ("7d retention this week",), None),
+        ("what is our revenue this week", ("Net revenue", "Signups this week"), "Net revenue"),
+        ("shipping days", ("Days to ship", "Clicks"), "Days to ship"),
+    ):
+        assert _answer(query, *labels) == ((expected, False) if expected else None), (query, labels)
+        assert _answers(version, labels, (query,)) == _all((query,), expected), (query, labels)

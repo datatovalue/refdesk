@@ -393,20 +393,25 @@ class _Match(NamedTuple):
     window: int = 0     # the question's reporting window in the label, last: it only breaks a tie (`last 7 days`)
 
 
-# `_ASIDE_WORDS` as `_words` keys them (`previous` is `previouse`).
-_ASIDE_KEYS = frozenset(map(_singular, _ASIDE_WORDS))
+# `_ASIDE_WORDS` as `_words` keys them (`previous` is `previouse`); not `day`, a naming word only as the plural `days`,
+# which names something (`days to ship`).
+_ASIDE_KEYS = frozenset(map(_singular, _ASIDE_WORDS - _GENERIC_WORDS))
 
 
 def _match_label(question: _Words, label: _Words, description: set[str], *, whole: bool) -> _Match | None:
-    """`question` against one label, or None. With `whole`, one must hold every naming word of the other. A number or
-    duration in common is no match alone when both name something else: `7 day churn` is not "7d retention". A word
+    """`question` against one label, or None. With `whole`, one must hold every naming word of the other. Words that say
+    when are no match alone for a question that names anything else: `revenue per week` is not "Signups per week", nor
+    `D7 this week` "Orders this week". A number or duration in common, alone or with them, is no match when both name
+    something else: `7 day churn` is not "7d retention", nor `7 day churn this week` "7d retention this week". A word
     that says when names nothing else (`D7 this week` is "D7 retention"), nor does a generic word ("7 day average")."""
     named = question.naming & label.naming
     if label.naming:
         if not named or whole and named != label.naming and named != question.naming:
             return None
-        subjects = question.naming - question.numbers - _ASIDE_KEYS
-        if named <= question.numbers and subjects and label.naming - label.numbers:
+        asked = question.naming - _ASIDE_KEYS
+        if named <= _ASIDE_KEYS and asked:
+            return None
+        if named <= question.numbers | _ASIDE_KEYS and asked - question.numbers and label.naming - label.numbers:
             return None
     elif not label.generic or not label.all <= question.all or not question.naming <= label.all:
         return None  # "Day rate" has no naming word: only the whole name counts, in a question about nothing else
