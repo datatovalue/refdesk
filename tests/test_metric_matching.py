@@ -1067,32 +1067,34 @@ def test_a_hidden_name_held_whole_is_a_denial_not_a_visible_one(version):
         assert text == f"Metric `{query}` not found."
 
 
-HOURS_NAMED = [
-    ("how many hours did the team log", ("Hours", "Team size")),
-    ("hours 2025", ("Hours", "Revenue 2025")),
-    ("how many hours did the team log", ("Hours", "Team size", "Revenue 2025")),
-    ("hours by team", ("Hours", "Team size", "Revenue 2025")),
-    ("hours this week", ("Hours", "Orders this week")),
-    ("hours 2025", ("Hours worked", "Team size", "Budget 2025")),
-    ("how many hours did we work", ("Hours worked",)),
+# A window counted in hours says when, however its number is written.
+HOURS_WINDOWS = (
+    "what is our revenue in the last two hours", "what is our revenue in the last twenty four hours",
+    "what is our revenue in the last few hours", "what was our revenue over the past few hours",
+    "how much revenue did we make in recent hours",
+    "what is our revenue in the last 2 hours", "what is our revenue in the last 24 hours",
+)
+# Controls: `hours` asked for on its own, and in a name with a generic word that the question writes out whole.
+HOURS_ASKED = [
+    ("hours", ("Hours", "Net revenue"), "Hours"),
+    ("what are our total hours by team", ("Total hours", "Team size", "Client count"), "Total hours"),
+    ("what are our average hours in 2025", ("Average hours", "Revenue 2025"), "Average hours"),
 ]
-# Controls: `hour` after `per`, and a window counted in hours, still say when.
-HOUR_SAYS_WHEN = ("what is our revenue per hour", "revenue in the last 24 hours")
 
 
 @pytest.mark.parametrize("version", VERSIONS)
-def test_hours_names_what_is_counted_where_hour_says_when(version):
-    """`hours` is its own word, not the plural of `hour`, a word that says when: `how many hours did the team log` is
-    "Hours", never "Team size", nor `hours 2025` "Revenue 2025" on the year alone. `per hour` and `last 24 hours` still
-    say when: `revenue per hour` is "Net revenue" beside "Hours worked", and names the missing `hour` beside "Revenue"."""
-    for query, labels in HOURS_NAMED:
-        for order in dict.fromkeys((labels, labels[::-1])):
-            assert _answer(query, *order) == (labels[0], False), (query, order)
-            assert _answers(version, order, (query,)) == _all((query,), labels[0]), (query, order)
-    assert _answer("how many hours did the team log", "Hours worked", "Team size", "Budget 2025")[1] is True  # a tie
-    for order in (("Net revenue", "Hours worked"), ("Hours worked", "Net revenue")):
-        for query in HOUR_SAYS_WHEN:
-            assert _answer(query, *order) == ("Net revenue", False), (query, order)
-        assert _answers(version, order, HOUR_SAYS_WHEN) == _all(HOUR_SAYS_WHEN, "Net revenue"), order
+def test_hours_in_a_reporting_window_never_outweighs_what_the_question_asks_for(version):
+    """`hours` says when, as `hour` does: `revenue in the last two hours`, `last few hours` or `in recent hours` is "Net
+    revenue", never "Hours", "Total hours" or "Hours worked" on the window, however its number is written. `hours` alone
+    still finds "Hours", and a name that the question writes out whole holds it ("Total hours" in `total hours by team`)."""
+    for rival in ("Hours", "Total hours", "Hours worked"):
+        for order in (("Net revenue", rival), (rival, "Net revenue")):
+            for query in HOURS_WINDOWS:
+                assert _answer(query, *order) == ("Net revenue", False), (query, order)
+            assert _answers(version, order, HOURS_WINDOWS) == _all(HOURS_WINDOWS, "Net revenue"), order
+    for query, labels, expected in HOURS_ASKED:
+        for order in (labels, labels[::-1]):
+            assert _answer(query, *order) == (expected, False), (query, order)
+            assert _answers(version, order, (query,)) == _all((query,), expected), (query, order)
     assert _clarified(version, ("Revenue",), ("revenue per hour",)) == {"revenue per hour": (["hour"], ["hour"])}
     assert _clarified(version, ("30d retention",), ("retention 30 hours",)) == {"retention 30 hours": (["hours"], ["hours"])}

@@ -58,9 +58,8 @@ _GENERIC_WORDS = frozenset(
         "aantal", "gemiddeld", "gemiddelde", "totaal", "totale",
     }
 )
-# Without their `s` these are another word (`canvas` is not `Canva`, `vegas` not `Vega`): `hours` names what is
-# counted (`how many hours did the team log` is "Hours"), where `hour` says when (`revenue per hour`).
-_NOT_PLURAL = frozenset({"hours", "news", "goods", "pos", "canvas", "atlas", "texas", "vegas", "claus", "terras"})
+# Without their `s` these are another word (`canvas` is not `Canva`, `vegas` not `Vega`).
+_NOT_PLURAL = frozenset({"news", "goods", "pos", "canvas", "atlas", "texas", "vegas", "claus", "terras"})
 _U_PLURALS = frozenset({"skus", "menus", "cpus", "gpus", "daus", "maus", "waus"})  # the plural of a word in `u`
 # The plural of a generic word that names something: `days to ship`, `facebook shares`, `exchange rates`.
 _NAMING_PLURALS = frozenset({"days", "shares", "rates"})
