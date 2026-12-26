@@ -722,3 +722,81 @@ def test_more_words_that_only_look_like_a_plural_stay_apart(query, other):
 def test_a_plural_of_a_word_in_u_finds_it(one, many):
     assert _first(many, _metric("m", f"{one.upper()} count")) == "m"
     assert _first(one, _metric("m", f"{many} count")) == "m"
+
+
+# --- round 3: a rate beside its count, windows by number and unit, request verbs, names against CJK text ---------
+
+@pytest.mark.parametrize("query,count,rate", [
+    ("what are our conversion rates", ("conversions", "Conversions"), ("conversion_rate", "Conversion rate")),
+    ("conversion rates", ("conversions", "Conversions"), ("conversion_rate", "Conversion rate")),
+    ("refund rates", ("refunds", "Refunds"), ("refund_rate", "Refund rate")),
+    ("return rates", ("returns", "Returns"), ("return_rate", "Return rate")),
+    ("bounce rates", ("bounces", "Bounces"), ("bounce_rate", "Bounce rate")),
+    ("market shares", ("markets", "Markets"), ("market_share", "Market share")),
+    ("click rates", ("click_count", "Click count"), ("click_rate", "Click rate")),
+])
+def test_a_plural_rate_or_share_finds_the_rate_beside_its_count(query, count, rate):
+    metrics = (_metric(*count), _metric(*rate))
+    assert _first(query, *metrics) == rate[0]
+    assert _hint(query, *metrics) is None
+
+
+@pytest.mark.parametrize("query", [
+    "retention 7d", "7 day retention", "retention ٧d", "D7 retention", "7 day retention last 30 days",
+])
+def test_a_window_in_any_spelling_finds_its_metric_beside_a_plain_or_another_numbered_one(query):
+    for metrics in (
+        (_metric("retention", "Retention"), _metric("retention_7d", "7d retention")),
+        (_metric("retention_7d", "7d retention"), _metric("retention_30d", "30d retention")),
+    ):
+        assert _first(query, *metrics) == "retention_7d", metrics
+        assert _hint(query, *metrics) is None, metrics
+
+
+@pytest.mark.parametrize("query,label,words", [
+    ("retention 30h", "30d retention", "`30h`"), ("30w retention", "30d retention", "`30w`"),
+    ("30mo retention", "30d retention", "`30mo`"), ("retention ٣٠h", "30d retention", "`٣٠h`"),
+    ("30 hours retention", "30d retention", "`hours`"), ("7 day retention", "D30 retention", "`7`"),
+    ("7d retention", "D30 retention", "`7d`"),
+    ("retention 30D", "30d retention", None), ("30 day retention", "30d retention", None),
+    ("retention ٠٣٠d", "30d retention", None), ("30 day retention", "D30 retention", None),
+    ("30 day retention last 7 days", "30d retention", None), ("retention past 7d", "30d retention", None),
+])
+def test_a_window_is_compared_by_its_number_and_its_unit(query, label, words):
+    hint = _hint(query, _metric("m", label))
+    assert hint is None if words is None else (hint or "").startswith(f"Not in the name or synonym that matched: {words}."), hint
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_a_window_in_another_unit_is_named_and_a_plain_sibling_loses_over_http(version):
+    with gateway(_estate((_metric("retention_30d", "30d retention"),))) as gw:
+        wire = Wire(gw.client, version)
+        for query, uri, word in (
+            ("retention 30h", "retention%2030h", "30h"), ("30w retention", "30w%20retention", "30w"),
+            ("30mo retention", "30mo%20retention", "30mo"), ("retention ٣٠h", "retention%20%D9%A3%D9%A0h", "٣٠h"),
+        ):
+            tool = _structured(wire.call("get_metric", {"query": query}))
+            resource = wire.result("resources/read", {"uri": f"metric://{uri}"})["contents"][0]["text"]
+            assert tool["clarification"].startswith(f"Not in the name or synonym that matched: `{word}`."), query
+            assert resource.startswith(
+                f"# 30d retention (`metric:acme/retention_30d`)\n\n> Not in the name or synonym that matched: `{word}`."
+            ), query
+    with gateway(_estate((_metric("retention", "Retention"), _metric("retention_7d", "7d retention")))) as gw:
+        wire = Wire(gw.client, version)
+        tool = _structured(wire.call("get_metric", {"query": "7 day retention"}))
+        resource = wire.result("resources/read", {"uri": "metric://7%20day%20retention"})["contents"][0]["text"]
+        assert (tool["metric_id"], tool["ambiguous"], tool.get("clarification")) == ("metric:acme/retention_7d", False, None)
+        assert resource.startswith("# 7d retention (`metric:acme/retention_7d`)\n\n") and "Not in the name" not in resource
+
+
+def test_a_request_verb_is_named_unless_it_asks_us():
+    email = _metric("email_cost", "Email cost")
+    assert (_hint("email send cost", email) or "").startswith("Not in the name or synonym that matched: `send`.")
+    assert (_hint("see email cost", email) or "").startswith("Not in the name or synonym that matched: `see`.")
+    for query in ("tell us email cost", "send us email cost", "let us see email cost"):
+        assert _hint(query, email) is None, query
+
+
+@pytest.mark.parametrize("query", ["revenueの推移", "revenue의 추이", "revenue趋势"])
+def test_a_name_written_against_cjk_text_is_a_word_of_its_own(query):
+    assert _first(query, _metric("revenue", "Revenue"), _metric("clicks", "Clicks")) == "revenue"

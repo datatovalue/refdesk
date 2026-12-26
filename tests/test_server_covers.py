@@ -182,6 +182,18 @@ def test_invalid_covers_refused_at_startup_and_by_inspect(tmp_path, bad_value, e
     assert "server.covers" in str(inspect_exc.value)
 
 
+@pytest.mark.parametrize("field", ["name", "covers"])
+def test_an_unpaired_surrogate_fails_the_load_naming_its_field(tmp_path, field):
+    """YAML's `"\\uD800"` loads as a lone surrogate, which no UTF-8 text holds: a 2025-06-18 `initialize` would fail."""
+    gw = _write_acme_copy(tmp_path)
+    doc = yaml.safe_load(gw.read_text(encoding="utf-8"))
+    doc["server"][field] = "Acme \ud800 orders"
+    gw.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+    assert "\\uD800" in gw.read_text(encoding="utf-8")
+    with pytest.raises(ValueError, match=rf"`server\.{field}` must be valid Unicode text \(found the unpaired surrogate U\+D800\)"):
+        load_gateway_config(gw)
+
+
 @pytest.mark.parametrize(
     "value",
     [
@@ -204,18 +216,9 @@ def test_visible_unicode_covers_within_the_byte_budget_is_accepted(tmp_path, val
     assert tools["list_tables"]["description"].startswith(value)
 
 
-@pytest.mark.parametrize(("covers", "display_name"), [
-    ("Acme's customers and payroll", "Payroll"),
-    ("給与", "給与"),
-    ("Acme 給与 and orders", "給与"),
-    ("Acme's Straße orders", "STRASSE"),
-    ("Acme's STRASSE orders", "Straße"),
-    ("Acme Umsätze", "Umsa\u0308tze"),  # composed subject, decomposed name
-    ("Acme Umsa\u0308tze", "Umsätze"),
-])
-def test_covers_naming_a_hidden_metric_is_left_out_of_that_caller_s_skill_body(covers, display_name):
-    """`covers` follows the skill description's hidden-name rule in the body too, case and Unicode form aside: marketing
-    may not see the payroll metric, whatever script or spelling names it."""
+def _payroll_engine(covers: str, display_name: str = "Payroll", visible_text: str = "") -> SemanticEngine:
+    """Acme with a payroll metric on a `payroll_daily` table that marketing may not see; `visible_text`, when given,
+    describes the `aov` metric and the `orders_daily` table, which marketing does see."""
     payroll = TableSpec(
         dataset_id="dataset:commerce/payroll_daily", project="acme-analytics", dataset="curated_mart", table="payroll_daily",
         columns=(ColumnSpec("wages", "NUMERIC", personal_data="none"),),
@@ -228,25 +231,68 @@ def test_covers_naming_a_hidden_metric_is_left_out_of_that_caller_s_skill_body(c
         metric_id="metric:acme/payroll", name="payroll", display_name=display_name, description="Wages paid.",
         sql_expression="SUM(wages)", source_tables=("acme-analytics.curated_mart.payroll_daily",),
     )
+    metrics, tables = ACME.metrics, ACME.tables
+    if visible_text:
+        metrics = tuple(replace(m, description=visible_text) if m.name == "aov" else m for m in metrics)
+        tables = tuple(
+            replace(t, description=visible_text, instructions=visible_text) if t.table == "orders_daily" else t
+            for t in tables
+        )
     cfg = replace(
-        ACME, shipped=(), covers=covers, tables=(*ACME.tables, payroll),
-        metrics=(*ACME.metrics, metric), policies=(*ACME.policies, analytics_only),
+        ACME, shipped=(), covers=covers, tables=(*tables, payroll),
+        metrics=(*metrics, metric), policies=(*ACME.policies, analytics_only),
     )
     sem = SemanticEngine(cfg, PolicyEngine(cfg))
     assert not sem.is_metric_visible(metric, (MARKETING,)) and sem.is_metric_visible(metric, (ANALYTICS,))
+    return sem
 
+
+def _served_files(sem: SemanticEngine, groups: str) -> dict[str, str]:
+    bundle = sem.build_skill_bundle((groups,))
+    assert bundle is not None
+    return {path.split("/", 1)[1]: text for path, text in SkillCatalog(bundle).files.items()}
+
+
+@pytest.mark.parametrize(("covers", "display_name"), [
+    ("Acme's customers and payroll", "Payroll"),
+    ("給与", "給与"),
+    ("Acme 給与 and orders", "給与"),
+    ("Acme's Straße orders", "STRASSE"),
+    ("Acme's STRASSE orders", "Straße"),
+    ("Acme Umsätze", "Umsa\u0308tze"),  # composed subject, decomposed name
+    ("Acme Umsa\u0308tze", "Umsätze"),
+])
+def test_covers_naming_a_hidden_metric_is_left_out_of_that_caller_s_skill_body(covers, display_name):
+    """`covers` follows the skill description's hidden-name rule in the body too, case and Unicode form aside: marketing
+    may not see the payroll metric, whatever script or spelling names it."""
+    sem = _payroll_engine(covers, display_name)
     marketing = sem.export_claude_skill(actor_groups=(MARKETING,))
     assert "Covers:" not in marketing and covers not in marketing and "payroll" not in marketing.lower()
     assert f"Covers: {covers}" in sem.export_claude_skill(actor_groups=(ANALYTICS,))
-
-    def served_skill_md(groups: str) -> str:
-        bundle = sem.build_skill_bundle((groups,))
-        assert bundle is not None
-        return SkillCatalog(bundle).files[f"{bundle.name}/SKILL.md"]
-
     # The served description is the same for every caller (like the tool descriptions); the body is per caller.
-    assert "Covers:" not in served_skill_md(MARKETING)
-    assert f"Covers: {covers}" in served_skill_md(ANALYTICS)
+    assert "Covers:" not in _served_files(sem, MARKETING)["SKILL.md"]
+    assert f"Covers: {covers}" in _served_files(sem, ANALYTICS)["SKILL.md"]
+
+
+@pytest.mark.parametrize("text", [
+    "payrollテーブルと結合した顧客数。", "payroll_dailyから集計。", "payroll를 제외한 고객 수.", "与payroll表关联的客户数。",
+    "Customers joined with payroll\ufe0f.", "payrollと顧客",
+])
+def test_an_ascii_hidden_name_touching_other_text_is_left_out_of_that_caller_s_skill(text):
+    """An ASCII name of something hidden is found whatever touches it: Japanese, Chinese or Korean written without a
+    space, or a variation selector. Marketing may not see the payroll metric or its `payroll_daily` table; the text is
+    the subject (`Covers:`) and the description of a metric and a table marketing does see."""
+    sem = _payroll_engine(text, visible_text=text)
+    assert "payroll" not in sem.export_claude_skill(actor_groups=(MARKETING,)).lower()
+    served = _served_files(sem, MARKETING)
+    assert "Covers:" not in served["SKILL.md"]
+    assert "payroll" not in served["references/metrics.md"].lower()
+    assert "payroll" not in served["references/tables.md"].lower()
+    # Analytics may see payroll: every line stays.
+    assert f"Covers: {text}" in sem.export_claude_skill(actor_groups=(ANALYTICS,))
+    served = _served_files(sem, ANALYTICS)
+    assert f"Covers: {text}" in served["SKILL.md"]
+    assert text in served["references/metrics.md"] and text in served["references/tables.md"]
 
 
 def test_max_length_covers_boundary_accepted(tmp_path):

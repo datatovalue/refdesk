@@ -454,10 +454,12 @@ MAX_WHATS_NEW_ENTRIES = 50
 MAX_COVERS_CHARS = 120
 # And at most this many bytes as JSON with every non-ASCII character escaped (`escaped_json_bytes`), the larger of its
 # two wire forms (the 2026-07-28 era escapes; 2025-06-18 writes UTF-8, never more), so the three copies in `tools/list`
-# stay bounded whatever the script: 240 ASCII letters or 120 quotes, 40 `界`, 20 `📊` or eight `👩‍💻` fit.
+# stay bounded whatever the script: 120 ASCII letters (the character cap) or 120 quotes, 40 `界`, 20 `📊` or eight `👩‍💻`
+# fit.
 MAX_COVERS_JSON_BYTES = 240
 # `server.name`, which the 2026-07-28 era stamps (`serverInfo`) on every result, `tools/list` included: with the
-# covers bound, the largest descriptor set stays within `tools/list`'s 30,000 bytes.
+# covers bound, the largest descriptor set stays within `tools/list`'s 30,000 bytes. Counted as for `server.covers`,
+# with no character cap: 240 ASCII letters fit.
 MAX_SERVER_NAME_JSON_BYTES = 240
 _COVERS_LINE_BREAKS = "\r\n\v\f\x85\u2028\u2029"
 # Invisible, but kept inside visible text: they join emoji (ZWJ), shape Persian and Indic words (ZWNJ) and choose
@@ -473,6 +475,17 @@ def escaped_json_bytes(text: str) -> int:
     return len(json.dumps(text, ensure_ascii=True)) - 2
 
 
+def _require_utf8(text: str, field: str) -> None:
+    """Refuse text no UTF-8 can hold: an unpaired surrogate, which YAML's `"\\uD800"` loads, fails the 2025-06-18
+    `initialize` response."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError(
+            f"`{field}` must be valid Unicode text (found the unpaired surrogate U+{ord(text[exc.start]):04X})."
+        ) from None
+
+
 def normalize_covers(value: Any, *, allow_empty: bool = True) -> str:
     """Validate and normalize `server.covers`: one line of visible text, at most `MAX_COVERS_CHARS` characters and
     `MAX_COVERS_JSON_BYTES` escaped bytes, without line breaks, control characters or invisible ones (`_COVERS_JOINERS`
@@ -480,6 +493,7 @@ def normalize_covers(value: Any, *, allow_empty: bool = True) -> str:
     is False (explicit YAML value), a blank string is refused."""
     if not isinstance(value, str):
         raise ValueError(f"`server.covers` must be a single line of text (got {value!r:.80}).")
+    _require_utf8(value, "server.covers")
     if value == "":
         if allow_empty:
             return ""
@@ -645,6 +659,7 @@ class GatewayConfig:
     def __post_init__(self) -> None:
         if not isinstance(self.server_name, str):
             raise ValueError(f"`server.name` must be text (got {self.server_name!r:.80}).")
+        _require_utf8(self.server_name, "server.name")
         if (named := escaped_json_bytes(self.server_name)) > MAX_SERVER_NAME_JSON_BYTES:
             raise ValueError(
                 f"`server.name` must be at most {MAX_SERVER_NAME_JSON_BYTES} bytes as escaped JSON, counted as for "

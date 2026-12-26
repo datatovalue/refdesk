@@ -133,3 +133,33 @@ def test_an_id_written_as_a_hidden_one_is_denied_not_answered_by_its_look_alike(
                 assert "Billing" not in text and "Bookings" not in text
         assert _structured(wire.call("get_metric", {"query": "metric:acme/sales"}))["display_name"] == "Visits"
         assert _structured(wire.call("get_concept", {"query": "concept:acme/strasse"}))["title"] == "Signups"
+
+
+# IDs that `lower` makes one: the Kelvin sign and the Angstrom sign are `k` and `å` in lower case, as `K` and `Å` are.
+CASE_PAIRS = (
+    (("K", "Alpha"), ("\u212a", "Beta")),
+    (("\u00c5rlig", "Composed"), ("\u212brlig", "Angstrom")),
+    (("Case", "Upper"), ("case", "Lower")),
+)
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+@pytest.mark.parametrize("pair", CASE_PAIRS, ids=["kelvin", "angstrom", "case"])
+def test_an_id_as_written_finds_its_object_and_links_its_concept_beside_one_alike_in_case(version, pair):
+    """A metric links the concept its `concept` names as written (`linked_0` and `linked_1`, whose own IDs are unlike);
+    each ID finds its own object; a third spelling of both IDs still asks which one."""
+    linked = tuple(
+        dataclasses.replace(_metric(f"linked_{n}", f"Linked {n}"), concept_id=f"concept:acme/{slug}")
+        for n, (slug, _) in enumerate(pair)
+    )
+    config = _config(pair)
+    with gateway(dataclasses.replace(config, metrics=(*config.metrics, *linked))) as gw:
+        wire = Wire(gw.client, version)
+        for n, (_, word) in enumerate(pair):
+            assert _structured(wire.call("get_metric", {"query": f"metric:acme/linked_{n}"}))["concept"]["title"] == word
+        for slug, word in pair:
+            assert _structured(wire.call("get_concept", {"query": f"concept:acme/{slug}"}))["title"] == word, slug
+            metric = _structured(wire.call("get_metric", {"query": f"metric:acme/{slug}"}))
+            assert (metric["display_name"], metric["ambiguous"], metric["concept"]["title"]) == (word, False, word), slug
+        third = f"concept:acme/{pair[0][0].swapcase()}"  # `k`, `åRLIG`, `cASE`: as neither, alike to both
+        assert "names several business concepts equally" in _error_text(wire.call("get_concept", {"query": third}))
