@@ -295,6 +295,20 @@ def test_an_ascii_hidden_name_touching_other_text_is_left_out_of_that_caller_s_s
     assert text in served["references/metrics.md"] and text in served["references/tables.md"]
 
 
+@pytest.mark.parametrize("text", ["売上・給与 の表", "売上･給与 の表", "給与・売上", "売上゠給与", "顧客・給与"])
+def test_a_hidden_japanese_name_beside_kana_punctuation_is_left_out_of_that_caller_s_skill(text):
+    """`・` (and halfwidth `･`) and `゠` part Japanese words as a space does: marketing may not see the metric `給与`,
+    named in the subject (`Covers:`) and in the description of a metric and a table marketing does see."""
+    sem = _payroll_engine(text, display_name="給与", visible_text=text)
+    assert "給与" not in sem.export_claude_skill(actor_groups=(MARKETING,))
+    served = _served_files(sem, MARKETING)
+    assert "Covers:" not in served["SKILL.md"]
+    assert "給与" not in served["references/metrics.md"] and "給与" not in served["references/tables.md"]
+    assert f"Covers: {text}" in sem.export_claude_skill(actor_groups=(ANALYTICS,))
+    served = _served_files(sem, ANALYTICS)
+    assert f"Covers: {text}" in served["SKILL.md"] and text in served["references/metrics.md"]
+
+
 def test_max_length_covers_boundary_accepted(tmp_path):
     exact_120 = "A" * 120
     gw = _write_acme_copy(tmp_path, covers=exact_120)

@@ -4,14 +4,21 @@ every key the served skill publishes looks up the object it lists, on both proto
 from __future__ import annotations
 
 import dataclasses
+import json
 import re
 
 import pytest
+from starlette.testclient import TestClient
 
 from refdesk.config import ColumnSpec, ConceptSpec, GatewayConfig, MetricSpec, PolicyRule, TableSpec
+from refdesk.policy import PolicyEngine
+from refdesk.semantic import SemanticEngine
+from refdesk.server import build_asgi_app
+from test_mcp_contract import HttpWire, _call
 from test_mcp_scoping import VERSIONS, Reply, Wire, _structured, gateway
 from test_mcp_skills import _files
-from test_metric_matching import FINANCE, _estate
+from test_metric_matching import FINANCE, MARKETING, _estate
+from test_server_and_triage import FakeBQClient
 
 # Pairs of slugs alike in Unicode form, each with the word that names its object.
 PAIRS = (
@@ -163,3 +170,66 @@ def test_an_id_as_written_finds_its_object_and_links_its_concept_beside_one_alik
             assert (metric["display_name"], metric["ambiguous"], metric["concept"]["title"]) == (word, False, word), slug
         third = f"concept:acme/{pair[0][0].swapcase()}"  # `k`, `åRLIG`, `cASE`: as neither, alike to both
         assert "names several business concepts equally" in _error_text(wire.call("get_concept", {"query": third}))
+
+
+MARKETING_TABLE = "acme-analytics.curated.marketing_daily"
+LINK_KEYS = {
+    "marketing": "test-key-exact-ids-marketing-0123", "finance": "test-key-exact-ids-finance-01234",
+    "both": "test-key-exact-ids-both-01234567",
+}
+LINK_GROUPS = {"marketing": MARKETING, "finance": FINANCE, "both": (*MARKETING, *FINANCE)}
+
+
+def _linked_config(pair) -> GatewayConfig:
+    """The first of `pair` is linked by a metric only marketing sees, the second by one only finance sees. `Solo` is
+    linked by marketing's `concept:acme/SOLO`, case aside; `Unlinked` by nothing; the twins `Twin` and `twin` only by
+    finance's `concept:acme/TWIN`, which names neither."""
+    def table(name: str, groups: tuple[str, ...]) -> tuple[TableSpec, PolicyRule]:
+        return (
+            TableSpec(dataset_id=f"curated.{name}", project="acme-analytics", dataset="curated", table=name,
+                      columns=(ColumnSpec("orders", "INT64", personal_data="none"),)),
+            PolicyRule(rule_id=f"acme.{name}", effect="permit", resource_kind="dataset", resource_id=f"curated.{name}",
+                       principal_groups=groups),
+        )
+
+    def linked(name: str, table: str, slug: str) -> MetricSpec:
+        return dataclasses.replace(_metric(name, name.title(), table), concept_id=f"concept:acme/{slug}")
+
+    marketing_table, marketing_rule = table("marketing_daily", MARKETING)
+    finance_table, finance_rule = table("finance_daily", FINANCE)
+    cfg = _estate(
+        (linked("first_link", MARKETING_TABLE, pair[0][0]), linked("solo_link", MARKETING_TABLE, "SOLO"),
+         linked("second_link", FINANCE_TABLE, pair[1][0]), linked("twin_link", FINANCE_TABLE, "TWIN")),
+        extra_tables=(marketing_table, finance_table), extra_policies=(marketing_rule, finance_rule),
+    )
+    concepts = (*pair, ("Solo", "Solo"), ("unlinked", "Unlinked"), ("Twin", "Gamma"), ("twin", "Delta"))
+    return dataclasses.replace(cfg, concepts=tuple(_concept(slug, word) for slug, word in concepts))
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+@pytest.mark.parametrize("pair", CASE_PAIRS, ids=["kelvin", "angstrom", "case"])
+def test_a_concept_is_shown_to_whoever_sees_the_metric_that_links_it_as_written(version, pair):
+    """Two concepts alike in case are two concepts to show or deny, as they are two to find: each caller sees the one
+    its own metric links and is denied the other; a link alike in case to one concept links it, one alike to several
+    links none and leaves neither looking unlinked; a concept nothing links is everyone's."""
+    (_, first), (_, second) = pair
+    shown = {
+        "marketing": {first, "Solo", "Unlinked"}, "finance": {second, "Unlinked"},
+        "both": {first, second, "Solo", "Unlinked"},
+    }
+    config = _linked_config(pair)
+    sem = SemanticEngine(config, PolicyEngine(config))
+    keys = json.dumps({name: {"key": key, "groups": list(LINK_GROUPS[name])} for name, key in LINK_KEYS.items()})
+    app, _ = build_asgi_app(config, bq_client=FakeBQClient(), keys_json=keys)
+    with TestClient(app) as client:
+        for caller, titles in shown.items():
+            assert {c.title for c in sem.visible_concepts(LINK_GROUPS[caller])} == titles, caller
+            wire = HttpWire(client, version, key=LINK_KEYS[caller])
+            for concept in config.concepts:
+                where = (caller, concept.concept_id)
+                result = _call(wire, "get_concept", {"query": concept.concept_id}).message["result"]
+                if concept.title in titles:
+                    assert result["structuredContent"]["title"] == concept.title, where
+                else:
+                    assert result["isError"] is True, where
+                    assert "your access group may not query" in result["content"][0]["text"], where

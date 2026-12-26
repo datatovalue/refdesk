@@ -112,9 +112,10 @@ _US_PRONOUN_AFTER = frozenset({"show", "give", "get", "tell", "let", "send", "fo
 # A request to us (`tell us`, `send us`, `let us see`) says nothing about what is asked: left out with its `us`.
 _REQUEST_TO_US = frozenset({"tell", "send", "let"})
 # Han, kana and Hangul: written without spaces, so a word in another script ends where they begin (`revenueの推移`).
+# Not the kana punctuation `゠` and `・` (U+30A0, U+30FB; halfwidth `･` is `・` in NFKC), which part words (`売上・給与`).
 _CJK = (
-    "\u1100-\u11ff\u3005\u3040-\u30ff\u3130-\u318f\u31f0-\u31ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff"
-    "\uff66-\uff9f\U00020000-\U0003ffff"
+    "\u1100-\u11ff\u3005\u3040-\u309f\u30a1-\u30fa\u30fc-\u30ff\u3130-\u318f\u31f0-\u31ff\u3400-\u4dbf\u4e00-\u9fff"
+    "\uac00-\ud7af\uf900-\ufaff\uff66-\uff9f\U00020000-\U0003ffff"
 )
 _ASCII_TOKEN = re.compile(r"[a-z0-9_]+")
 _LETTER_OR_DIGIT = re.compile(r"[^\W_]")
@@ -255,6 +256,8 @@ class _Words(NamedTuple):
     naming: set[str]   # what it is about
     generic: set[str]  # how it is measured
     filler: set[str]   # the rest
+    numbers: set[str]  # the naming words that are a number or duration (`2025`, `7d`)
+    window: set[str]   # in a question, the durations of a reporting window (`last 7 days`), which name nothing
 
     @property
     def all(self) -> set[str]:
@@ -287,22 +290,27 @@ def _duration(word: str) -> tuple[int, str] | None:
 
 
 class _Term(NamedTuple):
-    """A word of a text, or a number and the unit word after it (`30 days`)."""
+    """A word of a text, or a number and the unit word beside it (`30 days`, `Day 30`)."""
 
     before: str                         # the word before it ("" first)
-    written: tuple[str, ...]            # as `_tokens` writes it: (`30d`,) or (`30`, `days`)
+    written: tuple[str, ...]            # as `_tokens` writes it: (`30d`,), (`30`, `days`) or (`day`, `30`)
     duration: tuple[int, str] | None    # (number, unit) for a number or duration (`_duration`), else None
 
 
 def _terms(words: list[str]) -> Iterator[_Term]:
     """`words` (`_tokens`) as `_Term`s: a number with a unit spelled as a word after it (`7 day`, `30 maanden`, not a lone
-    letter: `7 m`) is one duration, as `7d` is."""
+    letter: `7 m`) or before it (`Day 30`, `Month 12`) is one duration, as `7d` is; a year stays a year (`2025 week 12`
+    is the year 2025 and week 12)."""
     at = 0
     while at < len(words):
         before, duration = words[at - 1] if at else "", _duration(words[at])
-        unit = words[at + 1] if at + 1 < len(words) else ""
-        if duration and not duration[1] and len(unit) > 1 and unit in _UNITS:
-            yield _Term(before, (words[at], unit), (duration[0], _UNITS[unit]))
+        following = words[at + 1] if at + 1 < len(words) else ""
+        after = _duration(following) if len(words[at]) > 1 and words[at] in _UNITS else None
+        if duration and not duration[1] and not _is_year(duration[0]) and len(following) > 1 and following in _UNITS:
+            yield _Term(before, (words[at], following), (duration[0], _UNITS[following]))
+            at += 2
+        elif after and not after[1] and not _is_year(after[0]):
+            yield _Term(before, (words[at], following), (after[0], _UNITS[words[at]]))
             at += 2
         else:
             yield _Term(before, (words[at],), duration)
@@ -316,17 +324,20 @@ def _duration_key(duration: tuple[int, str]) -> str:
 
 def _words(text: str, *, question: bool = False) -> _Words:
     """Filler words are recognised as written (`lists` names something), generic words also by their singular (`counts`
-    says how, as `count` does), except `_NAMING_PLURALS` (`days to ship`, `shares`). A number or duration is a naming
-    word in one spelling (`_duration_key`), and its unit word is a word as well; in a `question`, one right after `last`
-    and the like is a window, which names nothing (`7 day retention last 30 days`)."""
-    words = _Words(set(), set(), set())
+    says how, as `count` does), except `_NAMING_PLURALS` (`days to ship`, `shares`). A number or duration, unit word
+    and all, is one naming word in one spelling (`_duration_key`); in a `question`, one right after `last` and the like
+    is a window, which names nothing (`7 day retention last 30 days`)."""
+    words = _Words(set(), set(), set(), set(), set())
     for term in _terms(_tokens(text)):
         if term.duration is not None:
-            if not (question and term.before in _RELATIVE_WINDOW):
-                words.naming.add(_duration_key(term.duration))
-            if len(term.written) == 1:
-                continue
-        word = term.written[-1]
+            key = _duration_key(term.duration)
+            if question and term.before in _RELATIVE_WINDOW:
+                words.window.add(key)
+            else:
+                words.naming.add(key)
+                words.numbers.add(key)
+            continue
+        (word,) = term.written
         key = _singular(word)
         if word in _FILLER_WORDS:
             words.filler.add(key)
@@ -373,13 +384,17 @@ class _Match(NamedTuple):
     described: int = 0  # other words of the question in the description
     filler: int = 0     # filler words they share: "what do we pay per click" is the cost per click, not the ad clicks
     length: int = 0     # minus the label's words: "repairs done" before "repairs by mechanic"
+    window: int = 0     # the question's reporting window in the label, last: it only breaks a tie (`last 7 days`)
 
 
 def _match_label(question: _Words, label: _Words, description: set[str], *, whole: bool) -> _Match | None:
-    """`question` against one label, or None. With `whole`, one must hold every naming word of the other."""
+    """`question` against one label, or None. With `whole`, one must hold every naming word of the other. A number or
+    duration in common is no match alone when both name something else: `7 day churn` is not "7d retention"."""
     named = question.naming & label.naming
     if label.naming:
         if not named or whole and named != label.naming and named != question.naming:
+            return None
+        if named <= question.numbers and question.naming - question.numbers and label.naming - label.numbers:
             return None
     elif not label.generic or not label.all <= question.all or not question.naming <= label.all:
         return None  # "Day rate" has no naming word: only the whole name counts, in a question about nothing else
@@ -389,7 +404,7 @@ def _match_label(question: _Words, label: _Words, description: set[str], *, whol
         named=len(named), missing=len(named) - len(label.naming),
         generic=len((question.generic | question.naming) & label.generic),
         described=len((question.naming - named) & description), filler=len(question.filler & label.filler),
-        length=-len(label.all),
+        length=-len(label.all), window=len(question.window & label.numbers),
     )
 
 
@@ -476,9 +491,9 @@ def _unmatched_duration(
 ) -> list[str]:
     """The words (`written`) of a number or duration of a question that an item's `durations` (`_duration`) do not
     hold, when they hold one: none when one has its number and unit, or either has no unit (`30` and `30d`). The word as
-    written (`7d`, `30h` beside "30d retention"); of a spelled-out one, its number (`7` of `7 day`), or its unit when
-    only that differs (`hours` of `30 hours`). A year (`2025`) only beside a year (`budget 2025` that found "Budget
-    2024")."""
+    written (`7d`, `30h` beside "30d retention"); of a spelled-out one, its number (`7` of `7 day` or `day 7`), or its
+    unit when only that differs (`hours` of `30 hours`). A year (`2025`) only beside a year (`budget 2025` that found
+    "Budget 2024")."""
     number, unit = duration
     if any(held == number and (not unit or not held_unit or held_unit == unit) for held, held_unit in durations):
         return []
@@ -488,7 +503,8 @@ def _unmatched_duration(
         return []
     if len(written) == 1:
         return list(written)
-    return [written[1] if any(held == number for held, _ in durations) else written[0]]
+    number_word, unit_word = written if _duration(written[0]) else written[::-1]
+    return [unit_word if any(held == number for held, _ in durations) else number_word]
 
 
 def _missing_words(query: str, label: str, names: Iterable[str]) -> list[str]:
@@ -717,13 +733,12 @@ class SemanticEngine:
     def __init__(self, config: GatewayConfig, policy_engine: PolicyEngine):
         self.config = config
         self.policy_engine = policy_engine
-        # The concept a metric links to: by its ID as written, else case aside when only one concept is so spelled
+        # The concepts a metric's `concept` names (`_referenced_concepts`): by its ID as written, else case aside
         # (`concept:acme/K` and `concept:acme/K`, the Kelvin sign, are two concepts, `lower` makes both `k`).
         self._concepts_by_id = {c.concept_id: c for c in config.concepts}
-        lowered: dict[str, list[ConceptSpec]] = {}
+        self._concepts_by_lower: dict[str, list[ConceptSpec]] = {}
         for c in config.concepts:
-            lowered.setdefault(c.concept_id.lower(), []).append(c)
-        self._concepts_by_lower = {key: found[0] for key, found in lowered.items() if len(found) == 1}
+            self._concepts_by_lower.setdefault(c.concept_id.lower(), []).append(c)
         # Checked once more here (GatewayConfig checks them at construction) for the compiled form run_metric runs.
         self.executable_metrics: dict[str, ExecutableMetric] = check_executable_metrics(config)
         tools = set(_GATEWAY_TOOLS)
@@ -1193,10 +1208,18 @@ class SemanticEngine:
             )
         return detail
 
-    def _linked_concept(self, concept_id: str) -> ConceptSpec | None:
+    def _referenced_concepts(self, concept_id: str) -> list[ConceptSpec]:
+        """The concepts a metric's `concept_id` may name: the one so written, else every one alike in case."""
         if not concept_id:
-            return None
-        return self._concepts_by_id.get(concept_id) or self._concepts_by_lower.get(concept_id.lower())
+            return []
+        if found := self._concepts_by_id.get(concept_id):
+            return [found]
+        return self._concepts_by_lower.get(concept_id.lower(), [])
+
+    def _linked_concept(self, concept_id: str) -> ConceptSpec | None:
+        """The concept a metric links: the one `_referenced_concepts` names, when it names one."""
+        found = self._referenced_concepts(concept_id)
+        return found[0] if len(found) == 1 else None
 
     def is_hidden_metric(self, query: str, actor_groups: ActorGroups) -> bool:
         """True if `query` matches some metric globally that `actor_groups` may not see.
@@ -1335,13 +1358,12 @@ class SemanticEngine:
         return "\n".join(lines)
 
     def _concepts_for(self, metrics: list[MetricSpec]) -> list[ConceptSpec]:
-        """Concepts linked to a visible metric, plus concepts no metric links to."""
-        linked_any = {m.concept_id.lower() for m in self.config.metrics if m.concept_id}
-        linked_visible = {m.concept_id.lower() for m in metrics if m.concept_id}
-        return [
-            c for c in self.config.concepts
-            if c.concept_id.lower() in linked_visible or c.concept_id.lower() not in linked_any
-        ]
+        """Concepts linked to a visible metric (`_linked_concept`), plus concepts no metric may name: a `concept`
+        alike in case to several (`CASE` beside `Case` and `case`) links none of them and keeps each from looking
+        unlinked."""
+        linked_any = {id(c) for m in self.config.metrics for c in self._referenced_concepts(m.concept_id)}
+        linked_visible = {id(c) for m in metrics if (c := self._linked_concept(m.concept_id))}
+        return [c for c in self.config.concepts if id(c) in linked_visible or id(c) not in linked_any]
 
     def export_claude_skill(self, actor_groups: ActorGroups | None = None) -> str:
         """Compile a ready-to-install Claude SKILL.md from the catalog.

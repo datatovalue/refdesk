@@ -1,6 +1,8 @@
 """Tests for `get_metric` generic-word rejection, nearest-candidate hints, and singular/plural matching."""
 from __future__ import annotations
 
+from urllib.parse import quote
+
 import pytest
 from mcp.server.mcpserver.exceptions import ToolError
 from starlette.testclient import TestClient
@@ -800,3 +802,122 @@ def test_a_request_verb_is_named_unless_it_asks_us():
 @pytest.mark.parametrize("query", ["revenueの推移", "revenue의 추이", "revenue趋势"])
 def test_a_name_written_against_cjk_text_is_a_word_of_its_own(query):
     assert _first(query, _metric("revenue", "Revenue"), _metric("clicks", "Clicks")) == "revenue"
+
+
+# --- round 4: a window is one whole term, a number alone is no match, `Day 30`, years, a window between equals ---
+
+def _answer(query: str, *labels: str) -> tuple[str, bool] | None:
+    """The display name marketing's `get_metric_detail` answers with among metrics so named, and whether it tied."""
+    cfg = _estate(tuple(_metric(f"m{n}", label) for n, label in enumerate(labels)))
+    detail = SemanticEngine(cfg, PolicyEngine(cfg)).get_metric_detail(query, MARKETING)
+    return (detail["display_name"], detail["ambiguous"]) if detail else None
+
+
+def _answers(version: str, labels: tuple[str, ...], queries: tuple[str, ...]) -> dict[str, tuple[str | None, str]]:
+    """For each query over HTTP at `version`: the display name `get_metric` answers with (None on an error) and the
+    first line of `metric://`."""
+    out = {}
+    with gateway(_estate(tuple(_metric(f"m{n}", label) for n, label in enumerate(labels)))) as gw:
+        wire = Wire(gw.client, version)
+        for query in queries:
+            result = wire.call("get_metric", {"query": query}).message["result"]
+            tool = None if result.get("isError") else result["structuredContent"]["display_name"]
+            text = wire.result("resources/read", {"uri": f"metric://{quote(query)}"})["contents"][0]["text"]
+            out[query] = (tool, text.split("\n", 1)[0].split(" (`")[0])
+    return out
+
+
+def _all(queries: tuple[str, ...], label: str | None) -> dict[str, tuple[str | None, str]]:
+    """`_answers` when each of `queries` finds `label`, or misses everywhere for None."""
+    return {query: (label, f"# {label}") if label else (None, f"Metric `{query}` not found.") for query in queries}
+
+
+REPORTING_WINDOWS = (
+    "revenue last 7 days", "revenue last 7d", "what is our revenue in the past 30 days", "revenue afgelopen 30 dagen",
+)
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_a_reporting_window_is_one_whole_term_and_its_unit_never_picks_a_rate(version):
+    labels = ("Revenue", "Revenue per day")
+    for query in REPORTING_WINDOWS:
+        assert _answer(query, *labels) == ("Revenue", False), query
+    assert _answer("revenue per day", *labels) == ("Revenue per day", False)
+    assert _answers(version, labels, REPORTING_WINDOWS) == _all(REPORTING_WINDOWS, "Revenue")
+    assert _answers(version, labels, ("revenue per day",)) == _all(("revenue per day",), "Revenue per day")
+    # Spelled out or compact, the window behind `last` ranks the two retention windows alike.
+    retention = ("7 day retention", "30d retention")
+    assert _answer("retention last 14 days", *retention) == _answer("retention last 14d", *retention)
+    spelled, compact = _answers(version, retention, ("retention last 14 days", "retention last 14d")).values()
+    assert spelled == compact
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_a_number_or_duration_alone_in_common_does_not_answer_a_question_about_something_else(version):
+    questions = ("what is our 7 day churn", "what is our 7 day revenue")
+    for query in questions:
+        assert _answer(query, "7d retention") is None, query
+    assert _answers(version, ("7d retention",), questions) == _all(questions, None)
+    churn = ("7d retention", "30d customer churn")
+    assert _answer("what is our 7 day churn", *churn) == ("30d customer churn", False)
+    assert _answers(version, churn, questions[:1]) == _all(questions[:1], "30d customer churn")
+    # A window alone still finds a name that is a window too, or a question that is only a window.
+    assert _answer("7 day churn", "D7") == ("D7", False)
+    assert _answer("7 days", "7d retention") == ("7d retention", False)
+
+
+DAY_30_QUESTIONS = (
+    "30 day retention", "what is our 30 day retention", "30-day retention", "D30 retention", "30d retention",
+)
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_a_window_named_unit_first_is_the_same_window(version):
+    for query in DAY_30_QUESTIONS:
+        assert _answer(query, "Retention", "Day 30 retention") == ("Day 30 retention", False), query
+    expected = _all(DAY_30_QUESTIONS, "Day 30 retention")
+    assert _answers(version, ("Retention", "Day 30 retention"), DAY_30_QUESTIONS) == expected
+    # Hidden, it is a denial, not the plain metric.
+    hidden = _metric("day_30", "Day 30 retention", table=FINANCE_TABLE)
+    sem, _ = _finance_only(_metric("retention", "Retention"), hidden)
+    assert sem.get_metric_detail("30 day retention", MARKETING) is None
+    assert sem.get_metric_detail("30 day retention", FINANCE)["name"] == "day_30"
+    with gateway(sem.config) as gw:
+        result = Wire(gw.client, version).call("get_metric", {"query": "30 day retention"}).message["result"]
+        assert result["isError"] is True and "your access group may not query" in result["content"][0]["text"]
+        assert "Day 30" not in result["content"][0]["text"]
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+@pytest.mark.parametrize("query,labels,expected", [
+    ("30 day retention", ("Retention rate", "Day 30 retention rate", "Day 7 retention rate"), "Day 30 retention rate"),
+    ("7 day retention", ("Day 7 retention", "Day 30 retention"), "Day 7 retention"),
+    ("12 month ltv", ("Month 6 LTV", "Month 12 LTV"), "Month 12 LTV"),
+    ("30 dagen retentie", ("Retentie", "Dag 30 retentie"), "Dag 30 retentie"),
+    ("day 30 retention", ("Retention", "30d retention"), "30d retention"),
+    ("revenue 2025 week 12", ("Revenue", "Revenue 2025"), "Revenue 2025"),
+    ("revenue 2025 month to date", ("Revenue", "Revenue 2025"), "Revenue 2025"),
+    ("revenue 2025 year to date", ("Revenue", "Revenue 2025"), "Revenue 2025"),
+    ("budget 2025 week 3", ("Budget 2024", "Budget 2025"), "Budget 2025"),
+])
+def test_a_window_unit_first_finds_its_number_and_a_year_before_a_unit_stays_a_year(version, query, labels, expected):
+    assert _answer(query, *labels) == (expected, False)
+    assert _answers(version, labels, (query,)) == _all((query,), expected)
+
+
+@pytest.mark.parametrize("query,labels,expected", [
+    ("active users in the last 7 days", ("Active users (last 7 days)", "Active users (last 30 days)"),
+     "Active users (last 7 days)"),
+    ("active users last 7 days", ("7 day active users", "30 day active users"), "7 day active users"),
+    ("active users last 7 days", ("Active users", "7 day active users"), "Active users"),
+    ("revenue last 7 days", ("Revenue", "Revenue per day"), "Revenue"),
+])
+def test_a_reporting_window_only_picks_between_names_that_tie_without_it(query, labels, expected):
+    assert _answer(query, *labels) == (expected, False)
+
+
+@pytest.mark.parametrize("query,label", [
+    ("売上", "売上・利益"), ("売上", "売上･利益"), ("売上", "売上゠利益"), ("売上・利益", "売上"),
+])
+def test_kana_punctuation_parts_words(query, label):
+    assert _answer(query, label, "Clicks") == (label, False)
