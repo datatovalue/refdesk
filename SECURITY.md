@@ -60,4 +60,4 @@ Report a flaw in a dependency, such as the MCP SDK, `sqlglot` or
 
 ## Supported versions
 
-The latest 0.5.x release gets security fixes.
+The latest 0.6.x release gets security fixes.

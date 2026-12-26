@@ -1,6 +1,6 @@
 # Refdesk Terraform stack
 
-`terraform/` is a **clone-and-apply root stack** for Refdesk v0.5.0, not a reusable child module: it declares its own
+`terraform/` is a **clone-and-apply root stack** for Refdesk v0.6.0, not a reusable child module: it declares its own
 `provider` blocks and commits `.terraform.lock.hcl`. Run it from a clone of the release tag. It provisions the
 gateway's read-only service account and IAM, Secret Manager secrets, Artifact Registry, Cloud Run, daily BigQuery
 Cloud Quotas, an optional Billing Budget, Cloud Logging sinks, the telemetry and feedback views, email alerts, and

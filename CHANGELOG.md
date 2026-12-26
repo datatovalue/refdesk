@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.6.0
+
+Smarter metric and concept matching with partial-match `clarification`, readable executed SQL in `run_metric`, optional `server.covers` estate summary for unprompted tool discovery, smaller catalogue listings, and strict `synonyms`/`tags` loading (#47).
 
 - **Optional `server.covers` estate summary for unprompted tool discovery.** `gateway.yaml` now accepts an optional single-line `server.covers` string: at most 120 characters and at most 240 bytes as JSON with every non-ASCII character escaped, counted per code point (1 byte for ASCII, 2 for a quote or backslash, 6 for any other character in the Basic Multilingual Plane such as `界`, 12 beyond it such as `📊` or `𠮷`; a sequence counts each of its code points, so `👩‍💻` is 12 + 6 + 12 = 30). It must hold visible text (a blank braille pattern, U+2800, is not) and no unpaired surrogate (YAML's `"\uD800"`), line breaks, control characters or invisible ones; spaces of every kind, the zero-width joiner and non-joiner (U+200D, U+200C) and the variation selectors U+FE00 to U+FE0F are kept. Invalid values fail config load at startup and in `refdesk inspect`. Every caller sees it in the tool descriptions and `server.instructions`, so name only subjects every caller may know about; `refdesk export-skill --groups` and the served skill's body leave it out for a caller when it names a metric, table or concept hidden from them, case and Unicode form aside (`STRASSE` names `Straße`, `給与` names `給与`), and an ASCII name whatever script or mark touches it (`payrollテーブル`). When set, Refdesk prepends `server.covers` plus fixed guidance ("Use this for any question on how the business is doing, even if data is not named, and to check any claim about these subjects before writing it down.") to the descriptions of the three entry-point tools (`list_tables`, `list_metrics`, `get_metric`), and includes the same line in `server.instructions`, `refdesk export-skill`, and the served MCP skill (`skill://<slug>/SKILL.md`). Built-in tool descriptions keep their 250-character limit; `server.covers` adds its own bounded prefix on top of those three tools so built-in workflow instructions stay intact. When omitted or null, nothing changes byte for byte, and `refdesk inspect` prints a non-failing hint (`hints` in JSON, `Hint:` on stderr).
 - **`server.name` is at most 240 bytes as escaped JSON**, counted as for `server.covers` but with no character cap (240 ASCII letters fit), and holds no unpaired surrogate, which failed the 2025-06-18 `initialize`. The 2026-07-28 protocol stamps it (`serverInfo`) on every result, `tools/list` included, so it counts against that budget; before, only the 2,048-byte error budget bounded it. A longer name fails config load at startup and in `refdesk inspect`.
@@ -20,6 +22,14 @@
 1. **Quote numbers, dates and yes/no words in `synonyms` and `tags` (behavioral change).** An unquoted `2025`, `2026-01-01`, `NO`, `YES`, `true` or `false` in `metrics[].synonyms` or `concepts[].tags` in `gateway.yaml`, in `ai_context.synonyms` in a Stringline Ossie file, or in `tags` in OKF frontmatter now fails the load. 0.5.0 turned such a value into text (`NO` became `False`) or, for OKF tags, which it did not read, ignored it, so an estate that started on 0.5.0 can now refuse to start. Quote each one (`"2025"`, `"NO"`), then run `refdesk inspect --config gateway.yaml` before deploying.
 2. **Keep `server.name` within 240 bytes as escaped JSON** (240 ASCII characters, 40 such as `界`, 20 such as `📊`). A longer name now fails the load; `refdesk inspect` shows it before you deploy.
 3. **Expect cached instructions in Claude Team custom connectors.** New chats pick up updated `server.instructions` automatically within a few hours; disconnecting and reconnecting the connector may refresh it sooner.
+
+Install it from PyPI:
+
+```sh
+uv tool install refdesk==0.6.0
+# or
+pip install refdesk==0.6.0
+```
 
 ## 0.5.0
 
