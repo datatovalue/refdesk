@@ -3,12 +3,15 @@ from __future__ import annotations
 
 import pytest
 from mcp.server.mcpserver.exceptions import ToolError
+from starlette.testclient import TestClient
 
 from refdesk.config import ColumnSpec, GatewayConfig, MetricSpec, PolicyRule, TableSpec
 from refdesk.policy import PolicyEngine
 from refdesk.semantic import SemanticEngine
-from refdesk.server import GatewayRuntime
+from refdesk.server import GatewayRuntime, build_asgi_app
 from refdesk.telemetry import current_actor_groups
+from test_mcp_contract import GATEWAY_KEYS_JSON, VERSIONS, HttpWire, _call, _success
+from test_mcp_scoping import Wire, gateway
 from test_server_and_triage import FakeBQClient
 
 MARKETING = ("group:default/marketing",)
@@ -408,7 +411,19 @@ def test_singular_and_plural_find_each_other(one, many):
     assert _first(one, _metric("m", f"{many} value")) == "m"
 
 
-@pytest.mark.parametrize("query,other", [("news", "New"), ("goods", "Good"), ("gas", "GA"), ("pos", "PO"), ("bus", "BU")])
+@pytest.mark.parametrize("one,many", [
+    ("area", "areas"), ("pizza", "pizzas"), ("taxi", "taxis"), ("status", "statuses"), ("bonus", "bonuses"), ("bus", "buses"),
+    ("house", "houses"), ("idea", "ideas"),
+])
+def test_plurals_in_as_is_and_uses_find_their_singular(one, many):
+    assert _first(many, _metric("m", f"{one} value")) == "m"
+    assert _first(one, _metric("m", f"{many} value")) == "m"
+
+
+@pytest.mark.parametrize("query,other", [
+    ("news", "New"), ("goods", "Good"), ("gas", "GA"), ("pos", "PO"), ("bus", "BU"), ("basis", "Basi"), ("analysis", "Analysi"),
+    ("status", "Statu"), ("statuses", "Statu"), ("class", "Clas"), ("address", "Addres"), ("roas", "ROA"), ("alias", "Alia"),
+])
 def test_words_that_only_look_like_a_plural_stay_apart(query, other):
     assert _first(query, _metric("m", f"{other} value")) is None
 
@@ -465,3 +480,114 @@ def test_a_tie_asks_and_does_not_name_words():
     hint = _hint("revenue growth", _metric("net_revenue", "Net revenue"), _metric("gross_revenue", "Gross revenue"))
     assert hint.startswith("Several canonical metrics match")
     assert "growth" not in hint
+
+
+def test_a_plural_generic_word_says_how_not_what():
+    """`counts` is `count`: it says how, so `order counts` that finds Orders holds no missing word."""
+    assert _hint("order counts") is None
+    assert _hint("order totals") is None
+
+
+# --- clarification reads the label that won, and every script ------------------------------------------------------
+
+GMV = _metric("gross_merchandise_value", "Gross merchandise value", synonyms=("revenue",))
+
+
+def _http_hint(version: str, query: str, *metrics: MetricSpec) -> str | None:
+    """`clarification` from `get_metric` over HTTP at `version`, as marketing."""
+    app, _ = build_asgi_app(_estate(metrics), bq_client=FakeBQClient(), keys_json=GATEWAY_KEYS_JSON)
+    with TestClient(app) as client:
+        return _success(_call(HttpWire(client, version), "get_metric", {"query": query})).get("clarification")
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_clarification_names_the_word_the_winning_synonym_lacks(version):
+    """The synonym `revenue` wins `gross revenue` (nothing of it missing), so `gross` is the word to confirm."""
+    hint = _http_hint(version, "gross revenue", GMV, _metric("clicks", "Clicks"))
+    assert (hint or "").startswith("Not in the name or synonym that matched: `gross`."), hint
+    assert "`revenue`" not in hint
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_a_tie_still_asks_over_http(version):
+    hint = _http_hint(version, "revenue growth", _metric("net_revenue", "Net revenue"), _metric("gross_revenue", "Gross revenue"))
+    assert hint.startswith("Several canonical metrics match")
+
+
+SALES = (_metric("revenue", "Revenue"), _metric("orders", "Orders"), _metric("retention_30d", "30 day retention"))
+
+
+@pytest.mark.parametrize("query,words", [
+    ("US revenue", "`us`"), ("US repeat orders", "`us`, `repeat`"), ("US average order value", "`us`, `value`"),
+    ("orders US", "`us`"), ("show US revenue", "`us`"), ("us revenue", "`us`"),
+])
+def test_the_country_us_is_named_not_read_as_a_sentence(query, words):
+    hint = _hint(query, *SALES)
+    assert (hint or "").startswith(f"Not in the name or synonym that matched: {words}."), hint
+
+
+@pytest.mark.parametrize("query", [
+    "show us revenue", "give us the orders", "revenue for us", "how much revenue did the US make", "what did US orders do",
+])
+def test_us_the_pronoun_and_whole_sentences_get_no_hint(query):
+    assert _hint(query, *SALES) is None
+
+
+@pytest.mark.parametrize("query,words", [("60 day retention", "`60`"), ("7 day retention", "`7`"), ("retention 90 days", "`90`")])
+def test_a_number_that_differs_from_the_one_in_the_name_is_named(query, words):
+    hint = _hint(query, *SALES)
+    assert (hint or "").startswith(f"Not in the name or synonym that matched: {words}."), hint
+
+
+@pytest.mark.parametrize("query", [
+    "revenue 2025", "orders in the last 30 days", "retention 30 days", "30 day retention 2025", "orders 2025",
+])
+def test_a_number_beside_a_name_without_another_number_gets_no_hint(query):
+    assert _hint(query, *SALES) is None
+
+
+@pytest.mark.parametrize("query,words", [
+    ("revenue per hour", "`hour`"), ("revenue per week", "`week`"), ("orders per day", "`day`"), ("omzet per maand", "`maand`"),
+    ("orders per weeks", "`weeks`"),
+])
+def test_a_time_after_per_is_a_rate_and_is_named(query, words):
+    hint = _hint(query)
+    assert (hint or "").startswith(f"Not in the name or synonym that matched: {words}."), hint
+
+
+@pytest.mark.parametrize("query", ["revenue last week", "orders today", "revenue this month", "orders previous week", "omzet sinds maart"])
+def test_a_time_that_says_when_gets_no_hint(query):
+    assert _hint(query) is None
+
+
+@pytest.mark.parametrize("query,words", [
+    ("orders 取消", "`取消`"), ("orders 日本", "`日本`"), ("売上 orders", "`売上`"), ("revenue 日本", "`日本`"),
+    ("заказы orders", "`заказы`"), ("omzet per café", "`café`"), ("orders cliënt", "`cliënt`"),
+    ("orders cafe\u0301", "`café`"),  # decomposed: NFKC composes it
+])
+def test_a_word_in_any_script_the_name_lacks_is_named(query, words):
+    hint = _hint(query)
+    assert (hint or "").startswith(f"Not in the name or synonym that matched: {words}."), hint
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_a_cjk_word_the_name_lacks_is_named_over_http(version):
+    hint = _http_hint(version, "orders 取消", *BY_WORDS)
+    assert (hint or "").startswith("Not in the name or synonym that matched: `取消`."), hint
+
+
+def test_words_in_any_script_rank_like_latin_ones():
+    assert _first("売上 日本", _metric("sales_jp", "売上"), _metric("clicks", "Clicks")) == "sales_jp"
+    assert _first("ｏｒｄｅｒｓ", _metric("orders", "Orders")) == "orders"  # fullwidth, folded by NFKC
+    assert _hint("売上 日本", _metric("sales_jp", "売上")).startswith("Not in the name or synonym that matched: `日本`.")
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_metric_resource_carries_the_clarification(version):
+    """`metric://revenue%20drop` warns as `get_metric("revenue drop")` does (Acme's net_revenue has synonym `revenue`)."""
+    with gateway() as gw:
+        wire = Wire(gw.client, version)
+        drop = wire.result("resources/read", {"uri": "metric://revenue%20drop"})["contents"][0]["text"]
+        plain = wire.result("resources/read", {"uri": "metric://revenue"})["contents"][0]["text"]
+    assert drop.startswith("# Net Revenue (`metric:commerce/net_revenue`)\n\n> Not in the name or synonym that matched: `drop`.")
+    assert "Not in the name" not in plain and "Several canonical metrics" not in plain

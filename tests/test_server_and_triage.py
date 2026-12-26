@@ -1534,7 +1534,7 @@ def test_unquoted_yaml_dates_in_free_text_fields_load_as_text(tmp_path):
             description: 2026-12-17
             owner: 2026
             caveats: 2026-12-17
-            synonyms: [2026-12-17, 42]
+            synonyms: ["2026-12-17", "42"]  # lookup keys: a number or date YAML would retype must be quoted
             source_tables: [mart.orders_daily]
         concepts:
           - title: Order

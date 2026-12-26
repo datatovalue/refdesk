@@ -1287,7 +1287,7 @@ def test_tools_list_fits_its_budget_with_every_question_tool(version):
         reply = Wire(gw.client, version).send("tools/list")
         names = [t["name"] for t in reply.message["result"]["tools"]]
     assert {"list_questions", "get_question", "answer_question"} <= set(names)
-    assert len(reply.raw) <= 28_000 and result_bytes(reply.message["result"]) <= 28_000
+    assert len(reply.raw) <= 30_000 and result_bytes(reply.message["result"]) <= 30_000
 
 
 # --- Fixtures and helpers -------------------------------------------------------------------------------------------

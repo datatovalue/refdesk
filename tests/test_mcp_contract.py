@@ -55,7 +55,7 @@ VERSIONS = (LEGACY, MODERN)
 SENTINEL = "SECRET-ECHO-7f3a"
 MAX_TOOLS = 25
 # Raised from 24_000 for the closed output schemas of the questions surface (list_questions, get_question).
-MAX_TOOLS_LIST_BYTES = 28_000
+MAX_TOOLS_LIST_BYTES = 30_000
 MAX_DESCRIPTION_CHARS = 250
 HINTS = ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint")
 

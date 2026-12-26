@@ -12,7 +12,7 @@ from mcp.extensions.skills.catalog import SkillCatalog
 from starlette.testclient import TestClient
 
 from refdesk import cli
-from refdesk.config import GatewayConfig, load_gateway_config
+from refdesk.config import ColumnSpec, GatewayConfig, MetricSpec, PolicyRule, TableSpec, load_gateway_config
 from refdesk.policy import PolicyEngine
 from refdesk.semantic import SemanticEngine
 from refdesk.server import build_asgi_app, create_mcp_server
@@ -21,6 +21,7 @@ from test_server_and_triage import FakeBQClient
 
 COVERS_SAMPLE = "Acme's orders, repairs, stock and ads"
 ENTRY_TOOLS = {"list_tables", "list_metrics", "get_metric"}
+MARKETING, ANALYTICS = "group:default/marketing", "group:default/analytics"
 
 
 def _write_acme_copy(tmp_path: Path, *, covers: object = ..., omit_covers: bool = False) -> Path:
@@ -145,8 +146,19 @@ def test_covers_appears_in_server_instructions_and_generated_skills():
         ("Orders\u200band ads", "control"),
         ("Orders\u202eand ads", "control"),
         ("a" * 121, "120"),
+        ("\U0001f4ca" * 21, "240 bytes"),  # 21 characters, 252 bytes escaped
+        ("\u754c" * 41, "240 bytes"),
+        ("\U0001f4ca" * 120, "240 bytes"),
+        ("\u3164", "invisible"),  # Hangul filler
+        ("\u115f" * 120, "invisible"),
+        ("\u034f", "invisible"),  # combining grapheme joiner
+        ("Acme\u3164orders", "invisible"),
+        ("\ufe0f", "visible text"),  # a variation selector alone
+        ("\u200d\u200d", "visible text"),
+        ("\u0301", "visible text"),  # a combining accent alone
         ("", "blank"),
         ("   ", "blank"),
+        ("\u00a0\u3000", "blank"),
         (123, "single line of text"),
         (True, "single line of text"),
         (["orders", "ads"], "single line of text"),
@@ -164,6 +176,60 @@ def test_invalid_covers_refused_at_startup_and_by_inspect(tmp_path, bad_value, e
     with pytest.raises(ValueError) as inspect_exc:
         cli.main(["inspect", "--config", str(gw)])
     assert "server.covers" in str(inspect_exc.value)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "Acme\u00a0orders, repairs and stock",  # no-break space
+        "Acme 👩\u200d💻 support and 👨\u200d👩\u200d👧 households",  # joined emoji
+        "Acme ❤\ufe0f bikes",  # variation selector
+        "Acme's café, cliënt and Straße orders",
+        "\u754c" * 40,  # 240 bytes escaped
+        "\U0001f4ca" * 20,  # 240 bytes escaped
+        '"' * 120,  # 240 bytes escaped
+    ],
+)
+def test_visible_unicode_covers_within_the_byte_budget_is_accepted(tmp_path, value):
+    cfg = load_gateway_config(_write_acme_copy(tmp_path, covers=value))
+    assert cfg.covers == value
+    _, tools = _tools_list(cfg)
+    assert tools["list_tables"]["description"].startswith(value)
+
+
+def test_covers_naming_a_hidden_metric_is_left_out_of_that_caller_s_skill_body():
+    """`covers` follows the skill description's hidden-name rule in the body too: marketing may not see `payroll`."""
+    payroll = TableSpec(
+        dataset_id="dataset:commerce/payroll_daily", project="acme-analytics", dataset="curated_mart", table="payroll_daily",
+        columns=(ColumnSpec("wages", "NUMERIC", personal_data="none"),),
+    )
+    analytics_only = PolicyRule(
+        rule_id="acme.analytics_payroll", effect="permit", resource_kind="dataset",
+        resource_id="dataset:commerce/payroll_daily", principal_groups=(ANALYTICS,),
+    )
+    metric = MetricSpec(
+        metric_id="metric:acme/payroll", name="payroll", display_name="Payroll", description="Wages paid.",
+        sql_expression="SUM(wages)", source_tables=("acme-analytics.curated_mart.payroll_daily",),
+    )
+    cfg = replace(
+        ACME, shipped=(), covers="Acme's customers and payroll", tables=(*ACME.tables, payroll),
+        metrics=(*ACME.metrics, metric), policies=(*ACME.policies, analytics_only),
+    )
+    sem = SemanticEngine(cfg, PolicyEngine(cfg))
+    assert not sem.is_metric_visible(metric, (MARKETING,)) and sem.is_metric_visible(metric, (ANALYTICS,))
+
+    marketing = sem.export_claude_skill(actor_groups=(MARKETING,))
+    assert "payroll" not in marketing.lower()
+    assert "Covers: Acme's customers and payroll." in sem.export_claude_skill(actor_groups=(ANALYTICS,))
+
+    def served_skill_md(groups: str) -> str:
+        bundle = sem.build_skill_bundle((groups,))
+        assert bundle is not None
+        return SkillCatalog(bundle).files[f"{bundle.name}/SKILL.md"]
+
+    # The served description is the same for every caller (like the tool descriptions); the body is per caller.
+    assert "Covers:" not in served_skill_md(MARKETING)
+    assert "Covers: Acme's customers and payroll." in served_skill_md(ANALYTICS)
 
 
 def test_max_length_covers_boundary_accepted(tmp_path):

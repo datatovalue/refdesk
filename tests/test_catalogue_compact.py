@@ -319,3 +319,16 @@ def test_list_tables_says_what_a_missing_field_means():
     tool = next(tool for tool in listed if tool["name"] == "list_tables")
     assert "left out" in tool["outputSchema"]["properties"]["tables"]["description"]
     assert set(tool["outputSchema"]["required"]) == {"estate_notes", "tables"}  # as in 0.5.0
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_list_metrics_says_what_a_missing_field_means(version):
+    """An executable metric without `dimensions`, or one without `display_name`, must not leave the agent guessing."""
+    app, _ = build_asgi_app(ACME, bq_client=FakeBQClient(), keys_json=GATEWAY_KEYS_JSON)
+    with TestClient(app) as client:
+        listed = json.loads(HttpWire(client, version).send("tools/list", {}).raw)["result"]["tools"]
+    tool = next(tool for tool in listed if tool["name"] == "list_metrics")
+    assert tool["outputSchema"]["properties"]["metrics"]["description"] == (
+        "A field left out is empty, false or the same as `name`."
+    )
+    assert set(tool["outputSchema"]["required"]) == {"metrics"}  # as in 0.5.0

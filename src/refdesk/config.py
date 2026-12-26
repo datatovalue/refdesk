@@ -27,6 +27,8 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import yaml
 
+from refdesk.wire import INVISIBLE_CHARACTERS
+
 if TYPE_CHECKING:
     from refdesk.gaps import GapEntry
     from refdesk.questions import QuestionEntry
@@ -450,12 +452,22 @@ MAX_WHATS_NEW_ENTRIES = 50
 # descriptions, server instructions, and generated skills). Built-in tool descriptions stay under 250 characters;
 # `server.covers` is bounded separately here so operator text stays short without gutting built-in workflow rules.
 MAX_COVERS_CHARS = 120
+# And at most this many bytes as JSON with every non-ASCII character escaped, the larger of its two wire forms (the
+# 2026-07-28 era escapes; 2025-06-18 writes UTF-8, never more): an ASCII character counts 1 (a quote or backslash 2),
+# any other character 6 and an emoji 12. So 120 ASCII characters, 40 CJK characters or 20 emoji fit, and the three
+# copies in `tools/list` stay bounded whatever the script.
+MAX_COVERS_JSON_BYTES = 240
 _COVERS_LINE_BREAKS = "\r\n\v\f\x85\u2028\u2029"
+# Invisible, but kept inside visible text: they join emoji (ZWJ), shape Persian and Indic words (ZWNJ) and choose
+# emoji or text presentation (variation selectors).
+_COVERS_JOINERS = frozenset("\u200c\u200d") | frozenset(chr(code) for code in range(0xFE00, 0xFE10))
 
 
 def normalize_covers(value: Any, *, allow_empty: bool = True) -> str:
-    """Validate and normalize `server.covers`: one printable line of at most `MAX_COVERS_CHARS` characters, with no
-    line breaks or control characters. When `allow_empty` is False (explicit YAML value), a blank string is refused."""
+    """Validate and normalize `server.covers`: one line of visible text, at most `MAX_COVERS_CHARS` characters and
+    `MAX_COVERS_JSON_BYTES` escaped bytes, without line breaks, control characters or invisible ones (`_COVERS_JOINERS`
+    aside). Spaces, the no-break kind included, are spacing. When `allow_empty` is False (explicit YAML value), a blank
+    string is refused."""
     if not isinstance(value, str):
         raise ValueError(f"`server.covers` must be a single line of text (got {value!r:.80}).")
     if value == "":
@@ -464,13 +476,28 @@ def normalize_covers(value: Any, *, allow_empty: bool = True) -> str:
         raise ValueError("`server.covers` must not be blank (omit it or leave it null when unused).")
     if any(ch in _COVERS_LINE_BREAKS for ch in value):
         raise ValueError("`server.covers` must be a single line with no line breaks.")
-    if any(not ch.isprintable() or unicodedata.category(ch) in ("Cc", "Cf") for ch in value):
-        raise ValueError("`server.covers` must not contain control characters.")
+    for ch in value:
+        if ch in _COVERS_JOINERS or unicodedata.category(ch) == "Zs":
+            continue
+        if not ch.isprintable() or INVISIBLE_CHARACTERS.match(ch):
+            raise ValueError(
+                "`server.covers` must not contain control or invisible formatting characters "
+                f"(found U+{ord(ch):04X} {unicodedata.name(ch, 'unnamed')})."
+            )
     stripped = value.strip()
     if not stripped:
         raise ValueError("`server.covers` must not be blank (omit it or leave it null when unused).")
+    if not any(unicodedata.category(ch)[0] in "LNPS" for ch in INVISIBLE_CHARACTERS.sub("", stripped)):
+        raise ValueError("`server.covers` must hold visible text, not only joiners, variation selectors or marks.")
     if len(stripped) > MAX_COVERS_CHARS:
         raise ValueError(f"`server.covers` must be at most {MAX_COVERS_CHARS} characters (got {len(stripped)}).")
+    escaped = len(json.dumps(stripped, ensure_ascii=True)) - 2
+    if escaped > MAX_COVERS_JSON_BYTES:
+        raise ValueError(
+            f"`server.covers` must be at most {MAX_COVERS_JSON_BYTES} bytes as escaped JSON (got {escaped}): an ASCII "
+            "character counts 1 byte, any other character 6 and an emoji 12, so 120 ASCII characters, 40 CJK "
+            "characters or 20 emoji fit."
+        )
     return stripped
 
 
@@ -935,9 +962,22 @@ def yaml_text(value: Any) -> str:
     return "" if value is None else str(value)
 
 
-def yaml_texts(value: Any) -> tuple[str, ...]:
-    """A YAML list of free text; one text on its own is a list of one, not of its letters."""
-    return tuple(text for v in (value if isinstance(value, list) else [value]) if (text := yaml_text(v)))
+def yaml_texts(value: Any, *, where: str) -> tuple[str, ...]:
+    """A YAML list of text (`synonyms`, `tags`), each stripped, blanks dropped. Null is none, and one text on its own is
+    a list of one, not of its letters. Anything else, or an item that is not text (a Boolean, number, mapping, null or
+    nested list), fails the load naming `where`, rather than becoming the text `False` or `{'a': 'b'}`."""
+    if value is None:
+        return ()
+    if isinstance(value, str):
+        items: list[Any] | tuple[Any, ...] = [value]
+    elif isinstance(value, (list, tuple)):
+        items = value
+    else:
+        raise ValueError(f"{where} must be text or a list of text (got {value!r:.80}).")
+    for item in items:
+        if not isinstance(item, str):
+            raise ValueError(f"{where} must list only text; quote a value YAML reads otherwise (got {item!r:.80}).")
+    return tuple(text for item in items if (text := item.strip()))
 
 
 def personal_data_label(value: Any, where: str) -> str:
@@ -1111,7 +1151,7 @@ def _load_standalone_metrics(raw_metrics: list[dict[str, Any]]) -> list[MetricSp
                 sql_expression=m["sql"],
                 datatype=m.get("datatype", "Decimal"),
                 source_tables=tuple(yaml_text(v) for v in (m.get("source_tables") or []) if yaml_text(v)),
-                synonyms=yaml_texts(m.get("synonyms")),
+                synonyms=yaml_texts(m.get("synonyms"), where=f"`metrics[{idx}].synonyms`"),
                 concept_id=m.get("concept", ""),
                 owner=yaml_text(m.get("owner")),
                 caveats=yaml_text(m.get("caveats")),
@@ -1135,7 +1175,7 @@ def _load_standalone_concepts(raw_concepts: list[dict[str, Any]]) -> list[Concep
                 body_markdown=yaml_text(c.get("body")),
                 agent_rules=tuple(yaml_text(v) for v in (c.get("agent_rules") or []) if yaml_text(v)),
                 not_to_be_confused_with=tuple(yaml_text(v) for v in (c.get("not_to_be_confused_with") or []) if yaml_text(v)),
-                tags=yaml_texts(c.get("tags")),
+                tags=yaml_texts(c.get("tags"), where=f"`concepts[{idx}].tags`"),
             )
         )
     return out

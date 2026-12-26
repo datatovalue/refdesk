@@ -19,7 +19,16 @@ from typing import Any
 
 import yaml
 
-from refdesk.config import ColumnSpec, ConceptSpec, MetricSpec, PolicyRule, TableSpec, personal_data_label, yaml_text
+from refdesk.config import (
+    ColumnSpec,
+    ConceptSpec,
+    MetricSpec,
+    PolicyRule,
+    TableSpec,
+    personal_data_label,
+    yaml_text,
+    yaml_texts,
+)
 
 
 @dataclass(frozen=True)
@@ -98,12 +107,7 @@ def _parse_frontmatter_md(path: Path, rel_path: str, org: str) -> ConceptSpec:
     rel = Path(rel_path)
     ns = rel.parts[1] if len(rel.parts) >= 3 else "default"
     owner_key = f"x-{org}-owner" if org else "owner"
-    raw_tags = meta.get("tags")
-    tags = (
-        tuple(str(v).strip() for v in raw_tags if isinstance(v, (str, int, float)) and str(v).strip())
-        if isinstance(raw_tags, list)
-        else (raw_tags.strip(),) if isinstance(raw_tags, str) and raw_tags.strip() else ()
-    )
+    tags = yaml_texts(meta.get("tags"), where=f"{rel_path}: `tags`")
     return ConceptSpec(
         concept_id=f"concept:{ns}/{rel.stem}",
         title=str(meta.get("title", rel.stem)),
@@ -250,7 +254,7 @@ def _parse_ossie_semantic(path: Path, rel_path: str) -> tuple[list[MetricSpec], 
         expr = m.get("expression") or {}
         sql_expr = str(expr.get("sql", "")) if isinstance(expr, dict) else str(expr)
         ai_ctx = m.get("ai_context") or {}
-        synonyms = tuple(str(s) for s in (ai_ctx.get("synonyms") or []))
+        synonyms = yaml_texts(ai_ctx.get("synonyms"), where=f"{rel_path}: metric `{m_name}` `ai_context.synonyms`")
         caveats = str(ai_ctx.get("instructions") or ai_ctx.get("caveats") or "")
         concept_id = ""
         owner = ""

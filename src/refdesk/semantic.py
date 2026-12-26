@@ -19,6 +19,7 @@ import json
 import os
 import re
 import tempfile
+import unicodedata
 import zipfile
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator
@@ -59,12 +60,13 @@ _GENERIC_WORDS = frozenset(
     }
 )
 _NOT_PLURAL = frozenset({"news", "goods", "pos"})  # without their `s` they are another word
+_NAMING_PLURALS = frozenset({"days"})  # the plural of a generic word that names something: `days to ship`
 # The next two are only for `_missing_words`: they never change which metric matches.
 # A question with one of these is a sentence, where any word can be missing from a name ("how many orders did we ship").
 _SENTENCE_WORDS = frozenset(
     {
         "how", "what", "which", "who", "when", "where", "why", "is", "are", "was", "were", "do", "does", "did", "has", "have", "had",
-        "will", "would", "can", "could", "should", "i", "we", "you", "they", "me", "us",
+        "will", "would", "can", "could", "should", "i", "we", "you", "they", "me",
         "hoe", "hoeveel", "wat", "welke", "wie", "wanneer", "waar", "waarom", "zijn", "waren", "heb", "hebben", "heeft", "hadden",
         "kan", "wordt", "worden", "ik", "wij", "er",
     }
@@ -82,6 +84,11 @@ _ASIDE_WORDS = frozenset(
         "de", "het", "een", "van", "voor", "op", "met", "uit", "aan", "onze",
     }
 )
+# After `per`, these say what a rate is counted by (`revenue per week`), not when.
+_TIME_UNITS = frozenset({"hour", "day", "week", "month", "quarter", "year", "dag", "maand", "kwartaal", "jaar"})
+# `us` in lower case after one of these is the pronoun (`show us revenue`); any other `us` is the country (`US revenue`).
+_US_PRONOUN_AFTER = frozenset({"show", "give", "get", "tell", "let", "send", "for", "with"})
+_WORD = re.compile(r"[^\W_]+")  # a run of Unicode letters and digits
 _QUALIFIED_ID = re.compile(r"(?:metric|concept):\S+")
 _MAX_CANDIDATE_HINTS = 5
 _ItemT = TypeVar("_ItemT")
@@ -168,8 +175,14 @@ def _source_table_node(spec: TableSpec) -> exp.Table:
 
 def _singular(word: str) -> str:
     """One key for the singular and the regular plural of `word`. It is only ever compared with other keys, so it need
-    not be a word itself: `movie`, `movies` and `categories` end in `y` like `category`."""
-    if len(word) < 3 or word in _NOT_PLURAL or word.endswith(("ss", "us", "is", "as")):
+    not be a word itself: `movie`, `movies` and `categories` end in `y` like `category`, and `status` and `statuses`
+    both end in `statuse`, as `house` and `houses` end in `house`. A word in `ias`, `aas` or `sis` is no plural (`alias`,
+    `saas`, `basis`), nor a short one in `as` or `is` (`gas`, `roas`, `axis`); a longer one is (`areas`, `taxis`)."""
+    if len(word) < 3 or word in _NOT_PLURAL or word.endswith(("ss", "sis", "ias", "aas")):
+        return word
+    if word.endswith("us"):
+        return f"{word}e"
+    if len(word) < 5 and word.endswith(("as", "is")):
         return word
     if len(word) > 4 and word.endswith(("ie", "ies")):
         return word.removesuffix("s")[:-2] + "y"
@@ -190,18 +203,34 @@ class _Words(NamedTuple):
         return self.naming | self.generic | self.filler
 
 
+def _tokens(text: str) -> list[str]:
+    """The words of `text`, for ranking and `_missing_words` alike: runs of Unicode letters and digits (`取消`, `café`),
+    NFKC-normalized and case-folded. A lower-case `us` after `show`, `for` and the like is the pronoun and left out."""
+    out: list[str] = []
+    for written in _WORD.findall(unicodedata.normalize("NFKC", text or "")):
+        if not (written == "us" and out and out[-1] in _US_PRONOUN_AFTER):
+            out.append(written.casefold())
+    return out
+
+
 def _words(text: str) -> _Words:
-    """Generic and filler words are recognised as written, before `_singular`: `lists` and `days` name something."""
-    words = re.findall(r"[a-z0-9]+", (text or "").lower())
-    return _Words(
-        {_singular(w) for w in words if w not in _GENERIC_WORDS and w not in _FILLER_WORDS},
-        {_singular(w) for w in words if w in _GENERIC_WORDS},
-        {_singular(w) for w in words if w in _FILLER_WORDS},
-    )
+    """Filler words are recognised as written (`lists` names something), generic words also by their singular (`counts`
+    says how, as `count` does), except `days` (`days to ship`)."""
+    words = _Words(set(), set(), set())
+    for word in _tokens(text):
+        key = _singular(word)
+        if word in _FILLER_WORDS:
+            words.filler.add(key)
+        elif word in _GENERIC_WORDS or (key in _GENERIC_WORDS and word not in _NAMING_PLURALS):
+            words.generic.add(key)
+        else:
+            words.naming.add(key)
+    return words
 
 
 def _normalize(text: str) -> str:
-    return " ".join((text or "").lower().split())
+    """`text` for exact comparison: NFKC-normalized, case-folded, its whitespace collapsed."""
+    return " ".join(unicodedata.normalize("NFKC", text or "").casefold().split())
 
 
 class _Match(NamedTuple):
@@ -232,6 +261,19 @@ def _match_label(question: _Words, label: _Words, description: set[str], *, whol
     )
 
 
+def _best_label(
+    question: _Words, labels: Iterable[str], description: set[str], *, whole: bool,
+) -> tuple[_Match, str] | None:
+    """The label `question` names best, with its score: the first of equals, so `clarification` reads the label the
+    ranking chose."""
+    best: tuple[_Match, str] | None = None
+    for label in labels:
+        match = _match_label(question, _words(label), description, whole=whole)
+        if match is not None and (best is None or match > best[0]):
+            best = (match, label)
+    return best
+
+
 def _rank_named_items(
     query: str,
     items: list[_ItemT],
@@ -256,28 +298,47 @@ def _rank_named_items(
     # A qualified ID names one item: its namespace must not find another (which would also hide a denial).
     if _QUALIFIED_ID.fullmatch(q):
         return []
-    question = _words(q)
+    question = _words(query)  # as written: `US` is the country, `show us` the pronoun
     scored: list[tuple[_Match, _ItemT]] = []
     for item in by_name:
-        description = _words(low_text(item)).all
-        matches = [_match_label(question, _words(label), description, whole=whole) for label in labels(item)]
-        if best := max((m for m in matches if m is not None), default=None):
-            scored.append((best, item))
+        if found := _best_label(question, labels(item), _words(low_text(item)).all, whole=whole):
+            scored.append((found[0], item))
     scored.sort(key=lambda x: x[0], reverse=True)  # stable: ties stay in name order
     return scored
 
 
-def _missing_words(query: str, labels: tuple[str, ...]) -> list[str]:
-    """The words of `query`, as written, that the label it matched does not hold: `value` when "average order value" found
-    "Orders". None for a whole sentence, or a word that says when."""
-    words = re.findall(r"[^\W_]+", query.lower())
+def _is_year(word: str) -> bool:
+    return len(word) == 4 and word.isdigit() and 1900 <= int(word) <= 2199
+
+
+def _missing_words(query: str, label: str, names: Iterable[str]) -> list[str]:
+    """The words of `query`, as `_tokens` writes them, that `label` (the name or synonym that matched) does not hold:
+    `value` when "average order value" found "Orders". Never for a whole sentence. A word that says when only after
+    `per` (`revenue per week`). A number only when the item's names (`label` and `names`) hold another and not this one
+    (`retention 90 days` that found "30 day retention" by its ID `retention_30d`), never a year."""
+    words = _tokens(query)
     if not _SENTENCE_WORDS.isdisjoint(words):
         return []
-    asked = _words(query).naming
-    label = max((_words(text).all for text in labels), key=lambda held: len(held & asked))
-    return list(dict.fromkeys(
-        w for w in words if _words(w).naming - label and not w.isdigit() and _singular(w) not in _ASIDE_WORDS
-    ))
+    held = _words(label).all
+    numbers = {key for text in (label, *names) for key in _words(text).all if key.isdigit()}
+    missing: list[str] = []
+    for before, word in zip(["", *words], words, strict=False):
+        key = _singular(word)
+        if key in held:
+            continue
+        if before == "per" and key in _TIME_UNITS:
+            missing.append(word)
+        elif word.isdigit():
+            if numbers and word not in numbers and not _is_year(word):
+                missing.append(word)
+        elif _words(word).naming and word not in _ASIDE_WORDS and key not in _ASIDE_WORDS:
+            missing.append(word)
+    return list(dict.fromkeys(missing))
+
+
+def _metric_labels(metric: MetricSpec) -> tuple[str, ...]:
+    """What a question can name a metric by, in the order `_best_label` breaks a tie."""
+    return (metric.name, metric.display_name, *metric.synonyms)
 
 
 def _names_hidden(hidden: list[tuple[_Match, _ItemT]], visible: list[tuple[_Match, _ItemT]]) -> bool:
@@ -808,9 +869,9 @@ class SemanticEngine:
             return _rank_named_items(
                 query,
                 metrics,
-                exact_keys=lambda m: (m.metric_id.lower(), m.name.lower()),
+                exact_keys=lambda m: (_normalize(m.metric_id), _normalize(m.name)),
                 exact_aliases=lambda m: (_normalize(m.display_name), *(_normalize(s) for s in m.synonyms)),
-                labels=lambda m: (m.name, m.display_name, *m.synonyms),
+                labels=_metric_labels,
                 low_text=lambda m: m.description,
                 sort_key=lambda m: m.name,
             )
@@ -887,7 +948,11 @@ class SemanticEngine:
                 "Several canonical metrics match this query equally well (see `other_matches`). "
                 "Ask the user which one they mean before computing anything; do not guess."
             )
-        elif not top_score.exact and (missing := _missing_words(query, (m.name, m.display_name, *m.synonyms))):
+        elif (
+            not top_score.exact
+            and (found := _best_label(_words(query), _metric_labels(m), _words(m.description).all, whole=False))
+            and (missing := _missing_words(query, found[1], _metric_labels(m)))
+        ):
             detail["clarification"] = (
                 f"Not in the name or synonym that matched: {', '.join(f'`{w}`' for w in missing)}. This may not be what was "
                 "asked. Tell the user what this metric counts; do not present it as the answer to their question."
@@ -914,7 +979,7 @@ class SemanticEngine:
         return _rank_named_items(
             query,
             concepts,
-            exact_keys=lambda c: (c.concept_id.lower(), c.concept_id.split("/")[-1].lower()),
+            exact_keys=lambda c: (_normalize(c.concept_id), _normalize(c.concept_id.split("/")[-1])),
             exact_aliases=lambda c: (_normalize(c.title),),
             labels=lambda c: (c.concept_id.split("/")[-1], c.title),
             low_text=lambda c: c.description,
@@ -934,9 +999,9 @@ class SemanticEngine:
         named, hidden = self._named_concepts(query, visible), self._hidden_concepts(query, actor_groups)
         if named or hidden:
             return [] if not named or _names_hidden(hidden, named) else [c for _, c in named]
-        tagged = _rank_named_items(
-            query, visible, exact_keys=lambda c: (), exact_aliases=lambda c: (), labels=lambda c: c.tags,
-            low_text=lambda c: "", sort_key=lambda c: c.concept_id, whole=True,
+        tagged = _rank_named_items(  # a tag written exactly as asked first (`返品`), then by words
+            query, visible, exact_keys=lambda c: (), exact_aliases=lambda c: tuple(_normalize(t) for t in c.tags),
+            labels=lambda c: c.tags, low_text=lambda c: "", sort_key=lambda c: c.concept_id, whole=True,
         )
         if tagged or not _words(query).naming:
             return [c for _, c in tagged]
@@ -1091,7 +1156,7 @@ class SemanticEngine:
             "",
             "> Auto-generated by `refdesk` from the canonical semantic layer & data contracts. Do not hand-edit.",
             "",
-            *([f"Covers: {covers_prefix}", ""] if covers_prefix else []),
+            *([f"Covers: {covers_prefix}", ""] if covers_prefix and not unlisted(covers_prefix) else []),
             "## Workflow",
             *_skill_workflow(
                 lambda *tools: all(tool in self.configured_tools for tool in tools),
@@ -1409,7 +1474,7 @@ class SemanticEngine:
             exact_keys: dict[str, list[MetricSpec]] = defaultdict(list)
             exact_aliases: dict[str, list[MetricSpec]] = defaultdict(list)
             for m in metrics:
-                for k in {m.metric_id.lower(), m.name.lower()} - {""}:
+                for k in {_normalize(m.metric_id), _normalize(m.name)} - {""}:
                     exact_keys[k].append(m)
                 for alias in {_normalize(m.display_name), *(_normalize(s) for s in m.synonyms)} - {""}:
                     exact_aliases[alias].append(m)
@@ -1478,7 +1543,7 @@ class SemanticEngine:
             "Governed, read-only BigQuery access, generated by refdesk from the semantic layer and data contracts. It "
             "lists only what your access groups may use; the tools stay the source of truth.",
             "",
-            *([f"Covers: {covers_prefix}", ""] if covers_prefix else []),
+            *([f"Covers: {covers_prefix}", ""] if covers_prefix and not unlisted(covers_prefix) else []),
             "## Workflow",
             *_skill_workflow(can, offer_feedback),
             "",

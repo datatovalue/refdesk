@@ -900,7 +900,7 @@ class DescribeTableOutput(_Output):
 
 
 class ListMetricsOutput(_Output):
-    metrics: list[dict[str, Any]]
+    metrics: list[dict[str, Any]] = Field(description="A field left out is empty, false or the same as `name`.")
     next_cursor: str | None = None
 
 
@@ -3511,9 +3511,10 @@ def create_mcp_server(config: GatewayConfig, bq_client: Any | None = None, *, cu
             return error_result(oversize_text(OVERSIZE_HINTS.get(tool)))
     # claude.ai ignores server.instructions for custom connectors, so each description carries its tool's workflow.
     # Built-in descriptions stay one line under 250 characters; argument guidance lives in each field's description.
-    # When `server.covers` is set (validated up to `MAX_COVERS_CHARS = 120`), its one-line prefix + fixed guidance is
-    # prepended to the three entry-point tools (`list_tables`, `list_metrics`, `get_metric`) on top of that 250-char
-    # built-in budget so workflow instructions stay intact. When unset, nothing changes byte for byte.
+    # When `server.covers` is set (at most `MAX_COVERS_CHARS` characters and `MAX_COVERS_JSON_BYTES` escaped bytes, which
+    # bounds its three copies in tools/list), its one-line prefix + fixed guidance is prepended to the three entry-point
+    # tools (`list_tables`, `list_metrics`, `get_metric`) on top of that 250-char built-in budget so workflow
+    # instructions stay intact. When unset, nothing changes byte for byte.
     covers_prefix = format_covers_prefix(config.covers)
 
     def with_covers(description: str) -> str:
@@ -3961,7 +3962,8 @@ def create_mcp_server(config: GatewayConfig, bq_client: Any | None = None, *, cu
             return f"Metric `{name}` not found."
         return (
             f"# {detail['display_name']} (`{detail['metric_id']}`)\n\n"
-            f"{detail['description']}\n\n"
+            + (f"> {detail['clarification']}\n\n" if detail.get("clarification") else "")
+            + f"{detail['description']}\n\n"
             f"## Canonical SQL\n```sql\n{detail['canonical_sql']}\n```\n\n"
             f"Source tables: {', '.join(detail['source_tables'])}\n"
             f"Caveats: {detail['caveats'] or 'None'}\n"

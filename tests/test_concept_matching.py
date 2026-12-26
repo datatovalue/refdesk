@@ -283,3 +283,12 @@ def test_one_tag_written_as_text_is_one_tag(tmp_path):
     loaded = load_gateway_config(path)
     assert loaded.concepts[0].tags == ("refunds",)
     assert loaded.metrics[0].synonyms == ("turnover",)
+
+
+def test_a_tag_in_any_script_finds_its_concept_exactly():
+    """A visible concept is found by a tag written exactly as asked, whatever the script; a hidden one's still is not."""
+    assert _found("返品", _concept("abc", "ABC", "返品")) == "ABC"
+    assert _found("💶", _concept("money", "Money", "💶")) == "Money"  # no word at all: exact only
+    assert _found("Retouren", _concept("abc", "ABC", "retouren")) == "ABC"
+    assert _found("返品", _concept("returns", "Returns"), hidden=(_concept("abc", "ABC", "返品"),)) == "not found"
+    assert _found("返品", _concept("returns", "Returns", "返品"), _concept("abc", "返品 policy")) == "返品 policy"  # title first
