@@ -300,12 +300,13 @@ class _Term(NamedTuple):
 def _terms(words: list[str]) -> Iterator[_Term]:
     """`words` (`_tokens`) as `_Term`s: a number with a unit spelled as a word after it (`7 day`, `30 maanden`, not a lone
     letter: `7 m`) or before it (`Day 30`, `Month 12`) is one duration, as `7d` is; a year stays a year (`2025 week 12`
-    is the year 2025 and week 12)."""
+    is the year 2025 and week 12), and a unit after `per` is what a rate counts by (`revenue per week, 30 days`)."""
     at = 0
     while at < len(words):
         before, duration = words[at - 1] if at else "", _duration(words[at])
         following = words[at + 1] if at + 1 < len(words) else ""
-        after = _duration(following) if len(words[at]) > 1 and words[at] in _UNITS else None
+        unit_first = len(words[at]) > 1 and words[at] in _UNITS and before != "per"
+        after = _duration(following) if unit_first else None
         if duration and not duration[1] and not _is_year(duration[0]) and len(following) > 1 and following in _UNITS:
             yield _Term(before, (words[at], following), (duration[0], _UNITS[following]))
             at += 2
@@ -326,9 +327,14 @@ def _words(text: str, *, question: bool = False) -> _Words:
     """Filler words are recognised as written (`lists` names something), generic words also by their singular (`counts`
     says how, as `count` does), except `_NAMING_PLURALS` (`days to ship`, `shares`). A number or duration, unit word
     and all, is one naming word in one spelling (`_duration_key`); in a `question`, one right after `last` and the like
-    is a window, which names nothing (`7 day retention last 30 days`)."""
+    is a window, which names nothing (`7 day retention last 30 days`). That `last` says when, in a question or a name
+    (`Active users (last 7 days)`), and names nothing either; elsewhere it names (`last purchase`)."""
     words = _Words(set(), set(), set(), set(), set())
-    for term in _terms(_tokens(text)):
+    terms = list(_terms(_tokens(text)))
+    windows = {at - 1 for at, term in enumerate(terms) if term.duration is not None and term.before in _RELATIVE_WINDOW}
+    for at, term in enumerate(terms):
+        if at in windows:
+            continue
         if term.duration is not None:
             key = _duration_key(term.duration)
             if question and term.before in _RELATIVE_WINDOW:
@@ -387,14 +393,20 @@ class _Match(NamedTuple):
     window: int = 0     # the question's reporting window in the label, last: it only breaks a tie (`last 7 days`)
 
 
+# `_ASIDE_WORDS` as `_words` keys them (`previous` is `previouse`).
+_ASIDE_KEYS = frozenset(map(_singular, _ASIDE_WORDS))
+
+
 def _match_label(question: _Words, label: _Words, description: set[str], *, whole: bool) -> _Match | None:
     """`question` against one label, or None. With `whole`, one must hold every naming word of the other. A number or
-    duration in common is no match alone when both name something else: `7 day churn` is not "7d retention"."""
+    duration in common is no match alone when both name something else: `7 day churn` is not "7d retention". A word
+    that says when names nothing else (`D7 this week` is "D7 retention"), nor does a generic word ("7 day average")."""
     named = question.naming & label.naming
     if label.naming:
         if not named or whole and named != label.naming and named != question.naming:
             return None
-        if named <= question.numbers and question.naming - question.numbers and label.naming - label.numbers:
+        subjects = question.naming - question.numbers - _ASIDE_KEYS
+        if named <= question.numbers and subjects and label.naming - label.numbers:
             return None
     elif not label.generic or not label.all <= question.all or not question.naming <= label.all:
         return None  # "Day rate" has no naming word: only the whole name counts, in a question about nothing else
@@ -734,10 +746,12 @@ class SemanticEngine:
         self.config = config
         self.policy_engine = policy_engine
         # The concepts a metric's `concept` names (`_referenced_concepts`): by its ID as written, else case aside
-        # (`concept:acme/K` and `concept:acme/K`, the Kelvin sign, are two concepts, `lower` makes both `k`).
-        self._concepts_by_id = {c.concept_id: c for c in config.concepts}
+        # (`concept:acme/K` and `concept:acme/K`, the Kelvin sign, are two concepts, `lower` makes both `k`). Every
+        # concept so written: two may share one ID (two `margin.md` in subfolders of one namespace).
+        self._concepts_by_id: dict[str, list[ConceptSpec]] = {}
         self._concepts_by_lower: dict[str, list[ConceptSpec]] = {}
         for c in config.concepts:
+            self._concepts_by_id.setdefault(c.concept_id, []).append(c)
             self._concepts_by_lower.setdefault(c.concept_id.lower(), []).append(c)
         # Checked once more here (GatewayConfig checks them at construction) for the compiled form run_metric runs.
         self.executable_metrics: dict[str, ExecutableMetric] = check_executable_metrics(config)
@@ -1209,15 +1223,14 @@ class SemanticEngine:
         return detail
 
     def _referenced_concepts(self, concept_id: str) -> list[ConceptSpec]:
-        """The concepts a metric's `concept_id` may name: the one so written, else every one alike in case."""
+        """The concepts a metric's `concept_id` may name: every one so written, else every one alike in case."""
         if not concept_id:
             return []
-        if found := self._concepts_by_id.get(concept_id):
-            return [found]
-        return self._concepts_by_lower.get(concept_id.lower(), [])
+        return self._concepts_by_id.get(concept_id) or self._concepts_by_lower.get(concept_id.lower(), [])
 
     def _linked_concept(self, concept_id: str) -> ConceptSpec | None:
-        """The concept a metric links: the one `_referenced_concepts` names, when it names one."""
+        """The concept a metric links: the one `_referenced_concepts` names, when it names one (never one of two that
+        share its ID)."""
         found = self._referenced_concepts(concept_id)
         return found[0] if len(found) == 1 else None
 
@@ -1359,8 +1372,8 @@ class SemanticEngine:
 
     def _concepts_for(self, metrics: list[MetricSpec]) -> list[ConceptSpec]:
         """Concepts linked to a visible metric (`_linked_concept`), plus concepts no metric may name: a `concept`
-        alike in case to several (`CASE` beside `Case` and `case`) links none of them and keeps each from looking
-        unlinked."""
+        that names several (`CASE` beside `Case` and `case`, or one ID two concepts share) links none of them and keeps
+        each from looking unlinked."""
         linked_any = {id(c) for m in self.config.metrics for c in self._referenced_concepts(m.concept_id)}
         linked_visible = {id(c) for m in metrics if (c := self._linked_concept(m.concept_id))}
         return [c for c in self.config.concepts if id(c) in linked_visible or id(c) not in linked_any]

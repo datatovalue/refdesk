@@ -1,6 +1,7 @@
 """Tests for `get_metric` generic-word rejection, nearest-candidate hints, and singular/plural matching."""
 from __future__ import annotations
 
+import re
 from urllib.parse import quote
 
 import pytest
@@ -921,3 +922,74 @@ def test_a_reporting_window_only_picks_between_names_that_tie_without_it(query, 
 ])
 def test_kana_punctuation_parts_words(query, label):
     assert _answer(query, label, "Clicks") == (label, False)
+
+
+def _clarified(version: str, labels: tuple[str, ...], queries: tuple[str, ...]) -> dict[str, tuple[list[str], ...]]:
+    """For each query over HTTP at `version`: the words `get_metric`'s `clarification` names, and those `metric://`
+    quotes."""
+    out = {}
+    with gateway(_estate(tuple(_metric(f"m{n}", label) for n, label in enumerate(labels)))) as gw:
+        wire = Wire(gw.client, version)
+        for query in queries:
+            tool = wire.call("get_metric", {"query": query}).message["result"]["structuredContent"].get("clarification")
+            text = wire.result("resources/read", {"uri": f"metric://{quote(query)}"})["contents"][0]["text"]
+            quoted = "".join(line for line in text.splitlines() if line.startswith("> "))
+            out[query] = (re.findall(r"`([^`]+)`", tool or ""), re.findall(r"`([^`]+)`", quoted))
+    return out
+
+
+WINDOWED = ("Active users (last 7 days)", "Active users (last 30 days)")
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_last_before_a_window_names_nothing_in_a_question_or_a_name(version):
+    """`last` that introduces a window says when, so a question about revenue shares nothing with `Active users (last 7
+    days)`; the window still picks between names that tie without it, and `last` names elsewhere (`last purchase`)."""
+    unrelated = ("what is our revenue in the last 7 days", "what is our churn in the last 7 days")
+    for query in unrelated:
+        assert _answer(query, *WINDOWED) is None, query
+    assert _answers(version, WINDOWED, unrelated) == _all(unrelated, None)
+    mixed = ("Active users (last 30 days)", "7 day active users")
+    for query, labels, expected in (
+        ("active users in the last 7 days", WINDOWED, "Active users (last 7 days)"),
+        ("active users in the last 7 days", mixed, "7 day active users"),
+        ("active users in the past 7 days", mixed, "7 day active users"),
+        ("last purchase", ("Last purchase", "Purchases"), "Last purchase"),
+    ):
+        assert _answer(query, *labels) == (expected, False), (query, labels)
+        assert _answers(version, labels, (query,)) == _all((query,), expected), (query, labels)
+
+
+RATE_WINDOWS = (
+    "revenue per week, 30 days", "revenue per week, 30d", "revenue per week, 12 months", "revenue per week, 12mo",
+    "revenue per week, 30-day rolling average",
+)
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_a_unit_after_per_is_the_rate_and_never_the_unit_of_the_next_number(version):
+    """`per week, 30 days` is a weekly rate over 30 days, not 30 weeks: it finds `Revenue per week`, or names the
+    missing `week` beside `Revenue` alone, however the window is spelled."""
+    labels = ("Revenue", "Revenue per week")
+    for query in RATE_WINDOWS:
+        assert _answer(query, *labels) == ("Revenue per week", False), query
+    assert _answers(version, labels, RATE_WINDOWS) == _all(RATE_WINDOWS, "Revenue per week")
+    alone = RATE_WINDOWS[:4]
+    assert _clarified(version, ("Revenue",), alone) == dict.fromkeys(alone, (["week"], ["week"]))
+    signups, query = ("Signups", "Signups per week"), "signups per week 4 regions"
+    assert _answer(query, *signups) == ("Signups per week", False)
+    assert _answers(version, signups, (query,)) == _all((query,), "Signups per week")
+    query = "orders per month 3 months"
+    assert _answer(query, "Orders", "Week 3 orders") == ("Orders", False)
+    assert _clarified(version, ("Orders", "Week 3 orders"), (query,)) == {query: (["month"], ["month"])}
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_a_word_that_says_when_is_no_other_subject_beside_a_shared_duration(version):
+    query = "what is our D7 this week"
+    assert _answer(query, "D7 retention") == ("D7 retention", False)
+    assert _answers(version, ("D7 retention",), (query,)) == _all((query,), "D7 retention")
+    misses = ("what is our 7 day churn", "7 day churn")
+    for query in misses:
+        assert _answer(query, "7d retention") is None, query
+    assert _answers(version, ("7d retention",), misses) == _all(misses, None)

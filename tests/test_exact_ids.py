@@ -6,11 +6,17 @@ from __future__ import annotations
 import dataclasses
 import json
 import re
+import shutil
+import textwrap
+from pathlib import Path
 
 import pytest
 from starlette.testclient import TestClient
 
-from refdesk.config import ColumnSpec, ConceptSpec, GatewayConfig, MetricSpec, PolicyRule, TableSpec
+from refdesk.cli import main as cli_main
+from refdesk.config import (
+    ColumnSpec, ConceptSpec, GatewayConfig, MetricSpec, PolicyRule, TableSpec, load_gateway_config,
+)
 from refdesk.policy import PolicyEngine
 from refdesk.semantic import SemanticEngine
 from refdesk.server import build_asgi_app
@@ -233,3 +239,98 @@ def test_a_concept_is_shown_to_whoever_sees_the_metric_that_links_it_as_written(
                 else:
                     assert result["isError"] is True, where
                     assert "your access group may not query" in result["content"][0]["text"], where
+
+
+# One concept ID two concepts share. A metric that links it names both, so it links neither (`_linked_concept`) and
+# neither is left looking unlinked: concepts nothing links are shown to every caller.
+SHARED = "concept:acme/shared"
+
+
+def _shared_config(shared: tuple[ConceptSpec, ...]) -> GatewayConfig:
+    """Only finance's `Ledger` links the ID `shared` share; marketing's `Signups` links its own concept, and `Unlinked`
+    is linked by nothing."""
+    (concept_id,) = {c.concept_id for c in shared}
+    cfg = _config((("signups", "Signups"),), hidden=(("ledger", "Ledger"),))
+    metrics = tuple(dataclasses.replace(m, concept_id=concept_id) if m.name == "ledger" else m for m in cfg.metrics)
+    concepts = (_concept("signups", "Signups"), *shared, _concept("unlinked", "Unlinked"))
+    return dataclasses.replace(cfg, metrics=metrics, concepts=concepts)
+
+
+def _assert_shared_ids_hidden(config: GatewayConfig, version: str, shared_ids: set[str], unlinked: str) -> None:
+    """Two concepts share each of `shared_ids`, linked only by metrics marketing may not see: marketing is denied each
+    by ID and by title, on this protocol `version`, and neither is in its exported or served skill; no caller sees one
+    as unlinked. `unlinked`, linked by nothing, stays everyone's."""
+    sem = SemanticEngine(config, PolicyEngine(config))
+    shared = [c for c in config.concepts if c.concept_id in shared_ids]
+    assert len(shared) == 2 * len(shared_ids)
+    assert {c.concept_id for c in sem._concepts_for([])} == {unlinked}
+    assert unlinked in {c.concept_id for c in sem.visible_concepts(MARKETING)}
+    assert not shared_ids & {c.concept_id for c in sem.visible_concepts(MARKETING)}
+    with gateway(config) as gw:
+        wire = Wire(gw.client, version)
+        for concept in shared:
+            for query in (concept.concept_id, concept.title):
+                assert "your access group may not query" in _error_text(wire.call("get_concept", {"query": query})), query
+        assert _structured(wire.call("get_concept", {"query": unlinked}))["concept_id"] == unlinked
+        (served,) = [text for uri, text in _files(wire).items() if uri.endswith("/references/concepts.md")]
+    for text in (served, sem.export_claude_skill(actor_groups=MARKETING)):
+        assert unlinked in text
+        assert not [concept_id for concept_id in shared_ids if concept_id in text]
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+@pytest.mark.parametrize("order", [("First", "Second"), ("Second", "First")], ids=["first-second", "second-first"])
+def test_two_concepts_with_one_id_are_both_linked_by_it_in_either_order(version, order):
+    shared = tuple(ConceptSpec(concept_id=SHARED, title=title, description=f"About {title.lower()}.") for title in order)
+    config = _shared_config(shared)
+    _assert_shared_ids_hidden(config, version, {SHARED}, "concept:acme/unlinked")
+    sem = SemanticEngine(config, PolicyEngine(config))
+    assert sem._linked_concept(SHARED) is None  # never the last of the two
+    assert not {SHARED} & {c.concept_id for c in sem.visible_concepts(FINANCE)}
+
+
+ACME_DIR = Path(__file__).resolve().parent.parent / "examples" / "acme-commerce"
+
+
+def _acme_with_shared_ids(root: Path) -> Path:
+    """Acme's estate, its gateway.yaml, with three IDs two concepts share, each linked only by a metric on
+    `staging.customer_events`, which marketing may not query: two `margin.md` in subfolders of `context/finance`
+    (`concept:finance/margin`), a gateway.yaml concept that repeats `context/finance/cost.md`'s ID, and two gateway.yaml
+    concepts whose titles, alike in case, give one ID (`concept:case`). `context/finance/glossary.md` is linked by
+    nothing."""
+    estate = root / "estate"
+    shutil.copytree(ACME_DIR, estate)
+    pages = {"retail/margin": "Retail margin", "wholesale/margin": "Wholesale margin", "cost": "Cost per event",
+             "glossary": "Finance glossary"}
+    for name, title in pages.items():
+        page = estate / "context" / "finance" / f"{name}.md"
+        page.parent.mkdir(parents=True, exist_ok=True)
+        page.write_text(f"---\ntitle: {title}\ndescription: About {title.lower()}.\n---\n\n{title}.\n", encoding="utf-8")
+    events = "source_tables: [acme-analytics.staging.customer_events]"
+    path = estate / "gateway.yaml"
+    path.write_text(path.read_text(encoding="utf-8") + textwrap.dedent(f"""
+        metrics:
+          - {{name: event_margin, display_name: Event margin, sql: "COUNT(*)", concept: "concept:finance/margin", {events}}}
+          - {{name: event_cost, display_name: Event cost, sql: "COUNT(*)", concept: "concept:finance/cost", {events}}}
+          - {{name: event_cases, display_name: Event cases, sql: "COUNT(*)", concept: "concept:case", {events}}}
+        concepts:
+          - {{id: "concept:finance/cost", title: Cost overlay, description: About the cost overlay.}}
+          - {{title: Case, description: About cases.}}
+          - {{title: case, description: About a case.}}
+    """), encoding="utf-8")
+    return path
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_concepts_that_share_an_id_by_path_overlay_or_title_are_shown_to_no_one_as_unlinked(tmp_path, version):
+    path = _acme_with_shared_ids(tmp_path)
+    config = load_gateway_config(path)
+    shared_ids = {"concept:finance/margin", "concept:finance/cost", "concept:case"}
+    _assert_shared_ids_hidden(config, version, shared_ids, "concept:finance/glossary")
+    out = tmp_path / "SKILL.md"
+    with pytest.raises(SystemExit) as exited:
+        cli_main(["export-skill", "--config", str(path), "--groups", MARKETING[0], "--out", str(out)])
+    assert exited.value.code == 0
+    exported = out.read_text(encoding="utf-8")
+    assert "concept:finance/glossary" in exported
+    assert not [concept_id for concept_id in shared_ids if concept_id in exported]
