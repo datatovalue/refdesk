@@ -1,0 +1,199 @@
+"""Tests for `server.covers`: validation, tool descriptions, instructions, skills, and `refdesk inspect` hints."""
+from __future__ import annotations
+
+import json
+import shutil
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+import yaml
+from mcp.extensions.skills.catalog import SkillCatalog
+from starlette.testclient import TestClient
+
+from refdesk import cli
+from refdesk.config import GatewayConfig, load_gateway_config
+from refdesk.policy import PolicyEngine
+from refdesk.semantic import SemanticEngine
+from refdesk.server import build_asgi_app, create_mcp_server
+from test_mcp_contract import ACME, ACME_CONFIG, GATEWAY_KEYS_JSON, MAX_DESCRIPTION_CHARS, MODERN, HttpWire
+from test_server_and_triage import FakeBQClient
+
+COVERS_SAMPLE = "Acme's orders, repairs, stock and ads"
+ENTRY_TOOLS = {"list_tables", "list_metrics", "get_metric"}
+
+
+def _write_acme_copy(tmp_path: Path, *, covers: object = ..., omit_covers: bool = False) -> Path:
+    dest = tmp_path / "estate"
+    shutil.copytree(ACME_CONFIG.parent, dest)
+    gw = dest / "gateway.yaml"
+    doc = yaml.safe_load(gw.read_text(encoding="utf-8"))
+    if omit_covers:
+        doc.setdefault("server", {}).pop("covers", None)
+    elif covers is not ...:
+        doc.setdefault("server", {})["covers"] = covers
+    gw.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+    return gw
+
+
+def _tools_list(config: GatewayConfig) -> tuple[bytes, dict[str, dict]]:
+    app, _ = build_asgi_app(config, bq_client=FakeBQClient(), keys_json=GATEWAY_KEYS_JSON)
+    with TestClient(app) as client:
+        reply = HttpWire(client, MODERN).send("tools/list", {})
+    assert reply.status == 200
+    tools = {t["name"]: t for t in reply.message["result"]["tools"]}
+    return reply.raw, tools
+
+
+def test_unset_covers_is_byte_for_byte_identical_across_all_surfaces(tmp_path):
+    """Must-not-change: when `server.covers` is omitted or null, nothing changes byte for byte."""
+    base_cfg = load_gateway_config(_write_acme_copy(tmp_path / "omit", omit_covers=True))
+    null_cfg = load_gateway_config(_write_acme_copy(tmp_path / "null", covers=None))
+
+    assert base_cfg.covers == ""
+    assert null_cfg.covers == ""
+
+    raw_base, tools_base = _tools_list(base_cfg)
+    raw_null, tools_null = _tools_list(null_cfg)
+    assert raw_base == raw_null
+    for name, tool in tools_base.items():
+        assert len(tool["description"]) < MAX_DESCRIPTION_CHARS, (name, len(tool["description"]))
+
+    sem_base = SemanticEngine(base_cfg, PolicyEngine(base_cfg))
+    sem_null = SemanticEngine(null_cfg, PolicyEngine(null_cfg))
+    assert sem_base.build_server_instructions() == sem_null.build_server_instructions()
+    assert "Covers:" not in sem_base.build_server_instructions()
+    assert sem_base.export_claude_skill() == sem_null.export_claude_skill()
+    assert sem_base.skill_description() == sem_null.skill_description()
+    b_base, b_null = sem_base.build_skill_bundle(), sem_null.build_skill_bundle()
+    assert b_base is not None and b_null is not None
+    c_base, c_null = SkillCatalog(b_base), SkillCatalog(b_null)
+    assert c_base.files == c_null.files
+    assert c_base.skills == c_null.skills
+
+
+def test_covers_prefixes_only_entry_tools_and_preserves_other_tools_byte_for_byte():
+    base_cfg = replace(ACME, shipped=())
+    covered_cfg = replace(base_cfg, covers=COVERS_SAMPLE)
+
+    _, base_tools = _tools_list(base_cfg)
+    _, covered_tools = _tools_list(covered_cfg)
+    assert set(base_tools) == set(covered_tools)
+
+    for name in base_tools:
+        base_desc = base_tools[name]["description"]
+        cov_desc = covered_tools[name]["description"]
+        assert "\n" not in cov_desc, name
+        if name in ENTRY_TOOLS:
+            assert cov_desc.startswith(f"{COVERS_SAMPLE}. "), (name, cov_desc)
+            assert cov_desc.endswith(base_desc), (name, cov_desc)
+            low = cov_desc.lower()
+            assert "how the business is doing" in low, (name, cov_desc)
+            assert "not named" in low, (name, cov_desc)
+            assert "claim" in low and "before writing it down" in low, (name, cov_desc)
+            # Built-in suffix remains under the 250-char limit; covers adds one bounded prefix.
+            assert len(base_desc) < MAX_DESCRIPTION_CHARS
+        else:
+            assert cov_desc == base_desc, (name, cov_desc)
+
+
+def test_covers_trailing_period_does_not_double_dot():
+    cfg = replace(ACME, shipped=(), covers=f"{COVERS_SAMPLE}.")
+    _, tools = _tools_list(cfg)
+    desc = tools["list_tables"]["description"]
+    assert desc.startswith(f"{COVERS_SAMPLE}. ")
+    assert ".." not in desc
+
+
+def test_covers_appears_in_server_instructions_and_generated_skills():
+    cfg = replace(ACME, shipped=(), covers=COVERS_SAMPLE)
+    sem = SemanticEngine(cfg, PolicyEngine(cfg))
+
+    instructions = sem.build_server_instructions()
+    assert COVERS_SAMPLE in instructions
+    assert "before writing it down" in instructions.lower()
+
+    exported = sem.export_claude_skill()
+    assert COVERS_SAMPLE in exported
+    assert "before writing it down" in exported.lower()
+
+    served_desc = sem.skill_description()
+    assert COVERS_SAMPLE in served_desc
+    assert "before writing it down" in served_desc.lower()
+
+    bundle = sem.build_skill_bundle()
+    assert bundle is not None
+    skill_md = SkillCatalog(bundle).files[f"{bundle.name}/SKILL.md"]
+    assert COVERS_SAMPLE in skill_md
+    assert "before writing it down" in skill_md.lower()
+
+    # Ampersands or special frontmatter characters in covers still pass skill frontmatter checks at server boot.
+    amp_cfg = replace(cfg, covers="Acme's orders, ads & shops")
+    create_mcp_server(amp_cfg, bq_client=FakeBQClient())
+
+
+@pytest.mark.parametrize(
+    ("bad_value", "expected_fragment"),
+    [
+        ("Line one\nLine two", "single line"),
+        ("Line one\rLine two", "single line"),
+        ("Line one\u2028Line two", "single line"),
+        ("Line one\u2029Line two", "single line"),
+        ("Orders\tand ads", "control"),
+        ("Orders\x00and ads", "control"),
+        ("Orders\x1band ads", "control"),
+        ("Orders\u200band ads", "control"),
+        ("Orders\u202eand ads", "control"),
+        ("a" * 121, "120"),
+        ("", "blank"),
+        ("   ", "blank"),
+        (123, "single line of text"),
+        (True, "single line of text"),
+        (["orders", "ads"], "single line of text"),
+    ],
+)
+def test_invalid_covers_refused_at_startup_and_by_inspect(tmp_path, bad_value, expected_fragment):
+    gw = _write_acme_copy(tmp_path, covers=bad_value)
+    with pytest.raises(ValueError) as exc_info:
+        load_gateway_config(gw)
+    msg = str(exc_info.value)
+    assert "server.covers" in msg
+    assert expected_fragment in msg.lower(), msg
+
+    # `refdesk inspect` refuses the same config with the same error.
+    with pytest.raises(ValueError) as inspect_exc:
+        cli.main(["inspect", "--config", str(gw)])
+    assert "server.covers" in str(inspect_exc.value)
+
+
+def test_max_length_covers_boundary_accepted(tmp_path):
+    exact_120 = "A" * 120
+    gw = _write_acme_copy(tmp_path, covers=exact_120)
+    cfg = load_gateway_config(gw)
+    assert cfg.covers == exact_120
+    # Startup (create_mcp_server) succeeds with 120-char covers.
+    create_mcp_server(cfg, bq_client=FakeBQClient())
+
+
+def test_inspect_hints_when_covers_missing_and_stays_quiet_when_set(tmp_path, capsys):
+    missing_gw = _write_acme_copy(tmp_path / "missing", omit_covers=True)
+    with pytest.raises(SystemExit) as exc_missing:
+        cli.main(["inspect", "--config", str(missing_gw)])
+    assert exc_missing.value.code == 0
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert payload["covers"] == ""
+    assert payload["warnings"] == []
+    assert len(payload["hints"]) == 1
+    assert "server.covers" in payload["hints"][0]
+    assert "Hint:" in captured.err and "server.covers" in captured.err
+
+    set_gw = _write_acme_copy(tmp_path / "set", covers=COVERS_SAMPLE)
+    with pytest.raises(SystemExit) as exc_set:
+        cli.main(["inspect", "--config", str(set_gw)])
+    assert exc_set.value.code == 0
+    captured_set = capsys.readouterr()
+    payload_set = json.loads(captured_set.out)
+    assert payload_set["covers"] == COVERS_SAMPLE
+    assert payload_set["hints"] == []
+    assert "Hint:" not in captured_set.err

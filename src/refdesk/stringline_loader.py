@@ -98,6 +98,12 @@ def _parse_frontmatter_md(path: Path, rel_path: str, org: str) -> ConceptSpec:
     rel = Path(rel_path)
     ns = rel.parts[1] if len(rel.parts) >= 3 else "default"
     owner_key = f"x-{org}-owner" if org else "owner"
+    raw_tags = meta.get("tags")
+    tags = (
+        tuple(str(v).strip() for v in raw_tags if isinstance(v, (str, int, float)) and str(v).strip())
+        if isinstance(raw_tags, list)
+        else (raw_tags.strip(),) if isinstance(raw_tags, str) and raw_tags.strip() else ()
+    )
     return ConceptSpec(
         concept_id=f"concept:{ns}/{rel.stem}",
         title=str(meta.get("title", rel.stem)),
@@ -107,6 +113,7 @@ def _parse_frontmatter_md(path: Path, rel_path: str, org: str) -> ConceptSpec:
         agent_rules=_extract_section_bullets(body, "Rules for agents"),
         not_to_be_confused_with=_extract_section_bullets(body, "Not to be confused with"),
         context_file=rel_path,
+        tags=tags,
     )
 
 

@@ -1895,6 +1895,18 @@ class MetricParameter:
         return [self.name, self.data_type, self.array, [[type(value).__name__, value] for value in self.values]]
 
 
+def _format_metric_literal(data_type: str, value: str | int | bool) -> str:
+    """Format one validated `run_metric` filter value as a readable GoogleSQL literal for display SQL only.
+    Executed queries still bind typed BigQuery parameters (`@p0`, ...); never use this output to bypass binding."""
+    if data_type == "STRING":
+        return exp.Literal.string(str(value)).sql(dialect="bigquery")
+    if data_type == "BOOL":
+        return "TRUE" if value else "FALSE"
+    if data_type == "DATE":
+        return f"DATE '{value}'"
+    return str(value)
+
+
 @dataclass(frozen=True)
 class ExecutableMetric:
     """A metric `run_metric` may run: its aggregate over its one contracted source table, bounded on `date_field`."""
@@ -1955,7 +1967,7 @@ class ExecutableMetric:
 
     def query(
         self, start: datetime.date, end: datetime.date, request: MetricRequest | None = None, *,
-        include_masks: bool = True,
+        include_masks: bool = True, literals: bool = False,
     ) -> tuple[str, tuple[MetricParameter, ...]]:
         """The one query `run_metric` runs for start..end, both days included, and its query parameters.
 
@@ -1965,7 +1977,7 @@ class ExecutableMetric:
         `date_grain` the query returns one row, the value and the number of rows it aggregated; with them, one row per
         group, ordered by the groups. Each filter with two or more distinct values adds its match bitmask
         (`filter_masks`), computed from the rows already read: no column or byte more. `include_masks=False` leaves
-        them out (the same query otherwise)."""
+        them out (the same query otherwise). `literals` writes the filter values as text, for `display_sql` only."""
         for day in (start, end):
             if type(day) is not datetime.date:
                 raise TypeError(f"run_metric dates must be datetime.date (got {type(day).__name__})")
@@ -1982,6 +1994,9 @@ class ExecutableMetric:
         for number, item in enumerate(request.filters):
             parameter = MetricParameter(f"p{number}", item.data_type, item.values, item.many)
             operator = f"IN UNNEST(@{parameter.name})" if item.many else f"= @{parameter.name}"
+            if literals:
+                shown = ", ".join(_format_metric_literal(item.data_type, value) for value in item.values)
+                operator = f"IN ({shown})" if item.many else f"= {shown}"
             where.append(f"{self.column_sql(item.column)} {operator}")
             parameters.append(parameter)
         source = f"FROM {table} WHERE {' AND '.join(where)}"
@@ -2001,6 +2016,10 @@ class ExecutableMetric:
             f"GROUP BY {', '.join(key for key, _ in keys)} ORDER BY {', '.join(f'{key} ASC' for key, _ in keys)}",
             tuple(parameters),
         )
+
+    def display_sql(self, start: datetime.date, end: datetime.date, request: MetricRequest | None = None) -> str:
+        """`query` without its match bitmasks and with each filter value written as a literal: shown, never executed."""
+        return self.query(start, end, request, include_masks=False, literals=True)[0]
 
 
 def executable_metric(metric: MetricSpec, config: GatewayConfig) -> ExecutableMetric:

@@ -18,6 +18,7 @@ import json
 import math
 import os
 import re
+import unicodedata
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from functools import cached_property
@@ -254,6 +255,7 @@ class ConceptSpec:
     agent_rules: tuple[str, ...] = ()
     not_to_be_confused_with: tuple[str, ...] = ()
     context_file: str = ""
+    tags: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -444,6 +446,32 @@ class DemandConfig:
 
 
 MAX_WHATS_NEW_ENTRIES = 50
+# Maximum length of `server.covers` (one plain line describing what the estate covers, prepended to entry-point tool
+# descriptions, server instructions, and generated skills). Built-in tool descriptions stay under 250 characters;
+# `server.covers` is bounded separately here so operator text stays short without gutting built-in workflow rules.
+MAX_COVERS_CHARS = 120
+_COVERS_LINE_BREAKS = "\r\n\v\f\x85\u2028\u2029"
+
+
+def normalize_covers(value: Any, *, allow_empty: bool = True) -> str:
+    """Validate and normalize `server.covers`: one printable line of at most `MAX_COVERS_CHARS` characters, with no
+    line breaks or control characters. When `allow_empty` is False (explicit YAML value), a blank string is refused."""
+    if not isinstance(value, str):
+        raise ValueError(f"`server.covers` must be a single line of text (got {value!r:.80}).")
+    if value == "":
+        if allow_empty:
+            return ""
+        raise ValueError("`server.covers` must not be blank (omit it or leave it null when unused).")
+    if any(ch in _COVERS_LINE_BREAKS for ch in value):
+        raise ValueError("`server.covers` must be a single line with no line breaks.")
+    if any(not ch.isprintable() or unicodedata.category(ch) in ("Cc", "Cf") for ch in value):
+        raise ValueError("`server.covers` must not contain control characters.")
+    stripped = value.strip()
+    if not stripped:
+        raise ValueError("`server.covers` must not be blank (omit it or leave it null when unused).")
+    if len(stripped) > MAX_COVERS_CHARS:
+        raise ValueError(f"`server.covers` must be at most {MAX_COVERS_CHARS} characters (got {len(stripped)}).")
+    return stripped
 
 
 @dataclass(frozen=True)
@@ -571,8 +599,12 @@ class GatewayConfig:
     # New fields stay last, so no positional constructor call shifts.
     questions_config: QuestionsConfig = field(default_factory=QuestionsConfig)
     questions: tuple[QuestionEntry, ...] = ()
+    # Optional one-line subject summary (`server.covers`) prepended to entry-point tool descriptions, instructions,
+    # and generated skills; empty when omitted so nothing changes byte for byte.
+    covers: str = ""
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "covers", normalize_covers(self.covers, allow_empty=True))
         normalize_project_map(self.project_map, "bigquery.project_map")  # the loader's rules, for direct callers too
         # Every job bills here, and the answers reads and `refdesk questions` quote it into a table reference: one
         # check for gateway.yaml, REFDESK_BILLING_PROJECT and a config built or replaced in code alike.
@@ -903,6 +935,11 @@ def yaml_text(value: Any) -> str:
     return "" if value is None else str(value)
 
 
+def yaml_texts(value: Any) -> tuple[str, ...]:
+    """A YAML list of free text; one text on its own is a list of one, not of its letters."""
+    return tuple(text for v in (value if isinstance(value, list) else [value]) if (text := yaml_text(v)))
+
+
 def personal_data_label(value: Any, where: str) -> str:
     """A column's `personalData` label, stripped. Omitted, null or blank is "" (unlabelled: never served, never
     `none`); a YAML Boolean, number or list, or text that is not a label (`PERSONAL_DATA_LABEL`), fails the load
@@ -954,7 +991,7 @@ _TOP_LEVEL_KEYS = frozenset({
     "server", "bigquery", "stringline", "auth", "telemetry", "feedback", "triage", "demand", "whats_new", "questions",
     "tables", "metrics", "concepts", "policies",
 })
-_SERVER_KEYS = frozenset({"name", "instructions", "instructions_file", "allowed_hosts", "disable_run_query"})
+_SERVER_KEYS = frozenset({"name", "covers", "instructions", "instructions_file", "allowed_hosts", "disable_run_query"})
 _BIGQUERY_KEYS = frozenset({
     "billing_project", "data_project", "location", "default_dataset", "allowed_datasets",
     "authorized_view_upstream_datasets", "limits", "strict_flat_schema", "default_allow_dataset", "project_map",
@@ -981,7 +1018,7 @@ _METRIC_KEYS = frozenset({
     "id", "name", "display_name", "description", "sql", "datatype", "source_tables", "synonyms", "concept", "owner",
     "caveats", "executable", "date_field",
 })
-_CONCEPT_KEYS = frozenset({"id", "title", "description", "owner", "body", "agent_rules", "not_to_be_confused_with"})
+_CONCEPT_KEYS = frozenset({"id", "title", "description", "owner", "body", "agent_rules", "not_to_be_confused_with", "tags"})
 _POLICY_KEYS = frozenset({
     "id", "effect", "resource_kind", "resource_id", "groups", "unless_groups", "personal_data_ne_none", "columns",
 })
@@ -1074,7 +1111,7 @@ def _load_standalone_metrics(raw_metrics: list[dict[str, Any]]) -> list[MetricSp
                 sql_expression=m["sql"],
                 datatype=m.get("datatype", "Decimal"),
                 source_tables=tuple(yaml_text(v) for v in (m.get("source_tables") or []) if yaml_text(v)),
-                synonyms=tuple(yaml_text(v) for v in (m.get("synonyms") or []) if yaml_text(v)),
+                synonyms=yaml_texts(m.get("synonyms")),
                 concept_id=m.get("concept", ""),
                 owner=yaml_text(m.get("owner")),
                 caveats=yaml_text(m.get("caveats")),
@@ -1098,6 +1135,7 @@ def _load_standalone_concepts(raw_concepts: list[dict[str, Any]]) -> list[Concep
                 body_markdown=yaml_text(c.get("body")),
                 agent_rules=tuple(yaml_text(v) for v in (c.get("agent_rules") or []) if yaml_text(v)),
                 not_to_be_confused_with=tuple(yaml_text(v) for v in (c.get("not_to_be_confused_with") or []) if yaml_text(v)),
+                tags=yaml_texts(c.get("tags")),
             )
         )
     return out
@@ -1443,6 +1481,8 @@ def load_gateway_config_with_meta(
         )
 
     srv_cfg = _mapping(raw, "server", _SERVER_KEYS)
+    raw_covers = srv_cfg.get("covers")
+    covers = "" if raw_covers is None else normalize_covers(raw_covers, allow_empty=False)
     instructions_extra = yaml_text(srv_cfg.get("instructions"))
     if srv_cfg.get("instructions_file"):
         instructions_extra = (base_dir / srv_cfg["instructions_file"]).read_text(encoding="utf-8")
@@ -1516,4 +1556,5 @@ def load_gateway_config_with_meta(
         gaps=gaps,
         questions_config=questions_config,
         questions=questions,
+        covers=covers,
     ), facts

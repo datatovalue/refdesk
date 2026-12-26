@@ -1078,7 +1078,7 @@ STANDALONE = GatewayConfig(
 
 
 def test_list_tables_pages_a_large_discovered_estate_once_in_order():
-    names = [f"table_{i:04d}" for i in range(600)]
+    names = [f"table_{i:04d}" for i in range(900)]
     with _wire(_gateway(STANDALONE, bq=ListingBQ(names))) as wire:
         pages = _pages(wire, "list_tables", {}, "tables")
     assert len(pages) >= 3
@@ -1109,7 +1109,6 @@ def test_list_tables_reads_live_metadata_only_for_the_tables_a_page_measures(con
     after those, and warm repeats for none: never once per catalog table on a cold call."""
     bq = WideMetadataBQ(CATALOG_250)
     catalog = [f"data-proj.ds.{name}" for name in CATALOG_250]
-    boundary = 1  # the one entry `page` measures and cannot fit
 
     def names(page):
         return [table["fq_name"] for table in page["tables"]]
@@ -1123,15 +1122,18 @@ def test_list_tables_reads_live_metadata_only_for_the_tables_a_page_measures(con
         reads()
         first = _success(_call(wire, "list_tables", {}))
         first_reads = reads()
-        assert 0 < len(first["tables"]) <= 60 and first["next_cursor"]
+        assert 0 < len(first["tables"]) <= 80 and first["next_cursor"]
         assert names(first) == catalog[: len(first["tables"])]
-        assert first_reads == catalog[: len(first["tables"]) + boundary]  # not 250
+        # 1 boundary read when the last fitting item stays with the cursor; 2 when one item is given back for it.
+        assert len(first["tables"]) + 1 <= len(first_reads) <= len(first["tables"]) + 2
+        assert first_reads == catalog[: len(first_reads)]  # not 250
 
         second = _success(_call(wire, "list_tables", {"cursor": first["next_cursor"]}))
         second_reads = reads()
         end = len(first["tables"]) + len(second["tables"])
         assert names(second) == catalog[len(first["tables"]) : end]  # resumes right after page 1
-        assert second_reads == catalog[len(first_reads) : end + boundary]  # only tables not read before
+        assert end + 1 <= len(first_reads) + len(second_reads) <= end + 2
+        assert second_reads == catalog[len(first_reads) : len(first_reads) + len(second_reads)]  # only unread tables
 
         assert _success(_call(wire, "list_tables", {})) == first
         assert _success(_call(wire, "list_tables", {"cursor": first["next_cursor"]})) == second

@@ -23,6 +23,7 @@ import zipfile
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
+from typing import NamedTuple, TypeVar
 
 import sqlglot
 from mcp.extensions.skills.catalog import SkillCatalog, SkillDefinition
@@ -38,16 +39,52 @@ from refdesk.query_guard import ExecutableMetric, _using_sides, check_executable
 
 ActorGroups = tuple[str, ...] | list[str]
 
-# Words that carry no metric identity on their own ("ctr rate" must not match every *_rate metric).
-_STOPWORDS = frozenset(
+# Words of a question or a name that say nothing about which metric or concept is meant.
+_FILLER_WORDS = frozenset(
     {
-        "rate", "share", "count", "total", "daily", "metric", "metrics",
-        "how", "much", "many", "what", "whats", "is", "are", "the", "a", "an",
-        "of", "by", "for", "in", "on", "to", "and", "per", "our", "my", "we", "me",
+        "how", "much", "many", "what", "whats", "is", "are", "be", "do", "does", "did", "get", "show", "give", "list",
+        "the", "a", "an", "of", "by", "for", "in", "on", "to", "from", "with", "over",
+        "and", "or", "as", "at", "per", "all", "vs", "versus", "our", "my", "we", "me",
+        "metric", "metrics", "kpi", "kpis", "concept", "concepts", "hoeveel",
     }
 )
-_EXACT_KEY_SCORE = 2_000_000      # exact metric_id / name
-_EXACT_ALIAS_SCORE = 1_000_000    # exact display_name / synonym
+# Words that say how something is measured, not what ("average order value" must not match "average waiting time", and
+# "ctr rate" must not match every *_rate metric): they only break ties. English, and the Dutch words for the same.
+_GENERIC_WORDS = frozenset(
+    {
+        "average", "avg", "mean", "median", "sum", "min", "max", "minimum", "maximum",
+        "rate", "ratio", "share", "percent", "percentage", "pct", "count", "number", "num", "total",
+        "daily", "weekly", "monthly", "hourly", "yearly", "annual", "day",
+        "aantal", "gemiddeld", "gemiddelde", "totaal", "totale",
+    }
+)
+_NOT_PLURAL = frozenset({"news", "goods", "pos"})  # without their `s` they are another word
+# The next two are only for `_missing_words`: they never change which metric matches.
+# A question with one of these is a sentence, where any word can be missing from a name ("how many orders did we ship").
+_SENTENCE_WORDS = frozenset(
+    {
+        "how", "what", "which", "who", "when", "where", "why", "is", "are", "was", "were", "do", "does", "did", "has", "have", "had",
+        "will", "would", "can", "could", "should", "i", "we", "you", "they", "me", "us",
+        "hoe", "hoeveel", "wat", "welke", "wie", "wanneer", "waar", "waarom", "zijn", "waren", "heb", "hebben", "heeft", "hadden",
+        "kan", "wordt", "worden", "ik", "wij", "er",
+    }
+)
+# A name need not hold these: when, and the small words of Dutch.
+_ASIDE_WORDS = frozenset(
+    {
+        "today", "yesterday", "tomorrow", "now", "last", "next", "previous", "past", "this", "current", "recent", "so", "far", "since",
+        "hour", "day", "week", "weekend", "month", "quarter", "year", "ytd", "q1", "q2", "q3", "q4", "date",
+        "january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december",
+        "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+        "vandaag", "gisteren", "morgen", "nu", "vorig", "vorige", "volgend", "volgende", "afgelopen", "dit", "deze", "huidige", "sinds",
+        "dag", "maand", "kwartaal", "jaar", "januari", "februari", "maart", "mei", "juni", "juli", "augustus", "oktober",
+        "maandag", "dinsdag", "woensdag", "donderdag", "vrijdag", "zaterdag", "zondag",
+        "de", "het", "een", "van", "voor", "op", "met", "uit", "aan", "onze",
+    }
+)
+_QUALIFIED_ID = re.compile(r"(?:metric|concept):\S+")
+_MAX_CANDIDATE_HINTS = 5
+_ItemT = TypeVar("_ItemT")
 _MAX_OTHER_MATCHES = 10
 _SKILL_NAME_MAX = 64
 _SKILL_DESCRIPTION_MAX = 1024
@@ -69,6 +106,19 @@ SKILL_WORKFLOW_TOOLS = frozenset(
 )
 _GATEWAY_TOOLS = frozenset(tool for tools in GATEWAY_TOOLSETS.values() for tool in tools)
 _IDENTIFIER_TOKEN = re.compile(r"[a-z0-9_]+")
+# Fixed guidance paired with `server.covers` on entry-point tool descriptions, server instructions, and skills.
+COVERS_GUIDANCE = (
+    "Use this for any question on how the business is doing, even if data is not named, "
+    "and to check any claim about these subjects before writing it down."
+)
+
+
+def format_covers_prefix(covers: str) -> str:
+    """One-line subject prefix + fixed guidance when `server.covers` is set; empty string when unset."""
+    if not covers:
+        return ""
+    head = covers if covers.endswith((".", "!", "?")) else f"{covers}."
+    return f"{head} {COVERS_GUIDANCE}"
 
 
 def _parse_metric_expr(sql: str) -> exp.Expr | None:
@@ -116,12 +166,129 @@ def _source_table_node(spec: TableSpec) -> exp.Table:
     )
 
 
-def _tokenize(text: str) -> set[str]:
-    return set(re.findall(r"[a-z0-9]+", (text or "").lower()))
+def _singular(word: str) -> str:
+    """One key for the singular and the regular plural of `word`. It is only ever compared with other keys, so it need
+    not be a word itself: `movie`, `movies` and `categories` end in `y` like `category`."""
+    if len(word) < 3 or word in _NOT_PLURAL or word.endswith(("ss", "us", "is", "as")):
+        return word
+    if len(word) > 4 and word.endswith(("ie", "ies")):
+        return word.removesuffix("s")[:-2] + "y"
+    if len(word) > 4 and word.endswith(("ches", "shes", "xes", "sses")):
+        return word[:-2]
+    return word.removesuffix("s")
+
+
+class _Words(NamedTuple):
+    """The words of a question or name, as `_singular` keys."""
+
+    naming: set[str]   # what it is about
+    generic: set[str]  # how it is measured
+    filler: set[str]   # the rest
+
+    @property
+    def all(self) -> set[str]:
+        return self.naming | self.generic | self.filler
+
+
+def _words(text: str) -> _Words:
+    """Generic and filler words are recognised as written, before `_singular`: `lists` and `days` name something."""
+    words = re.findall(r"[a-z0-9]+", (text or "").lower())
+    return _Words(
+        {_singular(w) for w in words if w not in _GENERIC_WORDS and w not in _FILLER_WORDS},
+        {_singular(w) for w in words if w in _GENERIC_WORDS},
+        {_singular(w) for w in words if w in _FILLER_WORDS},
+    )
 
 
 def _normalize(text: str) -> str:
     return " ".join((text or "").lower().split())
+
+
+class _Match(NamedTuple):
+    """How well a question names an item, best first. `missing` is the one measure of coverage: 0 when the question holds
+    every naming word of the label."""
+
+    exact: int = 0      # 2: the ID or name, 1: the display name, title or a synonym, 0: by words
+    named: int = 0      # naming words of the label in the question
+    missing: int = 0    # minus those that are not
+    generic: int = 0    # generic words they share, so "average" picks the average of two
+    described: int = 0  # other words of the question in the description
+    filler: int = 0     # filler words they share: "what do we pay per click" is the cost per click, not the ad clicks
+    length: int = 0     # minus the label's words: "repairs done" before "repairs by mechanic"
+
+
+def _match_label(question: _Words, label: _Words, description: set[str], *, whole: bool) -> _Match | None:
+    """`question` against one label, or None. With `whole`, one must hold every naming word of the other."""
+    named = question.naming & label.naming
+    if label.naming:
+        if not named or whole and named != label.naming and named != question.naming:
+            return None
+    elif not label.generic or not label.all <= question.all or not question.naming <= label.all:
+        return None  # "Day rate" has no naming word: only the whole name counts, in a question about nothing else
+    return _Match(
+        named=len(named), missing=len(named) - len(label.naming), generic=len(question.generic & label.generic),
+        described=len((question.naming - named) & description), filler=len(question.filler & label.filler),
+        length=-len(label.all),
+    )
+
+
+def _rank_named_items(
+    query: str,
+    items: list[_ItemT],
+    *,
+    exact_keys: Callable[[_ItemT], tuple[str, ...]],
+    exact_aliases: Callable[[_ItemT], tuple[str, ...]],
+    labels: Callable[[_ItemT], tuple[str, ...]],
+    low_text: Callable[[_ItemT], str],
+    sort_key: Callable[[_ItemT], str],
+    whole: bool = False,
+) -> list[tuple[_Match, _ItemT]]:
+    """The items `query` names, best first: by exact ID or name, else by exact title or alias, else by words, each item
+    by its best label (`_Match`)."""
+    q = _normalize(query)
+    if not q:
+        return []
+    by_name = sorted(items, key=sort_key)
+    if hits := [item for item in by_name if q in exact_keys(item)]:
+        return [(_Match(exact=2), item) for item in hits]
+    if hits := [item for item in by_name if q in exact_aliases(item)]:
+        return [(_Match(exact=1), item) for item in hits]
+    # A qualified ID names one item: its namespace must not find another (which would also hide a denial).
+    if _QUALIFIED_ID.fullmatch(q):
+        return []
+    question = _words(q)
+    scored: list[tuple[_Match, _ItemT]] = []
+    for item in by_name:
+        description = _words(low_text(item)).all
+        matches = [_match_label(question, _words(label), description, whole=whole) for label in labels(item)]
+        if best := max((m for m in matches if m is not None), default=None):
+            scored.append((best, item))
+    scored.sort(key=lambda x: x[0], reverse=True)  # stable: ties stay in name order
+    return scored
+
+
+def _missing_words(query: str, labels: tuple[str, ...]) -> list[str]:
+    """The words of `query`, as written, that the label it matched does not hold: `value` when "average order value" found
+    "Orders". None for a whole sentence, or a word that says when."""
+    words = re.findall(r"[^\W_]+", query.lower())
+    if not _SENTENCE_WORDS.isdisjoint(words):
+        return []
+    asked = _words(query).naming
+    label = max((_words(text).all for text in labels), key=lambda held: len(held & asked))
+    return list(dict.fromkeys(
+        w for w in words if _words(w).naming - label and not w.isdigit() and _singular(w) not in _ASIDE_WORDS
+    ))
+
+
+def _names_hidden(hidden: list[tuple[_Match, _ItemT]], visible: list[tuple[_Match, _ItemT]]) -> bool:
+    """Whether the question holds the whole name of a hidden item, and names more of it than of any visible one. The
+    visible one is then not what was asked for, and must not be the answer."""
+    if not visible:
+        return False
+    def named(m: _Match) -> tuple[bool, int, int]:
+        return m.exact > 0, m.named, m.generic
+
+    return any(m.missing == 0 and named(m) > named(visible[0][0]) for m, _ in hidden)
 
 
 def _skill_slug(server_name: str) -> str:
@@ -600,60 +767,81 @@ class SemanticEngine:
         groups = tuple(actor_groups)
         return tuple(c for c in metric_dimensions(table) if self.policy_engine.can_access_column(groups, table, c).allowed)
 
-    def _runnable_fields(self, metric: MetricSpec, actor_groups: ActorGroups | None) -> dict:
+    def _runnable_fields(self, metric: MetricSpec, actor_groups: ActorGroups | None, *, compact: bool = False) -> dict:
         compiled = self.runnable_metric(metric, actor_groups)
         if compiled is None:
             return {}
         dimensions = [c.name for c in self.metric_dimensions(compiled, actor_groups)]
-        return {"executable": True, "date_field": compiled.date_field, "dimensions": dimensions}
+        fields: dict = {"executable": True, "date_field": compiled.date_field}
+        if dimensions or not compact:
+            fields["dimensions"] = dimensions
+        return fields
 
     def list_metrics(self, actor_groups: ActorGroups | None = None, *, mark_runnable: bool = False) -> list[dict]:
         """The metrics these groups may see; with `mark_runnable`, each one `run_metric` would run for them carries
-        `executable: true`, its `date_field` and the `dimensions` they may filter and group it by."""
-        return [
-            {
-                "metric_id": m.metric_id,
-                "name": m.name,
-                "display_name": m.display_name,
-                "description": m.description,
-                "synonyms": list(m.synonyms),
-                "source_tables": list(m.source_tables),
-                "owner": m.owner,
-                **(self._runnable_fields(m, actor_groups) if mark_runnable else {}),
-            }
-            for m in self._candidates(actor_groups)
-        ]
+        `executable: true`, its `date_field` and any `dimensions` they may filter and group it by. Empty and
+        redundant fields are omitted to keep the listing compact."""
+        out: list[dict] = []
+        for m in self._candidates(actor_groups):
+            entry: dict = {"metric_id": m.metric_id, "name": m.name}
+            if m.display_name and m.display_name != m.name:
+                entry["display_name"] = m.display_name
+            if m.description:
+                entry["description"] = m.description
+            if m.synonyms:
+                entry["synonyms"] = list(m.synonyms)
+            if m.source_tables:
+                entry["source_tables"] = list(m.source_tables)
+            if m.owner:
+                entry["owner"] = m.owner
+            if mark_runnable:
+                entry.update(self._runnable_fields(m, actor_groups, compact=True))
+            out.append(entry)
+        return out
 
     def _ranked(
         self, query: str, actor_groups: ActorGroups | None, *, candidates: list[MetricSpec] | None = None,
-    ) -> list[tuple[int, MetricSpec]]:
-        q = _normalize(query)
-        if not q:
-            return []
-        if candidates is None:
-            candidates = self._candidates(actor_groups)
+    ) -> list[tuple[_Match, MetricSpec]]:
+        """The metrics `query` names among `candidates` (default: those these groups may see), best first. None when it
+        names a hidden one better, so the caller hears that instead of getting another metric (`is_hidden_metric`)."""
+        def ranked(metrics: list[MetricSpec]) -> list[tuple[_Match, MetricSpec]]:
+            return _rank_named_items(
+                query,
+                metrics,
+                exact_keys=lambda m: (m.metric_id.lower(), m.name.lower()),
+                exact_aliases=lambda m: (_normalize(m.display_name), *(_normalize(s) for s in m.synonyms)),
+                labels=lambda m: (m.name, m.display_name, *m.synonyms),
+                low_text=lambda m: m.description,
+                sort_key=lambda m: m.name,
+            )
 
-        # 1. Exact metric_id / name, then exact display_name / synonym: these win outright.
-        exact_key = [m for m in candidates if q in (m.metric_id.lower(), m.name.lower())]
-        if exact_key:
-            return [(_EXACT_KEY_SCORE, m) for m in sorted(exact_key, key=lambda m: m.name)]
-        exact_alias = [
-            m for m in candidates if q == _normalize(m.display_name) or q in {_normalize(s) for s in m.synonyms}
-        ]
-        if exact_alias:
-            return [(_EXACT_ALIAS_SCORE, m) for m in sorted(exact_alias, key=lambda m: m.name)]
+        if candidates is not None:
+            return ranked(candidates)
+        visible = self._candidates(actor_groups)
+        shown = {id(m) for m in visible}
+        matches = ranked(visible)
+        return [] if _names_hidden(ranked([m for m in self.config.metrics if id(m) not in shown]), matches) else matches
 
-        # 2. Meaningful-token overlap; at least one token must hit name/display_name/synonyms.
-        q_tokens = _tokenize(q) - _STOPWORDS
+    def nearest_metric_candidates(
+        self, query: str, actor_groups: ActorGroups | None = None, *, limit: int = _MAX_CANDIDATE_HINTS,
+    ) -> list[MetricSpec]:
+        """Visible metrics with weak overlap (generic words, description terms, or token prefixes) to suggest as
+        non-matching candidates when `get_metric_detail` finds no canonical match."""
+        question = _words(query)
+        asked = question.naming | question.generic
         scored: list[tuple[int, MetricSpec]] = []
-        for m in candidates:
-            high = q_tokens & _tokenize(" ".join([m.name, m.display_name, *m.synonyms]))
-            if not high:
-                continue
-            low = q_tokens & _tokenize(m.description)
-            scored.append((3 * len(high) + len(low), m))
+        for m in self._candidates(actor_groups):
+            label = _words(" ".join([m.name, m.display_name, *m.synonyms]))
+            prefix_hits = sum(
+                1 for q in question.naming
+                if len(q) >= 3 and any(w.startswith(q) or q.startswith(w) for w in label.naming if len(w) >= 3)
+            )
+            described = len(question.naming & _words(m.description).all)
+            score = 3 * len(asked & (label.naming | label.generic)) + 2 * described + prefix_hits
+            if score > 0:
+                scored.append((score, m))
         scored.sort(key=lambda x: (-x[0], x[1].name))
-        return scored
+        return [m for _, m in scored[:limit]]
 
     def search_metrics(self, query: str, actor_groups: ActorGroups | None = None) -> list[MetricSpec]:
         """Ranked matches; an empty/whitespace query matches nothing."""
@@ -667,7 +855,7 @@ class SemanticEngine:
             return None
         top_score, m = ranked[0]
         tied = [x for score, x in ranked[1:] if score == top_score]
-        others = tied if tied else [x for _, x in ranked[1:4]]
+        others = [x for _, x in ranked[1 : max(len(tied) + 1, 4)]]
         concept = self._concepts_by_id.get(m.concept_id.lower()) if m.concept_id else None
         detail = {
             "metric_id": m.metric_id,
@@ -699,6 +887,11 @@ class SemanticEngine:
                 "Several canonical metrics match this query equally well (see `other_matches`). "
                 "Ask the user which one they mean before computing anything; do not guess."
             )
+        elif not top_score.exact and (missing := _missing_words(query, (m.name, m.display_name, *m.synonyms))):
+            detail["clarification"] = (
+                f"Not in the name or synonym that matched: {', '.join(f'`{w}`' for w in missing)}. This may not be what was "
+                "asked. Tell the user what this metric counts; do not present it as the answer to their question."
+            )
         return detail
 
     def is_hidden_metric(self, query: str, actor_groups: ActorGroups) -> bool:
@@ -710,30 +903,55 @@ class SemanticEngine:
         groups = tuple(actor_groups)
         return any(not self.is_metric_visible(m, groups) for m in self.search_metrics(query))
 
-    def get_concept(
-        self, query: str, actor_groups: ActorGroups | None = None, *, pool: list[ConceptSpec] | None = None,
-    ) -> ConceptSpec | None:
-        """Exact concept_id, then substring of concept_id or title. With `actor_groups`, only the concepts
-        those groups may see (`_concepts_for` their visible metrics) are searched."""
-        q = (query or "").strip().lower()
-        if not q:
-            return None
-        if pool is None:
-            pool = list(self.config.concepts) if actor_groups is None else self._concepts_for(self._candidates(actor_groups))
-        for c in pool:
-            if q == c.concept_id.lower():
-                return c
-        for c in pool:
-            if q in c.concept_id.lower() or q in c.title.lower():
-                return c
-        return None
+    def visible_concepts(self, actor_groups: ActorGroups | None = None) -> list[ConceptSpec]:
+        """The concepts these groups may see, in deterministic `concept_id` order."""
+        pool = list(self.config.concepts) if actor_groups is None else self._concepts_for(self._candidates(actor_groups))
+        return sorted(pool, key=lambda c: c.concept_id)
+
+    def _named_concepts(self, query: str, concepts: list[ConceptSpec]) -> list[tuple[_Match, ConceptSpec]]:
+        """The `concepts` whose ID or title `query` names (`whole`: a concept is an answer, with no list of other
+        matches beside it, so one shared word is not enough)."""
+        return _rank_named_items(
+            query,
+            concepts,
+            exact_keys=lambda c: (c.concept_id.lower(), c.concept_id.split("/")[-1].lower()),
+            exact_aliases=lambda c: (_normalize(c.title),),
+            labels=lambda c: (c.concept_id.split("/")[-1], c.title),
+            low_text=lambda c: c.description,
+            sort_key=lambda c: c.concept_id,
+            whole=True,
+        )
+
+    def _hidden_concepts(self, query: str, actor_groups: ActorGroups | None) -> list[tuple[_Match, ConceptSpec]]:
+        """The concepts `query` names that these groups may not see: never by tag, which nobody expects to be told."""
+        shown = {id(c) for c in self.visible_concepts(actor_groups)}
+        return self._named_concepts(query, [c for c in self.config.concepts if id(c) not in shown])
+
+    def search_concepts(self, query: str, actor_groups: ActorGroups | None = None) -> list[ConceptSpec]:
+        """The concepts these groups may see that `query` names, best first: by ID or title, else by tag, else with
+        `query` inside the title (`omzet` in "Omzetbelasting"). None when it names a hidden one better."""
+        visible = self.visible_concepts(actor_groups)
+        named, hidden = self._named_concepts(query, visible), self._hidden_concepts(query, actor_groups)
+        if named or hidden:
+            return [] if not named or _names_hidden(hidden, named) else [c for _, c in named]
+        tagged = _rank_named_items(
+            query, visible, exact_keys=lambda c: (), exact_aliases=lambda c: (), labels=lambda c: c.tags,
+            low_text=lambda c: "", sort_key=lambda c: c.concept_id, whole=True,
+        )
+        if tagged or not _words(query).naming:
+            return [c for _, c in tagged]
+        return [c for c in visible if _normalize(query) in _normalize(c.title)]
+
+    def get_concept(self, query: str, actor_groups: ActorGroups | None = None) -> ConceptSpec | None:
+        """The best match of `search_concepts`."""
+        return next(iter(self.search_concepts(query, actor_groups)), None)
 
     def is_hidden_concept(self, query: str, actor_groups: ActorGroups) -> bool:
-        """True if `query` matches a concept globally but none that `actor_groups` may see.
+        """True if `query` names a concept that `actor_groups` may not see, and none that they may.
 
         Lets callers log `policy_denied` and answer with a denial that does not reveal the concept.
         """
-        return self.get_concept(query, actor_groups) is None and self.get_concept(query) is not None
+        return self.get_concept(query, actor_groups) is None and bool(self._hidden_concepts(query, actor_groups))
 
     # -- agent channels -------------------------------------------------
     def build_server_instructions(self, visible_tools: frozenset[str] | None = None) -> str:
@@ -792,7 +1010,10 @@ class SemanticEngine:
                 "comparisons under a partition span limit, read each period in its own CTE.",
             ),
         ]
-        lines = [f"Governed read-only BigQuery gateway for {self.config.server_name}.", "MANDATORY WORKFLOW:"]
+        lines = [f"Governed read-only BigQuery gateway for {self.config.server_name}."]
+        if covers_prefix := format_covers_prefix(self.config.covers):
+            lines.append(f"Covers: {covers_prefix}")
+        lines.append("MANDATORY WORKFLOW:")
         lines += [f"{number}. {text}" for number, text in enumerate((text for shown, text in steps if shown), 1)]
         if self.config.instructions_extra.strip():
             lines.append("")
@@ -827,8 +1048,10 @@ class SemanticEngine:
         unlisted = self._unlisted_names(groups, None, metrics, tables, concepts)
 
         server_name = " ".join(self.config.server_name.split())
+        covers_prefix = format_covers_prefix(self.config.covers)
+        covers_lead = f"{covers_prefix} " if covers_prefix else ""
         base_description = _single_line(
-            f"Governed BigQuery analytics through `{server_name}`. "
+            f"{covers_lead}Governed BigQuery analytics through `{server_name}`. "
             f"Use whenever the user asks for metrics or data from {', '.join(datasets) or 'the approved datasets'}.",
             _SKILL_DESCRIPTION_MAX,
         )
@@ -839,7 +1062,7 @@ class SemanticEngine:
         ][:15]
         synonyms = ", ".join(safe_synonyms)
         description = _single_line(
-            f"Governed BigQuery analytics through `{server_name}`. "
+            f"{covers_lead}Governed BigQuery analytics through `{server_name}`. "
             f"Use whenever the user asks for metrics or data from {', '.join(datasets) or 'the approved datasets'}"
             + (f" (including {synonyms})" if synonyms else "")
             + ".",
@@ -849,10 +1072,14 @@ class SemanticEngine:
             description = base_description
             if unlisted(description):
                 description = _single_line(
-                    f"Governed BigQuery analytics through `{server_name}`.", _SKILL_DESCRIPTION_MAX
+                    f"{covers_lead}Governed BigQuery analytics through `{server_name}`.", _SKILL_DESCRIPTION_MAX
                 )
                 if unlisted(description):
-                    description = "Governed BigQuery analytics."
+                    description = _single_line(
+                        f"Governed BigQuery analytics through `{server_name}`.", _SKILL_DESCRIPTION_MAX
+                    )
+                    if unlisted(description):
+                        description = "Governed BigQuery analytics."
 
         out = [
             "---",
@@ -864,6 +1091,7 @@ class SemanticEngine:
             "",
             "> Auto-generated by `refdesk` from the canonical semantic layer & data contracts. Do not hand-edit.",
             "",
+            *([f"Covers: {covers_prefix}", ""] if covers_prefix else []),
             "## Workflow",
             *_skill_workflow(
                 lambda *tools: all(tool in self.configured_tools for tool in tools),
@@ -954,9 +1182,11 @@ class SemanticEngine:
         """The served skill's description: the same for every caller, so a listing names nothing a caller's groups may
         not see."""
         server_name = " ".join(self.config.server_name.split())
+        covers_prefix = format_covers_prefix(self.config.covers)
+        lead = f"{covers_prefix} " if covers_prefix else ""
         return _frontmatter_value(
-            f"Governed, read-only BigQuery analytics through {server_name}: canonical metric definitions, approved "
-            "tables and query rules. Use whenever the user asks for metrics, KPIs or data from this warehouse.",
+            f"{lead}Governed, read-only BigQuery analytics through {server_name}: canonical metric definitions, "
+            "approved tables and query rules. Use whenever the user asks for metrics, KPIs or data from this warehouse.",
             _SKILL_DESCRIPTION_MAX,
         )
 
@@ -1241,12 +1471,14 @@ class SemanticEngine:
                 if offer_feedback else []
             ),
         ]
+        covers_prefix = format_covers_prefix(self.config.covers)
         body = [
             f"# {_one_line(self.config.server_name, 256)}",
             "",
             "Governed, read-only BigQuery access, generated by refdesk from the semantic layer and data contracts. It "
             "lists only what your access groups may use; the tools stay the source of truth.",
             "",
+            *([f"Covers: {covers_prefix}", ""] if covers_prefix else []),
             "## Workflow",
             *_skill_workflow(can, offer_feedback),
             "",
