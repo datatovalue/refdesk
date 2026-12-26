@@ -425,6 +425,7 @@ _ISO_DATE = re.compile(ISO_DATE_PATTERN)
 # are fitted: every caller's own fields can only add bytes to what the shared rows were fitted against.
 _CALLER_FIELDS = ("pinned", "stale", "served_from", "cached_at_utc", "cache_hit", "bytes_billed")
 MAX_LOGGED_NAME_CHARS = 256         # telemetry.v1 maxLength of `table`, `denied_resource` and referenced names
+_MAX_TIED_CONCEPTS = 10             # concept IDs a tie names
 # Anything shaped like an email address (`local@domain`, whatever the characters): `gateway_context` returns
 # operator-chosen labels (a static key named after a person, a Google group) but never an address.
 _EMAIL_SHAPED = re.compile(r"[^\s@]@[^\s@]")
@@ -1886,6 +1887,19 @@ class GatewayRuntime:
             f"Tell the user{self._access_request_offer()}"
         )
 
+    def concept_tie(self, query: str, groups: tuple[str, ...]) -> str | None:
+        """If `query` names several concepts these groups may see exactly and equally well (`tied_concepts`): a message
+        naming them, so the caller asks again by one exact ID instead of getting one of them by chance."""
+        tied = self.semantic.tied_concepts(query, groups)
+        if not tied:
+            return None
+        listed = ", ".join(f"`{c.concept_id}`" for c in tied[:_MAX_TIED_CONCEPTS])
+        more = f" (+{len(tied) - _MAX_TIED_CONCEPTS} more)" if len(tied) > _MAX_TIED_CONCEPTS else ""
+        return (
+            f"`{(query or '')[:160]}` names several business concepts equally: {listed}{more}. Ask the user which one "
+            "they mean, then look it up by its exact ID."
+        )
+
     def get_concept(self, query: str) -> dict[str, Any]:
         groups = self._groups()
         concept = self.semantic.get_concept(query, actor_groups=groups)
@@ -1902,6 +1916,8 @@ class GatewayRuntime:
             }
         )
         if concept is None:
+            if tie := self.concept_tie(query, groups):
+                raise ToolError(tie)
             visible = self.semantic.visible_concepts(groups)
             if not visible:
                 raise ToolError(f"No business concept found matching `{query}`.")
@@ -3960,9 +3976,11 @@ def create_mcp_server(config: GatewayConfig, bq_client: Any | None = None, *, cu
         detail = rt.semantic.get_metric_detail(name, actor_groups=rt._groups())
         if not detail:
             return f"Metric `{name}` not found."
+        others = ", ".join(f"`{metric_id}`" for metric_id in detail["other_matches"])
         return (
             f"# {detail['display_name']} (`{detail['metric_id']}`)\n\n"
             + (f"> {detail['clarification']}\n\n" if detail.get("clarification") else "")
+            + (f"`other_matches`: {others}\n\n" if detail["ambiguous"] and others else "")
             + f"{detail['description']}\n\n"
             f"## Canonical SQL\n```sql\n{detail['canonical_sql']}\n```\n\n"
             f"Source tables: {', '.join(detail['source_tables'])}\n"
@@ -3975,6 +3993,8 @@ def create_mcp_server(config: GatewayConfig, bq_client: Any | None = None, *, cu
         concept = rt.semantic.get_concept(name, actor_groups=groups)
         if concept is None and (denial := rt.concept_denial(name, groups)):
             raise ResourceError(denial)  # an anticipated failure: the client gets this message, not a crash
+        if concept is None and (tie := rt.concept_tie(name, groups)):
+            return tie
         return concept.body_markdown if concept else f"Concept `{name}` not found."
 
     if "run_query" in configured:

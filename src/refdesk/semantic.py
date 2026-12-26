@@ -21,7 +21,6 @@ import re
 import tempfile
 import unicodedata
 import zipfile
-from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import NamedTuple, TypeVar
@@ -59,8 +58,11 @@ _GENERIC_WORDS = frozenset(
         "aantal", "gemiddeld", "gemiddelde", "totaal", "totale",
     }
 )
-_NOT_PLURAL = frozenset({"news", "goods", "pos"})  # without their `s` they are another word
-_NAMING_PLURALS = frozenset({"days"})  # the plural of a generic word that names something: `days to ship`
+# Without their `s` these are another word (`canvas` is not `Canva`, `vegas` not `Vega`).
+_NOT_PLURAL = frozenset({"news", "goods", "pos", "canvas", "atlas", "texas", "vegas", "claus", "terras"})
+_U_PLURALS = frozenset({"skus", "menus", "cpus", "gpus", "daus", "maus", "waus"})  # the plural of a word in `u`
+# The plural of a generic word that names something: `days to ship`, `facebook shares`, `exchange rates`.
+_NAMING_PLURALS = frozenset({"days", "shares", "rates"})
 # The next two are only for `_missing_words`: they never change which metric matches.
 # A question with one of these is a sentence, where any word can be missing from a name ("how many orders did we ship").
 _SENTENCE_WORDS = frozenset(
@@ -71,9 +73,10 @@ _SENTENCE_WORDS = frozenset(
         "kan", "wordt", "worden", "ik", "wij", "er",
     }
 )
-# A name need not hold these: when, and the small words of Dutch.
+# A name need not hold these: when, the verbs of a request (`tell us`), and the small words of Dutch.
 _ASIDE_WORDS = frozenset(
     {
+        "tell", "send", "let", "see",
         "today", "yesterday", "tomorrow", "now", "last", "next", "previous", "past", "this", "current", "recent", "so", "far", "since",
         "hour", "day", "week", "weekend", "month", "quarter", "year", "ytd", "q1", "q2", "q3", "q4", "date",
         "january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december",
@@ -86,9 +89,43 @@ _ASIDE_WORDS = frozenset(
 )
 # After `per`, these say what a rate is counted by (`revenue per week`), not when.
 _TIME_UNITS = frozenset({"hour", "day", "week", "month", "quarter", "year", "dag", "maand", "kwartaal", "jaar"})
+# A name that says the unit as one of these holds it: `orders per day` is "Daily orders".
+_UNIT_ADVERBS = {
+    "hour": ("hourly",), "day": ("daily",), "week": ("weekly", "wekelijks", "wekelijkse"), "month": ("monthly",),
+    "quarter": ("quarterly",), "year": ("yearly", "annual"), "dag": ("dagelijks", "dagelijkse"),
+    "maand": ("maandelijks", "maandelijkse"), "jaar": ("jaarlijks", "jaarlijkse"),
+}
+# A number right after one of these is a window (`last 7 days`), not the one in a name.
+_RELATIVE_WINDOW = frozenset({"last", "past", "previous", "afgelopen", "vorige", "vorig"})
+# A number, alone or with a duration unit (`30`, `30d`, `7days`, `24h`). `\d` is a decimal digit, which `int` reads.
+_DURATION = re.compile(r"(\d+)(?:d|days?|h|hrs?|w|wks?|m|mos?|y|yrs?)?")
 # `us` in lower case after one of these is the pronoun (`show us revenue`); any other `us` is the country (`US revenue`).
 _US_PRONOUN_AFTER = frozenset({"show", "give", "get", "tell", "let", "send", "for", "with"})
-_WORD = re.compile(r"[^\W_]+")  # a run of Unicode letters and digits
+_LETTER_OR_DIGIT = re.compile(r"[^\W_]")
+
+
+def _unicode_tables() -> tuple[str, dict[int, str]]:
+    """The combining marks (Mn, Mc) as a regex class body, and each symbol (So) whose NFKC form holds a letter or digit
+    (`™` is `TM`, `№` is `No`) mapped to a space. Only planes 0, 1 and 14 hold either: 2 and 3 are ideographs, 15 and 16
+    private use, the rest unassigned."""
+    marks: list[list[int]] = []
+    symbols: dict[int, str] = {}
+    for code in (*range(0x20000), *range(0xE0000, 0xE1000)):
+        char = chr(code)
+        category = unicodedata.category(char)
+        if category in ("Mn", "Mc"):
+            if marks and marks[-1][1] == code - 1:
+                marks[-1][1] = code
+            else:
+                marks.append([code, code])
+        elif category == "So" and _LETTER_OR_DIGIT.search(unicodedata.normalize("NFKC", char)):
+            symbols[code] = " "
+    return "".join(f"{re.escape(chr(first))}-{re.escape(chr(last))}" for first, last in marks), symbols
+
+
+_MARKS, _SYMBOL_LETTERS = _unicode_tables()
+# A word: a letter or digit, then letters, digits and the marks a script writes inside a word (`लाभ`, `رِبْح`).
+_WORD = re.compile(rf"[^\W_](?:[^\W_]|[{_MARKS}])*")
 _QUALIFIED_ID = re.compile(r"(?:metric|concept):\S+")
 _MAX_CANDIDATE_HINTS = 5
 _ItemT = TypeVar("_ItemT")
@@ -112,7 +149,7 @@ SKILL_WORKFLOW_TOOLS = frozenset(
     {"list_tables", "describe_table", "list_metrics", "get_metric", "get_concept", "run_query", "run_metric"}
 )
 _GATEWAY_TOOLS = frozenset(tool for tools in GATEWAY_TOOLSETS.values() for tool in tools)
-_IDENTIFIER_TOKEN = re.compile(r"[a-z0-9_]+")
+_IDENTIFIER_TOKEN = re.compile(rf"\w(?:\w|[{_MARKS}])*")  # a `_WORD` that keeps underscores: `orders_daily`
 # Fixed guidance paired with `server.covers` on entry-point tool descriptions, server instructions, and skills.
 COVERS_GUIDANCE = (
     "Use this for any question on how the business is doing, even if data is not named, "
@@ -177,9 +214,12 @@ def _singular(word: str) -> str:
     """One key for the singular and the regular plural of `word`. It is only ever compared with other keys, so it need
     not be a word itself: `movie`, `movies` and `categories` end in `y` like `category`, and `status` and `statuses`
     both end in `statuse`, as `house` and `houses` end in `house`. A word in `ias`, `aas` or `sis` is no plural (`alias`,
-    `saas`, `basis`), nor a short one in `as` or `is` (`gas`, `roas`, `axis`); a longer one is (`areas`, `taxis`)."""
+    `saas`, `basis`), nor a short one in `as` or `is` (`gas`, `roas`, `axis`); a longer one is (`areas`, `taxis`). A few
+    in `us` are the plural of a word in `u` (`skus`, `menus`)."""
     if len(word) < 3 or word in _NOT_PLURAL or word.endswith(("ss", "sis", "ias", "aas")):
         return word
+    if word in _U_PLURALS:
+        return word[:-1]
     if word.endswith("us"):
         return f"{word}e"
     if len(word) < 5 and word.endswith(("as", "is")):
@@ -204,10 +244,11 @@ class _Words(NamedTuple):
 
 
 def _tokens(text: str) -> list[str]:
-    """The words of `text`, for ranking and `_missing_words` alike: runs of Unicode letters and digits (`取消`, `café`),
-    NFKC-normalized and case-folded. A lower-case `us` after `show`, `for` and the like is the pronoun and left out."""
+    """The words of `text`, for ranking and `_missing_words` alike: `_WORD`s (`取消`, `café`, `लाभ`), NFKC-normalized and
+    case-folded. A symbol NFKC spells with letters is a space first, so `Acme™` is `acme`, not `acmetm`. A lower-case
+    `us` after `show`, `for` and the like is the pronoun and left out."""
     out: list[str] = []
-    for written in _WORD.findall(unicodedata.normalize("NFKC", text or "")):
+    for written in _WORD.findall(unicodedata.normalize("NFKC", (text or "").translate(_SYMBOL_LETTERS))):
         if not (written == "us" and out and out[-1] in _US_PRONOUN_AFTER):
             out.append(written.casefold())
     return out
@@ -215,7 +256,7 @@ def _tokens(text: str) -> list[str]:
 
 def _words(text: str) -> _Words:
     """Filler words are recognised as written (`lists` names something), generic words also by their singular (`counts`
-    says how, as `count` does), except `days` (`days to ship`)."""
+    says how, as `count` does), except `_NAMING_PLURALS` (`days to ship`, `shares`)."""
     words = _Words(set(), set(), set())
     for word in _tokens(text):
         key = _singular(word)
@@ -228,9 +269,23 @@ def _words(text: str) -> _Words:
     return words
 
 
+def _case_aside(text: str) -> str:
+    return " ".join((text or "").lower().split())
+
+
 def _normalize(text: str) -> str:
     """`text` for exact comparison: NFKC-normalized, case-folded, its whitespace collapsed."""
     return " ".join(unicodedata.normalize("NFKC", text or "").casefold().split())
+
+
+# The spellings an exact match compares: case aside, as 0.5.0 compared (letter case never picks one business name over
+# another: `order conversion rate` names a display name and a synonym so spelled equally), then Unicode equivalence
+# (`ｓａｌｅｓ` for `sales`, `STRASSE` for `straße`).
+_SPELLINGS = (_case_aside, _normalize)
+# The order exact matches are tried in, as (2: an ID or name, 1: a display name, title or synonym; the spelling). Unicode
+# equivalence comes after every spelling 0.5.0 matched, so it never takes an item from the one written:
+# `concept:acme/straße` finds that concept even beside `concept:acme/strasse`.
+_EXACT_ORDER = ((2, 0), (1, 0), (2, 1), (1, 1))
 
 
 class _Match(NamedTuple):
@@ -238,6 +293,7 @@ class _Match(NamedTuple):
     every naming word of the label."""
 
     exact: int = 0      # 2: the ID or name, 1: the display name, title or a synonym, 0: by words
+    spelled: int = 0    # an exact match: 1 with case aside, 0 only by Unicode equivalence
     named: int = 0      # naming words of the label in the question
     missing: int = 0    # minus those that are not
     generic: int = 0    # generic words they share, so "average" picks the average of two
@@ -274,6 +330,30 @@ def _best_label(
     return best
 
 
+_ExactIndex = tuple[dict[str, list[_ItemT]], ...]
+
+
+def _exact_index(items: Iterable[_ItemT], keys: Callable[[_ItemT], Iterable[str]]) -> _ExactIndex[_ItemT]:
+    """For each of `_SPELLINGS`, the `items` by each of their `keys` so spelled, in the order of `items`."""
+    index: _ExactIndex[_ItemT] = tuple({} for _ in _SPELLINGS)
+    for item in items:
+        for spell, by_key in zip(_SPELLINGS, index, strict=True):
+            for key in dict.fromkeys(spell(k) for k in keys(item)):
+                if key:
+                    by_key.setdefault(key, []).append(item)
+    return index
+
+
+def _exact_hits(
+    query: str, keys: _ExactIndex[_ItemT], aliases: _ExactIndex[_ItemT],
+) -> tuple[_Match, list[_ItemT]] | None:
+    """The items `query` names exactly, by the first of `_EXACT_ORDER` that finds any, with their score."""
+    for exact, spelling in _EXACT_ORDER:
+        if hits := (keys if exact == 2 else aliases)[spelling].get(_SPELLINGS[spelling](query)):
+            return _Match(exact=exact, spelled=int(spelling == 0)), hits
+    return None
+
+
 def _rank_named_items(
     query: str,
     items: list[_ItemT],
@@ -285,16 +365,14 @@ def _rank_named_items(
     sort_key: Callable[[_ItemT], str],
     whole: bool = False,
 ) -> list[tuple[_Match, _ItemT]]:
-    """The items `query` names, best first: by exact ID or name, else by exact title or alias, else by words, each item
-    by its best label (`_Match`)."""
+    """The items `query` names, best first: by exact ID or name, else by exact title or alias (`_EXACT_ORDER`), else by
+    words, each item by its best label (`_Match`)."""
     q = _normalize(query)
     if not q:
         return []
     by_name = sorted(items, key=sort_key)
-    if hits := [item for item in by_name if q in exact_keys(item)]:
-        return [(_Match(exact=2), item) for item in hits]
-    if hits := [item for item in by_name if q in exact_aliases(item)]:
-        return [(_Match(exact=1), item) for item in hits]
+    if exact := _exact_hits(query, _exact_index(by_name, exact_keys), _exact_index(by_name, exact_aliases)):
+        return [(exact[0], item) for item in exact[1]]
     # A qualified ID names one item: its namespace must not find another (which would also hide a denial).
     if _QUALIFIED_ID.fullmatch(q):
         return []
@@ -307,29 +385,41 @@ def _rank_named_items(
     return scored
 
 
-def _is_year(word: str) -> bool:
-    return len(word) == 4 and word.isdigit() and 1900 <= int(word) <= 2199
+def _number(word: str) -> str | None:
+    """The number `word` writes, alone or with a duration unit (`30`, `30d`, `7days`), in ASCII digits without leading
+    zeros; None for any other word (`❶` is a digit `int` does not read)."""
+    match = _DURATION.fullmatch(word)
+    return str(int(match[1])) if match else None
+
+
+def _is_year(number: str) -> bool:
+    return len(number) == 4 and 1900 <= int(number) <= 2199
 
 
 def _missing_words(query: str, label: str, names: Iterable[str]) -> list[str]:
     """The words of `query`, as `_tokens` writes them, that `label` (the name or synonym that matched) does not hold:
     `value` when "average order value" found "Orders". Never for a whole sentence. A word that says when only after
-    `per` (`revenue per week`). A number only when the item's names (`label` and `names`) hold another and not this one
-    (`retention 90 days` that found "30 day retention" by its ID `retention_30d`), never a year."""
+    `per` (`revenue per week`), unless the label says it as an adverb ("Daily orders"). A number (`_number`: `7`, `7d`)
+    only when the item's names (`label` and `names`) hold another and not this one (`7 day retention` that found
+    "30d retention"), and never right after `last` and the like (`last 7 days`); a year only when the names hold a year
+    (`budget 2025` that found "Budget 2024")."""
     words = _tokens(query)
     if not _SENTENCE_WORDS.isdisjoint(words):
         return []
     held = _words(label).all
-    numbers = {key for text in (label, *names) for key in _words(text).all if key.isdigit()}
+    numbers = {number for text in (label, *names) for token in _tokens(text) if (number := _number(token)) is not None}
+    years = {number for number in numbers if _is_year(number)}
     missing: list[str] = []
     for before, word in zip(["", *words], words, strict=False):
         key = _singular(word)
         if key in held:
             continue
+        number = _number(word)
         if before == "per" and key in _TIME_UNITS:
-            missing.append(word)
-        elif word.isdigit():
-            if numbers and word not in numbers and not _is_year(word):
+            if not any(_singular(adverb) in held for adverb in _UNIT_ADVERBS.get(key, ())):
+                missing.append(word)
+        elif number is not None:
+            if before not in _RELATIVE_WINDOW and number not in numbers and (years if _is_year(number) else numbers):
                 missing.append(word)
         elif _words(word).naming and word not in _ASIDE_WORDS and key not in _ASIDE_WORDS:
             missing.append(word)
@@ -341,13 +431,30 @@ def _metric_labels(metric: MetricSpec) -> tuple[str, ...]:
     return (metric.name, metric.display_name, *metric.synonyms)
 
 
+def _metric_keys(metric: MetricSpec) -> tuple[str, ...]:
+    return (metric.metric_id, metric.name)
+
+
+def _metric_aliases(metric: MetricSpec) -> tuple[str, ...]:
+    return (metric.display_name, *metric.synonyms)
+
+
+def _concept_keys(concept: ConceptSpec) -> tuple[str, ...]:
+    return (concept.concept_id, concept.concept_id.split("/")[-1])
+
+
+def _concept_aliases(concept: ConceptSpec) -> tuple[str, ...]:
+    return (concept.title,)
+
+
 def _names_hidden(hidden: list[tuple[_Match, _ItemT]], visible: list[tuple[_Match, _ItemT]]) -> bool:
     """Whether the question holds the whole name of a hidden item, and names more of it than of any visible one. The
-    visible one is then not what was asked for, and must not be the answer."""
+    visible one is then not what was asked for, and must not be the answer: nor is a visible ID that only equals, in
+    Unicode form, the hidden ID written."""
     if not visible:
         return False
-    def named(m: _Match) -> tuple[bool, int, int]:
-        return m.exact > 0, m.named, m.generic
+    def named(m: _Match) -> tuple[bool, int, int, int]:
+        return m.exact > 0, m.spelled, m.named, m.generic
 
     return any(m.missing == 0 and named(m) > named(visible[0][0]) for m, _ in hidden)
 
@@ -412,13 +519,18 @@ def _one_line(text: str, limit: int | None = _SKILL_ENTRY_CHARS) -> str:
 
 
 def _identifier_tokens(text: str) -> tuple[str, ...]:
-    return tuple(_IDENTIFIER_TOKEN.findall((text or "").lower()))
+    """The `_IDENTIFIER_TOKEN`s of `text`, read as `_tokens` reads it (symbols NFKC spells with letters made spaces,
+    then NFKC-normalized and case-folded): `STRASSE` is `Straße`, a decomposed `Umsätze` the composed one."""
+    return tuple(
+        _IDENTIFIER_TOKEN.findall(unicodedata.normalize("NFKC", (text or "").translate(_SYMBOL_LETTERS)).casefold())
+    )
 
 
 def _names_any(terms: Iterable[tuple[str, ...]]) -> Callable[[str], bool]:
-    """A test of whether a text names any of `terms` (from `_identifier_tokens`): case-insensitively and on identifier
-    boundaries, where a term's tokens appear consecutively among the text's, whatever separates them. `orders` matches
-    `Orders.` but not `orders_daily`; `staging.customer_events` also matches `staging customer_events`."""
+    """A test of whether a text names any of `terms` (from `_identifier_tokens`): case and Unicode form aside, and on
+    identifier boundaries, where a term's tokens appear consecutively among the text's, whatever separates them. `orders`
+    matches `Orders.` but not `orders_daily`; `staging.customer_events` also matches `staging customer_events`; `給与`
+    matches `給与.`."""
     by_first: dict[str, set[tuple[str, ...]]] = {}
     for term in terms:
         if term:
@@ -869,8 +981,8 @@ class SemanticEngine:
             return _rank_named_items(
                 query,
                 metrics,
-                exact_keys=lambda m: (_normalize(m.metric_id), _normalize(m.name)),
-                exact_aliases=lambda m: (_normalize(m.display_name), *(_normalize(s) for s in m.synonyms)),
+                exact_keys=_metric_keys,
+                exact_aliases=_metric_aliases,
                 labels=_metric_labels,
                 low_text=lambda m: m.description,
                 sort_key=lambda m: m.name,
@@ -979,8 +1091,8 @@ class SemanticEngine:
         return _rank_named_items(
             query,
             concepts,
-            exact_keys=lambda c: (_normalize(c.concept_id), _normalize(c.concept_id.split("/")[-1])),
-            exact_aliases=lambda c: (_normalize(c.title),),
+            exact_keys=_concept_keys,
+            exact_aliases=_concept_aliases,
             labels=lambda c: (c.concept_id.split("/")[-1], c.title),
             low_text=lambda c: c.description,
             sort_key=lambda c: c.concept_id,
@@ -1000,23 +1112,32 @@ class SemanticEngine:
         if named or hidden:
             return [] if not named or _names_hidden(hidden, named) else [c for _, c in named]
         tagged = _rank_named_items(  # a tag written exactly as asked first (`返品`), then by words
-            query, visible, exact_keys=lambda c: (), exact_aliases=lambda c: tuple(_normalize(t) for t in c.tags),
+            query, visible, exact_keys=lambda c: (), exact_aliases=lambda c: c.tags,
             labels=lambda c: c.tags, low_text=lambda c: "", sort_key=lambda c: c.concept_id, whole=True,
         )
         if tagged or not _words(query).naming:
             return [c for _, c in tagged]
         return [c for c in visible if _normalize(query) in _normalize(c.title)]
 
+    def tied_concepts(self, query: str, actor_groups: ActorGroups | None = None) -> list[ConceptSpec]:
+        """The concepts these groups may see that `query` names exactly and equally well, when there are several: two IDs
+        alike in Unicode form asked in a third spelling, or one slug or title in two namespaces. `get_concept` picks none
+        of them."""
+        named = self._named_concepts(query, self.visible_concepts(actor_groups))
+        lead = [c for m, c in named if m.exact and m == named[0][0]]
+        return lead if len(lead) > 1 else []
+
     def get_concept(self, query: str, actor_groups: ActorGroups | None = None) -> ConceptSpec | None:
-        """The best match of `search_concepts`."""
-        return next(iter(self.search_concepts(query, actor_groups)), None)
+        """The best match of `search_concepts`, unless several tie for it exactly (`tied_concepts`)."""
+        found = self.search_concepts(query, actor_groups)
+        return None if len(found) > 1 and self.tied_concepts(query, actor_groups) else next(iter(found), None)
 
     def is_hidden_concept(self, query: str, actor_groups: ActorGroups) -> bool:
         """True if `query` names a concept that `actor_groups` may not see, and none that they may.
 
         Lets callers log `policy_denied` and answer with a denial that does not reveal the concept.
         """
-        return self.get_concept(query, actor_groups) is None and bool(self._hidden_concepts(query, actor_groups))
+        return not self.search_concepts(query, actor_groups) and bool(self._hidden_concepts(query, actor_groups))
 
     # -- agent channels -------------------------------------------------
     def build_server_instructions(self, visible_tools: frozenset[str] | None = None) -> str:
@@ -1366,23 +1487,18 @@ class SemanticEngine:
         self,
         metric: MetricSpec,
         candidates: list[MetricSpec],
-        exact_keys: dict[str, list[MetricSpec]],
-        exact_aliases: dict[str, list[MetricSpec]],
+        exact_keys: _ExactIndex[MetricSpec],
+        exact_aliases: _ExactIndex[MetricSpec],
         unlisted: Callable[[str], bool],
     ) -> str | None:
+        """The first of `metric`'s names that `get_metric` resolves to it alone among `candidates`, as `_ranked` would
+        (the indexes are theirs, built once)."""
         for raw in (metric.name, metric.metric_id, *metric.synonyms, metric.display_name):
             key = _one_line(raw, None).replace("`", "")
-            q = _normalize(key)
-            if not q or len(key) > MAX_LOOKUP_QUERY_CHARS or unlisted(key):
+            if not _normalize(key) or len(key) > MAX_LOOKUP_QUERY_CHARS or unlisted(key):
                 continue
-            key_hits = exact_keys.get(q)
-            if key_hits:
-                if len(key_hits) == 1 and key_hits[0] is metric:
-                    return key
-                continue
-            alias_hits = exact_aliases.get(q)
-            if alias_hits:
-                if len(alias_hits) == 1 and alias_hits[0] is metric:
+            if exact := _exact_hits(key, exact_keys, exact_aliases):
+                if len(exact[1]) == 1 and exact[1][0] is metric:
                     return key
                 continue
             ranked = self._ranked(key, None, candidates=candidates)
@@ -1394,22 +1510,23 @@ class SemanticEngine:
         self,
         concept: ConceptSpec,
         pool: list[ConceptSpec],
-        exact_counts: Counter[str],
+        exact_keys: _ExactIndex[ConceptSpec],
+        exact_aliases: _ExactIndex[ConceptSpec],
         unlisted: Callable[[str], bool],
     ) -> str | None:
+        """The first of `concept`'s ID, slug and title that `get_concept` resolves to it alone among `pool`, as
+        `_named_concepts` would (the indexes are theirs, built once)."""
         slug = concept.concept_id.rsplit("/", 1)[-1]
         for raw in (concept.concept_id, slug, concept.title):
             key = _one_line(raw, None).replace("`", "")
-            q = key.strip().lower()
-            if not q or len(key) > MAX_LOOKUP_QUERY_CHARS or unlisted(key):
+            if not _normalize(key) or len(key) > MAX_LOOKUP_QUERY_CHARS or unlisted(key):
                 continue
-            exact_hits = exact_counts.get(q, 0)
-            if exact_hits:
-                if exact_hits == 1 and concept.concept_id.lower() == q:
+            if exact := _exact_hits(key, exact_keys, exact_aliases):
+                if len(exact[1]) == 1 and exact[1][0] is concept:
                     return key
                 continue
-            matched = [c for c in pool if q in c.concept_id.lower() or q in c.title.lower()]
-            if len(matched) == 1 and matched[0] is concept:
+            named = self._named_concepts(key, pool)
+            if named and named[0][1] is concept and (len(named) == 1 or named[1][0] < named[0][0]):
                 return key
         return None
 
@@ -1471,13 +1588,7 @@ class SemanticEngine:
                 )
         elif metrics and (can("get_metric") or can("list_metrics")):
             ordered = sorted(metrics, key=lambda m: (m.metric_id.lower(), m.metric_id))
-            exact_keys: dict[str, list[MetricSpec]] = defaultdict(list)
-            exact_aliases: dict[str, list[MetricSpec]] = defaultdict(list)
-            for m in metrics:
-                for k in {_normalize(m.metric_id), _normalize(m.name)} - {""}:
-                    exact_keys[k].append(m)
-                for alias in {_normalize(m.display_name), *(_normalize(s) for s in m.synonyms)} - {""}:
-                    exact_aliases[alias].append(m)
+            exact_keys, exact_aliases = _exact_index(metrics, _metric_keys), _exact_index(metrics, _metric_aliases)
             metric_entries = [
                 _reference_entry(key, m.display_name, m.description, unlisted)
                 for m in ordered
@@ -1498,11 +1609,11 @@ class SemanticEngine:
             references.append(f"- [Tables](references/tables.md): {len(tables)} approved table(s) you may query.")
         if concepts and can("get_concept"):
             ordered_concepts = sorted(concepts, key=lambda c: (c.concept_id.lower(), c.concept_id))
-            exact_concept_counts = Counter(c.concept_id.lower() for c in concepts)
+            concept_keys, concept_aliases = _exact_index(concepts, _concept_keys), _exact_index(concepts, _concept_aliases)
             concept_entries = [
                 _reference_entry(key, c.title, c.description, unlisted)
                 for c in ordered_concepts
-                if (key := self._concept_lookup_key(c, concepts, exact_concept_counts, unlisted)) is not None
+                if (key := self._concept_lookup_key(c, concepts, concept_keys, concept_aliases, unlisted)) is not None
             ]
             if concept_entries:
                 files["references/concepts.md"] = _reference_file("Concepts", concept_entries, "concepts", None)

@@ -156,6 +156,10 @@ def test_covers_appears_in_server_instructions_and_generated_skills():
         ("\ufe0f", "visible text"),  # a variation selector alone
         ("\u200d\u200d", "visible text"),
         ("\u0301", "visible text"),  # a combining accent alone
+        ("\u2800\u2800\u2800", "visible text"),  # braille pattern blank, a symbol that shows nothing
+        ("\u2800" * 40, "visible text"),
+        ("\U00020bb7" * 40, "240 bytes"),  # one code point beyond the BMP: 12 bytes each, 480 in all
+        ("\U0001f469\u200d\U0001f4bb" * 9, "240 bytes"),  # 12 + 6 + 12 = 30 bytes a sequence, 270 in all
         ("", "blank"),
         ("   ", "blank"),
         ("\u00a0\u3000", "blank"),
@@ -188,6 +192,9 @@ def test_invalid_covers_refused_at_startup_and_by_inspect(tmp_path, bad_value, e
         "\u754c" * 40,  # 240 bytes escaped
         "\U0001f4ca" * 20,  # 240 bytes escaped
         '"' * 120,  # 240 bytes escaped
+        "\U0001f469\u200d\U0001f4bb" * 8,  # 240 bytes escaped
+        "\U00020bb7" * 20,  # 240 bytes escaped
+        "Acme\u2800orders",  # a blank symbol beside visible text
     ],
 )
 def test_visible_unicode_covers_within_the_byte_budget_is_accepted(tmp_path, value):
@@ -197,8 +204,18 @@ def test_visible_unicode_covers_within_the_byte_budget_is_accepted(tmp_path, val
     assert tools["list_tables"]["description"].startswith(value)
 
 
-def test_covers_naming_a_hidden_metric_is_left_out_of_that_caller_s_skill_body():
-    """`covers` follows the skill description's hidden-name rule in the body too: marketing may not see `payroll`."""
+@pytest.mark.parametrize(("covers", "display_name"), [
+    ("Acme's customers and payroll", "Payroll"),
+    ("給与", "給与"),
+    ("Acme 給与 and orders", "給与"),
+    ("Acme's Straße orders", "STRASSE"),
+    ("Acme's STRASSE orders", "Straße"),
+    ("Acme Umsätze", "Umsa\u0308tze"),  # composed subject, decomposed name
+    ("Acme Umsa\u0308tze", "Umsätze"),
+])
+def test_covers_naming_a_hidden_metric_is_left_out_of_that_caller_s_skill_body(covers, display_name):
+    """`covers` follows the skill description's hidden-name rule in the body too, case and Unicode form aside: marketing
+    may not see the payroll metric, whatever script or spelling names it."""
     payroll = TableSpec(
         dataset_id="dataset:commerce/payroll_daily", project="acme-analytics", dataset="curated_mart", table="payroll_daily",
         columns=(ColumnSpec("wages", "NUMERIC", personal_data="none"),),
@@ -208,19 +225,19 @@ def test_covers_naming_a_hidden_metric_is_left_out_of_that_caller_s_skill_body()
         resource_id="dataset:commerce/payroll_daily", principal_groups=(ANALYTICS,),
     )
     metric = MetricSpec(
-        metric_id="metric:acme/payroll", name="payroll", display_name="Payroll", description="Wages paid.",
+        metric_id="metric:acme/payroll", name="payroll", display_name=display_name, description="Wages paid.",
         sql_expression="SUM(wages)", source_tables=("acme-analytics.curated_mart.payroll_daily",),
     )
     cfg = replace(
-        ACME, shipped=(), covers="Acme's customers and payroll", tables=(*ACME.tables, payroll),
+        ACME, shipped=(), covers=covers, tables=(*ACME.tables, payroll),
         metrics=(*ACME.metrics, metric), policies=(*ACME.policies, analytics_only),
     )
     sem = SemanticEngine(cfg, PolicyEngine(cfg))
     assert not sem.is_metric_visible(metric, (MARKETING,)) and sem.is_metric_visible(metric, (ANALYTICS,))
 
     marketing = sem.export_claude_skill(actor_groups=(MARKETING,))
-    assert "payroll" not in marketing.lower()
-    assert "Covers: Acme's customers and payroll." in sem.export_claude_skill(actor_groups=(ANALYTICS,))
+    assert "Covers:" not in marketing and covers not in marketing and "payroll" not in marketing.lower()
+    assert f"Covers: {covers}" in sem.export_claude_skill(actor_groups=(ANALYTICS,))
 
     def served_skill_md(groups: str) -> str:
         bundle = sem.build_skill_bundle((groups,))
@@ -229,7 +246,7 @@ def test_covers_naming_a_hidden_metric_is_left_out_of_that_caller_s_skill_body()
 
     # The served description is the same for every caller (like the tool descriptions); the body is per caller.
     assert "Covers:" not in served_skill_md(MARKETING)
-    assert "Covers: Acme's customers and payroll." in served_skill_md(ANALYTICS)
+    assert f"Covers: {covers}" in served_skill_md(ANALYTICS)
 
 
 def test_max_length_covers_boundary_accepted(tmp_path):

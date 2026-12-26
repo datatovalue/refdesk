@@ -452,22 +452,32 @@ MAX_WHATS_NEW_ENTRIES = 50
 # descriptions, server instructions, and generated skills). Built-in tool descriptions stay under 250 characters;
 # `server.covers` is bounded separately here so operator text stays short without gutting built-in workflow rules.
 MAX_COVERS_CHARS = 120
-# And at most this many bytes as JSON with every non-ASCII character escaped, the larger of its two wire forms (the
-# 2026-07-28 era escapes; 2025-06-18 writes UTF-8, never more): an ASCII character counts 1 (a quote or backslash 2),
-# any other character 6 and an emoji 12. So 120 ASCII characters, 40 CJK characters or 20 emoji fit, and the three
-# copies in `tools/list` stay bounded whatever the script.
+# And at most this many bytes as JSON with every non-ASCII character escaped (`escaped_json_bytes`), the larger of its
+# two wire forms (the 2026-07-28 era escapes; 2025-06-18 writes UTF-8, never more), so the three copies in `tools/list`
+# stay bounded whatever the script: 240 ASCII letters or 120 quotes, 40 `界`, 20 `📊` or eight `👩‍💻` fit.
 MAX_COVERS_JSON_BYTES = 240
+# `server.name`, which the 2026-07-28 era stamps (`serverInfo`) on every result, `tools/list` included: with the
+# covers bound, the largest descriptor set stays within `tools/list`'s 30,000 bytes.
+MAX_SERVER_NAME_JSON_BYTES = 240
 _COVERS_LINE_BREAKS = "\r\n\v\f\x85\u2028\u2029"
 # Invisible, but kept inside visible text: they join emoji (ZWJ), shape Persian and Indic words (ZWNJ) and choose
 # emoji or text presentation (variation selectors).
 _COVERS_JOINERS = frozenset("\u200c\u200d") | frozenset(chr(code) for code in range(0xFE00, 0xFE10))
+_BRAILLE_BLANK = "\u2800"  # a symbol (So) that shows nothing
+
+
+def escaped_json_bytes(text: str) -> int:
+    """Bytes `text` takes inside a JSON string with every non-ASCII character escaped, counted per code point: 1 for
+    ASCII (2 for a quote or backslash), 6 for any other in the Basic Multilingual Plane (`界`), 12 beyond it (`📊`,
+    `𠮷`, a surrogate pair); a sequence counts each of its code points (`👩‍💻` is 12 + 6 + 12 = 30)."""
+    return len(json.dumps(text, ensure_ascii=True)) - 2
 
 
 def normalize_covers(value: Any, *, allow_empty: bool = True) -> str:
     """Validate and normalize `server.covers`: one line of visible text, at most `MAX_COVERS_CHARS` characters and
     `MAX_COVERS_JSON_BYTES` escaped bytes, without line breaks, control characters or invisible ones (`_COVERS_JOINERS`
-    aside). Spaces, the no-break kind included, are spacing. When `allow_empty` is False (explicit YAML value), a blank
-    string is refused."""
+    aside). Spaces, the no-break kind included, are spacing, and U+2800 counts as no visible text. When `allow_empty`
+    is False (explicit YAML value), a blank string is refused."""
     if not isinstance(value, str):
         raise ValueError(f"`server.covers` must be a single line of text (got {value!r:.80}).")
     if value == "":
@@ -487,16 +497,18 @@ def normalize_covers(value: Any, *, allow_empty: bool = True) -> str:
     stripped = value.strip()
     if not stripped:
         raise ValueError("`server.covers` must not be blank (omit it or leave it null when unused).")
-    if not any(unicodedata.category(ch)[0] in "LNPS" for ch in INVISIBLE_CHARACTERS.sub("", stripped)):
-        raise ValueError("`server.covers` must hold visible text, not only joiners, variation selectors or marks.")
+    shown = INVISIBLE_CHARACTERS.sub("", stripped).replace(_BRAILLE_BLANK, "")
+    if not any(unicodedata.category(ch)[0] in "LNPS" for ch in shown):
+        raise ValueError(
+            "`server.covers` must hold visible text, not only joiners, variation selectors, marks or blank braille."
+        )
     if len(stripped) > MAX_COVERS_CHARS:
         raise ValueError(f"`server.covers` must be at most {MAX_COVERS_CHARS} characters (got {len(stripped)}).")
-    escaped = len(json.dumps(stripped, ensure_ascii=True)) - 2
-    if escaped > MAX_COVERS_JSON_BYTES:
+    if (escaped := escaped_json_bytes(stripped)) > MAX_COVERS_JSON_BYTES:
         raise ValueError(
-            f"`server.covers` must be at most {MAX_COVERS_JSON_BYTES} bytes as escaped JSON (got {escaped}): an ASCII "
-            "character counts 1 byte, any other character 6 and an emoji 12, so 120 ASCII characters, 40 CJK "
-            "characters or 20 emoji fit."
+            f"`server.covers` must be at most {MAX_COVERS_JSON_BYTES} bytes as escaped JSON (got {escaped}). Each code "
+            "point counts 1 byte if ASCII (2 for a quote or backslash), 6 if another in the Basic Multilingual Plane "
+            "(`界`) and 12 beyond it (`📊`, `𠮷`); a sequence counts all of its code points (`👩‍💻` is 30)."
         )
     return stripped
 
@@ -631,6 +643,13 @@ class GatewayConfig:
     covers: str = ""
 
     def __post_init__(self) -> None:
+        if not isinstance(self.server_name, str):
+            raise ValueError(f"`server.name` must be text (got {self.server_name!r:.80}).")
+        if (named := escaped_json_bytes(self.server_name)) > MAX_SERVER_NAME_JSON_BYTES:
+            raise ValueError(
+                f"`server.name` must be at most {MAX_SERVER_NAME_JSON_BYTES} bytes as escaped JSON, counted as for "
+                f"`server.covers` (got {named}): the 2026-07-28 protocol stamps it on every result, `tools/list` too."
+            )
         object.__setattr__(self, "covers", normalize_covers(self.covers, allow_empty=True))
         normalize_project_map(self.project_map, "bigquery.project_map")  # the loader's rules, for direct callers too
         # Every job bills here, and the answers reads and `refdesk questions` quote it into a table reference: one

@@ -22,6 +22,7 @@ from typing import Any
 
 import pytest
 from mcp.server.mcpserver import MCPServer
+from mcp_types import SERVER_INFO_META_KEY
 from test_mcp_scoping import ACME, ALL_TOOLS, KEYS, MODERN, MODERN_META, VERSIONS, Reply, Wire, gateway
 from test_question_readback import salted
 from test_questions import MARKETING, NOW, QID, RESOLUTION, as_caller, entry, load
@@ -29,7 +30,14 @@ from test_server_and_triage import ROOT
 
 import refdesk.server
 from evals.warehouse.client import LocalBigQueryClient
-from refdesk.config import MAX_COVERS_CHARS, MAX_COVERS_JSON_BYTES, normalize_covers
+from refdesk.config import (
+    MAX_COVERS_CHARS,
+    MAX_COVERS_JSON_BYTES,
+    MAX_SERVER_NAME_JSON_BYTES,
+    escaped_json_bytes,
+    normalize_covers,
+)
+from refdesk.gaps import GapEntry
 from refdesk.mcp_common import Scoping, apply_contract
 from refdesk.question_answers import (
     SYNC_NOTE,
@@ -220,6 +228,33 @@ def test_tools_list_fits_its_budget_with_every_covers_the_config_accepts(version
     assert raw - unset <= 3 * (MAX_COVERS_JSON_BYTES + len(". ") + len(COVERS_GUIDANCE) + len(" ")), (name, raw, unset)
     assert unset + 3 * (MAX_COVERS_JSON_BYTES + len(". ") + len(COVERS_GUIDANCE) + len(" ")) <= TOOLS_LIST_BUDGET - 500
     assert accepted, f"{name} is accepted; the matrix says it should be refused"
+
+
+# The longest `server.name` and `server.covers` the config accepts: 240 escaped bytes each. 120 quotes also take 240
+# bytes as UTF-8, so they are the worst on both wires; 2026-07-28 stamps the name on the result too.
+LONGEST = '"' * 120
+OPEN_GAP = GapEntry(id="gift-wrap", status="open", tables=("curated_mart.orders_daily",))
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+@pytest.mark.parametrize("gaps", [(), (OPEN_GAP,)], ids=["shipped", "shipped and gaps"])
+def test_tools_list_fits_its_budget_with_the_longest_name_and_covers_the_config_accepts(version, gaps):
+    cfg = salted(ACME, requester_identity="email", mcp_app_global_entrypoint=True)
+    cfg = replace(
+        cfg, feedback=replace(cfg.feedback, requester_identity="email"), covers=LONGEST, server_name=LONGEST, gaps=gaps,
+    )
+    assert cfg.shipped and cfg.questions and escaped_json_bytes(LONGEST) == MAX_SERVER_NAME_JSON_BYTES
+    with gateway(cfg) as gw:
+        reply = Wire(gw.client, version).send("tools/list")
+    result = reply.message["result"]
+    assert [tool["name"] for tool in result["tools"]] == list(ALL_TOOLS)
+    if version == MODERN:
+        assert result["_meta"][SERVER_INFO_META_KEY]["name"] == LONGEST
+    raw, size = len(reply.raw), result_bytes(result)
+    assert raw <= TOOLS_LIST_BUDGET - 500 and size <= TOOLS_LIST_BUDGET - 500, (raw, size)
+    for name in ('"' * 121, "x" * 241, "\u754c" * 41, "\U0001f4ca" * 21, None):
+        with pytest.raises(ValueError, match=r"`server\.name` must be"):
+            replace(cfg, server_name=name)
 
 
 @pytest.mark.parametrize("version", VERSIONS)

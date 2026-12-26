@@ -9,7 +9,15 @@ from pathlib import Path
 import pytest
 import yaml
 
-from refdesk.config import ConceptSpec, MetricSpec, QueryLimits, TableSpec, _load_triage, load_gateway_config
+from refdesk.config import (
+    MAX_SERVER_NAME_JSON_BYTES,
+    ConceptSpec,
+    MetricSpec,
+    QueryLimits,
+    TableSpec,
+    _load_triage,
+    load_gateway_config,
+)
 from refdesk.policy import PolicyEngine
 from refdesk.semantic import SemanticEngine
 from refdesk.stringline_loader import PolicyParseError, load_stringline_estate, parse_cedar_policies
@@ -612,7 +620,7 @@ def _frontmatter(md: str) -> dict:
     "server_name",
     [
         'Claude: "Anthropic" `ticks` #1 --- <b>bold</b>\nsecond line \\ back slash',
-        "x" * 3000,
+        "x" * MAX_SERVER_NAME_JSON_BYTES,  # the longest name the config accepts
         "Claude Anthropic",
         "Café — 🚀 warehouse: {a: [b]}",
     ],

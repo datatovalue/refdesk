@@ -11,7 +11,7 @@ from refdesk.semantic import SemanticEngine
 from refdesk.server import GatewayRuntime, build_asgi_app
 from refdesk.telemetry import current_actor_groups
 from test_mcp_contract import GATEWAY_KEYS_JSON, VERSIONS, HttpWire, _call, _success
-from test_mcp_scoping import Wire, gateway
+from test_mcp_scoping import Wire, _structured, gateway
 from test_server_and_triage import FakeBQClient
 
 MARKETING = ("group:default/marketing",)
@@ -591,3 +591,134 @@ def test_metric_resource_carries_the_clarification(version):
         plain = wire.result("resources/read", {"uri": "metric://revenue"})["contents"][0]["text"]
     assert drop.startswith("# Net Revenue (`metric:commerce/net_revenue`)\n\n> Not in the name or synonym that matched: `drop`.")
     assert "Not in the name" not in plain and "Several canonical metrics" not in plain
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_a_tied_metric_resource_lists_the_other_matches_it_points_to(version):
+    with gateway(_estate((_metric("gross_revenue", "Gross revenue"), _metric("net_revenue", "Net revenue")))) as gw:
+        text = Wire(gw.client, version).result("resources/read", {"uri": "metric://revenue%20growth"})["contents"][0]["text"]
+    assert text.startswith(
+        "# Gross revenue (`metric:acme/gross_revenue`)\n\n> Several canonical metrics match this query equally well "
+        "(see `other_matches`)."
+    ), text
+    assert "\n\n`other_matches`: `metric:acme/net_revenue`\n\n" in text
+
+
+# --- plurals that name something, and words with combining marks -------------------------------------------------
+
+@pytest.mark.parametrize("query,metrics,name,words", [
+    ("facebook shares", (_metric("facebook_likes", "Facebook likes"), _metric("shares", "Shares")), "shares", "`facebook`"),
+    ("post shares", (_metric("post_likes", "Post likes"), _metric("shares", "Shares")), "shares", "`post`"),
+    ("video shares", (_metric("video_views", "Video views"), _metric("total_shares", "Total shares")), "total_shares", "`video`"),
+    ("shares sold", (_metric("units_sold", "Units sold"), _metric("shares", "Shares")), "shares", "`sold`"),
+    ("exchange rates", (_metric("exchange_value", "Exchange value"), _metric("rates", "Rates")), "rates", "`exchange`"),
+    ("shares", (_metric("post_shares", "Post shares"),), "post_shares", None),
+    ("shares last week", (_metric("shares", "Shares"), _metric("likes", "Likes")), "shares", None),
+])
+def test_shares_and_rates_name_what_is_counted(query, metrics, name, words):
+    """Only `days`, `shares` and `rates` of the plural generic words name something; `order counts` stays Orders."""
+    assert _first(query, *metrics) == name
+    hint = _hint(query, *metrics)
+    assert hint is None if words is None else (hint or "").startswith(f"Not in the name or synonym that matched: {words}.")
+
+
+@pytest.mark.parametrize("query,other", [
+    ("लाभ", "भाव"), ("भाव", "लाभ"),  # Hindi: profit, price
+    ("விற்பனை", "வருவாய்"),  # Tamil: sales, revenue
+    ("লাভ", "ভাড়া"),  # Bengali: profit, rent
+    ("رِبْح", "رَاتِب"),  # Arabic with vowel marks: profit, salary
+])
+def test_a_word_with_combining_marks_is_one_word(query, other):
+    assert _first(query, _metric("m", other)) is None  # no shared letter makes them one word
+    assert _first(query, _metric("m", query)) == "m"
+    sem, _ = _finance_only(_metric("hidden", other, table=FINANCE_TABLE), _metric("clicks", "Clicks"))
+    assert not sem.is_hidden_metric(query, MARKETING)  # nor a denial
+
+
+def test_a_missing_word_with_combining_marks_is_named_whole():
+    assert _hint("राजस्व कुल", _metric("rajasva", "राजस्व")).startswith("Not in the name or synonym that matched: `कुल`.")
+
+
+# --- numbers: compact windows, windows that say when, years, and digits int() does not read ----------------------
+
+@pytest.mark.parametrize("display_name", ["30d retention", "Retention (30D)", "30 day retention"])
+@pytest.mark.parametrize("query,words", [
+    ("7 day retention", "`7`"), ("60 day retention", "`60`"), ("7d retention", "`7d`"), ("retention 60D", "`60d`"),
+    ("30 day retention", None), ("30d retention", None), ("retention 30D", None), ("30 day retention last 7 days", None),
+    ("retention past 7d", None), ("30d retention over the previous 90 days", None),
+])
+def test_a_window_in_either_spelling_is_compared(display_name, query, words):
+    hint = _hint(query, _metric("retention_30d", display_name))
+    assert hint is None if words is None else (hint or "").startswith(f"Not in the name or synonym that matched: {words}."), hint
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_a_compact_window_is_compared_over_http(version):
+    with gateway(_estate((_metric("retention_30d", "30d retention"),))) as gw:
+        wire = Wire(gw.client, version)
+        tool = _structured(wire.call("get_metric", {"query": "7 day retention"}))
+        resource = wire.result("resources/read", {"uri": "metric://7%20day%20retention"})["contents"][0]["text"]
+    assert tool["clarification"].startswith("Not in the name or synonym that matched: `7`.")
+    assert resource.startswith("# 30d retention (`metric:acme/retention_30d`)\n\n> Not in the name or synonym that matched: `7`.")
+
+
+@pytest.mark.parametrize("query,label,words", [
+    ("budget 2025", "Budget 2024", "`2025`"), ("budget 2024", "Budget 2024", None), ("revenue 2025", "Revenue", None),
+    ("30 day retention 2025", "30 day retention", None),
+])
+def test_a_year_is_compared_only_with_a_year_in_the_name(query, label, words):
+    hint = _hint(query, _metric("m", label))
+    assert hint is None if words is None else (hint or "").startswith(f"Not in the name or synonym that matched: {words}."), hint
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+@pytest.mark.parametrize("query,label", [
+    ("retention ❶❷❸❹", "30 day retention"), ("orders ፩፩፩፩", "Orders 30"), ("retention ❶❷❸❹", "Retention"),
+])
+def test_digits_int_does_not_read_are_a_word_not_a_crash(version, query, label):
+    word = query.split()[1]
+    assert _hint(query, _metric("m", label)).startswith(f"Not in the name or synonym that matched: `{word}`.")
+    assert _http_hint(version, query, _metric("m", label)).startswith(f"Not in the name or synonym that matched: `{word}`.")
+
+
+# --- small words: a unit said as an adverb, request verbs, symbols with letters, words that only look plural -----
+
+@pytest.mark.parametrize("query,label", [
+    ("orders per day", "Daily orders"), ("orders per month", "Monthly orders"), ("orders per week", "Weekly orders"),
+    ("orders per year", "Annual orders"), ("orders per year", "Yearly orders"), ("orders per hour", "Hourly orders"),
+    ("bestellingen per maand", "Maandelijkse bestellingen"),
+])
+def test_a_unit_the_name_says_as_an_adverb_is_held(query, label):
+    assert _hint(query, _metric("m", label)) is None
+    assert _hint("revenue per hour", _metric("m", "Revenue")).startswith("Not in the name or synonym that matched: `hour`.")
+
+
+@pytest.mark.parametrize("query,named", [
+    ("tell us revenue", None), ("send us orders", None), ("let us see orders", None), ("tell us the orders", None),
+    ("US revenue", "us"), ("show US orders", "us"),  # the country, still named
+])
+def test_us_after_a_request_verb_is_the_pronoun(query, named):
+    hint = _hint(query, *SALES)
+    assert hint is None if named is None else hint.startswith(f"Not in the name or synonym that matched: `{named}`.")
+
+
+def test_a_symbol_spelled_with_letters_does_not_join_the_word_before_it():
+    # Metric names without `acme`, so only the display name can hold it.
+    assert _first("acme revenue", _metric("a", "Acme™ revenue"), _metric("clicks", "Clicks")) == "a"
+    assert _hint("acme revenue", _metric("a", "Acme™ revenue"), _metric("clicks", "Clicks")) is None
+    assert _first("Acme™ orders", _metric("b", "Acme orders"), _metric("clicks", "Clicks")) == "b"
+    assert _hint("Acme™ orders", _metric("b", "Acme orders"), _metric("clicks", "Clicks")) is None
+    sem, _ = _finance_only(_metric("restricted", "Acme™ margin", table=FINANCE_TABLE), _metric("margin", "Margin"))
+    assert sem.get_metric_detail("acme margin", MARKETING) is None and sem.is_hidden_metric("acme margin", MARKETING)
+
+
+@pytest.mark.parametrize("query,other", [("canvas", "Canva"), ("vegas", "Vega"), ("atlas", "Atla"), ("texas", "Texa"),
+                                         ("claus", "Clause"), ("terras", "Terra")])
+def test_more_words_that_only_look_like_a_plural_stay_apart(query, other):
+    assert _first(query, _metric("m", f"{other} spend")) is None
+
+
+@pytest.mark.parametrize("one,many", [("sku", "skus"), ("menu", "menus"), ("cpu", "cpus"), ("dau", "daus")])
+def test_a_plural_of_a_word_in_u_finds_it(one, many):
+    assert _first(many, _metric("m", f"{one.upper()} count")) == "m"
+    assert _first(one, _metric("m", f"{many} count")) == "m"
