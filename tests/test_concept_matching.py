@@ -12,6 +12,7 @@ from refdesk.policy import PolicyEngine
 from refdesk.semantic import SemanticEngine
 from refdesk.server import GatewayRuntime
 from refdesk.telemetry import current_actor_groups
+from test_mcp_scoping import VERSIONS, Wire, _structured, gateway
 from test_server_and_triage import FakeBQClient
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -292,3 +293,12 @@ def test_a_tag_in_any_script_finds_its_concept_exactly():
     assert _found("Retouren", _concept("abc", "ABC", "retouren")) == "ABC"
     assert _found("返品", _concept("returns", "Returns"), hidden=(_concept("abc", "ABC", "返品"),)) == "not found"
     assert _found("返品", _concept("returns", "Returns", "返品"), _concept("abc", "返品 policy")) == "返品 policy"  # title first
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_a_concept_named_by_a_word_that_says_when_is_found_by_a_question_that_holds_it(version):
+    concepts = (_concept("week", "Week"), _concept("order-status", "Order status"))
+    for query in ("how do we define a week", "what is a week"):
+        assert _found(query, *concepts) == "Week", query
+        with gateway(_concept_estate(concepts)) as gw:
+            assert _structured(Wire(gw.client, version).call("get_concept", {"query": query}))["title"] == "Week", query

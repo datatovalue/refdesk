@@ -258,6 +258,7 @@ class _Words(NamedTuple):
     filler: set[str]   # the rest
     numbers: set[str]  # the naming words that are a number or duration (`2025`, `7d`)
     window: set[str]   # in a question, the durations of a reporting window (`last 7 days`), which name nothing
+    written: str       # every word's `_singular` key in order, each between spaces (` total hour `)
 
     @property
     def all(self) -> set[str]:
@@ -329,8 +330,9 @@ def _words(text: str, *, question: bool = False) -> _Words:
     and all, is one naming word in one spelling (`_duration_key`); in a `question`, one right after `last` and the like
     is a window, which names nothing (`7 day retention last 30 days`). That `last` says when, in a question or a name
     (`Active users (last 7 days)`), and names nothing either; elsewhere it names (`last purchase`)."""
-    words = _Words(set(), set(), set(), set(), set())
-    terms = list(_terms(_tokens(text)))
+    tokens = _tokens(text)
+    words = _Words(set(), set(), set(), set(), set(), f" {' '.join(map(_singular, tokens))} ")
+    terms = list(_terms(tokens))
     windows = {at - 1 for at, term in enumerate(terms) if term.duration is not None and term.before in _RELATIVE_WINDOW}
     for at, term in enumerate(terms):
         if at in windows:
@@ -403,15 +405,20 @@ def _match_label(question: _Words, label: _Words, description: set[str], *, whol
     when are no match alone for a question that names anything else: `revenue per week` is not "Signups per week", nor
     `D7 this week` "Orders this week". A number or duration in common, alone or with them, is no match when both name
     something else: `7 day churn` is not "7d retention", nor `7 day churn this week` "7d retention this week". A word
-    that says when names nothing else (`D7 this week` is "D7 retention"), nor does a generic word ("7 day average")."""
+    that says when names nothing else (`D7 this week` is "D7 retention"), nor does a generic word ("7 day average").
+    Words that say when count in full for a concept (`whole`: "Week" in `how do we define a week`) and in a label with a
+    generic word that the question writes out unbroken ("Total hours" in `total hours by team`, not in `total revenue
+    per hour`; "Current ratio" in `current ratio 2025`)."""
     named = question.naming & label.naming
     if label.naming:
         if not named or whole and named != label.naming and named != question.naming:
             return None
         asked = question.naming - _ASIDE_KEYS
-        if named <= _ASIDE_KEYS and asked:
+        held = whole or bool(label.generic) and label.written in question.written
+        aside = frozenset() if held else _ASIDE_KEYS
+        if named <= aside and asked:
             return None
-        if named <= question.numbers | _ASIDE_KEYS and asked - question.numbers and label.naming - label.numbers:
+        if named <= question.numbers | aside and asked - question.numbers and label.naming - label.numbers:
             return None
     elif not label.generic or not label.all <= question.all or not question.naming <= label.all:
         return None  # "Day rate" has no naming word: only the whole name counts, in a question about nothing else

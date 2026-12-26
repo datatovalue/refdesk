@@ -1025,3 +1025,43 @@ def test_words_that_say_when_never_outweigh_what_a_question_names(version):
     ):
         assert _answer(query, *labels) == ((expected, False) if expected else None), (query, labels)
         assert _answers(version, labels, (query,)) == _all((query,), expected), (query, labels)
+
+
+RATIO_LABELS = (("Current ratio",), ("Current ratio", "Budget 2025"), ("Budget 2025", "Current ratio"))
+HELD_WHOLE = [
+    *[(query, labels, "Current ratio")
+      for query in ("what is our current ratio in 2025", "current ratio 2025") for labels in RATIO_LABELS],
+    ("what are our average hours in 2025", ("Average hours", "Revenue 2025"), "Average hours"),
+    ("what are our total hours by team", ("Total hours", "Team size", "Client count"), "Total hours"),
+    ("what are our total hours by client", ("Total hours", "Team size", "Client count"), "Total hours"),
+    ("what is our current ratio excluding inventory", ("Current ratio", "Quick ratio", "Inventory turnover"),
+     "Current ratio"),
+    ("what is our weekend share of orders", ("Weekend share", "Orders"), "Weekend share"),
+    ("what is our current ratio for germany", ("Current ratio",), "Current ratio"),
+    # Controls: the budget asked for, and a name the question breaks up (`total revenue per hour`).
+    *[("what is our current budget in 2025", labels, "Budget 2025") for labels in RATIO_LABELS[1:]],
+    ("what is our total revenue per hour", ("Net revenue", "Total hours"), "Net revenue"),
+]
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_a_name_held_whole_counts_its_words_that_say_when(version):
+    """A name with a generic word that the question writes out unbroken counts in full, though its other word says when
+    (`current`, `hour`, `weekend`): `current ratio 2025` is "Current ratio", never "Budget 2025" on the year alone."""
+    for query, labels, expected in HELD_WHOLE:
+        assert _answer(query, *labels) == (expected, False), (query, labels)
+        assert _answers(version, labels, (query,)) == _all((query,), expected), (query, labels)
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_a_hidden_name_held_whole_is_a_denial_not_a_visible_one(version):
+    sem, _ = _finance_only(_metric("total_hours", "Total hours", table=FINANCE_TABLE), _metric("team_size", "Team size"))
+    query = "what are our total hours by team"
+    assert sem.get_metric_detail(query, MARKETING) is None
+    assert sem.get_metric_detail(query, FINANCE)["name"] == "total_hours"
+    with gateway(sem.config) as gw:
+        wire = Wire(gw.client, version)
+        result = wire.call("get_metric", {"query": query}).message["result"]
+        assert result["isError"] is True and "your access group may not query" in result["content"][0]["text"]
+        text = wire.result("resources/read", {"uri": f"metric://{quote(query)}"})["contents"][0]["text"]
+        assert text == f"Metric `{query}` not found."
