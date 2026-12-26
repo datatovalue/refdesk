@@ -346,7 +346,7 @@ def test_live_table_meta_logs_api_errors_and_never_swallows_other_exceptions(cap
     monkeypatch.setattr(bq, "get_table", raising(gexc.Forbidden("Access Denied: User does not have bigquery.tables.get permission")))
     with caplog.at_level(logging.INFO, logger="refdesk"):
         tables = rt.list_tables()["tables"]
-    assert tables and all(t["rows"] is None for t in tables)
+    assert tables and all("rows" not in t for t in tables)
     failures = [e for e in _events(caplog) if e["event"] == "table_inspect" and e["found"] is False]
     assert len(failures) == len(tables)
     for event in failures:
@@ -380,7 +380,7 @@ def test_missing_gcp_credentials_degrade_catalog_tools_to_contract_metadata(capl
     with caplog.at_level(logging.INFO, logger="refdesk"):
         tables = rt.list_tables()["tables"]
         described = rt.describe_table("request_activity_daily")
-    assert tables and all(t["rows"] is None and t["last_refreshed_utc"] is None for t in tables)
+    assert tables and all("rows" not in t and "last_refreshed_utc" not in t for t in tables)
     assert [c["name"] for c in described["columns"]] == [
         "observation_date", "path", "claimed_crawler_family", "provider_category", "status", "request_count",
         "cache_hit_count",
@@ -564,7 +564,7 @@ def test_overlong_names_stay_within_the_telemetry_schema(caplog):
         with pytest.raises(ToolError, match="Query rejected"):  # uncontracted column names it too
             rt.run_query(f"SELECT {long_name} FROM request_activity_daily WHERE observation_date >= DATE '2026-11-01'")
         with pytest.raises(ToolError):
-            rt.get_concept("e" * 300 + "dge_request_activity")
+            rt.get_concept("x" * 300 + "_unknown_concept")
     events = [dict(e, logger="refdesk", severity="INFO") for e in _events(caplog)]
     assert {e["event"] for e in events} >= {"policy_denied", "query_rejected"}
     long_fields = [e[k] for e in events for k in ("table", "denied_resource") if len(e.get(k, "")) == 256]
@@ -641,9 +641,9 @@ def test_two_part_table_names_auto_qualify_when_billing_differs_from_data():
 def test_views_hide_bogus_row_counts_and_unique_short_name_resolves_in_describe_table(caplog):
     rt = GatewayRuntime(load_gateway_config(OBS_CONFIG), bq_client=FakeBQClient())
     by_short = {t["table"]: t for t in rt.list_tables()["tables"]}
-    # BigQuery views return num_rows=0 and view-DDL mtime; gateway must report None so agents never think views are empty.
-    assert by_short["obs_curated.granted_page_views_daily"]["rows"] is None
-    assert by_short["obs_curated.granted_page_views_daily"]["last_refreshed_utc"] is None
+    # BigQuery views return num_rows=0 and view-DDL mtime; gateway omits them in list_tables so agents never think views are empty.
+    assert "rows" not in by_short["obs_curated.granted_page_views_daily"]
+    assert "last_refreshed_utc" not in by_short["obs_curated.granted_page_views_daily"]
     assert by_short["obs_curated.request_activity_daily"]["rows"] == 6723
 
     # 1-part name outside default_dataset resolves when unique in declared contracts.
@@ -670,16 +670,21 @@ class _LiveViewBQ(FakeBQClient):
 
 def test_views_carry_a_metadata_note_and_physical_tables_do_not():
     rt = GatewayRuntime(load_gateway_config(OBS_CONFIG), bq_client=FakeBQClient())
-    by_short = {t["table"]: t for t in rt.list_tables()["tables"]}
-    assert by_short["obs_curated.granted_page_views_daily"]["metadata_note"] == VIEW_METADATA_NOTE
-    assert "metadata_note" not in by_short["obs_curated.request_activity_daily"]
+    listing = rt.list_tables()
+    by_short = {t["table"]: t for t in listing["tables"]}
+    assert listing["metadata_note"] == VIEW_METADATA_NOTE
+    assert all("metadata_note" not in t for t in listing["tables"])
+    assert by_short["obs_curated.granted_page_views_daily"]["physical_type"] == "view"
+    assert "physical_type" not in by_short["obs_curated.request_activity_daily"]
     assert rt.describe_table("obs_telemetry.page_events_dedup")["metadata_note"] == VIEW_METADATA_NOTE
     assert "metadata_note" not in rt.describe_table("obs_curated.request_activity_daily")
 
     # A contract that says `table` still gets the note when BigQuery reports a VIEW.
     live_view = GatewayRuntime(load_gateway_config(OBS_CONFIG), bq_client=_LiveViewBQ())
-    entry = {t["table"]: t for t in live_view.list_tables()["tables"]}["obs_curated.request_activity_daily"]
-    assert (entry["rows"], entry["metadata_note"]) == (None, VIEW_METADATA_NOTE)
+    live_listing = live_view.list_tables()
+    entry = {t["table"]: t for t in live_listing["tables"]}["obs_curated.request_activity_daily"]
+    assert live_listing["metadata_note"] == VIEW_METADATA_NOTE
+    assert "rows" not in entry and "metadata_note" not in entry and entry["physical_type"] == "view"
     assert live_view.describe_table("obs_curated.request_activity_daily")["metadata_note"] == VIEW_METADATA_NOTE
 
 
@@ -698,9 +703,15 @@ def test_discovered_views_carry_the_metadata_note():
             meta.table_type = "VIEW" if fq_name.endswith("_v") else "TABLE"
             return meta
 
-    by_short = {t["table"]: t for t in GatewayRuntime(cfg, bq_client=DiscoveryBQ()).list_tables()["tables"]}
-    assert (by_short["curated.orders_v"]["rows"], by_short["curated.orders_v"]["metadata_note"]) == (None, VIEW_METADATA_NOTE)
+    listing = GatewayRuntime(cfg, bq_client=DiscoveryBQ()).list_tables()
+    by_short = {t["table"]: t for t in listing["tables"]}
+    assert listing["metadata_note"] == VIEW_METADATA_NOTE
+    assert "rows" not in by_short["curated.orders_v"] and by_short["curated.orders_v"]["physical_type"] == "view"
+    assert "metadata_note" not in by_short["curated.orders_v"]
     assert by_short["curated.orders"]["rows"] == 6723 and "metadata_note" not in by_short["curated.orders"]
+    # A missing `require_partition_filter` reads as false, so a discovered table says when BigQuery demands one.
+    assert by_short["curated.orders"]["require_partition_filter"] is True
+    assert by_short["curated.orders"]["partition_field"] == "observation_date"
 
 
 def test_partition_span_rejection_logs_a_schema_valid_error_class(caplog):
@@ -1523,7 +1534,7 @@ def test_unquoted_yaml_dates_in_free_text_fields_load_as_text(tmp_path):
             description: 2026-12-17
             owner: 2026
             caveats: 2026-12-17
-            synonyms: [2026-12-17, 42]
+            synonyms: ["2026-12-17", "42"]  # lookup keys: a number or date YAML would retype must be quoted
             source_tables: [mart.orders_daily]
         concepts:
           - title: Order

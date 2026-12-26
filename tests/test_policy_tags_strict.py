@@ -681,9 +681,10 @@ def test_new_fields_are_trailing_with_defaults_so_positional_construction_keeps_
     assert dataclasses.fields(S.ProbedColumn)[-1].name == "policy_tags"
     assert S.ProbedColumn("p", "d", "t", "c", "INT64").policy_tags is None  # unknown, never clear, by default
     names = [f.name for f in dataclasses.fields(GatewayConfig)]
-    # 0.3.3 added project_map after it, 0.4 allow_invalid_metrics and gaps, 0.5 questions_config and questions.
+    # 0.3.3 added project_map after it, 0.4 allow_invalid_metrics and gaps, 0.5 questions_config and questions,
+    # then covers.
     assert names[names.index("strict_flat_schema"):] == [
-        "strict_flat_schema", "project_map", "allow_invalid_metrics", "gaps", "questions_config", "questions",
+        "strict_flat_schema", "project_map", "allow_invalid_metrics", "gaps", "questions_config", "questions", "covers",
     ]
     config = strict_config(tmp_path, strict=False)
     old = [getattr(config, f.name) for f in dataclasses.fields(GatewayConfig)[:names.index("strict_flat_schema")]]
@@ -862,7 +863,7 @@ def test_strict_discovery_never_names_a_hidden_partition_or_clustering_field(tmp
     rt = GatewayRuntime(config, bq_client=LayoutFake())
     (listed,) = rt.list_tables()["tables"]
     described = rt.describe_table("orders_daily")
-    assert listed["partition_field"] is None and described["partitioned_by"] is None
+    assert "partition_field" not in listed and described["partitioned_by"] is None
     assert described["clustered_by"] == ["order_date"]
     text = json.dumps(listed) + json.dumps(described)
     for hidden in ("card_number", "payload", "shard_key", "buyer_email_hash"):

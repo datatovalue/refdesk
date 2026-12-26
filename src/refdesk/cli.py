@@ -120,8 +120,16 @@ def cmd_inspect(args: argparse.Namespace) -> int:
             f"`whats_new` is configured in {Path(args.config).name}, but `shipped.yaml` was not found next to it; "
             "`list_tables.whats_new` will be empty."
         )
+    hints: list[str] = []
+    if not cfg.covers:
+        hints.append(
+            "Set `server.covers` in gateway.yaml to one short line saying what this estate covers "
+            '(for example "Acme\'s orders, repairs, stock and ads"), so clients know to '
+            "check these tools even when the user does not name the data."
+        )
     payload = {
         "server_name": cfg.server_name,
+        "covers": cfg.covers,
         "org": cfg.org,
         "stringline_root": cfg.stringline_root,
         "billing_project": cfg.billing_project,
@@ -155,9 +163,12 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         "policies": [r.rule_id for r in cfg.policies],
         "questions": len(cfg.questions),
         "warnings": warnings,
+        "hints": hints,
     }
     for warning in warnings:
         print(f"Warning: {warning}", file=sys.stderr)
+    for hint in hints:
+        print(f"Hint: {hint}", file=sys.stderr)
     print(json.dumps(payload, indent=2))
     return 0
 

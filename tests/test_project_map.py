@@ -220,14 +220,16 @@ def test_one_estate_inspects_queries_runs_metrics_and_verifies_isolation_in_the_
     assert unmapped["project_map"] == {} and len(unmapped["warnings"]) == 1
     assert PROD_VIEW in unmapped["warnings"][0] and "`acme-dev`" in unmapped["warnings"][0]
     assert "bigquery.project_map" in unmapped["warnings"][0] and "REFDESK_PROJECT_MAP" in unmapped["warnings"][0]
-    assert err == f"Warning: {unmapped['warnings'][0]}\n"
+    warning_lines = [line for line in err.splitlines() if line.startswith("Warning:")]
+    assert warning_lines == [f"Warning: {unmapped['warnings'][0]}"]
 
     # Terraform's deployment: REFDESK_DATA_PROJECT and REFDESK_PROJECT_MAP, gateway.yaml untouched.
     monkeypatch.setenv("REFDESK_PROJECT_MAP", json.dumps(MAP))
     mapped, err = inspect(plain, capsys)
     assert [t["fq_name"] for t in mapped["tables"]] == [DEV_VIEW]
     assert mapped["data_project"] == "acme-dev" and mapped["allowed_datasets"] == ["acme-dev.serving"]
-    assert mapped["project_map"] == MAP and mapped["warnings"] == [] and err == ""
+    assert mapped["project_map"] == MAP and mapped["warnings"] == []
+    assert not [line for line in err.splitlines() if line.startswith("Warning:")]
     env_cfg = load_gateway_config(plain)
     monkeypatch.delenv("REFDESK_PROJECT_MAP")
     monkeypatch.delenv("REFDESK_DATA_PROJECT")
@@ -759,7 +761,7 @@ def test_an_unqualified_overlay_follows_its_contract_when_terraform_sets_the_dat
 
 def test_project_map_is_trailing_digested_and_reviewed_by_spec_check(tmp_path, monkeypatch):
     names = [f.name for f in dataclasses.fields(GatewayConfig)]
-    assert names[-5:] == ["project_map", "allow_invalid_metrics", "gaps", "questions_config", "questions"]
+    assert names[-6:] == ["project_map", "allow_invalid_metrics", "gaps", "questions_config", "questions", "covers"]
     assert "project_map" in config_mod._DIGEST_FIELDS
     base = load_gateway_config(standalone(tmp_path / "base"))
     old = [getattr(base, name) for name in names[:names.index("allow_static_keys_with_oauth")]]  # a 0.2.0 call
@@ -780,4 +782,5 @@ def test_project_map_is_trailing_digested_and_reviewed_by_spec_check(tmp_path, m
 
 def test_inspect_lists_the_map_and_no_warnings_for_a_single_project_estate(tmp_path, capsys):
     payload, err = inspect(write_estate(tmp_path), capsys)
-    assert payload["project_map"] == {} and payload["warnings"] == [] and err == ""
+    assert payload["project_map"] == {} and payload["warnings"] == []
+    assert not [line for line in err.splitlines() if line.startswith("Warning:")]

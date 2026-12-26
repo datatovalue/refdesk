@@ -738,7 +738,9 @@ def page(
     while end < count and last_page_header + used + cost(end) <= max_bytes:
         used, end = used + cost(end), end + 1
     if end == count:
-        return build(list(items[start:]), None)
+        final = build(list(items[start:]), None)
+        if size(final) <= max_bytes:
+            return final
 
     # A continuation page: give back the walked items that do not fit beside the longest cursor any page can carry.
     continuation_header = size(build([], make_cursor(count)))
@@ -756,7 +758,7 @@ def page(
 
     result = built(end)
     fits = size(result) <= max_bytes
-    while not fits and end > start + 1:  # exact sizing makes this unreachable; it guards the arithmetic
+    while not fits and end > start + 1:  # `build` may add a field for some items (list_tables' view note)
         end -= 1
         result = built(end)
         fits = size(result) <= max_bytes

@@ -43,7 +43,14 @@ from test_mcp_scoping import (
 from test_server_and_triage import OBS_CONFIG, ROOT, FakeBQClient
 
 from refdesk import semantic as semantic_module
-from refdesk.config import ConceptSpec, MetricSpec, PolicyRule, TableSpec, load_gateway_config
+from refdesk.config import (
+    MAX_SERVER_NAME_JSON_BYTES,
+    ConceptSpec,
+    MetricSpec,
+    PolicyRule,
+    TableSpec,
+    load_gateway_config,
+)
 from refdesk.policy import PolicyEngine
 from refdesk.question_app import QUESTIONS_APP_URI
 from refdesk.semantic import (
@@ -633,7 +640,7 @@ def test_startup_check_round_trips_yaml_sensitive_values():
 
 @pytest.mark.parametrize("server_name", [
     'Claude: "Anthropic" `ticks` #1 --- <b>bold</b>\nsecond line \\ back slash & co',
-    "x" * 3000,
+    "x" * MAX_SERVER_NAME_JSON_BYTES,  # the longest name the config accepts
     "Claude Anthropic",
     "Café — 🚀 warehouse: {a: [b]} &amp; \ufeff\u2028 -\u200b-\u200b-",
 ])

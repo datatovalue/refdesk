@@ -22,6 +22,7 @@ from typing import Any
 
 import pytest
 from mcp.server.mcpserver import MCPServer
+from mcp_types import SERVER_INFO_META_KEY
 from test_mcp_scoping import ACME, ALL_TOOLS, KEYS, MODERN, MODERN_META, VERSIONS, Reply, Wire, gateway
 from test_question_readback import salted
 from test_questions import MARKETING, NOW, QID, RESOLUTION, as_caller, entry, load
@@ -29,6 +30,14 @@ from test_server_and_triage import ROOT
 
 import refdesk.server
 from evals.warehouse.client import LocalBigQueryClient
+from refdesk.config import (
+    MAX_COVERS_CHARS,
+    MAX_COVERS_JSON_BYTES,
+    MAX_SERVER_NAME_JSON_BYTES,
+    escaped_json_bytes,
+    normalize_covers,
+)
+from refdesk.gaps import GapEntry
 from refdesk.mcp_common import Scoping, apply_contract
 from refdesk.question_answers import (
     SYNC_NOTE,
@@ -38,6 +47,7 @@ from refdesk.question_answers import (
     explanation_wire_bytes,
 )
 from refdesk.question_app import questions_app_html
+from refdesk.semantic import COVERS_GUIDANCE
 from refdesk.server import GatewayRuntime
 from refdesk.wire import result_bytes
 
@@ -61,7 +71,7 @@ RESOURCE = {
 APP_PATH = ROOT / "src" / "refdesk" / "_apps" / "questions.html"
 HARNESS = ROOT / "tests" / "js" / "question_app_harness.js"
 NODE = shutil.which("node")
-TOOLS_LIST_BUDGET = 28_000
+TOOLS_LIST_BUDGET = 30_000
 READ_ONLY_NOTICE = "Read-only mode \u2014 answering is disabled for this connection."
 EMPTY_QUESTIONS = "refdesk_questions_version: 1\nentries: []\n"
 HIDING = ("?toolsets=catalog", "?toolsets=metrics,query", "?toolsets=feedback", "?toolsets=catalog,feedback")
@@ -172,6 +182,79 @@ def test_tools_list_binds_both_read_tools_and_stays_in_budget(version, identity,
         assert "required" not in listing["inputSchema"]
         assert len(listing.get("title", "")) <= 60
         assert not any(bad in listing["name"] for bad in ("__", "..", "._"))
+
+
+# `server.covers` values, and whether the config accepts them: the escaped-byte cap bounds the three copies in tools/list.
+COVERS_MATRIX = {
+    "unset": ("", True),
+    "one character": ("A", True),
+    "documented example": ("Acme's orders, repairs, stock and ads", True),
+    "120 ASCII": ("x" * 120, True),
+    "120 quotes": ('"' * 120, True),
+    "40 CJK": ("\u754c" * 40, True),
+    "20 emoji": ("\U0001f4ca" * 20, True),
+    "21 emoji": ("\U0001f4ca" * 21, False),
+    "41 CJK": ("\u754c" * 41, False),
+    "120 CJK": ("\u754c" * 120, False),
+    "120 emoji": ("\U0001f4ca" * 120, False),
+    "121 ASCII": ("x" * 121, False),
+}
+
+
+def _worst_case_tools_list(version: str, covers: str) -> Reply:
+    """tools/list for the largest Acme profile: questions, the app's global entry point, email identity everywhere."""
+    cfg = salted(ACME, requester_identity="email", mcp_app_global_entrypoint=True)
+    cfg = replace(cfg, feedback=replace(cfg.feedback, requester_identity="email"), covers=covers)
+    with gateway(cfg) as gw:
+        return Wire(gw.client, version).send("tools/list")
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+@pytest.mark.parametrize("name", list(COVERS_MATRIX))
+def test_tools_list_fits_its_budget_with_every_covers_the_config_accepts(version, name):
+    covers, accepted = COVERS_MATRIX[name]
+    try:
+        normalize_covers(covers)
+    except ValueError as exc:
+        assert not accepted, exc
+        assert f"{MAX_COVERS_CHARS} characters" in str(exc) or f"{MAX_COVERS_JSON_BYTES} bytes" in str(exc)
+        return
+    reply = _worst_case_tools_list(version, covers)
+    assert [tool["name"] for tool in reply.message["result"]["tools"]] == list(ALL_TOOLS)
+    raw, result = len(reply.raw), result_bytes(reply.message["result"])
+    assert raw <= TOOLS_LIST_BUDGET and result <= TOOLS_LIST_BUDGET, (name, raw, result)
+    # Three copies of the prefix, each at most the escaped cap plus `. ` and the guidance: any accepted value fits.
+    unset = len(_worst_case_tools_list(version, "").raw)
+    assert raw - unset <= 3 * (MAX_COVERS_JSON_BYTES + len(". ") + len(COVERS_GUIDANCE) + len(" ")), (name, raw, unset)
+    assert unset + 3 * (MAX_COVERS_JSON_BYTES + len(". ") + len(COVERS_GUIDANCE) + len(" ")) <= TOOLS_LIST_BUDGET - 500
+    assert accepted, f"{name} is accepted; the matrix says it should be refused"
+
+
+# The longest `server.name` and `server.covers` the config accepts: 240 escaped bytes each. 120 quotes also take 240
+# bytes as UTF-8, so they are the worst on both wires; 2026-07-28 stamps the name on the result too.
+LONGEST = '"' * 120
+OPEN_GAP = GapEntry(id="gift-wrap", status="open", tables=("curated_mart.orders_daily",))
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+@pytest.mark.parametrize("gaps", [(), (OPEN_GAP,)], ids=["shipped", "shipped and gaps"])
+def test_tools_list_fits_its_budget_with_the_longest_name_and_covers_the_config_accepts(version, gaps):
+    cfg = salted(ACME, requester_identity="email", mcp_app_global_entrypoint=True)
+    cfg = replace(
+        cfg, feedback=replace(cfg.feedback, requester_identity="email"), covers=LONGEST, server_name=LONGEST, gaps=gaps,
+    )
+    assert cfg.shipped and cfg.questions and escaped_json_bytes(LONGEST) == MAX_SERVER_NAME_JSON_BYTES
+    with gateway(cfg) as gw:
+        reply = Wire(gw.client, version).send("tools/list")
+    result = reply.message["result"]
+    assert [tool["name"] for tool in result["tools"]] == list(ALL_TOOLS)
+    if version == MODERN:
+        assert result["_meta"][SERVER_INFO_META_KEY]["name"] == LONGEST
+    raw, size = len(reply.raw), result_bytes(result)
+    assert raw <= TOOLS_LIST_BUDGET - 500 and size <= TOOLS_LIST_BUDGET - 500, (raw, size)
+    for name in ('"' * 121, "x" * 241, "\u754c" * 41, "\U0001f4ca" * 21, None):
+        with pytest.raises(ValueError, match=r"`server\.name` must be"):
+            replace(cfg, server_name=name)
 
 
 @pytest.mark.parametrize("version", VERSIONS)

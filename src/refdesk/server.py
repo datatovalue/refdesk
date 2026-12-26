@@ -179,7 +179,7 @@ from refdesk.questions import (
     served_tables,
     within_resolved_window,
 )
-from refdesk.semantic import MAX_LOOKUP_QUERY_CHARS, SemanticEngine
+from refdesk.semantic import MAX_LOOKUP_QUERY_CHARS, SemanticEngine, format_covers_prefix
 from refdesk.shipped import ShippedEntry, entry_table_key, entry_visible, render_entry_summary, visible_entries
 from refdesk.telemetry import (
     RequestLog,
@@ -425,6 +425,7 @@ _ISO_DATE = re.compile(ISO_DATE_PATTERN)
 # are fitted: every caller's own fields can only add bytes to what the shared rows were fitted against.
 _CALLER_FIELDS = ("pinned", "stale", "served_from", "cached_at_utc", "cache_hit", "bytes_billed")
 MAX_LOGGED_NAME_CHARS = 256         # telemetry.v1 maxLength of `table`, `denied_resource` and referenced names
+_MAX_TIED_CONCEPTS = 10             # concept IDs a tie names
 # Anything shaped like an email address (`local@domain`, whatever the characters): `gateway_context` returns
 # operator-chosen labels (a static key named after a person, a Google group) but never an address.
 _EMAIL_SHAPED = re.compile(r"[^\s@]@[^\s@]")
@@ -784,21 +785,27 @@ def _fitting_gaps(
 
 
 def _catalog_page_builder(
-    listing: dict[str, Any], *, stamp_reserve: int,
+    listing: dict[str, Any], *, stamp_reserve: int, view_metadata_note: str | None = None,
 ) -> Callable[[list[dict[str, Any]], str | None], dict[str, Any]]:
     """`page`'s builder for `list_tables`. After the resume offset is known (`prepare`), each page fits the longest
     leading run of the listing's `known_gaps` beside that page's actual first table and the longest cursor, and reuses
     that run for both empty sizing probes and the final payload so every remaining table that fits stays on the page.
+    When any table on the page is a view, `view_metadata_note` is emitted once at the top level (`metadata_note`).
     The listing revision covers the full gap list, so a cursor stays valid when pages show different runs."""
     gaps = listing.get("known_gaps") or []
     questions = listing.get("open_questions")
     base = {name: value for name, value in listing.items() if name not in ("known_gaps", "open_questions")}
     page_extras: dict[str, Any] | None = None
 
+    def with_view_note(tables: Sequence[dict[str, Any]]) -> dict[str, Any]:
+        if view_metadata_note and any(entry.get("physical_type") == "view" for entry in tables):
+            return {**base, "metadata_note": view_metadata_note}
+        return base
+
     def extras(first_table: list[dict[str, Any]]) -> dict[str, Any]:
         """The open-questions pointer and known gaps that fit beside `first_table`: as many question items as fit
         first (never fewer than none), then the longest run of gaps beside them."""
-        probe = {**base, "tables": first_table, "next_cursor": "x" * CURSOR_MAX_CHARS}
+        probe = {**with_view_note(first_table), "tables": first_table, "next_cursor": "x" * CURSOR_MAX_CHARS}
         fitted: dict[str, Any] = {}
         if questions:
             for count in range(len(questions["items"]), 0, -1):
@@ -817,7 +824,7 @@ def _catalog_page_builder(
 
     def build(tables: list[dict[str, Any]], next_cursor: str | None) -> dict[str, Any]:
         fitted = page_extras if page_extras is not None else extras(tables[:1])
-        return _with_cursor({**base, "tables": tables, **fitted}, next_cursor)
+        return _with_cursor({**with_view_note(tables), "tables": tables, **fitted}, next_cursor)
 
     build.prepare = prepare  # type: ignore[attr-defined]
     return build
@@ -861,7 +868,8 @@ KNOWN_GAPS_DESCRIPTION = (
 
 class ListTablesOutput(_Output):
     estate_notes: str
-    tables: list[dict[str, Any]]
+    metadata_note: str | None = None
+    tables: list[dict[str, Any]] = Field(description="A field left out is empty, false, the default or unknown.")
     whats_new: list[dict[str, Any]] | None = None
     known_gaps: list[dict[str, Any]] | None = Field(default=None, description=KNOWN_GAPS_DESCRIPTION)
     open_questions: dict[str, Any] | None = Field(default=None, description="Questions the data team asks you.")
@@ -893,7 +901,7 @@ class DescribeTableOutput(_Output):
 
 
 class ListMetricsOutput(_Output):
-    metrics: list[dict[str, Any]]
+    metrics: list[dict[str, Any]] = Field(description="A field left out is empty, false or the same as `name`.")
     next_cursor: str | None = None
 
 
@@ -911,7 +919,7 @@ class GetMetricOutput(_Output):
     concept: dict[str, Any] | None  # null for a metric linked to no concept
     ambiguous: bool
     other_matches: list[str]
-    clarification: str | None = None  # only when several metrics match equally well
+    clarification: str | None = None  # only for a tie, or when the question holds a word the matched name does not
     executable: bool | None = None    # only true, and only when run_metric would run it for this caller
     date_field: str | None = None     # with `executable`: the DATE column its start_date..end_date bound
     dimensions: list[str] | None = None  # with `executable`: what this caller may filter and group it by
@@ -994,6 +1002,7 @@ class RunMetricOutput(_Output):
     )
     note: str | None = None
     hint: str | None = None
+    sql: str | None = None
     job_id: str
     bytes_scanned: int
     bytes_billed: int
@@ -1423,7 +1432,11 @@ class GatewayRuntime:
     def list_tables(self) -> dict[str, Any]:
         """The whole catalog for this caller, every entry read: the MCP tool pages `table_catalog` instead."""
         listing, entries = self.table_catalog()
-        return {**listing, "tables": list(entries)}
+        tables = list(entries)
+        result = {**listing, "tables": tables}
+        if any(entry.get("physical_type") == "view" for entry in tables):
+            result["metadata_note"] = self._view_metadata_note()
+        return result
 
     def table_catalog(self) -> tuple[dict[str, Any], _LazyEntries]:
         """The `list_tables` listing for this caller (its `tables` still empty) and its entries in order.
@@ -1471,7 +1484,8 @@ class GatewayRuntime:
                 "rows_returned": len(builders),
             }
         )
-        # claude.ai ignores server.instructions for custom connectors, so estate notes travel here.
+        # claude.ai ignores server.instructions for custom connectors, so estate notes travel here. Sent even when empty:
+        # the output schema requires them, also the 0.5.0 one a client may still hold.
         listing: dict[str, Any] = {"estate_notes": self.config.instructions_extra.strip(), "tables": []}
         whats_new = self._whats_new(groups)
         if whats_new:
@@ -1490,23 +1504,29 @@ class GatewayRuntime:
         is_view = spec.physical_type == "view" or bool(live.get("is_view"))
         strict = self.config.strict_flat_schema
         partition, _ = self._visible_layout(spec, live, self._strict_served(spec, groups, live) if strict else set())
-        entry = {
-            "table": spec.short_name,
-            "fq_name": spec.fq_name,
-            "dataset_id": spec.dataset_id,
-            "physical_type": spec.physical_type,
-            # Reviewed text only: a declared table's live BigQuery description is never served, even when empty here.
-            "description": spec.description[:400],
-            "instructions": spec.instructions[:400],
-            "owner": spec.owner,
-            "freshness_sla": spec.freshness,
-            "partition_field": partition,
-            "require_partition_filter": spec.require_partition_filter or bool(live.get("require_partition_filter")),
-            "rows": None if is_view else live.get("rows"),
-            "last_refreshed_utc": None if is_view else live.get("last_refreshed_utc"),
-        }
+        entry: dict[str, Any] = {"table": spec.short_name, "fq_name": spec.fq_name}
+        if spec.dataset_id and spec.dataset_id != spec.short_name:
+            entry["dataset_id"] = spec.dataset_id
         if is_view:
-            entry["metadata_note"] = self._view_metadata_note()
+            entry["physical_type"] = "view"
+        # Reviewed text only: a declared table's live BigQuery description is never served, even when empty here.
+        if description := spec.description[:400]:
+            entry["description"] = description
+        if instructions := spec.instructions[:400]:
+            entry["instructions"] = instructions
+        if spec.owner:
+            entry["owner"] = spec.owner
+        if spec.freshness:
+            entry["freshness_sla"] = spec.freshness
+        if partition:
+            entry["partition_field"] = partition
+        if spec.require_partition_filter or bool(live.get("require_partition_filter")):
+            entry["require_partition_filter"] = True
+        if not is_view:
+            if (rows := live.get("rows")) is not None:
+                entry["rows"] = rows
+            if (refreshed := live.get("last_refreshed_utc")) is not None:
+                entry["last_refreshed_utc"] = refreshed
         return entry
 
     def _discovered_catalog_entry(self, spec: TableSpec) -> dict[str, Any]:
@@ -1514,17 +1534,23 @@ class GatewayRuntime:
             live = self._live_table_meta(spec.fq_name) or {}
         except Exception:  # a discovered table whose metadata read fails is still listed, as discovery always did
             live = {}
-        entry = {
-            "table": spec.short_name,
-            "fq_name": spec.fq_name,
-            "dataset_id": spec.dataset_id,
-            "physical_type": "table",
-            "description": (live.get("bq_description") or "")[:400],
-            "rows": live.get("rows"),
-            "last_refreshed_utc": live.get("last_refreshed_utc"),
-        }
-        if live.get("is_view"):
-            entry["metadata_note"] = self._view_metadata_note()
+        is_view = bool(live.get("is_view"))
+        entry: dict[str, Any] = {"table": spec.short_name, "fq_name": spec.fq_name}
+        if spec.dataset_id and spec.dataset_id != spec.short_name:
+            entry["dataset_id"] = spec.dataset_id
+        if is_view:
+            entry["physical_type"] = "view"
+        if description := (live.get("bq_description") or "")[:400]:
+            entry["description"] = description
+        if partition := self._visible_layout(spec, live, set())[0]:
+            entry["partition_field"] = partition
+        if live.get("require_partition_filter"):
+            entry["require_partition_filter"] = True
+        if not is_view:
+            if (rows := live.get("rows")) is not None:
+                entry["rows"] = rows
+            if (refreshed := live.get("last_refreshed_utc")) is not None:
+                entry["last_refreshed_utc"] = refreshed
         return entry
 
     def _empty_catalog_hint(self, discovery_failed: bool) -> str:
@@ -1813,8 +1839,16 @@ class GatewayRuntime:
             }
         )
         if detail is None:
+            candidates = self.semantic.nearest_metric_candidates(query, actor_groups=groups)
+            candidate_note = ""
+            if candidates:
+                listed = ", ".join(
+                    f"`{m.name}` ({m.display_name[:60]})" if m.display_name and m.display_name != m.name else f"`{m.name}`"
+                    for m in candidates
+                )
+                candidate_note = f" Closest defined metrics (not matches — do not use without confirming): {listed}."
             raise ToolError(
-                f"No canonical metric found matching `{query}`. Call `list_metrics` to see defined KPIs"
+                f"No canonical metric found matching `{query}`.{candidate_note} Call `list_metrics` to see defined KPIs"
                 + (
                     "; if the user wants this KPI standardized, you may optionally offer "
                     "`report_feedback(kind='missing_metric', stuck_metric=..., related_tables=[its source tables])` after "
@@ -1853,6 +1887,19 @@ class GatewayRuntime:
             f"Tell the user{self._access_request_offer()}"
         )
 
+    def concept_tie(self, query: str, groups: tuple[str, ...]) -> str | None:
+        """If `query` names several concepts these groups may see exactly and equally well (`tied_concepts`): a message
+        naming them, so the caller asks again by one exact ID instead of getting one of them by chance."""
+        tied = self.semantic.tied_concepts(query, groups)
+        if not tied:
+            return None
+        listed = ", ".join(f"`{c.concept_id}`" for c in tied[:_MAX_TIED_CONCEPTS])
+        more = f" (+{len(tied) - _MAX_TIED_CONCEPTS} more)" if len(tied) > _MAX_TIED_CONCEPTS else ""
+        return (
+            f"`{(query or '')[:160]}` names several business concepts equally: {listed}{more}. Ask the user which one "
+            "they mean, then look it up by its exact ID."
+        )
+
     def get_concept(self, query: str) -> dict[str, Any]:
         groups = self._groups()
         concept = self.semantic.get_concept(query, actor_groups=groups)
@@ -1869,7 +1916,20 @@ class GatewayRuntime:
             }
         )
         if concept is None:
-            raise ToolError(f"No business concept found matching `{query}`.")
+            if tie := self.concept_tie(query, groups):
+                raise ToolError(tie)
+            visible = self.semantic.visible_concepts(groups)
+            if not visible:
+                raise ToolError(f"No business concept found matching `{query}`.")
+            limit = 20
+            shown = [
+                (c.title[:60] or c.concept_id[:60])
+                for c in visible[:limit]
+            ]
+            more = f" (+{len(visible) - limit} more)" if len(visible) > limit else ""
+            raise ToolError(
+                f"No business concept found matching `{query}`. Available concepts: {', '.join(shown)}{more}."
+            )
         return {
             "concept_id": concept.concept_id,
             "title": concept.title,
@@ -2651,7 +2711,15 @@ class GatewayRuntime:
         plain = compiled.query(start, end, request, include_masks=False)[0] if masks else sql
         if len(sql) > self.config.limits.max_sql_chars:
             sql, masks = plain, ()
+        display_sql = compiled.display_sql(start, end, request)
         head = {**head, **({"filters": echoed} if echoed else {})}
+
+        def attach_sql(candidate: dict[str, Any]) -> dict[str, Any]:
+            """Attach readable executed SQL only when it fits within MAX_RESULT_BYTES; dropped first on size cap."""
+            with_sql = {**candidate, "sql": display_sql}
+            if estimate_tool_result_bytes(with_sql, stamp_reserve=self.stamp_reserve) <= MAX_RESULT_BYTES:
+                return with_sql
+            return candidate
 
         def job_fields(response: dict[str, Any]) -> dict[str, Any]:
             """The job's fields, after the result in both shapes."""
@@ -2684,12 +2752,13 @@ class GatewayRuntime:
                 }
 
             if matched == 0:
-                return result({"note": METRIC_NO_MATCH_NOTE} if echoed else {})
-            # Rows matched: name each multi-value filter's values that none of them held, as fully as fits.
+                return attach_sql(result({"note": METRIC_NO_MATCH_NOTE} if echoed else {}))
+            # Rows matched: name each multi-value filter's values that none of them held, as fully as fits; `sql` is
+            # attached afterwards so it is dropped before any unmatched-value diagnostic.
             for extra in _unmatched_fields(unmatched) if (unmatched := _unmatched_filter_values(masks, folded)) else ():
                 if estimate_tool_result_bytes(result(extra), stamp_reserve=self.stamp_reserve) <= MAX_RESULT_BYTES:
-                    return result(extra)
-            return result({})
+                    return attach_sql(result(extra))
+            return attach_sql(result({}))
 
         def grouped(response: dict[str, Any], folded: dict[str, int] | None) -> dict[str, Any]:
             # Each group's value as the scalar shape writes it: NaN and infinities as text, never JSON null.
@@ -2718,6 +2787,12 @@ class GatewayRuntime:
                     {**out, **extra}, self.stamp_reserve, _METRIC_ROWS_ADVICE, RUN_METRIC_GROUPED_OVERSIZE_HINT,
                 )
 
+            def finalize(candidate: dict[str, Any]) -> dict[str, Any]:
+                # Drop `sql` first whenever rows had to be cut for size, or if adding `sql` would overflow 64 KiB.
+                if candidate.get("truncated_reason") == "response_size_cap":
+                    return candidate
+                return attach_sql(candidate)
+
             # Only every group tells which values matched no row: a value missing from a cut result may be in a group
             # that was cut. The values are kept only in a result that still holds every group; the note alone may
             # cost a group, since it is true of all of them.
@@ -2726,14 +2801,14 @@ class GatewayRuntime:
                 try:
                     result = fitted(listed)
                     if not result["truncated"]:
-                        return result
+                        return finalize(result)
                 except ResponseTooLarge:
                     pass
                 try:
-                    return fitted(lead)
+                    return finalize(fitted(lead))
                 except ResponseTooLarge:
                     pass
-            return fitted({})
+            return finalize(fitted({}))
 
         limits = {
             "deadline_monotonic": deadline_monotonic, "byte_allowance": byte_allowance, "question_id": question_id,
@@ -3451,7 +3526,16 @@ def create_mcp_server(config: GatewayConfig, bq_client: Any | None = None, *, cu
         except PageTooLarge:
             return error_result(oversize_text(OVERSIZE_HINTS.get(tool)))
     # claude.ai ignores server.instructions for custom connectors, so each description carries its tool's workflow.
-    # Descriptions stay one line under 250 characters; argument guidance lives in each field's description.
+    # Built-in descriptions stay one line under 250 characters; argument guidance lives in each field's description.
+    # When `server.covers` is set (at most `MAX_COVERS_CHARS` characters and `MAX_COVERS_JSON_BYTES` escaped bytes, which
+    # bounds its three copies in tools/list), its one-line prefix + fixed guidance is prepended to the three entry-point
+    # tools (`list_tables`, `list_metrics`, `get_metric`) on top of that 250-char built-in budget so workflow
+    # instructions stay intact. When unset, nothing changes byte for byte.
+    covers_prefix = format_covers_prefix(config.covers)
+
+    def with_covers(description: str) -> str:
+        return f"{covers_prefix} {description}" if covers_prefix else description
+
     limits = config.limits
     feedback_kinds = tuple(kind for kind in config.feedback.allowed_kinds if kind in FeedbackConfig.allowed_kinds)
     if config.feedback.enabled and not feedback_kinds:
@@ -3460,7 +3544,7 @@ def create_mcp_server(config: GatewayConfig, bq_client: Any | None = None, *, cu
     @mcp.tool(
         title="List tables",
         annotations=_tool_annotations(read_only=True),
-        description=(
+        description=with_covers(
             "List the tables this caller may query, with descriptions, freshness and estate notes. Start here; call "
             "describe_table before writing SQL."
             + (
@@ -3482,7 +3566,7 @@ def create_mcp_server(config: GatewayConfig, bq_client: Any | None = None, *, cu
             header = {name: value for name, value in listing.items() if name != "tables"}
             return (  # keyed by the exact name: `curated.Orders` and `curated.orders` are two tables
                 entries, entries.keys, listing_revision([visible, header]),
-                _catalog_page_builder(listing, stamp_reserve=reserve),
+                _catalog_page_builder(listing, stamp_reserve=reserve, view_metadata_note=rt._view_metadata_note()),
             )
 
         return listing_page("list_tables", cursor, {}, discover)
@@ -3534,7 +3618,7 @@ def create_mcp_server(config: GatewayConfig, bq_client: Any | None = None, *, cu
     @mcp.tool(
         title="List metrics",
         annotations=_tool_annotations(read_only=True),
-        description=(
+        description=with_covers(
             "List the governed metrics this caller may use, with names, synonyms and source tables. Returns no SQL: "
             "call get_metric for the formula before calculating."
         ),
@@ -3555,7 +3639,7 @@ def create_mcp_server(config: GatewayConfig, bq_client: Any | None = None, *, cu
     @mcp.tool(
         title="Get metric definition",
         annotations=_tool_annotations(read_only=True),
-        description=(
+        description=with_covers(
             "Resolve a metric name or synonym to its canonical SQL, source tables and caveats. Use that SQL as given. "
             "If the match is ambiguous, ask the user to choose."
         ),
@@ -3892,9 +3976,12 @@ def create_mcp_server(config: GatewayConfig, bq_client: Any | None = None, *, cu
         detail = rt.semantic.get_metric_detail(name, actor_groups=rt._groups())
         if not detail:
             return f"Metric `{name}` not found."
+        others = ", ".join(f"`{metric_id}`" for metric_id in detail["other_matches"])
         return (
             f"# {detail['display_name']} (`{detail['metric_id']}`)\n\n"
-            f"{detail['description']}\n\n"
+            + (f"> {detail['clarification']}\n\n" if detail.get("clarification") else "")
+            + (f"`other_matches`: {others}\n\n" if detail["ambiguous"] and others else "")
+            + f"{detail['description']}\n\n"
             f"## Canonical SQL\n```sql\n{detail['canonical_sql']}\n```\n\n"
             f"Source tables: {', '.join(detail['source_tables'])}\n"
             f"Caveats: {detail['caveats'] or 'None'}\n"
@@ -3906,6 +3993,8 @@ def create_mcp_server(config: GatewayConfig, bq_client: Any | None = None, *, cu
         concept = rt.semantic.get_concept(name, actor_groups=groups)
         if concept is None and (denial := rt.concept_denial(name, groups)):
             raise ResourceError(denial)  # an anticipated failure: the client gets this message, not a crash
+        if concept is None and (tie := rt.concept_tie(name, groups)):
+            return tie
         return concept.body_markdown if concept else f"Concept `{name}` not found."
 
     if "run_query" in configured:

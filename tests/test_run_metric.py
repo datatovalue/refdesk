@@ -250,7 +250,7 @@ def test_new_fields_are_trailing_with_defaults_so_positional_construction_keeps_
     names = [f.name for f in dataclasses.fields(GatewayConfig)]
     tail = [
         "disable_run_query", "strict_flat_schema", "project_map", "allow_invalid_metrics", "gaps", "questions_config",
-        "questions",
+        "questions", "covers",
     ]
     assert names[names.index("disable_run_query"):] == tail
     old = [getattr(estate, f.name) for f in dataclasses.fields(GatewayConfig)[:names.index("disable_run_query")]]

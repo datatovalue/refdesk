@@ -119,7 +119,7 @@ def test_a_declared_table_never_serves_a_live_description_even_when_its_own_is_e
 
     listing = _as(rt.list_tables)
     entry = next(t for t in listing["tables"] if t["table"] == orders)
-    assert entry["description"] == ""
+    assert "description" not in entry
     described = _as(rt.describe_table, orders)
     assert described["description"] == ""
     assert described["columns"] and {c["description"] for c in described["columns"]} == {""}
@@ -147,7 +147,7 @@ def test_a_declared_table_without_a_column_contract_lists_live_columns_without_t
     assert [(c["name"], c["type"], c["description"]) for c in described["columns"]] == [
         ("event_id", "STRING", ""), ("event_ts", "TIMESTAMP", "")]
     entry = next(t for t in _as(rt.list_tables)["tables"] if t["table"] == "curated.raw_events")
-    assert entry["description"] == ""
+    assert "description" not in entry
     assert HOSTILE not in json.dumps(described) + json.dumps(entry)
     # Another spelling of the declared name is the same declared table: no live description either.
     assert HOSTILE not in json.dumps(_as(rt.describe_table, "acme-dwh.curated.raw_events"))

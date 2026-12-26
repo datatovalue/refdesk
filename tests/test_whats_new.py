@@ -114,9 +114,10 @@ def test_absent_shipped_yaml_leaves_list_tables_and_its_description_unchanged(fr
     cfg = load_gateway_config(tmp_path / "estate" / "gateway.yaml")
     assert cfg.shipped == ()
     with _caller(groups=MARKETING):
-        # open_questions is the example's open question (questions.yaml), not a shipped change
+        # open_questions is the example's open question (questions.yaml), not a shipped change;
+        # metadata_note is emitted once at the top level because the example includes a view.
         assert set(GatewayRuntime(cfg, bq_client=FakeBQClient()).list_tables()) == {
-            "estate_notes", "tables", "open_questions",
+            "estate_notes", "metadata_note", "tables", "open_questions",
         }
     mcp, _ = create_mcp_server(cfg, bq_client=FakeBQClient())
     description = {t.name: t.description for t in mcp._tool_manager.list_tools()}["list_tables"]
@@ -806,7 +807,8 @@ def _gateway(root: Path, *, whats_new: bool, shipped: bool) -> Path:
 def test_inspect_warns_when_whats_new_has_no_shipped_yaml(tmp_path, capsys, whats_new, shipped, warned):
     payload, err = _inspect(_gateway(tmp_path / "estate", whats_new=whats_new, shipped=shipped), capsys)
     assert payload["warnings"] == ([MISSING_SHIPPED] if warned else [])
-    assert err == (f"Warning: {MISSING_SHIPPED}\n" if warned else "")
+    warning_lines = [line for line in err.splitlines() if line.startswith("Warning:")]
+    assert warning_lines == ([f"Warning: {MISSING_SHIPPED}"] if warned else [])
 
 
 def test_inspect_looks_for_shipped_yaml_where_the_gateway_loads_it(tmp_path, capsys):
@@ -815,13 +817,14 @@ def test_inspect_looks_for_shipped_yaml_where_the_gateway_loads_it(tmp_path, cap
     (tmp_path / "link").mkdir()
     (tmp_path / "link" / "gateway.yaml").symlink_to(real)
     payload, err = _inspect(tmp_path / "link" / "gateway.yaml", capsys)
-    assert payload["warnings"] == [] and err == ""
+    assert payload["warnings"] == [] and not [line for line in err.splitlines() if line.startswith("Warning:")]
     assert load_gateway_config(tmp_path / "link" / "gateway.yaml").shipped
 
     (real.parent / "shipped.yaml").rename(tmp_path / "link" / "shipped.yaml")  # beside the link only: never read
     assert load_gateway_config(tmp_path / "link" / "gateway.yaml").shipped == ()
     payload, err = _inspect(tmp_path / "link" / "gateway.yaml", capsys)
-    assert payload["warnings"] == [MISSING_SHIPPED] and err == f"Warning: {MISSING_SHIPPED}\n"
+    assert payload["warnings"] == [MISSING_SHIPPED]
+    assert [line for line in err.splitlines() if line.startswith("Warning:")] == [f"Warning: {MISSING_SHIPPED}"]
 
 
 def test_the_warning_names_the_config_file_inspect_was_given(tmp_path, capsys):
@@ -829,7 +832,8 @@ def test_the_warning_names_the_config_file_inspect_was_given(tmp_path, capsys):
     prod = gateway.rename(gateway.with_name("prod.yaml"))
     payload, err = _inspect(prod, capsys)
     expected = MISSING_SHIPPED.replace("in gateway.yaml", "in prod.yaml")
-    assert payload["warnings"] == [expected] and err == f"Warning: {expected}\n"
+    assert payload["warnings"] == [expected]
+    assert [line for line in err.splitlines() if line.startswith("Warning:")] == [f"Warning: {expected}"]
 
 
 @pytest.mark.parametrize(("whats_new", "shipped", "facts"), [
@@ -894,4 +898,4 @@ def test_inspect_warns_from_the_load_it_reports_never_a_second_read(tmp_path, ca
 def test_the_bundled_example_inspects_without_warnings(capsys):
     payload, err = _inspect(ACME / "gateway.yaml", capsys)
     assert (ACME / "shipped.yaml").exists() and "whats_new" in yaml.safe_load((ACME / "gateway.yaml").read_text())
-    assert payload["warnings"] == [] and err == ""
+    assert payload["warnings"] == [] and not [line for line in err.splitlines() if line.startswith("Warning:")]

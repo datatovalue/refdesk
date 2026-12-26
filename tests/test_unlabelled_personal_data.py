@@ -493,7 +493,7 @@ def test_no_catalog_or_skill_names_an_unlabelled_partition_or_clustering_column(
     listed = _as(PRIVACY, rt.list_tables)
     described = _as(PRIVACY, rt.describe_table, "orders_daily")
     (entry,) = [t for t in listed["tables"] if t["fq_name"] == STANDALONE_ORDERS]
-    assert entry["partition_field"] is None and described["partitioned_by"] is None
+    assert "partition_field" not in entry and described["partitioned_by"] is None
     assert described["clustered_by"] == ["order_date"]
     engine = SemanticEngine(config, PolicyEngine(config))
     keys = json.dumps({"exempt": {"key": "test-key-unlabelled-layout-0123", "groups": list(PRIVACY)}})
