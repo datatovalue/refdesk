@@ -200,7 +200,12 @@ npx wrangler@4.174.0 deploy
 ```
 
 `wrangler.jsonc` serves the Worker on its custom domain only (`workers_dev` and
-`preview_urls` are off), because tokens are bound to `REFDESK_AUDIENCE`.
+`preview_urls` are off), because tokens are bound to `REFDESK_AUDIENCE`. Because the
+Worker binds a Durable Object (`REFRESH_COORDINATOR`), the Cloudflare account still
+needs a `workers.dev` subdomain enabled or `wrangler deploy` fails with error `10063`;
+`workers_dev` can stay `false` for this Worker itself. Wrangler also remembers the
+account from an earlier deploy, so after moving to another Cloudflare account set
+`account_id` in `wrangler.jsonc` or pass `CLOUDFLARE_ACCOUNT_ID`.
 
 ## Token lifetimes and refresh
 
