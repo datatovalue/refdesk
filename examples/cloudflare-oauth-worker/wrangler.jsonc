@@ -8,11 +8,31 @@
   // Tokens are bound to REFDESK_AUDIENCE, so serve only the custom domain.
   "workers_dev": false,
   "preview_urls": false,
+  // Persist explicit Worker console logs (structured oauth_error codes) without invocation logs, so callback query
+  // strings (`code`, `state`) are not recorded in Cloudflare Logs.
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "invocation_logs": false
+    }
+  },
   "routes": [
     { "pattern": "mcp.acme.example", "custom_domain": true }
   ],
   "kv_namespaces": [
     { "binding": "OAUTH_KV", "id": "REPLACE_WITH_ACME_OAUTH_KV_ID" }
+  ],
+  // Per-grant Durable Object (SQLite-backed, supported on the Workers Free plan) that serializes refresh rotation,
+  // returns the same rotated token pair to concurrent/retried refreshes for 30 seconds, lets lost responses retry
+  // cleanly, and revokes on reuse of a token retired once its successor was presented.
+  "durable_objects": {
+    "bindings": [
+      { "name": "REFRESH_COORDINATOR", "class_name": "RefreshCoordinator" }
+    ]
+  },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["RefreshCoordinator"] }
   ],
   // Secrets (wrangler secret put): OIDC_CLIENT_SECRET, REFDESK_SIGNING_PRIVATE_JWK.
   // For Microsoft Entra ID: IDP_PROVIDER "entra", ENTRA_TENANT_ID "<tenant GUID>", no GOOGLE_ALLOWED_HD,

@@ -8,6 +8,22 @@ Source completeness warnings alongside query and metric figures (`source_status`
 - **`server.covers` prefix moved to `list_tables` only.** `server.covers` remains in `server.instructions`, `list_tables`, `refdesk export-skill`, and served MCP skills, removing duplicate copies from `list_metrics` and `get_metric` to preserve wire-budget headroom under 30,000 bytes.
 - **Clients must refresh `tools/list` after upgrading.** Output schemas are closed, so the new optional `source_status` field on `run_query` and `run_metric` fails validation in clients that validate results against 0.6.0 schemas until `tools/list` is re-read.
 
+## 0.6.1
+
+Fix concurrent OAuth refresh-token races in the Cloudflare OAuth 2.1 Worker example and add structured refusal logging (#49).
+
+- **Serialized OAuth refresh and revocation (`RefreshCoordinator` Durable Object).** Concurrent `grant_type=refresh_token` requests for the same grant now queue inside a per-grant Durable Object instead of racing against `@cloudflare/workers-oauth-provider`'s single-step `previousRefreshTokenId` rotation window. The first holder rotates the token once and caches the identical token pair in memory for 30 seconds (with a keep-alive timer preventing idle Durable Object hibernation from cutting the window short) so concurrent callers receive the same token pair without invalidating the grant, while a lost answer still retries cleanly after the grace window. RFC 7009 revocations are serialized through the same coordinator; revoking an older access token preserves a newer cached refresh reply, and `private_key_jwt` clients reuse the same replay guard.
+- **Structured refusal telemetry and error classification.** Refused token refreshes and coordinator/KV failures emit structured JSON logs with explicit reason codes (`kv_unavailable` vs `coordinator_unavailable`, preserving `429` responses to the provider) and no tokens, cookies, or emails; `wrangler.jsonc` keeps `observability.logs.invocation_logs: false` by default.
+- **Upgrading the Cloudflare OAuth Worker.** Existing installs deploying the `examples/cloudflare-oauth-worker/` Worker must add the `REFRESH_COORDINATOR` Durable Object binding and `v1` SQLite migration (`new_sqlite_classes: ["RefreshCoordinator"]`) shown in `examples/cloudflare-oauth-worker/wrangler.jsonc` and `examples/cloudflare-oauth-worker/README.md`. No changes to the Python gateway or Terraform stack are required.
+
+Install it from PyPI:
+
+```sh
+uv tool install refdesk==0.6.1
+# or
+pip install refdesk==0.6.1
+```
+
 ## 0.6.0
 
 Smarter metric and concept matching with partial-match `clarification`, readable executed SQL in `run_metric`, optional `server.covers` estate summary for unprompted tool discovery, smaller catalogue listings, and strict `synonyms`/`tags` loading (#47).
