@@ -334,12 +334,15 @@ class ByteAllowance:
 
     @staticmethod
     def _job_charge(job: Any, job_cap: int) -> int:
-        done = job is not None and getattr(job, "state", None) == "DONE"
-        billed = getattr(job, "total_bytes_billed", None) if done else None
-        if billed is not None:
-            return int(billed)
-        if done and getattr(job, "cache_hit", None) is True:
-            return 0
+        try:
+            done = job is not None and getattr(job, "state", None) == "DONE"
+            billed = getattr(job, "total_bytes_billed", None) if done else None
+            if billed is not None and type(billed) is not bool:
+                return max(0, int(billed))
+            if done and getattr(job, "cache_hit", None) is True:
+                return 0
+        except Exception:
+            pass
         return job_cap
 
     def charge_job(self, job: Any, job_cap: int) -> None:
@@ -391,7 +394,10 @@ def _cancel_in_background(job: Any) -> None:
         except Exception:
             pass
 
-    threading.Thread(target=cancel, name="refdesk-cancel", daemon=True).start()
+    try:
+        threading.Thread(target=cancel, name="refdesk-cancel", daemon=True).start()
+    except Exception:
+        pass
 
 
 class AnswerReadsBusy(RuntimeError):
@@ -1370,8 +1376,8 @@ class GatewayRuntime:
 
     def _log(self, build, *, attach_context: bool = True) -> None:
         """Emit one telemetry event under this runtime's own `telemetry.enabled` setting, stamped with the
-        `question_id` of a get_question evidence query running on this thread."""
-        question_id = _current_question_id.get()
+        `question_id` of a get_question evidence query running on this thread when `attach_context=True`."""
+        question_id = _current_question_id.get() if attach_context else ""
         stamped = (lambda: {**build(), "question_id": question_id}) if question_id else build
         safe_log(stamped, enabled=self.config.telemetry.enabled, attach_context=attach_context)
 
@@ -3408,11 +3414,14 @@ class GatewayRuntime:
             except Exception as exc:
                 snapshot = SourceStatusSnapshot(status="unavailable", error_class="internal", reason=type(exc).__name__)
             finally:
-                if byte_allowance is not None and reserved_bytes > 0:
-                    if submitted:
-                        byte_allowance.settle_job(reserved_bytes, job)
-                    else:
-                        byte_allowance.refund(reserved_bytes)
+                try:
+                    if byte_allowance is not None and reserved_bytes > 0:
+                        if submitted:
+                            byte_allowance.settle_job(reserved_bytes, job)
+                        else:
+                            byte_allowance.refund(reserved_bytes)
+                except Exception:
+                    pass
                 try:
                     on_done(snapshot, job, max_bytes_billed)
                 finally:
@@ -3545,10 +3554,14 @@ class GatewayRuntime:
                 )
 
         if expired_flight is not None:
-            if expired_flight.abandon is not None:
-                expired_flight.abandon()
             timeout_snap = SourceStatusSnapshot(status="unavailable", error_class="timeout", reason="status_read_timeout")
-            self._retire_status_flight(expired_flight, timeout_snap, now_utc=now_utc)
+            try:
+                if expired_flight.abandon is not None:
+                    expired_flight.abandon()
+            except Exception:
+                pass
+            finally:
+                self._retire_status_flight(expired_flight, timeout_snap, now_utc=now_utc)
             return expired_flight.snapshot
 
         caller_wait_s = (
@@ -3592,12 +3605,16 @@ class GatewayRuntime:
             wait_s = min(caller_wait_s, max(0.0, flight.deadline - time.monotonic()))
             if not flight.done.wait(wait_s):
                 if time.monotonic() >= flight.deadline:
-                    if flight.abandon is not None:
-                        flight.abandon()
                     timeout_snap = SourceStatusSnapshot(
                         status="unavailable", error_class="timeout", reason="status_read_timeout",
                     )
-                    self._retire_status_flight(flight, timeout_snap, now_utc=now_utc)
+                    try:
+                        if flight.abandon is not None:
+                            flight.abandon()
+                    except Exception:
+                        pass
+                    finally:
+                        self._retire_status_flight(flight, timeout_snap, now_utc=now_utc)
                     return flight.snapshot
                 return SourceStatusSnapshot(status="unavailable", error_class="timeout", reason="status_flight_timeout")
             return flight.snapshot
@@ -3625,11 +3642,16 @@ class GatewayRuntime:
         _done, abandon = started
 
         def on_flight_deadline() -> None:
-            abandon()
             timeout_snap = SourceStatusSnapshot(status="unavailable", error_class="timeout", reason="status_read_timeout")
-            self._retire_status_flight(flight, timeout_snap, now_utc=now_utc)
+            try:
+                abandon()
+            except Exception:
+                pass
+            finally:
+                self._retire_status_flight(flight, timeout_snap, now_utc=now_utc)
 
         already_done = False
+        timer: threading.Timer | None = None
         with self._source_status_lock:
             if flight.done.is_set():
                 already_done = True
@@ -3639,20 +3661,42 @@ class GatewayRuntime:
                 timer = threading.Timer(remaining_s, on_flight_deadline)
                 timer.daemon = True
                 flight.timer = timer
-                timer.start()
         if already_done:
             if flight.snapshot.status == "unavailable":
+                try:
+                    abandon()
+                except Exception:
+                    pass
+            return flight.snapshot
+
+        assert timer is not None
+        try:
+            timer.start()
+        except Exception:
+            with self._source_status_lock:
+                if flight.timer is timer:
+                    flight.timer = None
+            err_snap = SourceStatusSnapshot(status="unavailable", error_class="internal", reason="timer_start_failed")
+            try:
                 abandon()
+            except Exception:
+                pass
+            finally:
+                self._retire_status_flight(flight, err_snap, cacheable=False, now_utc=now_utc)
             return flight.snapshot
 
         wait_s = min(caller_wait_s, max(0.0, flight.deadline - time.monotonic()))
         if not flight.done.wait(wait_s):
             if time.monotonic() >= flight.deadline:
-                abandon()
                 timeout_snap = SourceStatusSnapshot(
                     status="unavailable", error_class="timeout", reason="status_read_timeout",
                 )
-                self._retire_status_flight(flight, timeout_snap, now_utc=now_utc)
+                try:
+                    abandon()
+                except Exception:
+                    pass
+                finally:
+                    self._retire_status_flight(flight, timeout_snap, now_utc=now_utc)
                 return flight.snapshot
             return SourceStatusSnapshot(status="unavailable", error_class="timeout", reason="status_flight_timeout")
         return flight.snapshot

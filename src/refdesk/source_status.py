@@ -711,8 +711,8 @@ def evaluate_source_status(
     if is_stale:
         if unmapped_stale:
             stale_note = (
-                f"Source completeness warning: no fresh source completeness check is available "
-                f"(older than {format_max_age(config.max_age_s)}); recent figures may reflect unrecorded feed delays."
+                "Source completeness warning: no fresh source completeness check is available; "
+                "recent figures may reflect unrecorded feed delays."
             )
         elif reported_ts is not None and (reported_ts - now_utc).total_seconds() > FUTURE_CHECK_TOLERANCE_S:
             stale_note = (

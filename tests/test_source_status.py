@@ -3,6 +3,7 @@ strict_flat_schema, both MCP protocols, spec-check Tier B lock, inspect, and ver
 from __future__ import annotations
 
 import json
+import logging
 import shutil
 import threading
 import time
@@ -1308,14 +1309,48 @@ def test_source_status_compacts_before_cutting_rows_or_dropping_evidence_metrics
     assert all("source_status" in m for m in got["evidence"]["metrics"])
 
 
-def test_source_status_check_event_validates_against_telemetry_schema(caplog):
-    """Opus P2-7: `source_status_check` emitted to stdout validates strictly against telemetry.v1.schema.json."""
+class _StatusEventCatcher(logging.Handler):
+    """Test-only log handler that enables INFO on `refdesk` and signals an Event on `source_status_check`."""
+
+    def __init__(self) -> None:
+        super().__init__(logging.INFO)
+        self.ready = threading.Event()
+        self.events: list[dict[str, Any]] = []
+        self._lock = threading.Lock()
+        self._logger = logging.getLogger("refdesk")
+        self._prev_level = self._logger.level
+        from refdesk.telemetry import JsonLineFormatter
+        self._fmt = JsonLineFormatter()
+
+    def __enter__(self) -> "_StatusEventCatcher":
+        self._prev_level = self._logger.level
+        self._logger.setLevel(logging.INFO)
+        self._logger.addHandler(self)
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self._logger.removeHandler(self)
+        self._logger.setLevel(self._prev_level)
+
+    def emit(self, record: logging.LogRecord) -> None:
+        msg = record.getMessage()
+        if msg.startswith("{") and '"source_status_check"' in msg:
+            parsed = json.loads(self._fmt.format(record))
+            with self._lock:
+                self.events.append(parsed)
+                self.ready.set()
+
+    def snapshot(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return list(self.events)
+
+
+def test_source_status_check_event_validates_against_telemetry_schema():
+    """Opus P2-7 & Astra R3 #4: `source_status_check` validates strictly against telemetry.v1.schema.json."""
     import jsonschema
-    from refdesk.telemetry import JsonLineFormatter
 
     schema_path = Path(__file__).resolve().parents[1] / "schemas" / "telemetry.v1.schema.json"
     schema = json.loads(schema_path.read_text(encoding="utf-8"))
-    formatter = JsonLineFormatter()
     cfg = _acme_with_status()
     # Emit unavailable, stale, and ok events and validate every formatted stdout JSON line.
     cases = [
@@ -1325,21 +1360,17 @@ def test_source_status_check_event_validates_against_telemetry_schema(caplog):
     ]
     seen_statuses: set[str] = set()
     for expected_status, status_rows in cases:
-        caplog.clear()
-        bq = StatusFakeBQ(
-            status_rows=status_rows,
-            rows=[{"net_revenue_eur": 100.0}],
-            referenced_tables=[_ref("acme-analytics", "curated_mart", "orders_daily")],
-        )
-        with caplog.at_level("INFO", logger="refdesk"):
+        with _StatusEventCatcher() as catcher:
+            bq = StatusFakeBQ(
+                status_rows=status_rows,
+                rows=[{"net_revenue_eur": 100.0}],
+                referenced_tables=[_ref("acme-analytics", "curated_mart", "orders_daily")],
+            )
             GatewayRuntime(cfg, bq_client=bq).run_query(
                 "SELECT net_revenue_eur FROM curated_mart.orders_daily WHERE order_date = DATE '2026-12-26'"
             )
-        events = [
-            json.loads(formatter.format(rec))
-            for rec in caplog.records
-            if rec.getMessage().startswith("{") and '"source_status_check"' in rec.getMessage()
-        ]
+            assert catcher.ready.wait(timeout=2.0), f"timed out waiting for source_status_check ({expected_status})"
+            events = catcher.snapshot()
         assert len(events) >= 1, f"expected source_status_check for {expected_status}"
         for ev in events:
             jsonschema.validate(ev, schema)
@@ -1642,10 +1673,8 @@ def test_compact_source_status_drops_checked_at_utc_under_wire_cap():
     assert set(out["source_status"].keys()) == {"status", "scope", "summary"}
 
 
-def test_stale_telemetry_logs_offending_stale_timestamp_not_fresh_row(caplog):
-    """Astra R2 #5: stale `source_status_check` event logs the offending stale timestamp, never a healthy row's timestamp."""
-    from refdesk.telemetry import JsonLineFormatter
-
+def test_stale_telemetry_logs_offending_stale_timestamp_not_fresh_row():
+    """Astra R2 #5 & R3 #4: stale `source_status_check` logs the offending stale timestamp, never a healthy row's timestamp."""
     stale_ts = _stale_check()
     fresh_ts = _fresh_check()
     rows = [
@@ -1657,16 +1686,12 @@ def test_stale_telemetry_logs_offending_stale_timestamp_not_fresh_row(caplog):
         rows=[{"net_revenue_eur": 100.0}],
         referenced_tables=[_ref("acme-analytics", "curated_mart", "orders_daily")],
     )
-    with caplog.at_level("INFO", logger="refdesk"):
+    with _StatusEventCatcher() as catcher:
         GatewayRuntime(_acme_with_status(), bq_client=bq).run_query(
             "SELECT net_revenue_eur FROM curated_mart.orders_daily WHERE order_date = DATE '2026-12-26'"
         )
-    fmt = JsonLineFormatter()
-    events = [
-        json.loads(fmt.format(r))
-        for r in caplog.records
-        if r.getMessage().startswith("{") and '"source_status_check"' in r.getMessage()
-    ]
+        assert catcher.ready.wait(timeout=2.0), "timed out waiting for stale source_status_check"
+        events = catcher.snapshot()
     assert len(events) == 1
     assert events[0]["check_status"] == "stale"
     assert events[0]["checked_at_utc"] == stale_ts.isoformat()
@@ -1728,3 +1753,185 @@ def test_direct_view_contract_forces_table_only_even_if_dry_run_includes_view():
         direct_views=frozenset({"acme-analytics.curated_mart.v_orders_recent"}),
     )
     assert res is not None and res["status"] == "incomplete" and res["scope"] == "table_only"
+
+
+def test_helper_thread_start_failures_still_retire_flight_cleanly(monkeypatch):
+    """Astra R3 #1: failing `Timer.start` or `refdesk-cancel` thread start still retires the flight cleanly."""
+    import refdesk.server as srv
+
+    monkeypatch.setattr(srv, "STATUS_READ_TIMEOUT_S", 0.08)
+    release = threading.Event()
+    cancel_attempted: list[int] = []
+
+    class BlockedBQ(StatusFakeBQ):
+        def query(self, sql: str, job_config=None, **kwargs):
+            if "source_status" in sql:
+                job = SimpleNamespace(
+                    job_id="bquxjob_status_race",
+                    state="RUNNING",
+                    total_bytes_billed=None,
+                    cache_hit=False,
+                    slot_millis=0,
+                    cancel=lambda **kw: cancel_attempted.append(1),
+                )
+
+                def blocked(*a, **kw):
+                    release.wait(timeout=3.0)
+                    raise TimeoutError("blocked")
+
+                job.result = blocked
+                return job
+            return super().query(sql, job_config=job_config, **kwargs)
+
+    # 1. threading.Timer.start raises RuntimeError -> flight retires immediately, no duplicate event on unblock.
+    orig_timer_start = threading.Timer.start
+    monkeypatch.setattr(threading.Timer, "start", lambda self: (_ for _ in ()).throw(RuntimeError("no threads")))
+    try:
+        with _StatusEventCatcher() as catcher:
+            rt = GatewayRuntime(
+                _acme_with_status(cache_ttl_s=300),
+                bq_client=BlockedBQ(
+                    rows=[{"net_revenue_eur": 1.0}],
+                    referenced_tables=[_ref("acme-analytics", "curated_mart", "orders_daily")],
+                ),
+            )
+            out = rt.run_query("SELECT net_revenue_eur FROM curated_mart.orders_daily WHERE order_date = DATE '2026-12-26'")
+            assert out["source_status"]["status"] == "unavailable"
+            assert rt._source_status_flight is None
+            assert catcher.ready.wait(timeout=1.0)
+            release.set()
+            time.sleep(0.08)
+            assert len(catcher.snapshot()) == 1
+    finally:
+        release.set()
+        monkeypatch.setattr(threading.Timer, "start", orig_timer_start)
+
+    # 2. Only refdesk-cancel thread start raises RuntimeError -> timer still retires flight and caches 60s timeout.
+    release.clear()
+    orig_thread_start = threading.Thread.start
+
+    def fail_cancel_start(self):
+        if self.name == "refdesk-cancel":
+            raise RuntimeError("cancel thread failed")
+        return orig_thread_start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", fail_cancel_start)
+    try:
+        with _StatusEventCatcher() as catcher2:
+            rt2 = GatewayRuntime(_acme_with_status(cache_ttl_s=300), bq_client=BlockedBQ())
+            snap = rt2._source_status_snapshot(deadline_monotonic=time.monotonic() + 0.015)
+            assert snap.reason == "status_flight_timeout"
+            assert catcher2.ready.wait(timeout=1.0)
+            assert rt2._source_status_flight is None
+            assert rt2._source_status_entry is not None
+            assert rt2._source_status_entry.snapshot.error_class == "timeout"
+    finally:
+        release.set()
+        monkeypatch.setattr(threading.Thread, "start", orig_thread_start)
+
+
+def test_malformed_billing_metadata_keeps_reservation_and_releases_reader_slot():
+    """Astra R3 #2: non-numeric or raising `total_bytes_billed` keeps full reservation and never leaks a reader slot."""
+    from refdesk.server import ByteAllowance
+
+    class BrokenBillingJob:
+        job_id = "bquxjob_broken_billing"
+        state = "DONE"
+        cache_hit = False
+        slot_millis = 1
+
+        def __init__(self, mode: str) -> None:
+            self._mode = mode
+
+        @property
+        def total_bytes_billed(self):
+            if self._mode == "raise":
+                raise RuntimeError("metadata error")
+            return "unknown"
+
+        def result(self, **kw):
+            return _Result(_flat_status_rows(), total_rows=len(_flat_status_rows()), schema=[])
+
+        def cancel(self, **kw):
+            return True
+
+    modes = iter(["nonnumeric", "raise", "ok"])
+
+    class MalformedBillingBQ(StatusFakeBQ):
+        def query(self, sql: str, job_config=None, **kwargs):
+            if "source_status" in sql:
+                mode = next(modes)
+                if mode != "ok":
+                    return BrokenBillingJob(mode)
+            return super().query(sql, job_config=job_config, **kwargs)
+
+    cfg = _acme_with_status(cache_ttl_s=0, max_bytes_billed_mib=100)
+    rt = GatewayRuntime(cfg, bq_client=MalformedBillingBQ())
+    for _ in range(2):
+        allowance = ByteAllowance(10 * 1024 * 1024)
+        snap = rt._source_status_snapshot(byte_allowance=allowance)
+        assert snap.status == "ok"
+        assert allowance.remaining == 0  # full 10 MiB reservation kept fail-closed
+    # Third ordinary read MUST succeed (no leaked semaphore slots).
+    snap3 = rt._source_status_snapshot()
+    assert snap3.status == "ok" and snap3.error_class == ""
+
+
+def test_shared_status_check_events_never_inherit_question_id(monkeypatch):
+    """Astra R3 #3: shared timeout and busy `source_status_check` events omit `question_id` even inside evidence runs."""
+    import refdesk.server as srv
+
+    monkeypatch.setattr(srv, "STATUS_READ_TIMEOUT_S", 0.05)
+    cfg = _acme_with_status(cache_ttl_s=300)
+    rt = GatewayRuntime(cfg, bq_client=StatusFakeBQ())
+
+    # 1. Busy shared event inside an active question_id context must NOT carry question_id.
+    token = srv._current_question_id.set("q_orders_zz_country_spike")
+    try:
+        with _StatusEventCatcher() as catcher:
+            # Exhaust both status reader slots so the leader hits busy synchronously on the caller's thread.
+            assert rt._source_status_slots.acquire(blocking=False)
+            assert rt._source_status_slots.acquire(blocking=False)
+            try:
+                snap = rt._source_status_snapshot()
+                assert snap.error_class == "busy"
+            finally:
+                rt._source_status_slots.release()
+                rt._source_status_slots.release()
+            assert catcher.ready.wait(timeout=1.0)
+            ev = catcher.snapshot()[0]
+            assert ev["error_class"] == "busy"
+            assert "question_id" not in ev
+            assert "rid" not in ev
+    finally:
+        srv._current_question_id.reset(token)
+
+    # 2. Unmapped stale warning with null or future timestamp must NOT claim "older than" (Astra R3 #5).
+    orders_daily = ("acme-analytics", "curated_mart", "orders_daily")
+    future_ts = NOW + timedelta(days=365)
+    for bad_ts in (None, future_ts):
+        snap_u = parse_status_rows(
+            [{
+                "source": "other_feed",
+                "tables": "curated_mart.web_sessions_daily",
+                "complete_through": date(2026, 12, 26),
+                "is_late": False,
+                "missing_days": 0,
+                "missing_dates": "",
+                "checked_at_utc": bad_ts,
+            }],
+            config=_status_cfg(),
+            data_project="acme-analytics",
+            default_dataset="curated_mart",
+        )
+        res_u = evaluate_source_status(
+            snap_u,
+            _status_cfg(),
+            direct_tables=[orders_daily],
+            referenced_tables=[orders_daily],
+            table_windows={"acme-analytics.curated_mart.orders_daily": ((date(2026, 12, 20), date(2026, 12, 26)),)},
+            now_utc=NOW,
+        )
+        assert res_u is not None and res_u["status"] == "stale"
+        assert "older than" not in res_u["summary"]
+        assert "checked_at_utc" not in res_u
