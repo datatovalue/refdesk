@@ -775,7 +775,14 @@ class GatewayConfig:
             df = metric.date_field.strip() if metric.date_field else ""
             if not df:
                 continue
-            found = lookup.get(metric.source_tables[0].lower())
+            cleaned = (metric.source_tables[0] or "").strip().strip("`")
+            parts = cleaned.split(".")
+            qualified = {1: (self.data_project, self.default_dataset), 2: (self.data_project,), 3: ()}.get(len(parts))
+            found = (
+                physical.get(physical_key(*qualified, *parts))
+                if qualified is not None and all(parts)
+                else None
+            ) or lookup.get(cleaned.lower())
             if found is None:
                 continue
             pk = found.physical_key

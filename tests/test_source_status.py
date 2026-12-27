@@ -2461,3 +2461,107 @@ def test_r5_rollup_null_opt_out_discovery_ignored_nested_views_duplicates_untype
     assert rt_ts.run_query(
         "SELECT SUM(tickets) AS total_tickets FROM curated_mart.v_ts WHERE event_ts > TIMESTAMP '2026-12-21 00:00:00 UTC'"
     )["source_status"]["status"] == "incomplete"
+
+
+def test_r6_cross_project_view_precedence_quoted_sources_in_overflow_and_spec_post_check():
+    """Astra R6 P2-1/P3-1 & Opus R6 P2-1/P3-3: cached metric lookup matches `find_table` across projects & quoted names,
+    overflowing IN calendar math degrades to `incomplete/table_only`, and spec post-check flags date-column changes."""
+    from refdesk.config import MetricSpec
+    from refdesk.query_guard import resolve_table_date_column
+    from refdesk.spec import _semantic_diff
+
+    base = _view_estate_cfg(strict=False)
+    default_view = base.tables[-1]  # acme-analytics.curated_mart.v_orders
+    other_view = replace(
+        default_view,
+        dataset_id="dataset:other/v_orders",
+        project="acme-other",
+    )
+    other_rule = replace(ACME.policies[0], rule_id="other.marketing_read_v_orders", resource_id="dataset:other/v_orders")
+    metric_short = MetricSpec(
+        metric_id="metric:commerce/t_short", name="t_short", display_name="T", description="",
+        sql_expression="SUM(tickets)", source_tables=("curated_mart.v_orders",), executable=True, date_field="date",
+    )
+    # 1. Both declaration orders assign `date` ONLY to `acme-analytics` (data_project), NEVER to `acme-other`.
+    for pair in ((default_view, other_view), (other_view, default_view)):
+        cfg = replace(
+            base,
+            tables=(*ACME.tables, *pair),
+            metrics=(metric_short,),
+            policies=(*base.policies, other_rule),
+            allowed_datasets=(*base.allowed_datasets, ("acme-other", "curated_mart")),
+        )
+        assert resolve_table_date_column(cfg, ("acme-analytics", "curated_mart", "v_orders")) == "date"
+        assert resolve_table_date_column(cfg, ("acme-other", "curated_mart", "v_orders")) is None
+
+    # 2. Backtick-quoted and whitespace-padded metric source names resolve just like `find_table`.
+    for source_spelling in (
+        "`acme-analytics.curated_mart.v_orders`",
+        "`curated_mart.v_orders`",
+        "  curated_mart.v_orders  ",
+    ):
+        m_quoted = replace(metric_short, source_tables=(source_spelling,))
+        cfg_q = replace(base, metrics=(m_quoted,))
+        assert resolve_table_date_column(cfg_q, ("acme-analytics", "curated_mart", "v_orders")) == "date"
+
+    # 3. Overflowing calendar arithmetic inside a short `IN` list keeps the known outage warning (`incomplete/table_only`),
+    # never degrading to generic `unavailable`.
+    exact_cfg = replace(
+        base,
+        source_status=SourceStatusConfig(
+            table="acme-analytics.ops_monitoring.source_status",
+            exact_date_tables=("acme-analytics.curated_mart.v_orders",),
+        ),
+    )
+    dec21_hole = [{
+        "source": "partner_feed",
+        "tables": "v_orders",
+        "complete_through": date(2026, 12, 26),
+        "loaded_through": date(2026, 12, 26),
+        "is_late": False,
+        "missing_days": 1,
+        "missing_dates": "2026-12-21",
+        "checked_at_utc": _fresh_check(),
+    }]
+    rt_ovf = GatewayRuntime(
+        exact_cfg,
+        bq_client=StatusFakeBQ(
+            status_rows=dec21_hole,
+            rows=[{"total_tickets": 50}],
+            referenced_tables=[_ref("acme-analytics", "raw_upstream", "orders_base")],
+        ),
+    )
+    res_ovf = rt_ovf.run_query(
+        "SELECT SUM(tickets) AS total_tickets FROM curated_mart.v_orders "
+        "WHERE date IN (CAST(DATETIME '9999-09-30 00:00:00' + INTERVAL 3 MONTH AS DATE), DATE '2026-12-21')"
+    )
+    assert res_ovf["source_status"]["status"] == "incomplete"
+    assert res_ovf["source_status"]["scope"] == "table_only"
+    assert "partner_feed" in res_ovf["source_status"]["summary"]
+
+    # 4. Opus R6 P3-3: `spec-check --stage post` flags `changed:source_status_date_columns` for a new executable metric
+    # that changes a view's date column, and does NOT flag a discovery-only metric.
+    base_no_metric = _view_estate_cfg(metrics=(), strict=False)
+    spec_stub = {
+        "refdesk_spec_version": 1,
+        "demand_type": "metric",
+        "change_type": "add_canonical_metric",
+        "target": {
+            "metric": "tickets_total",
+            "table": "acme-analytics.curated_mart.v_orders",
+            "related_tables": [],
+            "files": [{"path": "metrics/tickets.ossie.yaml", "action": "create"}],
+        },
+    }
+    disc_head = replace(
+        base_no_metric,
+        metrics=(replace(metric_short, name="tickets_total", executable=False, semantic_file="metrics/tickets.ossie.yaml"),),
+    )
+    exec_head = replace(
+        base_no_metric,
+        metrics=(replace(metric_short, name="tickets_total", executable=True, semantic_file="metrics/tickets.ossie.yaml"),),
+    )
+    disc_reasons = _semantic_diff(spec_stub, base_no_metric, disc_head, default_view)
+    exec_reasons = _semantic_diff(spec_stub, base_no_metric, exec_head, default_view)
+    assert "changed:source_status_date_columns" not in disc_reasons
+    assert "changed:source_status_date_columns" in exec_reasons

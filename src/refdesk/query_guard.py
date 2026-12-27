@@ -1670,7 +1670,10 @@ def _date_column_windows(
             and not _zone_shifted(pred.this)
             and 1 <= len(pred.expressions) <= _MAX_DISJOINT_IN_WINDOWS
         ):
-            ranges = [_constant_range(v, now) for v in pred.expressions]
+            try:
+                ranges = [_constant_range(v, now) for v in pred.expressions]
+            except OverflowError:
+                continue
             if ranges and all(ranges):
                 in_sets.append([(r[0].date(), r[1].date()) for r in ranges if r is not None])
                 continue
