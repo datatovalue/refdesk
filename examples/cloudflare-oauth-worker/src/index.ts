@@ -1032,6 +1032,18 @@ function unavailableTokenResponse(request: Request, reason: string, kind: "refre
   ));
 }
 
+/** Wrap a KV call so plain KV outages classify as `kv_unavailable` while preserving provider 429 rate-limit handling. */
+async function kvCall<T>(op: () => Promise<T>): Promise<T> {
+  try {
+    return await op();
+  } catch (error) {
+    if (error instanceof OAuthError) throw error;
+    if (error instanceof Error && /429 Too Many Requests/i.test(error.message)) throw error;
+    console.warn("Refdesk OAuth KV operation failed; answering temporarily_unavailable.");
+    throw sessionNotEnded();
+  }
+}
+
 /** OAUTH_KV as the provider sees it during one coordinated grant operation. Without `write` it is a dry run. */
 function grantKv(
   kv: KVNamespace,
@@ -1044,18 +1056,18 @@ function grantKv(
 ): KVNamespace {
   const issues = (key: string) => key === grantKey || key.startsWith("token:");
   return {
-    get: (key: string, options?: "json") => (key === grantKey ? read() : kv.get(key, options as "json")),
+    get: (key: string, options?: "json") => (key === grantKey ? read() : kvCall(() => kv.get(key, options as "json"))),
     put: async (key: string, value: string, options?: KVNamespacePutOptions) => {
       if (!write && issues(key)) return;
-      await kv.put(key, value, options);
+      await kvCall(() => kv.put(key, value, options));
       if (key === grantKey) await write?.(JSON.parse(value) as StoredGrant);
     },
     delete: async (key: string) => {
       if (key === grantKey && beforeGrantDelete) await beforeGrantDelete();
-      await kv.delete(key);
+      await kvCall(() => kv.delete(key));
       if (key === grantKey || key.startsWith(tokenPrefix)) await onDelete(key);
     },
-    list: (options?: KVNamespaceListOptions) => kv.list(options),
+    list: (options?: KVNamespaceListOptions) => kvCall(() => kv.list(options)),
   } as unknown as KVNamespace;
 }
 
@@ -1075,7 +1087,7 @@ function grantKv(
  */
 export class RefreshCoordinator extends DurableObject<Env> {
   private queue: Promise<unknown> = Promise.resolve();
-  private last?: { tokenHash: string; issuedAt: number; body: { expires_in: number } };
+  private last?: { tokenHash: string; accessTokenKey?: string; issuedAt: number; body: { access_token?: string; expires_in: number } };
   private lastTimer?: ReturnType<typeof setTimeout>;
 
   private clearLast(): void {
@@ -1118,7 +1130,7 @@ export class RefreshCoordinator extends DurableObject<Env> {
     if (kind === "revoke") {
       let grant: StoredGrant | null = null;
       const read = async () => {
-        const fromKv = await kv.get<StoredGrant>(grantKey, "json");
+        const fromKv = await kvCall(() => kv.get<StoredGrant>(grantKey, "json"));
         if (await storage.get("revoked")) {
           if (fromKv) await revokeGrantDurably(kv, userId, grantId);
           return null;
@@ -1145,8 +1157,8 @@ export class RefreshCoordinator extends DurableObject<Env> {
           grant?.expiresAt ? storage.setAlarm((grant.expiresAt + 60) * 1000) : undefined,
         ]);
       };
-      const onDelete = async () => {
-        this.clearLast();
+      const onDelete = async (key: string) => {
+        if (key === grantKey || key === this.last?.accessTokenKey) this.clearLast();
       };
       const overlayEnv = {
         ...this.env,
@@ -1175,7 +1187,7 @@ export class RefreshCoordinator extends DurableObject<Env> {
     // The provider reads the grant AFTER authenticating the client, and turns any OAuthError thrown here into a
     // standard RFC + CORS response logged through `onError`.
     const read = async () => {
-      const fromKv = await kv.get<StoredGrant>(grantKey, "json");
+      const fromKv = await kvCall(() => kv.get<StoredGrant>(grantKey, "json"));
       if (await storage.get("revoked")) {
         if (fromKv) {
           await revokeGrantDurably(kv, userId, grantId);
@@ -1247,7 +1259,15 @@ export class RefreshCoordinator extends DurableObject<Env> {
       ...this.env,
       OAUTH_KV: grantKv(kv, grantKey, tokenPrefix, read, onDelete, replaying ? undefined : write),
     };
-    const response = await provider.fetch(request, overlayEnv, this.ctx as unknown as ExecutionContext);
+    let response: Response;
+    try {
+      response = await provider.fetch(request, overlayEnv, this.ctx as unknown as ExecutionContext);
+    } catch (error) {
+      if (error instanceof OAuthError && error.statusCode === 503) {
+        return unavailableTokenResponse(request, error.options.internal?.reason ?? "kv_unavailable", "refresh");
+      }
+      throw error;
+    }
     if (response.status !== 200) return response;
 
     if (replaying) {
@@ -1261,7 +1281,9 @@ export class RefreshCoordinator extends DurableObject<Env> {
     }
 
     this.clearLast();
-    const last = { tokenHash, issuedAt: Date.now(), body: (await response.clone().json()) as { expires_in: number } };
+    const body = (await response.clone().json()) as { access_token?: string; expires_in: number };
+    const accessTokenKey = typeof body.access_token === "string" ? `${tokenPrefix}${await sha256Hex(body.access_token)}` : undefined;
+    const last = { tokenHash, accessTokenKey, issuedAt: Date.now(), body };
     this.last = last;
     // A pending timer keeps this object in memory across Cloudflare's ~10s idle hibernation for the full 30s window.
     this.lastTimer = setTimeout(() => {

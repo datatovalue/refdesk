@@ -242,9 +242,11 @@ on the Cloudflare Workers Free plan) keyed by grant (`grant:<user>:<grantId>`):
   written grant record (ciphertext and hashes, matching `OAUTH_KV`) and one
   `token:<hash>` status entry (`live` or `retired`) per refresh token seen, so stale KV
   reads at another Cloudflare edge location cannot reject a freshly rotated token or
-  resurrect a client-revoked grant (client refresh-token revocations also write a
-  `revoked_grant:` marker). All Durable Object storage for a grant is deallocated
-  (`deleteAll()`) by an alarm once the grant expires.
+  resurrect a client-revoked grant (on client refresh-token revocation, the provider
+  deletes access tokens before the coordinator records `revoked_grant:` and `revoked`
+  and deletes the grant; a 503 during the marker write can leave access tokens already
+  removed while the retry finishes deleting the grant). All Durable Object storage for a
+  grant is deallocated (`deleteAll()`) by an alarm once the grant expires.
 - **30-second idempotent grace window and lost-answer recovery.** The Durable Object
   keeps the most recent rotated response in memory only (never written to Durable Object
   storage) for 30 seconds, held awake by a pending timer across Cloudflare's ~10-second

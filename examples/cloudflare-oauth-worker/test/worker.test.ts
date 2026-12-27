@@ -1553,144 +1553,178 @@ describe("POST /token", () => {
     expect(((await withoutRes.json()) as typeof a4).refresh_token).toBe(((await withRes.json()) as typeof a4).refresh_token);
   });
 
-  it("keeps the grace timer active across hibernation, clears it on advance, handles restarts, final-minute expiry, client revocation and coordinator errors", async () => {
-    // 1. A 30s keep-alive timer is scheduled on rotation (preventing ~10s DO idle hibernation) and cleared on advance.
+  it("schedules a 30s keep-alive timer on rotation and clears it on successor advance", async () => {
     const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
     const clearTimeoutSpy = vi.spyOn(globalThis, "clearTimeout");
-    const env1 = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "604800" });
-    const flow1 = await signIn(env1);
-    const a1 = await accessToken(env1, flow1);
+    const env = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "604800" });
+    const flow = await signIn(env);
+    const a = await accessToken(env, flow);
     const beforeTimers = setTimeoutSpy.mock.calls.filter(([, ms]) => ms === 30_000).length;
-    const b1 = (await (await refreshAccessToken(env1, flow1.clientId, a1.refresh_token)).json()) as typeof a1;
-    const afterTimers = setTimeoutSpy.mock.calls.filter(([, ms]) => ms === 30_000).length;
-    expect(afterTimers).toBe(beforeTimers + 1);
+    const b = (await (await refreshAccessToken(env, flow.clientId, a.refresh_token)).json()) as typeof a;
+    expect(setTimeoutSpy.mock.calls.filter(([, ms]) => ms === 30_000).length).toBe(beforeTimers + 1);
     const beforeClears = clearTimeoutSpy.mock.calls.length;
-    expect((await refreshAccessToken(env1, flow1.clientId, b1.refresh_token)).status).toBe(200);
+    expect((await refreshAccessToken(env, flow.clientId, b.refresh_token)).status).toBe(200);
     expect(clearTimeoutSpy.mock.calls.length).toBeGreaterThan(beforeClears);
+  });
 
-    // 2. Isolate restart inside the 30s window drops the in-memory copy: a single client recovers with a fresh pair.
-    const env2 = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "604800" });
-    const flow2 = await signIn(env2);
-    const a2 = await accessToken(env2, flow2);
-    const b2 = (await (await refreshAccessToken(env2, flow2.clientId, a2.refresh_token)).json()) as typeof a2;
+  it("recovers a single client after an isolate restart inside the 30s grace window", async () => {
+    const env = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "604800" });
+    const flow = await signIn(env);
+    const a = await accessToken(env, flow);
+    const b = (await (await refreshAccessToken(env, flow.clientId, a.refresh_token)).json()) as typeof a;
     advanceClock(10);
-    const restarted = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "604800" }, env2.kv);
-    const retryAfterRestart = await refreshAccessToken(restarted, flow2.clientId, a2.refresh_token);
+    const restarted = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "604800" }, env.kv);
+    const retryAfterRestart = await refreshAccessToken(restarted, flow.clientId, a.refresh_token);
     expect(retryAfterRestart.status).toBe(200);
-    const c2 = (await retryAfterRestart.json()) as typeof a2;
-    expect(c2.refresh_token).not.toBe(b2.refresh_token);
-    expect((await refreshAccessToken(restarted, flow2.clientId, c2.refresh_token)).status).toBe(200);
+    const c = (await retryAfterRestart.json()) as typeof a;
+    expect(c.refresh_token).not.toBe(b.refresh_token);
+    expect((await refreshAccessToken(restarted, flow.clientId, c.refresh_token)).status).toBe(200);
+  });
 
-    // 3. Final-minute provider cutoff: first refresh at 65s left succeeds, retry 10s later (55s left) gets 400 refresh_token_expired.
-    const env3 = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "960" });
-    const flow3 = await signIn(env3);
-    const a3 = await accessToken(env3, flow3);
+  it("stops replaying inside the 30s window once the grant crosses the provider's 60s expiry floor", async () => {
+    const env = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "960" });
+    const flow = await signIn(env);
+    const a = await accessToken(env, flow);
     advanceClock(895);
-    expect((await refreshAccessToken(env3, flow3.clientId, a3.refresh_token)).status).toBe(200);
+    expect((await refreshAccessToken(env, flow.clientId, a.refresh_token)).status).toBe(200);
     advanceClock(10);
-    const pastCutoff = await refreshAccessToken(env3, flow3.clientId, a3.refresh_token);
+    const pastCutoff = await refreshAccessToken(env, flow.clientId, a.refresh_token);
     expect(pastCutoff.status).toBe(400);
     expect(await pastCutoff.json()).toMatchObject({ error: "invalid_grant" });
+  });
 
-    // 4. RFC 7009 client revocation is serialized with overlapping refresh, writes revoked_grant:, and blocks stale KV.
-    const kv4 = new FailingKV();
-    const env4 = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "604800" }, kv4);
-    const flow4 = await signIn(env4);
-    const a4 = await accessToken(env4, flow4);
-    const holdGrant = kv4.holdNextPut("grant:");
-    const inFlightRefresh = refreshAccessToken(env4, flow4.clientId, a4.refresh_token);
+  it("serializes RFC 7009 client revocation with overlapping refresh, blocks stale KV, and retries marker failure", async () => {
+    const kv = new FailingKV();
+    const env = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "604800" }, kv);
+    const flow = await signIn(env);
+    const a = await accessToken(env, flow);
+    const holdGrant = kv.holdNextPut("grant:");
+    const inFlightRefresh = refreshAccessToken(env, flow.clientId, a.refresh_token);
     await holdGrant.reached;
-    const revokeRespPromise = call(env4, "/token", {
+    const revokeRespPromise = call(env, "/token", {
       method: "POST",
-      body: new URLSearchParams({ token: a4.refresh_token!, token_type_hint: "refresh_token", client_id: flow4.clientId }),
+      body: new URLSearchParams({ token: a.refresh_token!, token_type_hint: "refresh_token", client_id: flow.clientId }),
     });
     holdGrant.release();
-    const [r4, rev4] = await Promise.all([inFlightRefresh, revokeRespPromise]);
-    expect(r4.status).toBe(200);
-    expect(rev4.status).toBe(200);
-    const b4 = (await r4.json()) as typeof a4;
-    expect(kv4.keys("grant:")).toHaveLength(0);
-    expect(kv4.keys("revoked_grant:")).toHaveLength(1);
-    expect((await refreshAccessToken(env4, flow4.clientId, b4.refresh_token)).status).toBe(400);
-    // Even if a stale KV copy reappears after client revocation, the DO refuses it.
-    const env4b = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "604800" });
-    const flow4b = await signIn(env4b);
-    const a4b = await accessToken(env4b, flow4b);
-    const grantKey4b = env4b.kv.keys("grant:")[0]!;
-    const staleGrant4b = env4b.kv.entries.get(grantKey4b)!;
-    const rev4b = await call(env4b, "/token", {
+    const [refreshResp, revokeResp] = await Promise.all([inFlightRefresh, revokeRespPromise]);
+    expect(refreshResp.status).toBe(200);
+    expect(revokeResp.status).toBe(200);
+    const b = (await refreshResp.json()) as typeof a;
+    expect(kv.keys("grant:")).toHaveLength(0);
+    expect(kv.keys("revoked_grant:")).toHaveLength(1);
+    expect((await refreshAccessToken(env, flow.clientId, b.refresh_token)).status).toBe(400);
+
+    // Even if a stale KV copy reappears without the revoked_grant: marker, the DO's own revoked flag refuses it.
+    const envStale = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "604800" });
+    const flowStale = await signIn(envStale);
+    const aStale = await accessToken(envStale, flowStale);
+    const grantKey = envStale.kv.keys("grant:")[0]!;
+    const staleGrant = envStale.kv.entries.get(grantKey)!;
+    expect((await call(envStale, "/token", {
       method: "POST",
-      body: new URLSearchParams({ token: a4b.refresh_token!, client_id: flow4b.clientId }),
-    });
-    expect(rev4b.status).toBe(200);
-    env4b.kv.entries.set(grantKey4b, staleGrant4b);
-    expect((await refreshAccessToken(env4b, flow4b.clientId, a4b.refresh_token)).status).toBe(400);
-    // KV failure during client revocation returns 503, and retry completes deletion.
-    const kv4c = new FailingKV();
-    const env4c = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "604800" }, kv4c);
-    const flow4c = await signIn(env4c);
-    const a4c = await accessToken(env4c, flow4c);
-    kv4c.failNext = { operation: "put", prefix: "revoked_grant:" };
-    const revFail = await call(env4c, "/token", {
+      body: new URLSearchParams({ token: aStale.refresh_token!, client_id: flowStale.clientId }),
+    })).status).toBe(200);
+    for (const marker of envStale.kv.keys("revoked_grant:")) await envStale.kv.delete(marker);
+    envStale.kv.entries.set(grantKey, staleGrant);
+    expect((await refreshAccessToken(envStale, flowStale.clientId, aStale.refresh_token)).status).toBe(400);
+
+    // KV failure writing the marker during client revocation leaves access tokens removed and grant intact until retry.
+    const kvRetry = new FailingKV();
+    const envRetry = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "604800" }, kvRetry);
+    const flowRetry = await signIn(envRetry);
+    const aRetry = await accessToken(envRetry, flowRetry);
+    kvRetry.failNext = { operation: "put", prefix: "revoked_grant:" };
+    const revFail = await call(envRetry, "/token", {
       method: "POST",
-      body: new URLSearchParams({ token: a4c.refresh_token!, token_type_hint: "refresh_token", client_id: flow4c.clientId }),
+      body: new URLSearchParams({ token: aRetry.refresh_token!, token_type_hint: "refresh_token", client_id: flowRetry.clientId }),
     });
     expect(revFail.status).toBe(503);
-    const revRetry = await call(env4c, "/token", {
+    expect(kvRetry.keys("token:")).toHaveLength(0);
+    expect(kvRetry.keys("grant:")).toHaveLength(1);
+    const revRetry = await call(envRetry, "/token", {
       method: "POST",
-      body: new URLSearchParams({ token: a4c.refresh_token!, token_type_hint: "refresh_token", client_id: flow4c.clientId }),
+      body: new URLSearchParams({ token: aRetry.refresh_token!, token_type_hint: "refresh_token", client_id: flowRetry.clientId }),
     });
     expect(revRetry.status).toBe(200);
-    expect(kv4c.keys("grant:")).toHaveLength(0);
-    expect(kv4c.keys("revoked_grant:")).toHaveLength(1);
+    expect(kvRetry.keys("grant:")).toHaveLength(0);
+    expect(kvRetry.keys("revoked_grant:")).toHaveLength(1);
+  });
 
-    // 5. Revoking a single access token clears in-memory replay without revoking the grant.
-    const env5 = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "604800" });
-    const flow5 = await signIn(env5);
-    const a5 = await accessToken(env5, flow5);
-    const b5 = (await (await refreshAccessToken(env5, flow5.clientId, a5.refresh_token)).json()) as typeof a5;
-    expect((await call(env5, "/token", {
+  it("preserves the cached reply when revoking an older access token and clears it only for the cached access token", async () => {
+    // 1. Revoking the older replaced access token must keep the cached reply intact (only one rotation written).
+    const envOld = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "604800" });
+    const flowOld = await signIn(envOld);
+    const aOld = await accessToken(envOld, flowOld);
+    const putSpy = vi.spyOn(envOld.kv, "put");
+    const bOld = (await (await refreshAccessToken(envOld, flowOld.clientId, aOld.refresh_token)).json()) as typeof aOld;
+    const grantWritesAfterFirst = putSpy.mock.calls.filter(([k]) => k.startsWith("grant:")).length;
+    expect((await call(envOld, "/token", {
       method: "POST",
-      body: new URLSearchParams({ token: b5.access_token, token_type_hint: "access_token", client_id: flow5.clientId }),
+      body: new URLSearchParams({ token: aOld.access_token, token_type_hint: "access_token", client_id: flowOld.clientId }),
     })).status).toBe(200);
-    expect((await postMcp(env5, b5.access_token)).status).toBe(401);
-    const afterAtRevoke = await refreshAccessToken(env5, flow5.clientId, a5.refresh_token);
-    expect(afterAtRevoke.status).toBe(200);
-    expect(((await afterAtRevoke.json()) as typeof a5).access_token).not.toBe(b5.access_token);
+    const replayOld = await refreshAccessToken(envOld, flowOld.clientId, aOld.refresh_token);
+    expect(replayOld.status).toBe(200);
+    const replayOldBody = (await replayOld.json()) as typeof aOld;
+    expect(replayOldBody.refresh_token).toBe(bOld.refresh_token);
+    expect(replayOldBody.access_token).toBe(bOld.access_token);
+    expect(putSpy.mock.calls.filter(([k]) => k.startsWith("grant:")).length).toBe(grantWritesAfterFirst);
 
-    // 6. Coordinator failure logs coordinator_unavailable (not kv_unavailable) and omits the error message.
+    // 2. Revoking the cached access token itself clears the in-memory reply without revoking the grant.
+    const envCur = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "604800" });
+    const flowCur = await signIn(envCur);
+    const aCur = await accessToken(envCur, flowCur);
+    const bCur = (await (await refreshAccessToken(envCur, flowCur.clientId, aCur.refresh_token)).json()) as typeof aCur;
+    expect((await call(envCur, "/token", {
+      method: "POST",
+      body: new URLSearchParams({ token: bCur.access_token, token_type_hint: "access_token", client_id: flowCur.clientId }),
+    })).status).toBe(200);
+    expect((await postMcp(envCur, bCur.access_token)).status).toBe(401);
+    const afterCurRevoke = await refreshAccessToken(envCur, flowCur.clientId, aCur.refresh_token);
+    expect(afterCurRevoke.status).toBe(200);
+    expect(((await afterCurRevoke.json()) as typeof aCur).access_token).not.toBe(bCur.access_token);
+  });
+
+  it("distinguishes coordinator_unavailable from kv_unavailable and omits error messages from logs", async () => {
+    // 1. Coordinator stub failure logs coordinator_unavailable and omits error.message.
     const warn = vi.spyOn(console, "warn");
-    const env6 = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "604800" });
-    const flow6 = await signIn(env6);
-    const a6 = await accessToken(env6, flow6);
+    const envDo = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "604800" });
+    const flowDo = await signIn(envDo);
+    const aDo = await accessToken(envDo, flowDo);
     const brokenDo = {
-      ...env6,
+      ...envDo,
       REFRESH_COORDINATOR: {
         idFromName: (n: string) => n as unknown as DurableObjectId,
         get: () => ({ fetch: () => Promise.reject(new RangeError("sensitive-caller-detail")) }),
       } as unknown as DurableObjectNamespace,
     };
-    const fail6 = await refreshAccessToken(brokenDo, flow6.clientId, a6.refresh_token);
-    expect(fail6.status).toBe(503);
-    const jsonLogs = warn.mock.calls
+    const failDo = await refreshAccessToken(brokenDo, flowDo.clientId, aDo.refresh_token);
+    expect(failDo.status).toBe(503);
+    const doLogs = warn.mock.calls
       .map((args) => String(args[0]))
       .filter((line) => line.startsWith("{"))
       .map((line) => JSON.parse(line) as { event?: string; reason?: string });
-    expect(jsonLogs.some((e) => e.event === "oauth_error" && e.reason === "coordinator_unavailable")).toBe(true);
+    expect(doLogs.some((e) => e.event === "oauth_error" && e.reason === "coordinator_unavailable")).toBe(true);
     for (const args of warn.mock.calls) {
       expect(args.join(" ")).not.toContain("sensitive-caller-detail");
     }
 
-    // 7. Plain (non-429) access-token KV write failure answers retryable 503 with Retry-After, and retry succeeds.
-    const kv7 = new FailingKV();
-    const env7 = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "604800" }, kv7);
-    const flow7 = await signIn(env7);
-    const a7 = await accessToken(env7, flow7);
-    kv7.failNext = { operation: "put", prefix: "token:" };
-    const fail7 = await refreshAccessToken(env7, flow7.clientId, a7.refresh_token);
-    expect(fail7.status).toBe(503);
-    expect(fail7.headers.get("Retry-After")).toBe("5");
-    expect((await refreshAccessToken(env7, flow7.clientId, a7.refresh_token)).status).toBe(200);
+    // 2. Plain (non-429) KV write failure inside coordinator logs kv_unavailable (not coordinator_unavailable) and retries cleanly.
+    warn.mockClear();
+    const kv = new FailingKV();
+    const envKv = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "604800" }, kv);
+    const flowKv = await signIn(envKv);
+    const aKv = await accessToken(envKv, flowKv);
+    kv.failNext = { operation: "put", prefix: "token:" };
+    const failKv = await refreshAccessToken(envKv, flowKv.clientId, aKv.refresh_token);
+    expect(failKv.status).toBe(503);
+    expect(failKv.headers.get("Retry-After")).toBe("5");
+    const kvLogs = warn.mock.calls
+      .map((args) => String(args[0]))
+      .filter((line) => line.startsWith("{"))
+      .map((line) => JSON.parse(line) as { event?: string; reason?: string });
+    expect(kvLogs.some((e) => e.event === "oauth_error" && e.reason === "kv_unavailable")).toBe(true);
+    expect(kvLogs.some((e) => e.reason === "coordinator_unavailable")).toBe(false);
+    expect((await refreshAccessToken(envKv, flowKv.clientId, aKv.refresh_token)).status).toBe(200);
   });
 
   it("stops replaying during the 30-second grace window when the grant is deleted in KV or refresh is disabled", async () => {
