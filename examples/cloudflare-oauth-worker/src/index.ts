@@ -1218,8 +1218,9 @@ function cloneTokenRequest(request: Request, bodyText: string): Request {
 
 /**
  * Per-grant Durable Object that serializes refresh token rotation, shields rotation from Cloudflare KV's eventual
- * consistency, returns the same rotated token pair to concurrent/retried refreshes within 30 seconds, and revokes the
- * grant if a retired refresh token is replayed after the grace window (stolen-token reuse detection).
+ * consistency, returns the same rotated token pair to concurrent/retried refreshes within 30 seconds, lets a lost
+ * refresh response retry cleanly until the new token is used, and revokes the grant if an old token is replayed after
+ * its successor has been presented (stolen-token reuse detection).
  */
 export class RefreshCoordinator extends DurableObject<Env> {
   private pending: Promise<void> = Promise.resolve();
@@ -1392,10 +1393,10 @@ export class RefreshCoordinator extends DurableObject<Env> {
       return provider.fetch(cloneTokenRequest(request, bodyText), { ...this.env, OAUTH_KV: overlayKv }, execCtx);
     }
 
-    // 2. Stolen-token reuse detection: presenting a real previously-rotated token from a confirmed 200 rotation after
-    // the grace window (or after the client already moved on to a newer token) revokes the whole grant durably.
-    // Tokens from an incomplete 503 write (not in retiredTokenHashes) and unknown/forged tokens do not revoke the
-    // grant, preventing false lockouts on retry and preventing unauthenticated DoS revocation.
+    // 2. Stolen-token reuse detection: presenting a refresh token that was retired once the client proved receipt of
+    // its successor revokes the whole grant durably. A token whose successor has never been presented stays unretired
+    // (so a lost refresh response retried after the 30s grace window still rotates cleanly), and unknown/forged tokens
+    // do not revoke the grant (preventing unauthenticated DoS revocation).
     const isCurrent = typeof effectiveGrant.refreshTokenId === "string" &&
       constantTimeEqualStrings(tokenHash, effectiveGrant.refreshTokenId);
     const isUnretiredPrevious = typeof effectiveGrant.previousRefreshTokenId === "string" &&
@@ -1462,7 +1463,15 @@ export class RefreshCoordinator extends DurableObject<Env> {
 
     if (response.status === 200 && writtenGrant?.refreshTokenId && writtenGrant.refreshTokenWrappedKey && writtenGrant.encryptedProps) {
       const priorRetired = shadow?.retiredTokenHashes ?? [];
-      const retiredTokenHashes = [tokenHash, ...priorRetired.filter((h) => h !== tokenHash)].slice(0, MAX_RETIRED_TOKEN_HASHES);
+      // Retire the previous token only once the client proves receipt of the current token (`isCurrent`), so a lost
+      // refresh response retried after the 30-second grace window still rotates cleanly instead of signing the user out.
+      const newlyRetired = isCurrent && typeof effectiveGrant.previousRefreshTokenId === "string"
+        ? [effectiveGrant.previousRefreshTokenId]
+        : [];
+      const retiredTokenHashes = [
+        ...newlyRetired,
+        ...priorRetired.filter((h) => !newlyRetired.includes(h)),
+      ].slice(0, MAX_RETIRED_TOKEN_HASHES);
       const nextShadow: RotationShadow = {
         refreshTokenId: writtenGrant.refreshTokenId,
         refreshTokenWrappedKey: writtenGrant.refreshTokenWrappedKey,

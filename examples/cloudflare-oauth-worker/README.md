@@ -240,22 +240,43 @@ on the Cloudflare Workers Free plan) keyed by grant (`grant:<user>:<grantId>`):
   sequentially inside that grant's Durable Object, which keeps a shadow of the grant's
   hashed rotation state in Durable Object storage so stale KV reads at another Cloudflare
   edge location cannot reject a freshly rotated token.
-- **30-second idempotent grace window.** Concurrent or retried refreshes presenting the
-  just-rotated token within 30 seconds — with the same client credentials, scope and
-  resource, while the grant is still live and permitted — receive the same rotated access
-  and refresh token pair (with adjusted `expires_in`). The cached response is encrypted at
-  rest with AES-256-GCM keyed by the consumed refresh token and deleted by an alarm after
-  30 seconds, or immediately once the client uses the new refresh token.
-- **Stolen-token reuse detection.** Presenting a previously rotated refresh token after
-  the 30-second grace window (or after the client has already rotated forward to a newer
-  token) revokes the whole grant durably (`revoked_grant:` marker, access tokens and
-  grant deleted) and logs `refresh_token_reuse_detected`. Presenting an unknown or forged
-  secret returns `invalid_grant` (`refresh_token_mismatch`) without revoking the
-  legitimate user's grant, and unknown grant IDs never instantiate a Durable Object.
-- **Upgrading an existing Worker.** Add the `durable_objects` binding and `migrations`
-  block (`new_sqlite_classes: ["RefreshCoordinator"]`) from `wrangler.jsonc` before
-  deploying. If `REFRESH_TOKEN_TTL_SECONDS` is non-zero without `REFRESH_COORDINATOR`
-  bound, the Worker logs a warning and falls back to uncoordinated KV refreshes.
+- **30-second idempotent grace window and lost-answer recovery.** Concurrent or retried
+  refreshes presenting the just-rotated token `A` within 30 seconds — with the same client
+  credentials, scope and resource, while the grant is still live and permitted — receive
+  the same rotated access and refresh token pair `(AT, B)` (with adjusted `expires_in`).
+  The cached response is encrypted at rest with AES-256-GCM keyed by `A` and deleted by an
+  alarm after 30 seconds, or immediately once the client uses `B`. If the client never
+  received `B` (for example, a dropped connection) and retries `A` after 30 seconds, `A`
+  is still unretired until `B` has been presented, so the retry rotates cleanly instead of
+  signing the user out.
+- **Stolen-token reuse detection.** Once the client presents `B` (proving it received `B`),
+  `A` is marked retired. If `A` (or any earlier retired token) is presented again later,
+  the Worker revokes the whole grant durably (`revoked_grant:` marker, access tokens and
+  grant deleted) and logs `{"event":"oauth_error","status":400,"code":"invalid_grant","category":"refresh-token-grant","reason":"refresh_token_reuse_detected"}`.
+  Presenting an unknown or forged secret returns `invalid_grant` (`refresh_token_mismatch`)
+  without revoking the legitimate user's grant, and unknown grant IDs never instantiate a
+  Durable Object. If `refresh_token_reuse_detected` ever fires for a normal user (for
+  example, a client holding independent per-tab copies of one refresh token across more
+  than one rotation), the user recovers by signing in again; check Workers Logs for the
+  frequency of `refresh_token_reuse_detected` before deciding whether a client needs
+  special handling.
+- **Upgrading an install with signed-in users (and rolling back).**
+  1. Add `"observability": { "enabled": true }` and the `durable_objects` + `migrations`
+     (`new_sqlite_classes: ["RefreshCoordinator"]`) blocks from `wrangler.jsonc`, then
+     deploy.
+  2. **First refresh after the upgrade:** Existing grants already in `OAUTH_KV` have no
+     Durable Object state yet. On their first refresh, `RefreshCoordinator` reads the
+     existing grant straight from `OAUTH_KV`, rotates it normally and seeds its shadow —
+     signed-in users keep working with no forced sign-ins.
+  3. **Rolling back to an earlier Worker version:** Every rotation through
+     `RefreshCoordinator` also writes the updated grant and access tokens back to
+     `OAUTH_KV`, so rolling back keeps active grants and access tokens valid in KV (allow
+     up to KV's normal 60-second propagation for any rotation that happened seconds before
+     rollback). When rolling back temporarily, keep the `RefreshCoordinator` class export
+     in the rolled-back bundle (or add a `deleted_classes` migration only when permanently
+     removing the Durable Object). If `REFRESH_TOKEN_TTL_SECONDS` is non-zero without
+     `REFRESH_COORDINATOR` bound, the Worker logs a warning and falls back to
+     uncoordinated KV refreshes.
 
 ### Upgrading from the seven-day default
 

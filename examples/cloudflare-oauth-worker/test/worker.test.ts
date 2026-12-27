@@ -1126,52 +1126,71 @@ describe("POST /token", () => {
     expect((await postMcp(env, second.access_token)).status).toBe(200);
   });
 
-  it("detects stolen-token reuse after the 30-second grace window and revokes the whole grant durably", async () => {
-    const warn = vi.spyOn(console, "warn");
+  it("survives a lost refresh response when the client retries the old token after 31 seconds and after 20 minutes", async () => {
     const env = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "604800" });
     const flow = await signIn(env);
-    const original = await accessToken(env, flow);
+    const tokenA = await accessToken(env, flow);
 
-    const rotated = (await (await refreshAccessToken(env, flow.clientId, original.refresh_token)).json()) as typeof original;
-    expect((await postMcp(env, rotated.access_token)).status).toBe(200);
+    // Rotate A -> B, simulate the client never receiving B (never present B).
+    const firstResponse = await refreshAccessToken(env, flow.clientId, tokenA.refresh_token);
+    expect(firstResponse.status).toBe(200);
+    const tokenB = (await firstResponse.json()) as typeof tokenA;
+    expect(tokenB.refresh_token).not.toBe(tokenA.refresh_token);
 
-    // After the 30-second grace window, replaying the old token A signals token theft and revokes the grant.
+    // Retry A after 31 seconds (past the 30-second grace window): rotates cleanly to C, session survives.
     advanceClock(31);
-    const reuse = await refreshAccessToken(env, flow.clientId, original.refresh_token);
-    expect(reuse.status).toBe(400);
-    expect(await reuse.json()).toMatchObject({ error: "invalid_grant" });
-    expect(env.kv.keys("grant:")).toHaveLength(0);
-    expect(env.kv.keys("token:")).toHaveLength(0);
-    expect(env.kv.keys("revoked_grant:")).toHaveLength(1);
-    expect((await postMcp(env, rotated.access_token)).status).toBe(401);
-    expect((await refreshAccessToken(env, flow.clientId, rotated.refresh_token)).status).toBe(400);
+    const retry31 = await refreshAccessToken(env, flow.clientId, tokenA.refresh_token);
+    expect(retry31.status).toBe(200);
+    const tokenC = (await retry31.json()) as typeof tokenA;
+    expect(tokenC.refresh_token).not.toBe(tokenB.refresh_token);
+    expect((await postMcp(env, tokenC.access_token)).status).toBe(200);
 
-    const logs = warn.mock.calls.map((args) => String(args[0]));
-    expect(logs.some((line) => line.includes('"reason":"refresh_token_reuse_detected"'))).toBe(true);
-    for (const line of logs) {
-      expect(line).not.toContain(original.refresh_token ?? "");
-      expect(line).not.toContain(rotated.refresh_token ?? "");
-      expect(line.toLowerCase()).not.toContain(ALICE);
-    }
+    // Simulate C also lost (never present C); retry A after 20 minutes: still rotates cleanly to D, session survives.
+    advanceClock(20 * 60);
+    const retry20m = await refreshAccessToken(env, flow.clientId, tokenA.refresh_token);
+    expect(retry20m.status).toBe(200);
+    const tokenD = (await retry20m.json()) as typeof tokenA;
+    expect((await postMcp(env, tokenD.access_token)).status).toBe(200);
+    expect(env.kv.keys("grant:")).toHaveLength(1);
+    expect(env.kv.keys("revoked_grant:")).toHaveLength(0);
+
+    // Once the client presents D (proving it received D), D -> E works cleanly.
+    const next = await refreshAccessToken(env, flow.clientId, tokenD.refresh_token);
+    expect(next.status).toBe(200);
+    const tokenE = (await next.json()) as typeof tokenA;
+    expect((await postMcp(env, tokenE.access_token)).status).toBe(200);
   });
 
-  it("closes the grace window as soon as the rotated token is used and revokes on replay of any retired token", async () => {
+  it("closes the grace window and detects stolen-token reuse once the rotated token is presented", async () => {
+    const warn = vi.spyOn(console, "warn");
     const env = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "604800" });
     const flow = await signIn(env);
     const tokenA = await accessToken(env, flow);
 
     const tokenB = (await (await refreshAccessToken(env, flow.clientId, tokenA.refresh_token)).json()) as typeof tokenA;
-    // Client uses B immediately (still within 30s of A->B): this proves client got B and retires A permanently.
+    // Client presents B (proving it received B): A is now retired permanently and B's grace window replaces A's.
     const tokenC = (await (await refreshAccessToken(env, flow.clientId, tokenB.refresh_token)).json()) as typeof tokenA;
     expect(tokenC.refresh_token).not.toBe(tokenB.refresh_token);
+    expect((await postMcp(env, tokenC.access_token)).status).toBe(200);
 
-    // Replaying A (now two rotations old, still within 30s!) revokes the grant immediately.
+    // Replaying A after B was used signals stolen-token reuse and revokes the whole grant durably.
     const reuse = await refreshAccessToken(env, flow.clientId, tokenA.refresh_token);
     expect(reuse.status).toBe(400);
     expect(await reuse.json()).toMatchObject({ error: "invalid_grant" });
     expect(env.kv.keys("grant:")).toHaveLength(0);
+    expect(env.kv.keys("token:")).toHaveLength(0);
     expect(env.kv.keys("revoked_grant:")).toHaveLength(1);
+    expect((await postMcp(env, tokenC.access_token)).status).toBe(401);
     expect((await refreshAccessToken(env, flow.clientId, tokenC.refresh_token)).status).toBe(400);
+
+    const logs = warn.mock.calls.map((args) => String(args[0]));
+    expect(logs.some((line) => line.includes('"reason":"refresh_token_reuse_detected"'))).toBe(true);
+    for (const line of logs) {
+      expect(line).not.toContain(tokenA.refresh_token ?? "");
+      expect(line).not.toContain(tokenB.refresh_token ?? "");
+      expect(line).not.toContain(tokenC.refresh_token ?? "");
+      expect(line.toLowerCase()).not.toContain(ALICE);
+    }
   });
 
   it("does not revoke a live grant when a forged refresh token is presented, and never instantiates a DO for unknown grants", async () => {
