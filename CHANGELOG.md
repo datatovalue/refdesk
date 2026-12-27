@@ -1,12 +1,25 @@
 # Changelog
 
-## Unreleased
+## 0.7.0
 
 Source completeness warnings alongside query and metric figures (`source_status`), plus `tools/list` budget headroom (#50).
 
 - **Optional `source_status:` completeness warnings in `gateway.yaml`.** Operators can point Refdesk at a warehouse status table or view (at most 500 rows, supporting both `ARRAY` columns and flat comma-separated `STRING` columns for `strict_flat_schema`, plus 1-part table names resolved against `bigquery.default_dataset` with `project_map` rewriting). When an unhealthy source overlaps a query's tables and dates, `run_metric`, `run_query`, and `get_question` live evidence attach a gateway-authored `source_status` warning (`status`, `scope`, `summary`, optional `sources` and `checked_at_utc`), rendered as plain text in the bundled `ui://refdesk/questions` app and omitted when healthy. Cross-date matching is default, with opt-in `exact_date_tables`, date-axis resolution for views and unpartitioned tables (`source_status.date_columns` with `null` opt-out for period-start/cohort views, `partition_field`, or unique executable metric `date_field`, never guessing arbitrary `DATE` columns), hidden base-table masking behind authorized views (`unnamed_source`), strict no-space ASCII source identifiers, Tier B lock in `refdesk spec-check`, live validation in `refdesk verify-isolation`, and schema-valid `source_status_check` telemetry (`schemas/telemetry.v1.schema.json`, `terraform/logging.tf`).
 - **`server.covers` prefix moved to `list_tables` only.** `server.covers` remains in `server.instructions`, `list_tables`, `refdesk export-skill`, and served MCP skills, removing duplicate copies from `list_metrics` and `get_metric` to preserve wire-budget headroom under 30,000 bytes.
-- **Clients must refresh `tools/list` after upgrading.** Output schemas are closed, so the new optional `source_status` field on `run_query` and `run_metric` fails validation in clients that validate results against 0.6.0 schemas until `tools/list` is re-read.
+- **Cloudflare OAuth Worker deploy notes.** Documented in `examples/cloudflare-oauth-worker/README.md` that accounts deploying the Durable Object need a `workers.dev` subdomain enabled (even with `workers_dev: false` on the Worker) to avoid error `10063`, and that moving to another Cloudflare account requires setting `account_id` or `CLOUDFLARE_ACCOUNT_ID`.
+
+### Upgrading
+
+1. **Clients must refresh `tools/list` after upgrading.** Tool output schemas are closed (`additionalProperties: false`), so the new optional `source_status` field on `run_query`, `run_metric`, and `get_question` live evidence fails schema validation in clients that cached `0.6.x` tool schemas until `tools/list` is re-read. Clients that reconnect or do not validate output schemas need nothing.
+2. **Optional: enable `source_status:` completeness warnings.** Add `source_status:` to `gateway.yaml`, grant the gateway reader service account read access to the status table or view, and verify with `refdesk inspect --config gateway.yaml` and `refdesk verify-isolation --config gateway.yaml` before deploying. If you use `terraform/` and want `source_status_check` events in the telemetry table, re-apply `terraform/` (`terraform/logging.tf` adds `source_status_check` to the log sink filter).
+
+Install it from PyPI:
+
+```sh
+uv tool install refdesk==0.7.0
+# or
+pip install refdesk==0.7.0
+```
 
 ## 0.6.1
 
