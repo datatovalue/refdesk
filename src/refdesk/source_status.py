@@ -244,7 +244,8 @@ class SourceStatusRow:
         return self.is_late or (self.missing_days is not None and self.missing_days > 0) or bool(self.missing_dates)
 
     def has_unexplained_missing_days(self, ref_date: date | None) -> bool:
-        """True when `missing_days` exceeds what `missing_dates` plus any late tail through `ref_date` can explain."""
+        """True when `missing_days` exceeds what `missing_dates` plus any completed-day late tail before `ref_date`
+        can explain."""
         if self.missing_days is None or self.missing_days <= 0:
             return False
         if self.is_late:
@@ -252,11 +253,14 @@ class SourceStatusRow:
                 return True
             if ref_date is None:
                 return not self.missing_dates
-            tail_days = max(0, (ref_date - self.complete_through).days)
+            if self.complete_through > ref_date:
+                return True
+            # Completed days strictly between `complete_through` and `ref_date` (check day itself is in progress).
+            tail_days = max(0, (ref_date - self.complete_through).days - 1)
             if self.missing_dates:
-                earlier_listed = sum(1 for d in self.missing_dates if d <= self.complete_through)
-                after_listed = sum(1 for d in self.missing_dates if d > self.complete_through)
-                accounted = earlier_listed + max(tail_days, after_listed)
+                non_tail_listed = sum(1 for d in self.missing_dates if d <= self.complete_through or d >= ref_date)
+                in_tail_listed = sum(1 for d in self.missing_dates if self.complete_through < d < ref_date)
+                accounted = non_tail_listed + max(tail_days, in_tail_listed)
             else:
                 accounted = tail_days
             return self.missing_days > accounted
@@ -266,7 +270,11 @@ class SourceStatusRow:
         """Earliest date affected by this source's gap/delay, or None when the start date cannot be bounded."""
         if not self.is_unhealthy:
             return None
-        if self.is_late and (self.complete_through is None or self.complete_through >= date.max):
+        if self.is_late and (
+            self.complete_through is None
+            or self.complete_through >= date.max
+            or (ref_date is not None and self.complete_through > ref_date)
+        ):
             return None
         if self.has_unexplained_missing_days(ref_date):
             return None
@@ -567,7 +575,13 @@ def _window_overlaps_exact(
     if row.has_unexplained_missing_days(ref_date):
         return True
     if row.is_late:
-        if q_end is None or row.complete_through is None or row.complete_through >= date.max or q_end > row.complete_through:
+        if (
+            q_end is None
+            or row.complete_through is None
+            or row.complete_through >= date.max
+            or (ref_date is not None and row.complete_through > ref_date)
+            or q_end > row.complete_through
+        ):
             return True
     if row.missing_dates:
         for d in row.missing_dates:
@@ -593,6 +607,7 @@ def evaluate_source_status(
     table_windows: Mapping[str, Sequence[tuple[date | None, date | None]] | None],
     now_utc: datetime,
     hidden_tables: frozenset[str] = frozenset(),
+    direct_views: frozenset[str] = frozenset(),
 ) -> dict[str, Any] | None:
     """Return the `source_status` payload to attach to a tool result, or None when healthy/unaffected."""
     if snapshot.status == "unavailable":
@@ -617,9 +632,9 @@ def evaluate_source_status(
     direct_keys = {physical_table_key(*k) for k in direct_tables}
     ref_keys = {physical_table_key(*k) for k in referenced_tables}
     all_keys = direct_keys | ref_keys
-    # If the SQL directly named any view (expanded into base tables in `referenced_tables`), a base table in `ref_keys`
+    # If the SQL directly named any view (via contract metadata or dry-run expansion), a base table in `ref_keys`
     # may also have been read through that view under a different date filter: never let a historical direct read mask it.
-    has_direct_view = bool(direct_keys - ref_keys)
+    has_direct_view = bool((direct_keys - ref_keys) or (direct_keys & direct_views))
     exact_keys = config.exact_date_keys
 
     relevant_rows: list[SourceStatusRow] = []
@@ -667,25 +682,39 @@ def evaluate_source_status(
                 any_table_only = True
 
     # Evaluate staleness on the queried tables' rows (healthy or unhealthy) so a fresh unrelated row never masks a
-    # stale check; if no status row maps to the queried tables, check whether the snapshot itself is stale.
-    rows_for_age = relevant_rows if relevant_rows else list(snapshot.rows)
-    effective_times = [r.checked_at_utc or snapshot.table_modified_utc for r in rows_for_age]
-    stale_times = [ts for ts in effective_times if is_check_timestamp_stale(ts, now_utc, config.max_age_s)]
-    is_stale = snapshot.status == "stale" or bool(stale_times)
-    valid_times = [ts for ts in effective_times if ts is not None]
-    reported_ts: datetime | None
-    if is_stale:
-        non_none_stale = [ts for ts in stale_times if ts is not None]
-        reported_ts = min(non_none_stale) if non_none_stale else None
+    # stale check. When no monitoring row maps to the queried tables, warn only when NO row in the status table is
+    # fresh (whole monitoring pipeline stale), and never quote an unrelated/restricted row's check timestamp.
+    if relevant_rows:
+        effective_times = [r.checked_at_utc or snapshot.table_modified_utc for r in relevant_rows]
+        stale_times = [ts for ts in effective_times if is_check_timestamp_stale(ts, now_utc, config.max_age_s)]
+        is_stale = snapshot.status == "stale" or bool(stale_times)
+        valid_times = [ts for ts in effective_times if ts is not None]
+        if is_stale:
+            non_none_stale = [ts for ts in stale_times if ts is not None]
+            reported_ts: datetime | None = min(non_none_stale) if non_none_stale else None
+        else:
+            reported_ts = min(valid_times) if valid_times else snapshot.checked_at_utc
+        unmapped_stale = False
     else:
-        reported_ts = min(valid_times) if valid_times else snapshot.checked_at_utc
+        has_any_fresh = any(
+            not is_check_timestamp_stale(r.checked_at_utc or snapshot.table_modified_utc, now_utc, config.max_age_s)
+            for r in snapshot.rows
+        )
+        is_stale = snapshot.status == "stale" or not has_any_fresh
+        reported_ts = None
+        unmapped_stale = is_stale
     checked_iso = reported_ts.isoformat() if reported_ts is not None else None
 
     if not matched and not is_stale:
         return None
 
     if is_stale:
-        if reported_ts is not None and (reported_ts - now_utc).total_seconds() > FUTURE_CHECK_TOLERANCE_S:
+        if unmapped_stale:
+            stale_note = (
+                f"Source completeness warning: no fresh source completeness check is available "
+                f"(older than {format_max_age(config.max_age_s)}); recent figures may reflect unrecorded feed delays."
+            )
+        elif reported_ts is not None and (reported_ts - now_utc).total_seconds() > FUTURE_CHECK_TOLERANCE_S:
             stale_note = (
                 f"Source completeness warning: source completeness status has a future check timestamp "
                 f"({checked_iso}); recent figures may reflect unrecorded feed delays."
@@ -765,12 +794,9 @@ def evaluate_source_status(
 
 
 def compact_source_status(payload: Mapping[str, Any]) -> dict[str, Any]:
-    """Minimal warning keeping only `status`, `scope`, `summary` (and `checked_at_utc`) under 64 KiB cap pressure."""
-    out: dict[str, Any] = {
+    """Minimal warning keeping only `status`, `scope`, and `summary` under 64 KiB cap pressure."""
+    return {
         "status": payload["status"],
         "scope": payload["scope"],
         "summary": payload["summary"],
     }
-    if "checked_at_utc" in payload:
-        out["checked_at_utc"] = payload["checked_at_utc"]
-    return out

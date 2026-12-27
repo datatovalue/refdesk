@@ -1370,3 +1370,361 @@ def test_questions_app_renders_source_status_warning_for_live_evidence():
     assert "Source completeness warning:" in rendered
     assert "retail_pos_feed" in rendered
     assert "Totals may be too low" in rendered
+
+
+def test_stalled_status_job_reserves_evidence_byte_allowance_until_done(monkeypatch):
+    """Astra R2 #1 & Opus R2 P2-2: a stalled status job keeps its reserved cap deducted so metric 2 cannot overspend."""
+    import refdesk.server as srv
+
+    monkeypatch.setattr(srv, "STATUS_READ_TIMEOUT_S", 0.08)
+    release = threading.Event()
+    submitted_caps: list[int] = []
+
+    class StallingStatusBQ(StatusFakeBQ):
+        def query(self, sql: str, job_config=None, **kwargs):
+            if "source_status" in sql:
+                cap = int(getattr(job_config, "maximum_bytes_billed", 0) or 0)
+                submitted_caps.append(cap)
+                self.status_calls.append(sql)
+                job = SimpleNamespace(
+                    job_id="bquxjob_status_stall",
+                    state="RUNNING",
+                    total_bytes_billed=None,
+                    cache_hit=False,
+                    slot_millis=0,
+                    cancel=lambda **kw: True,
+                )
+
+                def blocked_result(*a, **kw):
+                    release.wait(timeout=3.0)
+                    raise TimeoutError("stalled")
+
+                job.result = blocked_result
+                return job
+            if not getattr(job_config, "dry_run", False) and "v_question_answers_public" not in sql:
+                cap = int(getattr(job_config, "maximum_bytes_billed", 0) or 0)
+                submitted_caps.append(cap)
+            return super().query(sql, job_config=job_config, **kwargs)
+
+    # Case A: 20 MiB allowance, metric 1 bills 10 MiB, stalled status reserves 10 MiB (both private 100 MiB and shared 10 MiB)
+    # -> metric 2 MUST NOT run (reason == "byte_budget").
+    for status_cap_mib in (100, 10):
+        release.clear()
+        submitted_caps.clear()
+        cfg = replace(
+            _acme_with_status(max_bytes_billed_mib=status_cap_mib, cache_ttl_s=0),
+            limits=replace(ACME.limits, max_bytes_billed=20 * 1024 * 1024),
+        )
+        q0 = cfg.questions[0]
+        ev0 = replace(q0.evidence_metrics[0], id="m1", start_date="2026-12-20", end_date="2026-12-26", date_grain="", group_by=())
+        ev1 = replace(ev0, id="m2", start_date="2026-12-21", end_date="2026-12-26")
+        cfg2 = replace(cfg, questions=(replace(q0, evidence_metrics=(ev0, ev1)), *cfg.questions[1:]))
+        bq = StallingStatusBQ(
+            query_rows_fn=lambda sql, jc: (
+                [{"metric_value": 1000.0, "_refdesk_matched_rows": 5}],
+                [_field("metric_value", "FLOAT64"), _field("_refdesk_matched_rows", "INT64")],
+            ),
+            referenced_tables=[_ref("acme-analytics", "curated_mart", "orders_daily")],
+        )
+        # Ensure each executed main metric job bills 10 MiB.
+        orig_query = bq.query
+
+        def query_10m(sql, job_config=None, **kwargs):
+            job = orig_query(sql, job_config=job_config, **kwargs)
+            if "source_status" not in sql and not getattr(job_config, "dry_run", False):
+                job.total_bytes_billed = 10 * 1024 * 1024
+            return job
+
+        bq.query = query_10m  # type: ignore[method-assign]
+        try:
+            got = GatewayRuntime(cfg2, bq_client=bq).get_question(q0.id, run_evidence=True)
+            m1, m2 = got["evidence"]["metrics"]
+            assert m1["status"] == "ok"
+            assert m1["source_status"]["status"] == "unavailable"
+            assert m2["status"] == "unavailable" and m2["reason"] == "byte_budget"
+            assert submitted_caps == [20 * 1024 * 1024, 10 * 1024 * 1024]
+        finally:
+            release.set()
+
+    # Case B (Opus P2-2): 200 MiB allowance, 100 MiB status cap, metric 1 bills 10 MiB -> metric 2 cap is 90 MiB, never 190 MiB.
+    release.clear()
+    submitted_caps.clear()
+    cfg_200 = replace(
+        _acme_with_status(max_bytes_billed_mib=100, cache_ttl_s=0),
+        limits=replace(ACME.limits, max_bytes_billed=200 * 1024 * 1024),
+    )
+    q0 = cfg_200.questions[0]
+    ev0 = replace(q0.evidence_metrics[0], id="m1", start_date="2026-12-20", end_date="2026-12-26", date_grain="", group_by=())
+    ev1 = replace(ev0, id="m2", start_date="2026-12-21", end_date="2026-12-26")
+    cfg_200 = replace(cfg_200, questions=(replace(q0, evidence_metrics=(ev0, ev1)), *cfg_200.questions[1:]))
+    bq_200 = StallingStatusBQ(
+        query_rows_fn=lambda sql, jc: (
+            [{"metric_value": 1000.0, "_refdesk_matched_rows": 5}],
+            [_field("metric_value", "FLOAT64"), _field("_refdesk_matched_rows", "INT64")],
+        ),
+        referenced_tables=[_ref("acme-analytics", "curated_mart", "orders_daily")],
+    )
+    orig_q200 = bq_200.query
+
+    def query_200_10m(sql, job_config=None, **kwargs):
+        job = orig_q200(sql, job_config=job_config, **kwargs)
+        if "source_status" not in sql and not getattr(job_config, "dry_run", False):
+            job.total_bytes_billed = 10 * 1024 * 1024
+        return job
+
+    bq_200.query = query_200_10m  # type: ignore[method-assign]
+    try:
+        got = GatewayRuntime(cfg_200, bq_client=bq_200).get_question(q0.id, run_evidence=True)
+        assert [m["status"] for m in got["evidence"]["metrics"]] == ["ok", "ok"]
+        # Metric 1 (200 MiB) -> bills 10 MiB; Status 1 reserves 100 MiB -> Metric 2 capped at 90 MiB.
+        assert submitted_caps[:3] == [200 * 1024 * 1024, 100 * 1024 * 1024, 90 * 1024 * 1024]
+    finally:
+        release.set()
+
+
+def test_stalled_shared_flight_retires_cancels_once_and_caches_negative_entry(monkeypatch):
+    """Astra R2 #2, Opus R2 P2-1 & P3-2: shared flight expires on its own supervisor, cancels once, and caches timeout."""
+    import refdesk.server as srv
+
+    monkeypatch.setattr(srv, "STATUS_READ_TIMEOUT_S", 0.12)
+    release = threading.Event()
+    cancel_calls: list[int] = []
+
+    class BlockedStatusBQ(StatusFakeBQ):
+        def query(self, sql: str, job_config=None, **kwargs):
+            if "source_status" in sql:
+                self.status_calls.append(sql)
+                job = SimpleNamespace(
+                    job_id="bquxjob_status_block",
+                    state="RUNNING",
+                    total_bytes_billed=None,
+                    cache_hit=False,
+                    slot_millis=0,
+                    cancel=lambda **kw: cancel_calls.append(1),
+                )
+
+                def blocked_result(*a, **kw):
+                    release.wait(timeout=5.0)
+                    raise gexc.RetryError("poll stalled", TimeoutError())
+
+                job.result = blocked_result
+                return job
+            return super().query(sql, job_config=job_config, **kwargs)
+
+    # 1. Short-lived leader (20ms deadline) leaves early -> flight supervisor fires at 120ms, cancels ONCE,
+    # retires flight, and caches 60s timeout so a caller at 180ms returns immediately with 0 extra reads.
+    cfg = _acme_with_status(cache_ttl_s=300)
+    bq = BlockedStatusBQ(rows=[{"net_revenue_eur": 100.0}], referenced_tables=[_ref("acme-analytics", "curated_mart", "orders_daily")])
+    rt = GatewayRuntime(cfg, bq_client=bq)
+    try:
+        snap1 = rt._source_status_snapshot(deadline_monotonic=time.monotonic() + 0.02)
+        assert snap1.status == "unavailable" and snap1.reason == "status_flight_timeout"
+        time.sleep(0.20)
+        t0 = time.monotonic()
+        snap2 = rt._source_status_snapshot(deadline_monotonic=time.monotonic() + 0.20)
+        elapsed = time.monotonic() - t0
+        assert snap2.status == "unavailable" and snap2.reason == "status_read_timeout"
+        assert elapsed < 0.05
+        assert len(bq.status_calls) == 1
+        assert rt._source_status_flight is None
+        assert len(cancel_calls) == 1
+    finally:
+        release.set()
+        time.sleep(0.05)
+    # Releasing the blocked thread must NOT trigger a second cancel call.
+    assert len(cancel_calls) == 1
+
+    # 2. RetryError on status poll cancels the job cleanly (Opus P3-2).
+    retry_cancels: list[int] = []
+
+    class RetryErrorBQ(StatusFakeBQ):
+        def query(self, sql: str, job_config=None, **kwargs):
+            if "source_status" in sql:
+                return SimpleNamespace(
+                    job_id="bquxjob_status_retry",
+                    state="RUNNING",
+                    total_bytes_billed=None,
+                    cache_hit=False,
+                    slot_millis=0,
+                    cancel=lambda **kw: retry_cancels.append(1),
+                    result=lambda *a, **kw: (_ for _ in ()).throw(gexc.RetryError("deadline", TimeoutError())),
+                )
+            return super().query(sql, job_config=job_config, **kwargs)
+
+    rt_retry = GatewayRuntime(_acme_with_status(cache_ttl_s=0), bq_client=RetryErrorBQ())
+    snap_retry = rt_retry._source_status_snapshot()
+    time.sleep(0.05)
+    assert snap_retry.status == "unavailable" and snap_retry.error_class == "timeout"
+    assert len(retry_cancels) == 1
+
+
+def test_unmapped_table_does_not_leak_unrelated_stale_row_timestamp():
+    """Astra R2 #3 & Opus R2 P2-3: one stale/retired row never poisons unmapped tables or discloses its timestamp."""
+    cfg = _status_cfg()
+    orders_daily = ("acme-analytics", "curated_mart", "orders_daily")
+    stale_restricted_ts = datetime(2026, 12, 25, 10, 0, 0, tzinfo=timezone.utc)
+    # 1. One fresh unrelated row + one stale restricted row -> unmapped table gets NO warning.
+    rows_mixed = [
+        {
+            "source": "payroll_secret_feed",
+            "tables": "staging.customer_events",
+            "complete_through": date(2026, 12, 24),
+            "is_late": False,
+            "missing_days": 0,
+            "missing_dates": "",
+            "checked_at_utc": stale_restricted_ts,
+        },
+        {
+            "source": "other_healthy_feed",
+            "tables": "curated_mart.web_sessions_daily",
+            "complete_through": date(2026, 12, 26),
+            "is_late": False,
+            "missing_days": 0,
+            "missing_dates": "",
+            "checked_at_utc": UNIT_FRESH,
+        },
+    ]
+    snap_mixed = parse_status_rows(rows_mixed, config=cfg, data_project="acme-analytics", default_dataset="curated_mart")
+    assert (
+        evaluate_source_status(
+            snap_mixed,
+            cfg,
+            direct_tables=[orders_daily],
+            referenced_tables=[orders_daily],
+            table_windows={"acme-analytics.curated_mart.orders_daily": ((date(2026, 12, 20), date(2026, 12, 26)),)},
+            now_utc=NOW,
+        )
+        is None
+    )
+    # 2. ALL rows stale (whole pipeline dead) -> unmapped table warns stale WITHOUT quoting unrelated timestamp.
+    snap_all_stale = parse_status_rows([rows_mixed[0]], config=cfg, data_project="acme-analytics", default_dataset="curated_mart")
+    res_all_stale = evaluate_source_status(
+        snap_all_stale,
+        cfg,
+        direct_tables=[orders_daily],
+        referenced_tables=[orders_daily],
+        table_windows={"acme-analytics.curated_mart.orders_daily": ((date(2026, 12, 20), date(2026, 12, 26)),)},
+        now_utc=NOW,
+    )
+    assert res_all_stale is not None and res_all_stale["status"] == "stale"
+    assert "checked_at_utc" not in res_all_stale
+    assert "2026-12-25T10:00:00" not in res_all_stale["summary"]
+    assert "payroll_secret_feed" not in res_all_stale["summary"]
+
+
+def test_compact_source_status_drops_checked_at_utc_under_wire_cap():
+    """Astra R2 #4: compact warning drops `checked_at_utc` as well as `sources` so a 30,660-char scalar fits 64 KiB."""
+    from refdesk.server import create_mcp_server
+
+    big_rows = [
+        {
+            **_flat_status_rows()[0],
+            "source": f"feed_{i:02d}",
+            "loaded_through": None,
+            "missing_dates": [date(2026, 10, 1) + timedelta(days=j) for j in range(60)],
+            "missing_days": 60,
+            "complete_through": date(2026, 9, 30),
+        }
+        for i in range(10)
+    ]
+    cfg = _acme_with_status()
+    bq = StatusFakeBQ(
+        status_rows=big_rows,
+        query_rows_fn=lambda sql, jc: (
+            [{"metric_value": "x" * 30_660, "_refdesk_matched_rows": 9}],
+            [_field("metric_value", "STRING"), _field("_refdesk_matched_rows", "INT64")],
+        ),
+        referenced_tables=[_ref("acme-analytics", "curated_mart", "orders_daily")],
+    )
+    _, rt = create_mcp_server(cfg, bq_client=bq)
+    out = rt.run_metric("net_revenue", "2026-12-20", "2026-12-26")
+    assert out["value"] == "x" * 30_660
+    assert set(out["source_status"].keys()) == {"status", "scope", "summary"}
+
+
+def test_stale_telemetry_logs_offending_stale_timestamp_not_fresh_row(caplog):
+    """Astra R2 #5: stale `source_status_check` event logs the offending stale timestamp, never a healthy row's timestamp."""
+    from refdesk.telemetry import JsonLineFormatter
+
+    stale_ts = _stale_check()
+    fresh_ts = _fresh_check()
+    rows = [
+        {**_flat_status_rows()[0], "checked_at_utc": stale_ts},
+        {**_flat_status_rows()[2], "checked_at_utc": fresh_ts},
+    ]
+    bq = StatusFakeBQ(
+        status_rows=rows,
+        rows=[{"net_revenue_eur": 100.0}],
+        referenced_tables=[_ref("acme-analytics", "curated_mart", "orders_daily")],
+    )
+    with caplog.at_level("INFO", logger="refdesk"):
+        GatewayRuntime(_acme_with_status(), bq_client=bq).run_query(
+            "SELECT net_revenue_eur FROM curated_mart.orders_daily WHERE order_date = DATE '2026-12-26'"
+        )
+    fmt = JsonLineFormatter()
+    events = [
+        json.loads(fmt.format(r))
+        for r in caplog.records
+        if r.getMessage().startswith("{") and '"source_status_check"' in r.getMessage()
+    ]
+    assert len(events) == 1
+    assert events[0]["check_status"] == "stale"
+    assert events[0]["checked_at_utc"] == stale_ts.isoformat()
+
+
+def test_late_tail_off_by_one_and_future_complete_through_warn():
+    """Opus R2 P3-1 & P3-3: 6 missing days on a 5-day completed tail warns on earlier windows; future complete_through warns."""
+    orders_daily = ("acme-analytics", "curated_mart", "orders_daily")
+    for exact in ((), ("acme-analytics.curated_mart.orders_daily",)):
+        cfg = _status_cfg(exact_date_tables=exact)
+        # 5-day tail (Dec 22..26 on Dec 27): missing_days=5 does NOT warn on Dec 10-15, missing_days=6 DOES.
+        base = {
+            "source": "retail_pos_feed",
+            "tables": "orders_daily",
+            "complete_through": date(2026, 12, 21),
+            "is_late": True,
+            "missing_dates": None,
+            "checked_at_utc": UNIT_FRESH,
+        }
+        snap5 = parse_status_rows([{**base, "missing_days": 5}], config=cfg, data_project="acme-analytics", default_dataset="curated_mart")
+        snap6 = parse_status_rows([{**base, "missing_days": 6}], config=cfg, data_project="acme-analytics", default_dataset="curated_mart")
+        win = {"acme-analytics.curated_mart.orders_daily": ((date(2026, 12, 10), date(2026, 12, 15)),)}
+        assert evaluate_source_status(snap5, cfg, direct_tables=[orders_daily], referenced_tables=[orders_daily], table_windows=win, now_utc=NOW) is None
+        res6 = evaluate_source_status(snap6, cfg, direct_tables=[orders_daily], referenced_tables=[orders_daily], table_windows=win, now_utc=NOW)
+        assert res6 is not None and res6["status"] == "incomplete"
+
+        # Future complete_through (2099-12-31, 9999-12-30) with is_late=True warns on past windows under both rules.
+        for future_date in (date(2099, 12, 31), date(9999, 12, 30)):
+            snap_fut = parse_status_rows(
+                [{**base, "complete_through": future_date, "missing_days": None}],
+                config=cfg,
+                data_project="acme-analytics",
+                default_dataset="curated_mart",
+            )
+            res_fut = evaluate_source_status(
+                snap_fut, cfg, direct_tables=[orders_daily], referenced_tables=[orders_daily], table_windows=win, now_utc=NOW,
+            )
+            assert res_fut is not None and res_fut["status"] == "incomplete"
+
+
+def test_direct_view_contract_forces_table_only_even_if_dry_run_includes_view():
+    """Opus R2 note: contract `physical_type=view` triggers `table_only` even when dry-run keeps view in referenced_tables."""
+    cfg = _status_cfg()
+    snap = parse_status_rows(
+        [{**r, "checked_at_utc": UNIT_FRESH} for r in _flat_status_rows()],
+        config=cfg,
+        data_project="acme-analytics",
+        default_dataset="curated_mart",
+    )
+    orders_daily = ("acme-analytics", "curated_mart", "orders_daily")
+    view_tbl = ("acme-analytics", "curated_mart", "v_orders_recent")
+    res = evaluate_source_status(
+        snap,
+        cfg,
+        direct_tables=[orders_daily, view_tbl],
+        referenced_tables=[orders_daily, view_tbl],  # view still present in referenced_tables
+        table_windows={"acme-analytics.curated_mart.orders_daily": ((date(2026, 11, 1), date(2026, 11, 10)),)},
+        now_utc=NOW,
+        direct_views=frozenset({"acme-analytics.curated_mart.v_orders_recent"}),
+    )
+    assert res is not None and res["status"] == "incomplete" and res["scope"] == "table_only"
