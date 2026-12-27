@@ -35,6 +35,7 @@ from sqlglot.optimizer.scope import Scope, traverse_scope, walk_in_scope
 from refdesk.config import ColumnSpec, ConceptSpec, GatewayConfig, MetricSpec, TableSpec, dataset_key
 from refdesk.mcp_common import GATEWAY_TOOLSETS
 from refdesk.policy import PolicyEngine
+from refdesk.source_status import SOURCE_STATUS_INSTRUCTION
 from refdesk.query_guard import ExecutableMetric, _using_sides, check_executable_metrics, metric_dimensions
 
 ActorGroups = tuple[str, ...] | list[str]
@@ -1370,6 +1371,10 @@ class SemanticEngine:
                 "Dashboards: run one aggregated query per panel, display data_as_of_utc as 'Updated ...', warn when "
                 "stale or truncated, and set refresh intervals no shorter than freshness_sla. For year-over-year "
                 "comparisons under a partition span limit, read each period in its own CTE.",
+            ),
+            (
+                self.config.source_status is not None and (can("run_query") or can("run_metric")),
+                SOURCE_STATUS_INSTRUCTION,
             ),
         ]
         lines = [f"Governed read-only BigQuery gateway for {self.config.server_name}."]

@@ -685,6 +685,7 @@ def test_new_fields_are_trailing_with_defaults_so_positional_construction_keeps_
     # then covers.
     assert names[names.index("strict_flat_schema"):] == [
         "strict_flat_schema", "project_map", "allow_invalid_metrics", "gaps", "questions_config", "questions", "covers",
+        "source_status",
     ]
     config = strict_config(tmp_path, strict=False)
     old = [getattr(config, f.name) for f in dataclasses.fields(GatewayConfig)[:names.index("strict_flat_schema")]]

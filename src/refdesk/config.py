@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import yaml
 
+from refdesk.source_status import SourceStatusColumns, SourceStatusConfig, parse_table_ref
 from refdesk.wire import INVISIBLE_CHARACTERS
 
 if TYPE_CHECKING:
@@ -655,6 +656,8 @@ class GatewayConfig:
     # Optional one-line subject summary (`server.covers`) prepended to entry-point tool descriptions, instructions,
     # and generated skills; empty when omitted so nothing changes byte for byte.
     covers: str = ""
+    # Optional `source_status:` monitoring table config; None when omitted so nothing changes byte for byte.
+    source_status: SourceStatusConfig | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.server_name, str):
@@ -695,6 +698,8 @@ class GatewayConfig:
                     f"Tables `{other}` and `{key}` differ only in letter case. A dataset with case-insensitive names "
                     "reads both as one table under two declarations: declare one spelling."
                 )
+        if self.source_status is not None and not isinstance(self.source_status, SourceStatusConfig):
+            raise ValueError(f"`source_status` must be a SourceStatusConfig or None (got {self.source_status!r:.80}).")
         self._check_questions_datasets_unserved()  # with or without questions: answers may exist from before
         if any(metric.executable for metric in self.metrics) and not self.allow_invalid_metrics:
             from refdesk.query_guard import check_executable_metrics  # query_guard imports this module
@@ -786,7 +791,7 @@ class GatewayConfig:
 _DIGEST_FIELDS = (
     "org", "billing_project", "data_project", "default_dataset", "location", "allowed_datasets",
     "authorized_view_upstream_datasets", "limits", "tables", "policies", "stringline_root", "default_allow_dataset",
-    "strict_flat_schema", "project_map",
+    "strict_flat_schema", "project_map", "source_status",
 )
 
 
@@ -1063,7 +1068,7 @@ def load_schema(name: str) -> dict[str, Any]:
 # load rather than silently keeping its default. `stringline.dataset_map` and `triage.dataset_layers` are free-form.
 _TOP_LEVEL_KEYS = frozenset({
     "server", "bigquery", "stringline", "auth", "telemetry", "feedback", "triage", "demand", "whats_new", "questions",
-    "tables", "metrics", "concepts", "policies",
+    "source_status", "tables", "metrics", "concepts", "policies",
 })
 _SERVER_KEYS = frozenset({"name", "covers", "instructions", "instructions_file", "allowed_hosts", "disable_run_query"})
 _BIGQUERY_KEYS = frozenset({
@@ -1364,6 +1369,64 @@ def _load_questions_config(raw: dict[str, Any]) -> QuestionsConfig:
     return QuestionsConfig(**_mapping(raw, "questions", {f.name for f in dataclasses.fields(QuestionsConfig)}))
 
 
+_SOURCE_STATUS_KEYS = frozenset({
+    "table", "columns", "exact_date_tables", "cache_ttl_s", "max_age_s", "max_bytes_billed_mib",
+})
+_SOURCE_STATUS_COLUMN_KEYS = frozenset(f.name for f in dataclasses.fields(SourceStatusColumns))
+
+
+def _load_source_status(
+    raw: dict[str, Any], *, data_project: str, default_dataset: str, project_map: Mapping[str, str],
+) -> SourceStatusConfig | None:
+    if "source_status" not in raw or raw["source_status"] is None:
+        return None
+    sec = _mapping(raw, "source_status", _SOURCE_STATUS_KEYS)
+    if "table" not in sec or sec["table"] is None:
+        raise ValueError("`source_status.table` is required when `source_status` is configured.")
+    table_key = parse_table_ref(
+        sec["table"],
+        data_project=data_project,
+        default_dataset=default_dataset,
+        project_map=project_map,
+        setting="source_status.table",
+    )
+    cols_raw = sec.get("columns")
+    if cols_raw is None:
+        columns = SourceStatusColumns()
+    else:
+        cols_map = _mapping(sec, "columns", _SOURCE_STATUS_COLUMN_KEYS)
+        columns = SourceStatusColumns(**cols_map)
+    raw_exact = sec.get("exact_date_tables", [])
+    if raw_exact is None:
+        raw_exact = []
+    if not isinstance(raw_exact, list):
+        raise ValueError("`source_status.exact_date_tables` must be a list of table references.")
+    exact_tables: list[str] = []
+    seen_exact: set[str] = set()
+    for idx, item in enumerate(raw_exact, start=1):
+        ekey = parse_table_ref(
+            item,
+            data_project=data_project,
+            default_dataset=default_dataset,
+            project_map=project_map,
+            setting=f"source_status.exact_date_tables[{idx}]",
+        )
+        fq = ".".join(ekey)
+        pk = physical_key(*ekey)
+        if pk not in seen_exact:
+            seen_exact.add(pk)
+            exact_tables.append(fq)
+    kwargs: dict[str, Any] = {
+        "table": ".".join(table_key),
+        "columns": columns,
+        "exact_date_tables": tuple(exact_tables),
+    }
+    for key in ("cache_ttl_s", "max_age_s", "max_bytes_billed_mib"):
+        if key in sec:
+            kwargs[key] = sec[key]
+    return SourceStatusConfig(**kwargs)
+
+
 class _GatewayYamlLoader(yaml.SafeLoader):
     """SafeLoader that refuses a key given twice on the way to `bigquery.project_map`, which PyYAML would resolve
     last-wins: a second source (directly or through a `<<` merge), `project_map:` or `bigquery:` must never silently
@@ -1579,6 +1642,9 @@ def load_gateway_config_with_meta(
     gaps = load_gaps(base_dir / "gaps.yaml", missing_ok=True)
     questions_config = _load_questions_config(raw)
     questions = load_questions(base_dir / "questions.yaml", missing_ok=True, issue_repo=demand.issue_repo)
+    source_status = _load_source_status(
+        raw, data_project=data_project, default_dataset=default_dataset, project_map=project_map,
+    )
 
     if project_map:
         # Before any access check: every table, metric source, policy and shipped entry names its mapped project.
@@ -1631,4 +1697,5 @@ def load_gateway_config_with_meta(
         questions_config=questions_config,
         questions=questions,
         covers=covers,
+        source_status=source_status,
     ), facts

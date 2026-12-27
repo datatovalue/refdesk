@@ -48,11 +48,14 @@ import dataclasses
 import itertools
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any
 
+from google.api_core import exceptions as gexc
+from google.cloud import bigquery
 from sqlglot import exp
 
-from refdesk.config import GatewayConfig, TableSpec, dataset_key
+from refdesk.config import GatewayConfig, TableSpec, dataset_key, physical_key
 from refdesk.policy import PolicyEngine
 from refdesk.question_answers import PUBLIC_VIEW
 from refdesk.query_guard import (
@@ -63,6 +66,13 @@ from refdesk.query_guard import (
     check_dry_run,
     check_sql_text,
     check_table_name,
+)
+from refdesk.source_status import (
+    MAX_STATUS_ROWS,
+    STATUS_READ_TIMEOUT_S,
+    StatusValidationError,
+    build_status_query,
+    parse_status_rows,
 )
 from refdesk.spec import estate_groups
 from refdesk.triage import _partition_filter, _partition_type
@@ -425,6 +435,88 @@ def question_checks(bq: Any, config: GatewayConfig, *, require_views: bool = Fal
     for key in (public, *((billing, settings.dataset, name) for name in PRIVATE_ANSWER_TABLES)):
         g_status, g_reason, g_class, g_detail = gateway_verdict(config, engine, key)
         checks.append(Check("gateway", "", _fq(key), g_status, g_reason, error_class=g_class, detail=g_detail))
+    return checks, warnings
+
+
+def source_status_checks(bq: Any, config: GatewayConfig) -> tuple[list[Check], list[str]]:
+    """Live validation of `source_status.table` when configured: readability, schema/row parsing (including 1-part
+    table name resolution), row cap (<= 500), freshness (`max_age_s`), and undeclared table warnings."""
+    cfg = config.source_status
+    if cfg is None:
+        return [], []
+    checks: list[Check] = []
+    warnings: list[str] = []
+    sql = build_status_query(cfg)
+    try:
+        job = bq.query(
+            sql,
+            job_config=bigquery.QueryJobConfig(
+                maximum_bytes_billed=cfg.max_bytes_billed,
+                use_query_cache=False,
+                job_timeout_ms=int(STATUS_READ_TIMEOUT_S * 1000),
+                labels={"source": "refdesk", "purpose": "verify_isolation"},
+            ),
+            timeout=STATUS_READ_TIMEOUT_S,
+            retry=bigquery.DEFAULT_RETRY.with_deadline(STATUS_READ_TIMEOUT_S),
+            job_retry=None,
+        )
+        raw_rows = [dict(row.items()) for row in job.result(max_results=MAX_STATUS_ROWS + 1, timeout=STATUS_READ_TIMEOUT_S)]
+    except Exception as exc:
+        unreadable = isinstance(exc, (gexc.Forbidden, gexc.NotFound)) or _denied(exc)
+        status = FAIL if unreadable else INDETERMINATE
+        reason = "source_status_unreadable" if unreadable else "source_status_probe_error"
+        checks.append(Check("source_status", "", cfg.table, status, reason, detail=_error_detail(exc)))
+        return checks, warnings
+
+    checked_col = cfg.columns.checked_at_utc
+    has_checked = checked_col is not None and any(r.get(checked_col) is not None for r in raw_rows)
+    table_modified_utc: datetime | None = None
+    if not has_checked:
+        try:
+            tbl = bq.get_table(cfg.table, retry=_METADATA_RETRY, timeout=METADATA_TIMEOUT_S)
+            if getattr(tbl, "modified", None) is not None:
+                mod = tbl.modified
+                table_modified_utc = (mod if mod.tzinfo else mod.replace(tzinfo=timezone.utc)).astimezone(timezone.utc)
+        except Exception:
+            table_modified_utc = None
+
+    try:
+        snapshot = parse_status_rows(
+            raw_rows,
+            config=cfg,
+            data_project=config.data_project,
+            default_dataset=config.default_dataset,
+            project_map=config.project_map,
+            table_modified_utc=table_modified_utc,
+        )
+    except StatusValidationError as exc:
+        checks.append(Check("source_status", "", cfg.table, FAIL, f"source_status_{exc.reason}", detail=str(exc)[:200]))
+        return checks, warnings
+
+    now_utc = datetime.now(timezone.utc)
+    if snapshot.checked_at_utc is None or (now_utc - snapshot.checked_at_utc).total_seconds() > cfg.max_age_s:
+        checks.append(Check("source_status", "", cfg.table, FAIL, "source_status_stale"))
+    else:
+        checks.append(Check("source_status", "", cfg.table, PASS, "source_status_ok"))
+
+    if snapshot.sanitized_count:
+        warnings.append(
+            f"source_status table `{cfg.table}` has {snapshot.sanitized_count} row(s) whose `source` value failed "
+            "identifier validation and would be served as `unnamed_source`."
+        )
+    declared = set(config.physical_tables())
+    if declared:
+        unknown = sorted({
+            ".".join(t)
+            for row in snapshot.rows
+            for t in row.tables
+            if physical_key(*t) not in declared
+        })
+        if unknown:
+            warnings.append(
+                f"source_status table `{cfg.table}` references table(s) not declared in this estate: "
+                f"{', '.join(unknown[:10])}{' (+more)' if len(unknown) > 10 else ''}."
+            )
     return checks, warnings
 
 

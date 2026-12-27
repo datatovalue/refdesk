@@ -1634,6 +1634,40 @@ def _partition_dates(predicates: list[exp.Expr], now: datetime.datetime) -> tupl
     return (max(lowers).date() if lowers else None), (min(uppers).date() if uppers else None)
 
 
+def extract_query_date_windows(
+    ast_facts: AstFacts,
+    config: GatewayConfig,
+    now_utc: datetime.datetime,
+) -> dict[str, tuple[tuple[datetime.date | None, datetime.date | None], ...] | None]:
+    """Per-table `(start_date, end_date)` windows extracted from `ast_facts.table_reads` via `_partition_dates`.
+
+    Keyed by `physical_key(project, dataset, table)`. A value of `None` means at least one read of that table has no
+    `partition_field` or no evaluable partition predicate (`OR`, `DATE_TRUNC`, subquery), so callers must fall back to
+    table-level matching rather than assuming no overlap.
+    """
+    windows: dict[str, list[tuple[datetime.date | None, datetime.date | None]] | None] = {}
+    for read in ast_facts.table_reads:
+        key = physical_key(*read.table)
+        if key in windows and windows[key] is None:
+            continue
+        spec = config.find_physical(*read.table)
+        if spec is None or not spec.partition_field:
+            windows[key] = None
+            continue
+        preds = [p for c, p in read.predicates if c == spec.partition_field.lower()]
+        if not preds:
+            windows[key] = None
+            continue
+        first, last = _partition_dates(preds, now_utc)
+        if first is None and last is None:
+            windows[key] = None
+            continue
+        bucket = windows.setdefault(key, [])
+        assert bucket is not None
+        bucket.append((first, last))
+    return {key: (tuple(val) if val is not None else None) for key, val in windows.items()}
+
+
 # ---------------------------------------------------------------------------
 # Layer 4
 # ---------------------------------------------------------------------------

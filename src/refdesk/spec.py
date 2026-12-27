@@ -1308,6 +1308,7 @@ _CONFIG_FIELDS = (
     "authorized_view_upstream_datasets", "instructions_extra", "codeowners", "limits", "feedback", "telemetry",
     "default_groups", "allowed_hosts", "allow_static_keys_with_oauth", "default_allow_dataset", "triage", "demand", "whats_new", "concepts",
     "policies", "disable_run_query", "strict_flat_schema", "project_map", "gaps", "questions", "questions_config",
+    "source_status",
 )
 
 

@@ -212,6 +212,33 @@ Gates 1–3 run for every caller. Only then can a request share another request'
 
 For charts and totals, show `data_as_of_utc` when present, flag results that are `stale` against the configured `freshness_sla`, and label `truncated` results as partial. `data_as_of_utc` is the oldest BigQuery `modified` timestamp among the physical base tables the query read, or null when any of them is unknown. It says when a table last changed, not that its partitions or business data are complete.
 
+### Source completeness warnings (`source_status`)
+
+When an upstream feed stops loading while downstream marts keep rebuilding, `data_as_of_utc` stays fresh while recent figures are silently incomplete. An optional top-level `source_status:` block in `gateway.yaml` points Refdesk at an operator-maintained monitoring table or view (at most 500 rows) and attaches a gateway-authored `source_status` warning directly onto `run_metric`, `run_query` and `get_question` live-evidence results whenever an incomplete source overlaps the tables and dates a caller queried — and omits it completely when all overlapping sources are healthy.
+
+```yaml
+source_status:
+  table: ops_monitoring.source_status   # dataset.table or project.dataset.table (rewritten by project_map)
+  columns:                              # overrides optional; defaults shown
+    source: source                      # required: STRING (strict ASCII identifier)
+    tables: tables                      # required: ARRAY<STRING> or comma-separated STRING
+    complete_through: complete_through  # required: DATE (nullable)
+    is_late: is_late                    # required: BOOL
+    loaded_through: loaded_through      # optional: DATE (set null if absent)
+    missing_days: missing_days          # optional: INT64 (set null if absent)
+    missing_dates: missing_dates        # optional: ARRAY<DATE> or comma-separated YYYY-MM-DD STRING (set null if absent)
+    checked_at_utc: checked_at_utc      # optional: TIMESTAMP (falls back to tables.get().modified if null/absent)
+  exact_date_tables: []                 # optional: served tables known to share the source's date axis
+  cache_ttl_s: 300                      # [0, 3600], default 300
+  max_age_s: 86400                      # [60, 604800], default 86400 (24h); older -> status="stale"
+  max_bytes_billed_mib: 100             # [10, 1024], default 100
+```
+
+- **Flat and array shapes, plus unqualified table names.** Both `ARRAY` columns (`ARRAY<STRING>`, `ARRAY<DATE>`) and flat comma-separated `STRING` columns (`"orders_daily, orders_by_delivery_day"`, `"2026-12-22, 2026-12-23"`) are parsed strictly, so the same table can also be served under `bigquery.strict_flat_schema`. Unqualified 1-part table names resolve against `bigquery.default_dataset` when set and fail closed otherwise (never silently skipped). Recommended placement is an ops dataset outside `allowed_datasets` read only by the gateway service account (`roles/bigquery.dataViewer`).
+- **Cross-date safety and retired sources.** By default, an unhealthy source (`is_late = true`, `missing_days > 0`, or non-empty `missing_dates`) warns on every query reaching on or after its earliest affected day (so a missing order on 10 December still warns on 20 December deliveries). List a table in `exact_date_tables` only when its date axis matches the source's own event date. Note that neither rule can detect a reverse-date table indexed by an earlier date than the source event (such as a signup-date cohort aggregating later purchases). When a source is decommissioned permanently, set `is_late = false`, `missing_days = 0` and empty `missing_dates` so it emits no warnings.
+- **Prompt-injection defense, degradation and governance.** Only typed columns and strict ASCII `source` identifiers (`^[A-Za-z0-9][A-Za-z0-9 _.-]{0,63}$`) are read; invalid `source` values are replaced with `unnamed_source` and logged. Warning prose is 100% gateway-authored and states that totals may be too low and ratios may be off in either direction. Status read errors, timeouts, malformed rows, or >500 rows never fail the caller's query: they attach `status: "unavailable"` (or `"stale"` past `max_age_s`) and log a redacted `source_status_check` event. Changes to `source_status` in `gateway.yaml` are locked to Tier B in `refdesk spec-check`, and `refdesk verify-isolation` validates the live status table when configured.
+- **Cost (including `strict_flat_schema`).** The gateway reads the status table internally via singleflight and caches the snapshot in memory for `cache_ttl_s` (default 300s). With `strict_flat_schema: false`, the status read uses BigQuery's query cache (`$0` while unchanged; 10 MiB minimum on change). With `strict_flat_schema: true`, BigQuery's query cache is disabled (`use_query_cache=False`, matching caller queries), while the in-memory `cache_ttl_s` cache still bounds reads per Cloud Run instance: at `cache_ttl_s: 300`, at most 12 reads/hour × 10 MiB = 84.4 GiB/month (~$0.51/month for a 24/7 warm instance, or ~$0.13/month for 8h/day business hours, at $6.25/TiB on-demand; or ~$0.06 per 1,000 queries if `cache_ttl_s: 0`).
+
 For year-over-year comparisons, scan each period in its own CTE with a bounded partition filter. Each scan below covers 28 inclusive days:
 
 ```sql
