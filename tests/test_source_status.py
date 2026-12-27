@@ -140,7 +140,7 @@ def _ref(project: str, dataset: str, table: str) -> Any:
 
 
 def _field(name: str, field_type: str = "FLOAT64") -> Any:
-    return SimpleNamespace(name=name, field_type=field_type, mode="NULLABLE", fields=())
+    return SimpleNamespace(name=name, field_type=field_type, mode="NULLABLE", fields=(), description="")
 
 
 class StatusFakeBQ(FakeBQClient):
@@ -1935,3 +1935,285 @@ def test_shared_status_check_events_never_inherit_question_id(monkeypatch):
         assert res_u is not None and res_u["status"] == "stale"
         assert "older than" not in res_u["summary"]
         assert "checked_at_utc" not in res_u
+
+
+def _view_estate_cfg(*, metrics=None, date_columns: tuple[tuple[str, str], ...] = (), strict: bool = True):
+    """Helper estate where every served table is a BigQuery VIEW (no partition_field), backed by an upstream dataset."""
+    from refdesk.config import ColumnSpec, MetricSpec
+
+    view_cols = (
+        ColumnSpec(name="date", data_type="DATE", personal_data="none"),
+        ColumnSpec(name="week_start_date", data_type="DATE", personal_data="none"),
+        ColumnSpec(name="delivery_date", data_type="DATE", personal_data="none"),
+        ColumnSpec(name="country", data_type="STRING", personal_data="none"),
+        ColumnSpec(name="tickets", data_type="INT64", personal_data="none"),
+    )
+    view_spec = TableSpec(
+        dataset_id="dataset:commerce/v_orders",
+        project="acme-analytics",
+        dataset="curated_mart",
+        table="v_orders",
+        physical_type="view",
+        partition_field=None,
+        columns=view_cols,
+    )
+    default_metric = MetricSpec(
+        metric_id="metric:commerce/tickets_total",
+        name="tickets_total",
+        display_name="Total Tickets",
+        description="Total tickets",
+        sql_expression="SUM(tickets)",
+        datatype="Integer",
+        source_tables=("dataset:commerce/v_orders",),
+        executable=True,
+        date_field="date",
+    )
+    view_rule = replace(
+        ACME.policies[0],
+        rule_id="commerce.marketing_read_v_orders",
+        resource_id="dataset:commerce/v_orders",
+    )
+    base_limits = replace(ACME.limits, result_cache_s=0 if strict else 300)
+    return replace(
+        ACME,
+        tables=(*ACME.tables, view_spec),
+        metrics=(default_metric,) if metrics is None else tuple(metrics),
+        policies=(*ACME.policies, view_rule),
+        authorized_view_upstream_datasets=(("acme-analytics", "raw_upstream"),),
+        strict_flat_schema=strict,
+        limits=base_limits,
+        source_status=SourceStatusConfig(
+            table="acme-analytics.ops_monitoring.source_status",
+            columns=SourceStatusColumns(missing_days=None),
+            date_columns=date_columns,
+            cache_ttl_s=300,
+            max_age_s=86400,
+            max_bytes_billed_mib=100,
+        ),
+    )
+
+
+def test_run_query_on_view_uses_metric_date_field_and_handles_all_filter_shapes():
+    """Served view with no partition_field uses its unique metric `date_field` (`date`) for run_query date windows."""
+    cfg = _view_estate_cfg(strict=True)
+    flat_view_status = [
+        {
+            "source": "retail_pos_feed",
+            "tables": "v_orders",
+            "complete_through": date(2026, 12, 20),
+            "loaded_through": date(2026, 12, 20),
+            "is_late": True,
+            "missing_dates": "2026-12-21, 2026-12-22, 2026-12-23, 2026-12-24, 2026-12-25, 2026-12-26",
+            "checked_at_utc": _fresh_check(),
+        },
+    ]
+
+    def make_rt(ref_tables=None):
+        bq = StatusFakeBQ(
+            status_rows=flat_view_status,
+            query_rows_fn=lambda sql, jc: ([{"total_tickets": 420}], [_field("total_tickets", "INT64")]),
+            referenced_tables=ref_tables or [_ref("acme-analytics", "raw_upstream", "orders_base")],
+            dry_schema=[_field("total_tickets", "INT64")],
+        )
+        # strict_flat_schema checks live table metadata for input container columns; return flat schema for v_orders.
+        orig_get = bq.get_table
+
+        def get_view(fq, **kw):
+            if fq.endswith(".v_orders"):
+                return SimpleNamespace(
+                    table_type="VIEW",
+                    num_rows=0,
+                    modified=_fresh_check(),
+                    description="",
+                    time_partitioning=None,
+                    require_partition_filter=False,
+                    clustering_fields=None,
+                    schema=[
+                        SimpleNamespace(name=n, field_type=t, mode="NULLABLE", description="")
+                        for n, t in (
+                            ("date", "DATE"),
+                            ("week_start_date", "DATE"),
+                            ("delivery_date", "DATE"),
+                            ("country", "STRING"),
+                            ("tickets", "INT64"),
+                        )
+                    ],
+                )
+            return orig_get(fq, **kw)
+
+        bq.get_table = get_view  # type: ignore[method-assign]
+        return GatewayRuntime(cfg, bq_client=bq)
+
+    rt = make_rt()
+
+    # 1. Closed range in the past (plain string literals and DATE literals): SILENT.
+    past = rt.run_query(
+        "SELECT SUM(tickets) AS total_tickets FROM curated_mart.v_orders WHERE date BETWEEN '2026-11-01' AND '2026-11-30'"
+    )
+    assert "source_status" not in past
+
+    # Also silent when dry-run includes BOTH the view itself and its upstream base table.
+    rt_both = make_rt(
+        ref_tables=[
+            _ref("acme-analytics", "curated_mart", "v_orders"),
+            _ref("acme-analytics", "raw_upstream", "orders_base"),
+        ]
+    )
+    past_both = rt_both.run_query(
+        "SELECT SUM(tickets) AS total_tickets FROM curated_mart.v_orders WHERE date BETWEEN DATE '2026-11-01' AND DATE '2026-11-30'"
+    )
+    assert "source_status" not in past_both
+
+    # 2. Closed range overlapping the outage: WARNS with scope date_range.
+    recent = rt.run_query(
+        "SELECT SUM(tickets) AS total_tickets FROM curated_mart.v_orders WHERE date BETWEEN '2026-12-20' AND '2026-12-26'"
+    )
+    assert recent["source_status"]["status"] == "incomplete"
+    assert recent["source_status"]["scope"] == "date_range"
+
+    # 3. Open range (no upper bound): WARNS.
+    open_r = rt.run_query(
+        "SELECT SUM(tickets) AS total_tickets FROM curated_mart.v_orders WHERE date >= '2026-11-01'"
+    )
+    assert open_r["source_status"]["status"] == "incomplete"
+
+    # 4. CTE with October dates filtered inside the CTE: SILENT.
+    cte_past = rt.run_query(
+        "WITH oct AS (SELECT date, tickets FROM curated_mart.v_orders WHERE date BETWEEN '2026-10-01' AND '2026-10-31') "
+        "SELECT SUM(tickets) AS total_tickets FROM oct"
+    )
+    assert "source_status" not in cte_past
+
+    # 4b. CTE with filter only outside the CTE (unfiltered inner read): fail-closed WARNS table_only.
+    cte_outer = rt.run_query(
+        "WITH base AS (SELECT date, tickets FROM curated_mart.v_orders) "
+        "SELECT SUM(tickets) AS total_tickets FROM base WHERE date BETWEEN '2026-10-01' AND '2026-10-31'"
+    )
+    assert cte_outer["source_status"]["status"] == "incomplete"
+    assert cte_outer["source_status"]["scope"] == "table_only"
+
+    # 5. Two reads of the same view (UNION ALL and self-join): one past + one recent WARNS; both past SILENT.
+    union_mixed = rt.run_query(
+        "SELECT SUM(tickets) AS total_tickets FROM curated_mart.v_orders WHERE date BETWEEN '2026-11-01' AND '2026-11-30' "
+        "UNION ALL "
+        "SELECT SUM(tickets) AS total_tickets FROM curated_mart.v_orders WHERE date BETWEEN '2026-12-20' AND '2026-12-26'"
+    )
+    assert union_mixed["source_status"]["status"] == "incomplete"
+    assert union_mixed["source_status"]["scope"] == "date_range"
+
+    self_join_mixed = rt.run_query(
+        "SELECT SUM(a.tickets) AS total_tickets FROM curated_mart.v_orders a "
+        "JOIN curated_mart.v_orders b ON a.country = b.country "
+        "WHERE a.date BETWEEN '2026-11-01' AND '2026-11-30' AND b.date BETWEEN '2026-12-20' AND '2026-12-26'"
+    )
+    assert self_join_mixed["source_status"]["status"] == "incomplete"
+    assert self_join_mixed["source_status"]["scope"] == "date_range"
+
+    union_both_past = rt.run_query(
+        "SELECT SUM(tickets) AS total_tickets FROM curated_mart.v_orders WHERE date BETWEEN '2026-10-01' AND '2026-10-31' "
+        "UNION ALL "
+        "SELECT SUM(tickets) AS total_tickets FROM curated_mart.v_orders WHERE date BETWEEN '2026-11-01' AND '2026-11-30'"
+    )
+    assert "source_status" not in union_both_past
+
+    # 6. Filter on week_start_date ONLY (arbitrary DATE column, NOT the date axis): WARNS table_only.
+    week_only = rt.run_query(
+        "SELECT SUM(tickets) AS total_tickets FROM curated_mart.v_orders WHERE week_start_date BETWEEN '2026-11-01' AND '2026-11-30'"
+    )
+    assert week_only["source_status"]["status"] == "incomplete"
+    assert week_only["source_status"]["scope"] == "table_only"
+
+    # 7. OR filters (even with past dates): WARNS table_only.
+    for or_sql in (
+        "SELECT SUM(tickets) AS total_tickets FROM curated_mart.v_orders WHERE date = '2026-11-01' OR date = '2026-11-30'",
+        "SELECT SUM(tickets) AS total_tickets FROM curated_mart.v_orders WHERE date BETWEEN '2026-11-01' AND '2026-11-30' OR country = 'NL'",
+    ):
+        or_res = rt.run_query(or_sql)
+        assert or_res["source_status"]["status"] == "incomplete"
+        assert or_res["source_status"]["scope"] == "table_only"
+
+
+def test_view_without_metrics_or_conflicting_date_fields_and_date_columns_override(tmp_path):
+    """Views with no metrics or disagreeing metric `date_field`s fall back to `table_only`; explicit `date_columns` enables date_range."""
+    from refdesk.config import MetricSpec, load_gateway_config
+    from refdesk.query_guard import resolve_table_date_column
+
+    view_key = ("acme-analytics", "curated_mart", "v_orders")
+    # 1. No metrics on the view -> None (falls back to table_only).
+    cfg_no_metrics = _view_estate_cfg(metrics=(), strict=False)
+    assert resolve_table_date_column(cfg_no_metrics, view_key) is None
+
+    # 2. Two metrics with DIFFERENT date_field values (`date` vs `delivery_date`) -> None (fail-closed).
+    m1 = MetricSpec(
+        metric_id="metric:commerce/t1", name="t1", display_name="T1", description="",
+        sql_expression="SUM(tickets)", source_tables=("dataset:commerce/v_orders",), executable=True, date_field="date",
+    )
+    m2 = MetricSpec(
+        metric_id="metric:commerce/t2", name="t2", display_name="T2", description="",
+        sql_expression="SUM(tickets)", source_tables=("dataset:commerce/v_orders",), executable=True, date_field="delivery_date",
+    )
+    cfg_conflict = _view_estate_cfg(metrics=(m1, m2), strict=False)
+    assert resolve_table_date_column(cfg_conflict, view_key) is None
+
+    # 3. Explicit `source_status.date_columns` resolves conflict and enables past-range silence.
+    cfg_override = _view_estate_cfg(
+        metrics=(m1, m2),
+        date_columns=(("acme-analytics.curated_mart.v_orders", "date"),),
+        strict=False,
+    )
+    assert resolve_table_date_column(cfg_override, view_key) == "date"
+    bq = StatusFakeBQ(
+        status_rows=[{
+            "source": "retail_pos_feed",
+            "tables": "v_orders",
+            "complete_through": date(2026, 12, 20),
+            "loaded_through": date(2026, 12, 20),
+            "is_late": True,
+            "missing_dates": "2026-12-21, 2026-12-22, 2026-12-23",
+            "checked_at_utc": _fresh_check(),
+        }],
+        rows=[{"total_tickets": 100}],
+        referenced_tables=[_ref("acme-analytics", "raw_upstream", "orders_base")],
+    )
+    rt = GatewayRuntime(cfg_override, bq_client=bq)
+    past = rt.run_query(
+        "SELECT SUM(tickets) AS total_tickets FROM curated_mart.v_orders WHERE date BETWEEN '2026-11-01' AND '2026-11-30'"
+    )
+    assert "source_status" not in past
+    recent = rt.run_query(
+        "SELECT SUM(tickets) AS total_tickets FROM curated_mart.v_orders WHERE date BETWEEN '2026-12-20' AND '2026-12-26'"
+    )
+    assert recent["source_status"]["status"] == "incomplete" and recent["source_status"]["scope"] == "date_range"
+
+    # 4. YAML loading with 1-part table name + project_map + contract validation (rejects unknown / non-DATE columns).
+    estate = tmp_path / "estate"
+    shutil.copytree(ACME_CONFIG.parent, estate)
+    gw_path = estate / "gateway.yaml"
+    gw = yaml.safe_load(gw_path.read_text(encoding="utf-8"))
+    gw["bigquery"]["project_map"] = {"acme-analytics": "acme-dev"}
+    gw["source_status"] = {
+        "table": "ops_monitoring.source_status",
+        "date_columns": {"orders_daily": "order_date"},
+    }
+    gw_path.write_text(yaml.safe_dump(gw, sort_keys=False), encoding="utf-8")
+    loaded = load_gateway_config(gw_path, env={})
+    assert loaded.source_status is not None
+    assert loaded.source_status.date_columns == (("acme-dev.curated_mart.orders_daily", "order_date"),)
+
+    # Non-DATE column in contract is rejected at config load.
+    gw["source_status"]["date_columns"] = {"orders_daily": "country"}
+    gw_path.write_text(yaml.safe_dump(gw, sort_keys=False), encoding="utf-8")
+    with pytest.raises(ValueError, match="DATE, DATETIME, or TIMESTAMP"):
+        load_gateway_config(gw_path, env={})
+
+    # Unknown column in contract is rejected at config load.
+    gw["source_status"]["date_columns"] = {"orders_daily": "nonexistent_date"}
+    gw_path.write_text(yaml.safe_dump(gw, sort_keys=False), encoding="utf-8")
+    with pytest.raises(ValueError, match="not in"):
+        load_gateway_config(gw_path, env={})
+
+    # Duplicate physical table keys (1-part + 2-part) are rejected at config load.
+    gw["source_status"]["date_columns"] = {"orders_daily": "order_date", "curated_mart.orders_daily": "order_date"}
+    gw_path.write_text(yaml.safe_dump(gw, sort_keys=False), encoding="utf-8")
+    with pytest.raises(ValueError, match="more than once"):
+        load_gateway_config(gw_path, env={})

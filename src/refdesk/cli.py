@@ -182,6 +182,7 @@ def cmd_inspect(args: argparse.Namespace) -> int:
             {
                 "table": cfg.source_status.table,
                 "exact_date_tables": list(cfg.source_status.exact_date_tables),
+                "date_columns": dict(cfg.source_status.date_columns),
                 "cache_ttl_s": cfg.source_status.cache_ttl_s,
                 "max_age_s": cfg.source_status.max_age_s,
                 "max_bytes_billed_mib": cfg.source_status.max_bytes_billed_mib,

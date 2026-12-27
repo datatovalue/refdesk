@@ -1634,6 +1634,49 @@ def _partition_dates(predicates: list[exp.Expr], now: datetime.datetime) -> tupl
     return (max(lowers).date() if lowers else None), (min(uppers).date() if uppers else None)
 
 
+def resolve_table_date_column(config: GatewayConfig, table_key: TableKey) -> str | None:
+    """Resolve the single known date-axis column for `table_key` when extracting query date windows.
+
+    Precedence:
+    1. Explicit `source_status.date_columns` entry for this physical table/view.
+    2. `TableSpec.partition_field` (physical partition column).
+    3. Unique `date_field` agreed on by all single-table metrics declared on this physical table/view (validated
+       against the table's contract when present and typed as DATE/DATETIME/TIMESTAMP).
+
+    Returns None when no unambiguous date-axis column is known (never guesses from arbitrary DATE columns such as
+    `week_start_date` or `month_start_date`), so callers fall back to table-level matching.
+    """
+    key = physical_key(*table_key)
+    if config.source_status is not None:
+        explicit = config.source_status.date_column_map.get(key)
+        if explicit:
+            return explicit
+    spec = config.find_physical(*table_key)
+    if spec is not None and spec.partition_field:
+        return spec.partition_field
+    # Derive from single-table metrics declared on this table/view when all that name a `date_field` agree on one.
+    candidates: dict[str, str] = {}
+    for metric in config.metrics:
+        if len(metric.source_tables) != 1 or not metric.date_field or not metric.date_field.strip():
+            continue
+        found = config.find_table(metric.source_tables[0])
+        if found is None or found.physical_key != key:
+            continue
+        col_name = metric.date_field.strip()
+        candidates.setdefault(col_name.lower(), col_name)
+    if len(candidates) != 1:
+        return None
+    chosen = next(iter(candidates.values()))
+    if spec is not None and spec.columns:
+        col_spec = spec.column_map().get(chosen.lower())
+        if col_spec is None:
+            return None
+        if col_spec.data_type and canonical_type(col_spec.data_type) not in ("DATE", "DATETIME", "TIMESTAMP"):
+            return None
+        return col_spec.name
+    return chosen
+
+
 def extract_query_date_windows(
     ast_facts: AstFacts,
     config: GatewayConfig,
@@ -1641,9 +1684,10 @@ def extract_query_date_windows(
 ) -> dict[str, tuple[tuple[datetime.date | None, datetime.date | None], ...] | None]:
     """Per-table `(start_date, end_date)` windows extracted from `ast_facts.table_reads` via `_partition_dates`.
 
-    Keyed by `physical_key(project, dataset, table)`. A value of `None` means at least one read of that table has no
-    `partition_field` or no evaluable partition predicate (`OR`, `DATE_TRUNC`, subquery), so callers must fall back to
-    table-level matching rather than assuming no overlap.
+    Keyed by `physical_key(project, dataset, table)`. Uses `resolve_table_date_column` (explicit `date_columns`,
+    `partition_field`, or unique metric `date_field`). A value of `None` means at least one read of that table has no
+    known date-axis column or no evaluable predicate on it (`OR`, `DATE_TRUNC`, subquery, wrong date column), so
+    callers fall back to table-level matching rather than assuming no overlap.
     """
     windows: dict[str, list[tuple[datetime.date | None, datetime.date | None]] | None] = {}
     # Match check_ast_and_policies: `_partition_dates` compares naive UTC datetimes.
@@ -1652,11 +1696,11 @@ def extract_query_date_windows(
         key = physical_key(*read.table)
         if key in windows and windows[key] is None:
             continue
-        spec = config.find_physical(*read.table)
-        if spec is None or not spec.partition_field:
+        date_col = resolve_table_date_column(config, read.table)
+        if not date_col:
             windows[key] = None
             continue
-        preds = [p for c, p in read.predicates if c == spec.partition_field.lower()]
+        preds = [p for c, p in read.predicates if c == date_col.lower()]
         if not preds:
             windows[key] = None
             continue

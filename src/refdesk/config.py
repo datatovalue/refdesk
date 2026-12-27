@@ -698,8 +698,23 @@ class GatewayConfig:
                     f"Tables `{other}` and `{key}` differ only in letter case. A dataset with case-insensitive names "
                     "reads both as one table under two declarations: declare one spelling."
                 )
-        if self.source_status is not None and not isinstance(self.source_status, SourceStatusConfig):
-            raise ValueError(f"`source_status` must be a SourceStatusConfig or None (got {self.source_status!r:.80}).")
+        if self.source_status is not None:
+            if not isinstance(self.source_status, SourceStatusConfig):
+                raise ValueError(f"`source_status` must be a SourceStatusConfig or None (got {self.source_status!r:.80}).")
+            for fq_table, col_name in self.source_status.date_columns:
+                spec = self.find_physical(*fq_table.split("."))
+                if spec is not None and spec.columns:
+                    col = spec.column_map().get(col_name.lower())
+                    if col is None:
+                        raise ValueError(
+                            f"`source_status.date_columns[{fq_table}]` names column `{col_name}`, which is not in "
+                            f"`{spec.short_name}`'s contract."
+                        )
+                    if col.data_type and canonical_type(col.data_type) not in ("DATE", "DATETIME", "TIMESTAMP"):
+                        raise ValueError(
+                            f"`source_status.date_columns[{fq_table}]` names `{col.name}` ({col.data_type}), which "
+                            "must be DATE, DATETIME, or TIMESTAMP."
+                        )
         self._check_questions_datasets_unserved()  # with or without questions: answers may exist from before
         if any(metric.executable for metric in self.metrics) and not self.allow_invalid_metrics:
             from refdesk.query_guard import check_executable_metrics  # query_guard imports this module
@@ -1370,7 +1385,7 @@ def _load_questions_config(raw: dict[str, Any]) -> QuestionsConfig:
 
 
 _SOURCE_STATUS_KEYS = frozenset({
-    "table", "columns", "exact_date_tables", "cache_ttl_s", "max_age_s", "max_bytes_billed_mib",
+    "table", "columns", "exact_date_tables", "date_columns", "cache_ttl_s", "max_age_s", "max_bytes_billed_mib",
 })
 _SOURCE_STATUS_COLUMN_KEYS = frozenset(f.name for f in dataclasses.fields(SourceStatusColumns))
 
@@ -1416,10 +1431,36 @@ def _load_source_status(
         if pk not in seen_exact:
             seen_exact.add(pk)
             exact_tables.append(fq)
+    raw_date_cols = sec.get("date_columns", {})
+    if raw_date_cols is None:
+        raw_date_cols = {}
+    if not isinstance(raw_date_cols, dict):
+        raise ValueError("`source_status.date_columns` must be a mapping of table reference to date column name.")
+    date_columns: list[tuple[str, str]] = []
+    seen_date_cols: set[str] = set()
+    for raw_tbl, raw_col in raw_date_cols.items():
+        if not isinstance(raw_tbl, str) or not isinstance(raw_col, str):
+            raise ValueError(
+                "`source_status.date_columns` entries must map a string table reference to a string column name."
+            )
+        dkey = parse_table_ref(
+            raw_tbl,
+            data_project=data_project,
+            default_dataset=default_dataset,
+            project_map=project_map,
+            setting=f"source_status.date_columns[{raw_tbl}]",
+        )
+        fq = ".".join(dkey)
+        pk = physical_key(*dkey)
+        if pk in seen_date_cols:
+            raise ValueError(f"`source_status.date_columns` specifies `{fq}` more than once.")
+        seen_date_cols.add(pk)
+        date_columns.append((fq, raw_col.strip()))
     kwargs: dict[str, Any] = {
         "table": ".".join(table_key),
         "columns": columns,
         "exact_date_tables": tuple(exact_tables),
+        "date_columns": tuple(date_columns),
     }
     for key in ("cache_ttl_s", "max_age_s", "max_bytes_billed_mib"):
         if key in sec:

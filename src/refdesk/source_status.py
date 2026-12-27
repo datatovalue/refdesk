@@ -174,6 +174,7 @@ class SourceStatusConfig:
     cache_ttl_s: int = 300
     max_age_s: int = 86400
     max_bytes_billed_mib: int = 100
+    date_columns: tuple[tuple[str, str], ...] = ()  # (canonical `project.dataset.table`, column_name)
 
     def __post_init__(self) -> None:
         if not isinstance(self.table, str) or len(self.table.split(".")) != 3:
@@ -196,6 +197,25 @@ class SourceStatusConfig:
         _require_int_range(self.cache_ttl_s, 0, 3600, "source_status.cache_ttl_s")
         _require_int_range(self.max_age_s, 60, 604800, "source_status.max_age_s")
         _require_int_range(self.max_bytes_billed_mib, 10, 1024, "source_status.max_bytes_billed_mib")
+        if not isinstance(self.date_columns, tuple) or not all(
+            isinstance(pair, tuple) and len(pair) == 2 and isinstance(pair[0], str) and isinstance(pair[1], str)
+            for pair in self.date_columns
+        ):
+            raise ValueError(
+                "`source_status.date_columns` must be a tuple of `(project.dataset.table, column_name)` pairs."
+            )
+        seen_date_keys: set[str] = set()
+        for entry, col in self.date_columns:
+            parts = entry.split(".")
+            if len(parts) != 3 or not (
+                PROJECT_ID_RE.fullmatch(parts[0]) and DATASET_ID_RE.fullmatch(parts[1]) and TABLE_ID_RE.fullmatch(parts[2])
+            ):
+                raise ValueError(f"`source_status.date_columns` has an invalid table reference `{entry[:80]}`.")
+            pk = physical_table_key(*parts)
+            if pk in seen_date_keys:
+                raise ValueError(f"`source_status.date_columns` specifies `{entry}` more than once.")
+            seen_date_keys.add(pk)
+            _validate_column_name(col, f"source_status.date_columns[{entry}]", required=True)
 
     @property
     def table_key(self) -> TableKey:
@@ -209,6 +229,10 @@ class SourceStatusConfig:
     @property
     def exact_date_keys(self) -> frozenset[str]:
         return frozenset(physical_table_key(*t.split(".")) for t in self.exact_date_tables)
+
+    @property
+    def date_column_map(self) -> dict[str, str]:
+        return {physical_table_key(*t.split(".")): col for t, col in self.date_columns}
 
 
 def build_status_query(config: SourceStatusConfig) -> str:
@@ -632,9 +656,11 @@ def evaluate_source_status(
     direct_keys = {physical_table_key(*k) for k in direct_tables}
     ref_keys = {physical_table_key(*k) for k in referenced_tables}
     all_keys = direct_keys | ref_keys
-    # If the SQL directly named any view (via contract metadata or dry-run expansion), a base table in `ref_keys`
-    # may also have been read through that view under a different date filter: never let a historical direct read mask it.
-    has_direct_view = bool((direct_keys - ref_keys) or (direct_keys & direct_views))
+    # Any table the SQL named directly that is a view (known from contract metadata or dry-run expansion): if the query
+    # also reads another table `mkey` that appears in `ref_keys`, `mkey` may have been read through that other view
+    # under a different date filter, so `mkey` must fall back to table-level matching. A directly queried view `mkey`
+    # itself is NOT masked by itself when dry-run happens to list it in `ref_keys`.
+    direct_view_keys = (direct_keys - ref_keys) | (direct_keys & direct_views)
     exact_keys = config.exact_date_keys
 
     relevant_rows: list[SourceStatusRow] = []
@@ -654,7 +680,8 @@ def evaluate_source_status(
         row_matched = False
         row_table_only = False
         for mkey in row_keys:
-            if mkey not in direct_keys or (has_direct_view and mkey in ref_keys):
+            other_direct_views = direct_view_keys - {mkey}
+            if mkey not in direct_keys or (other_direct_views and mkey in ref_keys):
                 # Reached via a view (exclusively or alongside a direct read): fall back to table-level matching.
                 row_matched = True
                 row_table_only = True
