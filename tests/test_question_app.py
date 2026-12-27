@@ -223,10 +223,10 @@ def test_tools_list_fits_its_budget_with_every_covers_the_config_accepts(version
     assert [tool["name"] for tool in reply.message["result"]["tools"]] == list(ALL_TOOLS)
     raw, result = len(reply.raw), result_bytes(reply.message["result"])
     assert raw <= TOOLS_LIST_BUDGET and result <= TOOLS_LIST_BUDGET, (name, raw, result)
-    # Three copies of the prefix, each at most the escaped cap plus `. ` and the guidance: any accepted value fits.
+    # One copy of the prefix on list_tables, at most the escaped cap plus `. ` and the guidance: any accepted value fits.
     unset = len(_worst_case_tools_list(version, "").raw)
-    assert raw - unset <= 3 * (MAX_COVERS_JSON_BYTES + len(". ") + len(COVERS_GUIDANCE) + len(" ")), (name, raw, unset)
-    assert unset + 3 * (MAX_COVERS_JSON_BYTES + len(". ") + len(COVERS_GUIDANCE) + len(" ")) <= TOOLS_LIST_BUDGET - 500
+    assert raw - unset <= MAX_COVERS_JSON_BYTES + len(". ") + len(COVERS_GUIDANCE) + len(" "), (name, raw, unset)
+    assert unset + MAX_COVERS_JSON_BYTES + len(". ") + len(COVERS_GUIDANCE) + len(" ") <= TOOLS_LIST_BUDGET - 500
     assert accepted, f"{name} is accepted; the matrix says it should be refused"
 
 

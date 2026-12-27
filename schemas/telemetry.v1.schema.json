@@ -21,7 +21,8 @@
         "query",
         "query_rejected",
         "query_error",
-        "feedback"
+        "feedback",
+        "source_status_check"
       ]
     },
     "logger": { "type": "string" },
@@ -78,6 +79,8 @@
         "cte_shadowing",
         "syntax_error",
         "timeout",
+        "busy",
+        "invalid_status",
         "internal",
         "other"
       ]
@@ -98,6 +101,9 @@
     "has_date_filter": { "type": "boolean" },
     "duration_ms": { "type": "integer", "minimum": 0 },
     "status": { "type": "integer" },
+    "check_status": { "type": "string", "enum": ["ok", "stale", "unavailable"] },
+    "sanitized_source_names": { "type": "integer", "minimum": 0 },
+    "checked_at_utc": { "type": "string" },
     "resp_bytes": { "type": "integer", "minimum": 0 },
     "complete": { "type": "boolean" },
     "client_disconnected": { "type": "boolean" },

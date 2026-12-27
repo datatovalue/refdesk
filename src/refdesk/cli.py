@@ -13,7 +13,7 @@ from pathlib import Path
 from google.cloud import bigquery
 
 from refdesk import __version__
-from refdesk.config import load_gateway_config, load_gateway_config_with_meta
+from refdesk.config import load_gateway_config, load_gateway_config_with_meta, physical_key
 from refdesk import spec as spec_mod
 from refdesk import views as views_mod
 from refdesk.evidence import (
@@ -113,6 +113,28 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         if d["table"] in metric_tables
     ]
     warnings += question_warnings(cfg, valid_metrics, pe)
+    if cfg.source_status is not None:
+        declared = set(cfg.physical_tables())
+        for exact in cfg.source_status.exact_date_tables:
+            ep, ed, et = exact.split(".")
+            if declared and physical_key(ep, ed, et) not in declared:
+                warnings.append(
+                    f"`source_status.exact_date_tables` names `{exact}`, which is not a declared table in this estate."
+                )
+        for dtable, _ in cfg.source_status.date_columns:
+            dp, dd, dt_name = dtable.split(".")
+            if declared and physical_key(dp, dd, dt_name) not in declared:
+                warnings.append(
+                    f"`source_status.date_columns` names `{dtable}`, which is not a declared table in this estate."
+                )
+        sp, sd, _ = cfg.source_status.table_key
+        in_allowed = any(p.lower() == sp.lower() and d == sd for p, d in cfg.allowed_datasets)
+        if cfg.strict_flat_schema and in_allowed:
+            warnings.append(
+                f"`source_status.table` (`{cfg.source_status.table}`) is inside `allowed_datasets` with "
+                "`bigquery.strict_flat_schema: true`; use flat comma-separated STRING columns (not ARRAY) if callers "
+                "query it, or move it outside `allowed_datasets`."
+            )
     # The loader reads shipped.yaml beside the resolved config, and an absent file is valid: say so only when the
     # config sets `whats_new` itself, so a minimal config stays quiet.
     if meta.whats_new_configured and meta.shipped_missing:
@@ -162,6 +184,18 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         "concepts": [c.concept_id for c in cfg.concepts],
         "policies": [r.rule_id for r in cfg.policies],
         "questions": len(cfg.questions),
+        "source_status": (
+            {
+                "table": cfg.source_status.table,
+                "exact_date_tables": list(cfg.source_status.exact_date_tables),
+                "date_columns": dict(cfg.source_status.date_columns),
+                "cache_ttl_s": cfg.source_status.cache_ttl_s,
+                "max_age_s": cfg.source_status.max_age_s,
+                "max_bytes_billed_mib": cfg.source_status.max_bytes_billed_mib,
+            }
+            if cfg.source_status is not None
+            else None
+        ),
         "warnings": warnings,
         "hints": hints,
     }
@@ -751,6 +785,10 @@ def cmd_verify_isolation(args: argparse.Namespace) -> int:
             )
             checks += answers_checks
             warnings += answers_warnings
+        if cfg.source_status is not None:
+            ss_checks, ss_warnings = verify_isolation.source_status_checks(bq, cfg)
+            checks += ss_checks
+            warnings += ss_warnings
     code, report = verify_isolation.summarize(checks, verify_isolation.phase3_groups(cfg, extra), warnings)
     if args.json:
         for warning in warnings:  # the text report prints them itself

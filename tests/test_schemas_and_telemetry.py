@@ -10,7 +10,7 @@ import pytest
 from google.api_core.exceptions import BadRequest
 
 from refdesk import telemetry
-from refdesk.config import FeedbackConfig, TelemetryConfig, load_gateway_config
+from refdesk.config import FeedbackConfig, SourceStatusConfig, TelemetryConfig, load_gateway_config
 from refdesk.feedback import FeedbackRejected, RateLimiter, build_feedback_event
 from refdesk.server import GatewayRuntime, ToolError
 from test_server_and_triage import FakeBQClient, SCHEMAS_DIR, OBS_CONFIG
@@ -89,6 +89,11 @@ def test_all_emitted_telemetry_events_match_schema_and_keep_stable_types(caplog,
             related_job_id="test_job",
             suggested_grain="day and language",
         )
+        status_cfg = replace(
+            load_gateway_config(OBS_CONFIG),
+            source_status=SourceStatusConfig(table="acme-observatory.obs_curated.source_status"),
+        )
+        GatewayRuntime(status_cfg, bq_client=FakeBQClient()).run_query(sql)
 
     validator = _validator("telemetry")
     formatter = telemetry.JsonLineFormatter()

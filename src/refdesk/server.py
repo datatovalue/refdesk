@@ -133,6 +133,7 @@ from refdesk.query_guard import (
     check_table_name,
     classify_error,
     dry_run_output_fields,
+    extract_query_date_windows,
     format_bytes,
     jsonable,
     label_value,
@@ -181,6 +182,20 @@ from refdesk.questions import (
 )
 from refdesk.semantic import MAX_LOOKUP_QUERY_CHARS, SemanticEngine, format_covers_prefix
 from refdesk.shipped import ShippedEntry, entry_table_key, entry_visible, render_entry_summary, visible_entries
+from refdesk.source_status import (
+    MAX_CONCURRENT_STATUS_READS,
+    MAX_STATUS_ROWS,
+    STATUS_FAILURE_CACHE_S,
+    STATUS_READ_TIMEOUT_S,
+    UNAVAILABLE_SUMMARY,
+    SourceStatusSnapshot,
+    StatusValidationError,
+    build_status_query,
+    compact_source_status,
+    evaluate_source_status,
+    is_check_timestamp_stale,
+    parse_status_rows,
+)
 from refdesk.telemetry import (
     RequestLog,
     configure_logging,
@@ -288,7 +303,7 @@ QUESTION_EVIDENCE_DEADLINE_S = 45.0
 _EVIDENCE_UNAVAILABLE = {"timeout": "deadline", "bytes_cap": "byte_budget"}  # by QueryToolError.error_class
 # What get_question adds to an evidence metric's authored query (and `run_at_utc`) once it runs.
 _EVIDENCE_LIVE_FIELDS = frozenset(
-    ("status", "reason", "data_as_of_utc", "columns", "rows", "total_rows", "truncated", "value", "note", "stale")
+    ("status", "reason", "data_as_of_utc", "columns", "rows", "total_rows", "truncated", "value", "note", "stale", "source_status")
 )
 # The reads of v_question_answers_public one call makes (the summary, unless cached, and for an OAuth caller its own
 # answer or answered check) share one wall-clock deadline of this many seconds, before and apart from get_question's
@@ -312,9 +327,23 @@ OPEN_QUESTION_PREVIEW_CHARS = 100
 @dataclass
 class ByteAllowance:
     """The bytes one get_question call may still bill, across all of its evidence jobs (`_run_sql` charges each job
-    it submits, whether or not the job answers)."""
+    it submits, whether or not the job answers). Thread-safe so background status reads can settle reservations."""
 
     remaining: int
+    _lock: threading.Lock = dataclasses.field(default_factory=threading.Lock, repr=False, compare=False)
+
+    @staticmethod
+    def _job_charge(job: Any, job_cap: int) -> int:
+        try:
+            done = job is not None and getattr(job, "state", None) == "DONE"
+            billed = getattr(job, "total_bytes_billed", None) if done else None
+            if billed is not None and type(billed) is not bool:
+                return max(0, int(billed))
+            if done and getattr(job, "cache_hit", None) is True:
+                return 0
+        except Exception:
+            pass
+        return job_cap
 
     def charge_job(self, job: Any, job_cap: int) -> None:
         """Charge one submitted job (`job` is None when the submission itself failed) once it ends. A job BigQuery
@@ -322,15 +351,36 @@ class ByteAllowance:
         Any other outcome (it failed to submit, is still pending or running, as a timed-out job is, or reported
         nothing) keeps the whole `maximum_bytes_billed` it was submitted with (`job_cap`) reserved: BigQuery may still
         bill up to that, so a later job can never spend those bytes again. A running job's figures are never final."""
-        done = job is not None and getattr(job, "state", None) == "DONE"
-        billed = getattr(job, "total_bytes_billed", None) if done else None
-        if billed is not None:
-            charge = int(billed)
-        elif done and getattr(job, "cache_hit", None) is True:
-            charge = 0
-        else:
-            charge = job_cap
-        self.remaining = max(0, self.remaining - charge)
+        charge = self._job_charge(job, job_cap)
+        with self._lock:
+            self.remaining = max(0, self.remaining - charge)
+
+    def reserve(self, cap: int, *, minimum: int = BQ_MIN_BYTES_BILLED) -> int:
+        """Synchronously reserve up to `cap` bytes before submitting an asynchronous job; returns 0 if fewer than
+        `minimum` bytes remain."""
+        with self._lock:
+            if self.remaining < minimum:
+                return 0
+            reserved = min(cap, self.remaining)
+            self.remaining -= reserved
+            return reserved
+
+    def refund(self, amount: int) -> None:
+        """Return an unused reservation (for example, a job that was never submitted)."""
+        if amount > 0:
+            with self._lock:
+                self.remaining += amount
+
+    def settle_job(self, reserved: int, job: Any) -> None:
+        """Reconcile a previously reserved cap once `job` ends: refund `reserved - actual` only on a confirmed DONE
+        outcome; keep the entire reservation on pending, cancelled, or uncertain outcomes."""
+        if reserved <= 0:
+            return
+        charge = max(0, min(reserved, self._job_charge(job, reserved)))
+        refund = reserved - charge
+        if refund > 0:
+            with self._lock:
+                self.remaining += refund
 
 
 def _cancel_in_background(job: Any) -> None:
@@ -344,7 +394,10 @@ def _cancel_in_background(job: Any) -> None:
         except Exception:
             pass
 
-    threading.Thread(target=cancel, name="refdesk-cancel", daemon=True).start()
+    try:
+        threading.Thread(target=cancel, name="refdesk-cancel", daemon=True).start()
+    except Exception:
+        pass
 
 
 class AnswerReadsBusy(RuntimeError):
@@ -368,6 +421,33 @@ class _SummaryFlight:
     done: threading.Event = dataclasses.field(default_factory=threading.Event)
     summary: dict[str, QuestionSummary] | None = None
     abandoned: bool = False  # its leader was refused admission before reading: a waiter leads a new flight
+
+
+class _StatusEntry(NamedTuple):
+    """Published source-status snapshot: monotonic expiry, sequence number, and parsed snapshot."""
+
+    expires: float
+    seq: int
+    snapshot: SourceStatusSnapshot
+
+
+@dataclass
+class _StatusFlight:
+    """One in-flight read of `source_status.table`; concurrent callers share its snapshot until `deadline`."""
+
+    seq: int
+    deadline: float
+    done: threading.Event = dataclasses.field(default_factory=threading.Event)
+    snapshot: SourceStatusSnapshot = dataclasses.field(
+        default_factory=lambda: SourceStatusSnapshot(status="unavailable", error_class="internal", reason="unfinished")
+    )
+    abandon: Callable[[], None] | None = None
+    timer: threading.Timer | None = None
+
+
+def _is_compactable_source_status(payload: Any) -> bool:
+    """True when `source_status` holds optional detail (`sources` or `checked_at_utc`) that can be dropped under 64 KiB cap."""
+    return isinstance(payload, dict) and ("sources" in payload or "checked_at_utc" in payload)
 
 
 class _AnswersCall:
@@ -520,6 +600,8 @@ class _CacheEntry:
     # run_metric: each filter match bitmask OR-ed over every fetched row, by column name (`_fold_masks`). Never part
     # of `payload`, so it costs no row and is never returned.
     masks: dict[str, int] | None = None
+    # Dry-run physical base tables (behind views too), so L3 cache hits keep view-to-base source_status matching.
+    referenced_tables: tuple[tuple[str, str, str], ...] = ()
 
     @property
     def size(self) -> int:
@@ -957,6 +1039,7 @@ class RunQueryOutput(_Output):
     pinned: dict[str, str] | None = None
     stale: bool | None = None
     cached_at_utc: str | None = None
+    source_status: dict[str, Any] | None = None
 
 
 class RunMetricOutput(_Output):
@@ -1013,6 +1096,7 @@ class RunMetricOutput(_Output):
     freshness_sla: str | None = None
     stale: bool | None = None
     cached_at_utc: str | None = None
+    source_status: dict[str, Any] | None = None
 
 
 class GatewayContextOutput(_Output):
@@ -1134,6 +1218,11 @@ class GatewayRuntime:
         self._answers_flight: _SummaryFlight | None = None
         self._answer_read_slots = threading.BoundedSemaphore(MAX_CONCURRENT_ANSWER_READS)  # see _read_answers
         self._answers_seq = 0
+        self._source_status_lock = threading.Lock()
+        self._source_status_entry: _StatusEntry | None = None
+        self._source_status_flight: _StatusFlight | None = None
+        self._source_status_slots = threading.BoundedSemaphore(MAX_CONCURRENT_STATUS_READS)
+        self._source_status_seq = 0
 
     @property
     def bq(self) -> bigquery.Client:
@@ -1287,8 +1376,8 @@ class GatewayRuntime:
 
     def _log(self, build, *, attach_context: bool = True) -> None:
         """Emit one telemetry event under this runtime's own `telemetry.enabled` setting, stamped with the
-        `question_id` of a get_question evidence query running on this thread."""
-        question_id = _current_question_id.get()
+        `question_id` of a get_question evidence query running on this thread when `attach_context=True`."""
+        question_id = _current_question_id.get() if attach_context else ""
         stamped = (lambda: {**build(), "question_id": question_id}) if question_id else build
         safe_log(stamped, enabled=self.config.telemetry.enabled, attach_context=attach_context)
 
@@ -2010,6 +2099,7 @@ class GatewayRuntime:
         deadline_monotonic: float | None = None,
         byte_allowance: ByteAllowance | None = None,
         question_id: str = "",
+        metric_window: tuple[date, date] | None = None,
     ) -> dict[str, Any]:
         """The guarded executor behind run_query and run_metric (see `run_query`).
 
@@ -2137,15 +2227,53 @@ class GatewayRuntime:
             )
 
         def personalize(response: dict[str, Any], entry: _CacheEntry, pinned_map: dict[str, str]) -> dict[str, Any]:
-            """Add the fields that depend on this caller: its pinned dates, staleness at its own instant, and on an empty
-            result the `report_feedback` offer, which only a caller who may call it gets."""
+            """Add the fields that depend on this caller: its pinned dates, staleness at its own instant, live source
+            completeness warning (when configured and affected), and on an empty result the `report_feedback` offer,
+            which only a caller who may call it gets."""
             if response["total_rows"] == 0 and self._feedback_offered():
                 response["hint"] = EMPTY_RESULT_FEEDBACK_HINT
             if pinned_map:
                 response["pinned"] = dict(pinned_map)
             if entry.data_as_of is not None and entry.freshness_sla_seconds is not None:
                 response["stale"] = (now_utc - entry.data_as_of).total_seconds() > entry.freshness_sla_seconds
+            status_payload = self._source_status_for(
+                ast_facts,
+                entry.referenced_tables,
+                groups=groups,
+                metric_window=metric_window,
+                metric_table_key=metric.table_key if metric is not None else None,
+                now_utc=now_utc,
+                deadline_monotonic=deadline_monotonic,
+                byte_allowance=byte_allowance,
+            )
+            if status_payload is not None:
+                response["source_status"] = status_payload
             return response
+
+        def fit_with_source_status(response: dict[str, Any]) -> dict[str, Any]:
+            """Fit rows to 64 KiB; compact `source_status` to `{status, scope, summary}` before cutting any row or
+            failing with ResponseTooLarge so warning detail never displaces the caller's data."""
+            raw_rows = len(response.get("rows", ()))
+            ss = response.get("source_status")
+            can_compact = _is_compactable_source_status(ss)
+            try:
+                fitted_resp = _fit_query_rows(response, self.stamp_reserve, oversize_hint=oversize_hint)
+            except ResponseTooLarge:
+                if can_compact:
+                    compact_resp = {**response, "source_status": compact_source_status(ss)}
+                    return _fit_query_rows(compact_resp, self.stamp_reserve, oversize_hint=oversize_hint)
+                raise
+            if (
+                can_compact
+                and fitted_resp.get("truncated_reason") == "response_size_cap"
+                and len(fitted_resp.get("rows", ())) < raw_rows
+            ):
+                compact_resp = {**response, "source_status": compact_source_status(ss)}
+                try:
+                    return _fit_query_rows(compact_resp, self.stamp_reserve, oversize_hint=oversize_hint)
+                except ResponseTooLarge:
+                    pass
+            return fitted_resp
 
         def shaped(response: dict[str, Any], entry: _CacheEntry) -> dict[str, Any]:
             """This caller's result: the fitted response, or its `shape`, which must fit the result budget whole."""
@@ -2161,9 +2289,7 @@ class GatewayRuntime:
             response = json.loads(entry.payload)  # a private copy per caller
             response.update(served_from="refdesk_cache", cache_hit=True, bytes_billed=0, cached_at_utc=entry.cached_at_utc)
             # The shared rows fit beside the shared fields only: fit them to this caller's whole envelope before logging.
-            response = _fit_query_rows(
-                personalize(response, entry, pinned_map), self.stamp_reserve, oversize_hint=oversize_hint,
-            )
+            response = fit_with_source_status(personalize(response, entry, pinned_map))
             result = shaped(response, entry)
             log_query(response, result, ast_facts, int((time.monotonic() - started) * 1000))
             return result
@@ -2303,13 +2429,18 @@ class GatewayRuntime:
                 data_as_of=data_as_of,
                 freshness_sla_seconds=sla_seconds,
                 masks=folded,
+                referenced_tables=tuple(dry_facts.referenced_tables),
             )
             job_stats = {"dry_run_bytes": dry_facts.bytes_processed, "slot_ms": int(getattr(job, "slot_millis", 0) or 0)}
+            # Charge the completed main job before `deliver()` runs so any subsequent status read sees remaining budget.
+            if byte_allowance is not None and submitted:
+                byte_allowance.charge_job(job, job_cap)
+                submitted = False
 
             def deliver() -> dict[str, Any]:
                 response = personalize(dict(shared), entry, pinned_map)
                 response["served_from"] = "bigquery_cache" if bq_cache_hit else "bigquery"
-                response = _fit_query_rows(response, self.stamp_reserve, oversize_hint=oversize_hint)
+                response = fit_with_source_status(response)
                 result = shaped(response, entry)
                 log_query(response, result, ast_facts, query_ms, **job_stats)
                 return result
@@ -2727,10 +2858,20 @@ class GatewayRuntime:
                 key: response[key]
                 for key in (
                     "job_id", "bytes_scanned", "bytes_billed", "cache_hit", "served_from", "data_as_of_utc",
-                    "freshness_note", "freshness_sla", "stale", "cached_at_utc",
+                    "freshness_note", "freshness_sla", "stale", "cached_at_utc", "source_status",
                 )
                 if key in response
             }
+
+        def shrink_source_status(candidate: dict[str, Any]) -> dict[str, Any]:
+            """Drop optional `source_status` fields (`sources`, `checked_at_utc`) only when needed to stay within 64 KiB."""
+            if (
+                "source_status" in candidate
+                and _is_compactable_source_status(candidate["source_status"])
+                and estimate_tool_result_bytes(candidate, stamp_reserve=self.stamp_reserve) > MAX_RESULT_BYTES
+            ):
+                return {**candidate, "source_status": compact_source_status(candidate["source_status"])}
+            return candidate
 
         def scalar(response: dict[str, Any], folded: dict[str, int] | None) -> dict[str, Any]:
             # An aggregate without GROUP BY returns exactly one row. A row cut for size, or any other shape, is an
@@ -2746,10 +2887,10 @@ class GatewayRuntime:
             matched = rows[0][METRIC_MATCHED_ROWS_COLUMN]
 
             def result(extra: dict[str, Any]) -> dict[str, Any]:
-                return {
+                return shrink_source_status({
                     **head, "value": _metric_value(rows[0][METRIC_VALUE_COLUMN]), "matched_rows": matched, **extra,
                     **job_fields(response),
-                }
+                })
 
             if matched == 0:
                 return attach_sql(result({"note": METRIC_NO_MATCH_NOTE} if echoed else {}))
@@ -2782,10 +2923,35 @@ class GatewayRuntime:
                 )
 
             def fitted(extra: dict[str, Any]) -> dict[str, Any]:
-                # Fitted again to this envelope, which differs from run_query's.
-                return _fit_query_rows(
-                    {**out, **extra}, self.stamp_reserve, _METRIC_ROWS_ADVICE, RUN_METRIC_GROUPED_OVERSIZE_HINT,
-                )
+                # Fitted again to this envelope; compact source_status before cutting any group row or overflowing.
+                candidate = {**out, **extra}
+                ss = candidate.get("source_status")
+                can_compact = _is_compactable_source_status(ss)
+                raw_count = len(candidate.get("rows", ()))
+                try:
+                    res = _fit_query_rows(
+                        candidate, self.stamp_reserve, _METRIC_ROWS_ADVICE, RUN_METRIC_GROUPED_OVERSIZE_HINT,
+                    )
+                except ResponseTooLarge:
+                    if can_compact:
+                        compact = {**candidate, "source_status": compact_source_status(ss)}
+                        return _fit_query_rows(
+                            compact, self.stamp_reserve, _METRIC_ROWS_ADVICE, RUN_METRIC_GROUPED_OVERSIZE_HINT,
+                        )
+                    raise
+                if (
+                    can_compact
+                    and res.get("truncated_reason") == "response_size_cap"
+                    and len(res.get("rows", ())) < raw_count
+                ):
+                    compact = {**candidate, "source_status": compact_source_status(ss)}
+                    try:
+                        return _fit_query_rows(
+                            compact, self.stamp_reserve, _METRIC_ROWS_ADVICE, RUN_METRIC_GROUPED_OVERSIZE_HINT,
+                        )
+                    except ResponseTooLarge:
+                        pass
+                return res
 
             def finalize(candidate: dict[str, Any]) -> dict[str, Any]:
                 # Drop `sql` first whenever rows had to be cut for size, or if adding `sql` would overflow 64 KiB.
@@ -2812,6 +2978,7 @@ class GatewayRuntime:
 
         limits = {
             "deadline_monotonic": deadline_monotonic, "byte_allowance": byte_allowance, "question_id": question_id,
+            "metric_window": (start, end),
         }
         if not request.grouped:
             return self._run_sql(
@@ -3099,7 +3266,7 @@ class GatewayRuntime:
                 )
             else:
                 live.update(value=answer["value"], truncated=False)
-            live.update({key: answer[key] for key in ("note", "stale") if key in answer})
+            live.update({key: answer[key] for key in ("note", "stale", "source_status") if key in answer})
             metrics.append({**shown, **live})
         return {"evidence": {**result["evidence"], "metrics": metrics}}
 
@@ -3117,6 +3284,486 @@ class GatewayRuntime:
             else:
                 high = middle - 1
         return fitted(low)
+
+    def _start_status_read_thread(
+        self,
+        *,
+        read_deadline: float,
+        max_bytes_billed: int,
+        on_done: Callable[[SourceStatusSnapshot, Any, int], None],
+        byte_allowance: ByteAllowance | None = None,
+        reserved_bytes: int = 0,
+    ) -> tuple[threading.Event, Callable[[], None]] | None:
+        """Start one bounded daemon thread to read `source_status.table`, draining directly on that thread so the
+        concurrency slot is held until the page reader actually exits. Returns `(done_event, abandon_fn)` or None if
+        all slots are busy or thread creation failed."""
+        cfg = self.config.source_status
+        assert cfg is not None
+        slots = self._source_status_slots
+        if not slots.acquire(blocking=False):
+            return None
+
+        lock = threading.Lock()
+        state: dict[str, Any] = {"job": None, "cancelled": False}
+        abandoned = threading.Event()
+        done = threading.Event()
+
+        def cancel_once(job_to_cancel: Any) -> None:
+            if job_to_cancel is None:
+                return
+            with lock:
+                if state["cancelled"]:
+                    return
+                state["cancelled"] = True
+            _cancel_in_background(job_to_cancel)
+
+        def abandon() -> None:
+            with lock:
+                abandoned.set()
+                job = state["job"]
+            cancel_once(job)
+
+        def adopt(job: Any) -> bool:
+            with lock:
+                state["job"] = job
+                late = abandoned.is_set()
+            if late:
+                cancel_once(job)
+            return late
+
+        def read() -> None:
+            job = None
+            submitted = False
+            snapshot = SourceStatusSnapshot(status="unavailable", error_class="internal", reason="unfinished")
+            try:
+                client = self.bq
+                if abandoned.is_set() or read_deadline <= time.monotonic():
+                    snapshot = SourceStatusSnapshot(status="unavailable", error_class="timeout", reason="status_read_timeout")
+                    return
+                timeout_s = max(0.1, read_deadline - time.monotonic())
+                submitted = True
+                job = client.query(
+                    build_status_query(cfg),
+                    job_config=bigquery.QueryJobConfig(
+                        maximum_bytes_billed=max_bytes_billed,
+                        use_query_cache=not self.config.strict_flat_schema,
+                        job_timeout_ms=max(1, int(timeout_s * 1000)),
+                        labels={"source": "refdesk", "purpose": "source_status"},
+                    ),
+                    timeout=timeout_s,
+                    retry=bigquery.DEFAULT_RETRY.with_deadline(timeout_s),
+                    job_retry=None,
+                )
+                if adopt(job):
+                    snapshot = SourceStatusSnapshot(status="unavailable", error_class="timeout", reason="status_read_timeout")
+                    return
+                wait_s = max(0.1, read_deadline - time.monotonic())
+                result = job.result(
+                    max_results=MAX_STATUS_ROWS + 1,
+                    page_size=MAX_STATUS_ROWS + 1,
+                    timeout=wait_s,
+                    retry=bigquery.DEFAULT_RETRY.with_deadline(wait_s),
+                    job_retry=None,
+                )
+                # Drain directly on this supervised thread (never a nested thread) so the slot stays held until exit.
+                raw_rows: list[dict[str, Any]] = []
+                for row in itertools.islice(result, MAX_STATUS_ROWS + 1):
+                    if abandoned.is_set() or time.monotonic() >= read_deadline:
+                        cancel_once(job)
+                        snapshot = SourceStatusSnapshot(status="unavailable", error_class="timeout", reason="status_read_timeout")
+                        return
+                    raw_rows.append(dict(row.items()))
+                if abandoned.is_set():
+                    snapshot = SourceStatusSnapshot(status="unavailable", error_class="timeout", reason="status_read_timeout")
+                    return
+                checked_col = cfg.columns.checked_at_utc
+                has_all_checked = (
+                    checked_col is not None
+                    and bool(raw_rows)
+                    and all(r.get(checked_col) is not None for r in raw_rows)
+                )
+                table_modified_utc: datetime | None = None
+                if not has_all_checked:
+                    try:
+                        # Fresh metadata so a 300s table-meta cache never outlives a shorter status `cache_ttl_s`.
+                        live = self._live_table_meta(cfg.table, fresh=True, deadline_monotonic=read_deadline) or {}
+                        table_modified_utc = _parse_utc(live.get("last_refreshed_utc"))
+                    except Exception:
+                        table_modified_utc = None
+                snapshot = parse_status_rows(
+                    raw_rows,
+                    config=cfg,
+                    data_project=self.config.data_project,
+                    default_dataset=self.config.default_dataset,
+                    project_map=self.config.project_map,
+                    table_modified_utc=table_modified_utc,
+                )
+            except StatusValidationError as exc:
+                snapshot = SourceStatusSnapshot(status="unavailable", error_class="invalid_status", reason=exc.reason)
+            except (TimeoutError, gexc.DeadlineExceeded, gexc.RetryError):
+                cancel_once(job)
+                snapshot = SourceStatusSnapshot(status="unavailable", error_class="timeout", reason="status_read_timeout")
+            except (gexc.GoogleAPICallError, gexc.GoogleAPIError, gauth_exc.GoogleAuthError) as exc:
+                detail = (
+                    (exc.errors[0].get("message") if getattr(exc, "errors", None) else None)
+                    or getattr(exc, "message", None)
+                    or str(exc)
+                )
+                err_cls = classify_error(detail)
+                snapshot = SourceStatusSnapshot(status="unavailable", error_class=err_cls, reason=_provider_reason(exc, err_cls))
+            except Exception as exc:
+                snapshot = SourceStatusSnapshot(status="unavailable", error_class="internal", reason=type(exc).__name__)
+            finally:
+                try:
+                    if byte_allowance is not None and reserved_bytes > 0:
+                        if submitted:
+                            byte_allowance.settle_job(reserved_bytes, job)
+                        else:
+                            byte_allowance.refund(reserved_bytes)
+                except Exception:
+                    pass
+                try:
+                    on_done(snapshot, job, max_bytes_billed)
+                finally:
+                    done.set()
+                    slots.release()
+
+        try:
+            threading.Thread(target=read, name="refdesk-source-status", daemon=True).start()
+        except Exception:
+            slots.release()
+            return None
+        return done, abandon
+
+    def _log_source_status_check(self, snapshot: SourceStatusSnapshot, *, now_utc: datetime | None = None) -> None:
+        cfg = self.config.source_status
+        assert cfg is not None
+        now = now_utc or datetime.now(timezone.utc)
+        stale_rows = [
+            r for r in snapshot.rows
+            if is_check_timestamp_stale(r.checked_at_utc or snapshot.table_modified_utc, now, cfg.max_age_s)
+        ] if snapshot.status == "ok" else []
+        any_stale = snapshot.status == "ok" and (not snapshot.rows or bool(stale_rows))
+        if snapshot.status == "unavailable" or any_stale or snapshot.sanitized_count > 0:
+            if any_stale:
+                offending = [
+                    ts for r in stale_rows
+                    if (ts := r.checked_at_utc or snapshot.table_modified_utc) is not None
+                ]
+                logged_ts: datetime | None = min(offending) if offending else None
+            else:
+                logged_ts = snapshot.checked_at_utc
+            self._log(
+                lambda: {
+                    "event": "source_status_check",
+                    "check_status": "stale" if any_stale else snapshot.status,
+                    **({"error_class": snapshot.error_class} if snapshot.error_class else {}),
+                    **({"reason": snapshot.reason[:200]} if snapshot.reason else {}),
+                    **({"sanitized_source_names": snapshot.sanitized_count} if snapshot.sanitized_count else {}),
+                    **({"checked_at_utc": logged_ts.isoformat()} if logged_ts is not None else {}),
+                },
+                attach_context=False,
+            )
+
+    def _retire_status_flight(
+        self,
+        flight: _StatusFlight,
+        snap: SourceStatusSnapshot,
+        *,
+        cacheable: bool = True,
+        now_utc: datetime | None = None,
+    ) -> bool:
+        """Retire `flight` at most once: publish cache entry (if cacheable), clear active slot, cancel supervisor timer,
+        wake followers, and emit one telemetry event. Late worker completions after timeout retirement are no-ops."""
+        cfg = self.config.source_status
+        assert cfg is not None
+        timer: threading.Timer | None = None
+        with self._source_status_lock:
+            if flight.done.is_set():
+                return False
+            finished = time.monotonic()
+            ttl = 0.0
+            if cfg.cache_ttl_s > 0 and cacheable:
+                ttl = (
+                    min(STATUS_FAILURE_CACHE_S, float(cfg.cache_ttl_s))
+                    if snap.status == "unavailable"
+                    else float(cfg.cache_ttl_s)
+                )
+            if ttl > 0 and (self._source_status_entry is None or flight.seq >= self._source_status_entry.seq):
+                self._source_status_entry = _StatusEntry(finished + ttl, flight.seq, snap)
+            flight.snapshot = snap
+            flight.done.set()
+            if self._source_status_flight is flight:
+                self._source_status_flight = None
+            timer = flight.timer
+            flight.timer = None
+        if timer is not None:
+            timer.cancel()
+        self._log_source_status_check(snap, now_utc=now_utc)
+        return True
+
+    def _source_status_snapshot(
+        self,
+        *,
+        now_utc: datetime | None = None,
+        deadline_monotonic: float | None = None,
+        byte_allowance: ByteAllowance | None = None,
+    ) -> SourceStatusSnapshot:
+        """Cached, singleflight snapshot of `source_status.table`. Caller-local deadline, byte-budget, or slot
+        exhaustion never poisons the shared negative cache. Every shared flight has its own 5 s supervisor so a
+        short-lived leader or stalled reader never leaves an expired flight installed."""
+        cfg = self.config.source_status
+        assert cfg is not None
+        now = time.monotonic()
+        private_seq = 0
+        reserved = 0
+        expired_flight: _StatusFlight | None = None
+        with self._source_status_lock:
+            entry = self._source_status_entry
+            if entry is not None and now < entry.expires:
+                return entry.snapshot
+            flight = self._source_status_flight
+            if flight is not None and now >= flight.deadline:
+                expired_flight = flight
+            elif deadline_monotonic is not None and deadline_monotonic <= now:
+                return SourceStatusSnapshot(status="unavailable", error_class="timeout", reason="deadline")
+            elif flight is not None:
+                lead = False
+            elif byte_allowance is not None:
+                reserved = byte_allowance.reserve(cfg.max_bytes_billed)
+                if reserved == 0:
+                    return SourceStatusSnapshot(status="unavailable", error_class="bytes_cap", reason="evidence_byte_budget")
+                if reserved < cfg.max_bytes_billed:
+                    # Tighter per-call byte cap than the global setting: run privately so a caller-constrained bytes_cap
+                    # cannot poison other callers, while still sharing a healthy result if it succeeds.
+                    lead = False
+                    flight = None
+                    self._source_status_seq += 1
+                    private_seq = self._source_status_seq
+                else:
+                    lead = True
+                    self._source_status_seq += 1
+                    flight = self._source_status_flight = _StatusFlight(
+                        seq=self._source_status_seq, deadline=now + STATUS_READ_TIMEOUT_S,
+                    )
+            else:
+                lead = True
+                self._source_status_seq += 1
+                flight = self._source_status_flight = _StatusFlight(
+                    seq=self._source_status_seq, deadline=now + STATUS_READ_TIMEOUT_S,
+                )
+
+        if expired_flight is not None:
+            timeout_snap = SourceStatusSnapshot(status="unavailable", error_class="timeout", reason="status_read_timeout")
+            try:
+                if expired_flight.abandon is not None:
+                    expired_flight.abandon()
+            except Exception:
+                pass
+            finally:
+                self._retire_status_flight(expired_flight, timeout_snap, now_utc=now_utc)
+            return expired_flight.snapshot
+
+        caller_wait_s = (
+            max(0.0, min(STATUS_READ_TIMEOUT_S, deadline_monotonic - time.monotonic()))
+            if deadline_monotonic is not None
+            else STATUS_READ_TIMEOUT_S
+        )
+
+        # Private byte-constrained read (only when byte_allowance.remaining < cfg.max_bytes_billed).
+        if not lead and flight is None:
+            assert byte_allowance is not None
+            box: list[SourceStatusSnapshot] = []
+
+            def on_private_done(snap: SourceStatusSnapshot, _job: Any, _cap: int) -> None:
+                box.append(snap)
+                if snap.status == "ok" and cfg.cache_ttl_s > 0:
+                    finished = time.monotonic()
+                    with self._source_status_lock:
+                        if self._source_status_entry is None or private_seq >= self._source_status_entry.seq:
+                            self._source_status_entry = _StatusEntry(finished + float(cfg.cache_ttl_s), private_seq, snap)
+                self._log_source_status_check(snap, now_utc=now_utc)
+
+            started = self._start_status_read_thread(
+                read_deadline=time.monotonic() + caller_wait_s,
+                max_bytes_billed=reserved,
+                on_done=on_private_done,
+                byte_allowance=byte_allowance,
+                reserved_bytes=reserved,
+            )
+            if started is None:
+                byte_allowance.refund(reserved)
+                return SourceStatusSnapshot(status="unavailable", error_class="busy", reason="max_concurrent_reads")
+            done, abandon = started
+            if not done.wait(caller_wait_s):
+                abandon()
+                return SourceStatusSnapshot(status="unavailable", error_class="timeout", reason="status_read_timeout")
+            return box[0] if box else SourceStatusSnapshot(status="unavailable", error_class="internal", reason="empty_outcome")
+
+        assert flight is not None
+        if not lead:
+            wait_s = min(caller_wait_s, max(0.0, flight.deadline - time.monotonic()))
+            if not flight.done.wait(wait_s):
+                if time.monotonic() >= flight.deadline:
+                    timeout_snap = SourceStatusSnapshot(
+                        status="unavailable", error_class="timeout", reason="status_read_timeout",
+                    )
+                    try:
+                        if flight.abandon is not None:
+                            flight.abandon()
+                    except Exception:
+                        pass
+                    finally:
+                        self._retire_status_flight(flight, timeout_snap, now_utc=now_utc)
+                    return flight.snapshot
+                return SourceStatusSnapshot(status="unavailable", error_class="timeout", reason="status_flight_timeout")
+            return flight.snapshot
+
+        # Shared flight leader: give the shared read its own full STATUS_READ_TIMEOUT_S budget and a supervisor timer
+        # so an early-departing leader or stalled reader still cancels and retires the flight at `flight.deadline`.
+        def publish(snap: SourceStatusSnapshot, _job: Any, _cap: int) -> None:
+            cacheable = snap.status == "ok" or snap.error_class not in ("busy",)
+            self._retire_status_flight(flight, snap, cacheable=cacheable, now_utc=now_utc)
+
+        started = self._start_status_read_thread(
+            read_deadline=flight.deadline,
+            max_bytes_billed=cfg.max_bytes_billed,
+            on_done=publish,
+            byte_allowance=byte_allowance,
+            reserved_bytes=reserved,
+        )
+        if started is None:
+            if byte_allowance is not None and reserved > 0:
+                byte_allowance.refund(reserved)
+            busy_snap = SourceStatusSnapshot(status="unavailable", error_class="busy", reason="max_concurrent_reads")
+            self._retire_status_flight(flight, busy_snap, cacheable=False, now_utc=now_utc)
+            return busy_snap
+
+        _done, abandon = started
+
+        def on_flight_deadline() -> None:
+            timeout_snap = SourceStatusSnapshot(status="unavailable", error_class="timeout", reason="status_read_timeout")
+            try:
+                abandon()
+            except Exception:
+                pass
+            finally:
+                self._retire_status_flight(flight, timeout_snap, now_utc=now_utc)
+
+        already_done = False
+        timer: threading.Timer | None = None
+        with self._source_status_lock:
+            if flight.done.is_set():
+                already_done = True
+            else:
+                flight.abandon = abandon
+                remaining_s = max(0.0, flight.deadline - time.monotonic())
+                timer = threading.Timer(remaining_s, on_flight_deadline)
+                timer.daemon = True
+                flight.timer = timer
+        if already_done:
+            if flight.snapshot.status == "unavailable":
+                try:
+                    abandon()
+                except Exception:
+                    pass
+            return flight.snapshot
+
+        assert timer is not None
+        try:
+            timer.start()
+        except Exception:
+            with self._source_status_lock:
+                if flight.timer is timer:
+                    flight.timer = None
+            err_snap = SourceStatusSnapshot(status="unavailable", error_class="internal", reason="timer_start_failed")
+            try:
+                abandon()
+            except Exception:
+                pass
+            finally:
+                self._retire_status_flight(flight, err_snap, cacheable=False, now_utc=now_utc)
+            return flight.snapshot
+
+        wait_s = min(caller_wait_s, max(0.0, flight.deadline - time.monotonic()))
+        if not flight.done.wait(wait_s):
+            if time.monotonic() >= flight.deadline:
+                timeout_snap = SourceStatusSnapshot(
+                    status="unavailable", error_class="timeout", reason="status_read_timeout",
+                )
+                try:
+                    abandon()
+                except Exception:
+                    pass
+                finally:
+                    self._retire_status_flight(flight, timeout_snap, now_utc=now_utc)
+                return flight.snapshot
+            return SourceStatusSnapshot(status="unavailable", error_class="timeout", reason="status_flight_timeout")
+        return flight.snapshot
+
+    def _source_status_for(
+        self,
+        ast_facts: AstFacts,
+        referenced_tables: Sequence[tuple[str, str, str]],
+        *,
+        groups: tuple[str, ...],
+        metric_window: tuple[date, date] | None,
+        metric_table_key: tuple[str, str, str] | None,
+        now_utc: datetime,
+        deadline_monotonic: float | None,
+        byte_allowance: ByteAllowance | None,
+    ) -> dict[str, Any] | None:
+        """Evaluate configured `source_status` against one query's tables and date windows; None when unconfigured or
+        healthy. Contained so no status failure can ever fail an already-completed query."""
+        cfg = self.config.source_status
+        if cfg is None:
+            return None
+        try:
+            snapshot = self._source_status_snapshot(
+                now_utc=now_utc, deadline_monotonic=deadline_monotonic, byte_allowance=byte_allowance,
+            )
+            if metric_window is not None and metric_table_key is not None:
+                table_windows: Mapping[str, Sequence[tuple[date | None, date | None]] | None] = {
+                    physical_key(*metric_table_key): (metric_window,),
+                }
+            else:
+                table_windows = extract_query_date_windows(ast_facts, self.config, now_utc)
+            hidden_tables: set[str] = set()
+            for proj, ds, tbl in referenced_tables:
+                spec = self.config.find_physical(proj, ds, tbl) or TableSpec(
+                    dataset_id=f"{ds}.{tbl}", project=proj, dataset=ds, table=tbl,
+                )
+                if not self.policy.can_access_table(groups, spec).allowed:
+                    hidden_tables.add(physical_key(proj, ds, tbl))
+            direct_views: set[str] = set()
+            for proj, ds, tbl in ast_facts.direct_tables:
+                spec = self.config.find_physical(proj, ds, tbl)
+                if spec is not None and spec.physical_type == "view":
+                    direct_views.add(physical_key(proj, ds, tbl))
+            return evaluate_source_status(
+                snapshot,
+                cfg,
+                direct_tables=ast_facts.direct_tables,
+                referenced_tables=referenced_tables,
+                table_windows=table_windows,
+                now_utc=now_utc,
+                hidden_tables=frozenset(hidden_tables),
+                direct_views=frozenset(direct_views),
+            )
+        except Exception as exc:
+            self._log(
+                lambda exc=exc: {
+                    "event": "source_status_check",
+                    "check_status": "unavailable",
+                    "error_class": "internal",
+                    "reason": type(exc).__name__,
+                }
+            )
+            return {
+                "status": "unavailable",
+                "scope": "table_only",
+                "summary": UNAVAILABLE_SUMMARY,
+            }
 
     def _read_answers(self, sql: str, parameters: list[Any], max_rows: int, deadline: float) -> list[dict[str, Any]]:
         """Rows of one fixed read of v_question_answers_public by the monotonic `deadline`, or an exception: no
@@ -3443,7 +4090,16 @@ class GatewayRuntime:
 
         if size(result) <= MAX_RESULT_BYTES:
             return result
-        metrics = list(result["evidence"]["metrics"])
+        # Compact source_status detail across evidence metrics before dropping any metric or cutting any row.
+        metrics = [
+            {**m, "source_status": compact_source_status(m["source_status"])}
+            if _is_compactable_source_status(m.get("source_status"))
+            else m
+            for m in result["evidence"]["metrics"]
+        ]
+        compacted_result = {**result, "evidence": {**result["evidence"], "metrics": metrics}}
+        if size(compacted_result) <= MAX_RESULT_BYTES:
+            return compacted_result
         while size(capped(metrics, 0)) > MAX_RESULT_BYTES:
             answered = [i for i, m in enumerate(metrics) if m["status"] == "ok"]
             if not answered:  # unreachable: the authored part alone fits, checked at load
@@ -3527,10 +4183,10 @@ def create_mcp_server(config: GatewayConfig, bq_client: Any | None = None, *, cu
             return error_result(oversize_text(OVERSIZE_HINTS.get(tool)))
     # claude.ai ignores server.instructions for custom connectors, so each description carries its tool's workflow.
     # Built-in descriptions stay one line under 250 characters; argument guidance lives in each field's description.
-    # When `server.covers` is set (at most `MAX_COVERS_CHARS` characters and `MAX_COVERS_JSON_BYTES` escaped bytes, which
-    # bounds its three copies in tools/list), its one-line prefix + fixed guidance is prepended to the three entry-point
-    # tools (`list_tables`, `list_metrics`, `get_metric`) on top of that 250-char built-in budget so workflow
-    # instructions stay intact. When unset, nothing changes byte for byte.
+    # When `server.covers` is set (at most `MAX_COVERS_CHARS` characters and `MAX_COVERS_JSON_BYTES` escaped bytes), its
+    # one-line prefix + fixed guidance is prepended to `list_tables` (besides `server.instructions` and generated
+    # skills) on top of that 250-char built-in budget so workflow instructions stay intact and `tools/list` stays well
+    # within 30,000 bytes. When unset, nothing changes byte for byte.
     covers_prefix = format_covers_prefix(config.covers)
 
     def with_covers(description: str) -> str:
@@ -3618,7 +4274,7 @@ def create_mcp_server(config: GatewayConfig, bq_client: Any | None = None, *, cu
     @mcp.tool(
         title="List metrics",
         annotations=_tool_annotations(read_only=True),
-        description=with_covers(
+        description=(
             "List the governed metrics this caller may use, with names, synonyms and source tables. Returns no SQL: "
             "call get_metric for the formula before calculating."
         ),
@@ -3639,7 +4295,7 @@ def create_mcp_server(config: GatewayConfig, bq_client: Any | None = None, *, cu
     @mcp.tool(
         title="Get metric definition",
         annotations=_tool_annotations(read_only=True),
-        description=with_covers(
+        description=(
             "Resolve a metric name or synonym to its canonical SQL, source tables and caveats. Use that SQL as given. "
             "If the match is ambiguous, ask the user to choose."
         ),

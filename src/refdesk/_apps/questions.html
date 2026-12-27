@@ -1105,6 +1105,9 @@ dl.summary dd { margin: 0; overflow-wrap: anywhere; }
     if (truncated) { badges.appendChild(badge("Truncated", "warning")); }
     if (metric.stale === true) { badges.appendChild(badge("Cached, may be stale", "warning")); }
     if (badges.firstChild) { section.appendChild(badges); }
+    if (isObject(metric.source_status) && typeof metric.source_status.summary === "string" && metric.source_status.summary) {
+      section.appendChild(text("p", "notice warning", metric.source_status.summary));
+    }
     if (metric.status === "unavailable") {
       section.appendChild(text("p", "notice warning", "This evidence is unavailable right now: " +
         (lookup(UNAVAILABLE, metric.reason) || "it could not be run") + "."));

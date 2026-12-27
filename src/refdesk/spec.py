@@ -1308,6 +1308,7 @@ _CONFIG_FIELDS = (
     "authorized_view_upstream_datasets", "instructions_extra", "codeowners", "limits", "feedback", "telemetry",
     "default_groups", "allowed_hosts", "allow_static_keys_with_oauth", "default_allow_dataset", "triage", "demand", "whats_new", "concepts",
     "policies", "disable_run_query", "strict_flat_schema", "project_map", "gaps", "questions", "questions_config",
+    "source_status",
 )
 
 
@@ -1457,6 +1458,9 @@ def _semantic_diff(
             reasons.append("unsafe_metric_text")
         if new_metric.executable:  # a new run_metric query surface is a human decision, never an automated one
             reasons.append("new_metric_executable")
+    if base.source_status is not None and base.table_date_columns != head.table_date_columns:
+        reasons.append("changed:source_status_date_columns")
+    if new_metric is not None:
         for group_set in (None, *((g,) for g in estate_groups(base))):
             for metric in base.metrics:
                 for alias in {metric.name, metric.display_name, *metric.synonyms}:

@@ -19,6 +19,7 @@ CLOCK_MODULES = {
     "refdesk.shipped": "dt",
     "refdesk.question_answers": "dt",
     "refdesk.question_draft": "dt",
+    "refdesk.verify_isolation": None,
 }
 _now: ContextVar[dt.datetime | None] = ContextVar("eval_clock", default=None)
 _lock = threading.RLock()

@@ -20,7 +20,7 @@ from test_mcp_contract import ACME, ACME_CONFIG, GATEWAY_KEYS_JSON, MAX_DESCRIPT
 from test_server_and_triage import FakeBQClient
 
 COVERS_SAMPLE = "Acme's orders, repairs, stock and ads"
-ENTRY_TOOLS = {"list_tables", "list_metrics", "get_metric"}
+ENTRY_TOOLS = {"list_tables"}
 MARKETING, ANALYTICS = "group:default/marketing", "group:default/analytics"
 
 
