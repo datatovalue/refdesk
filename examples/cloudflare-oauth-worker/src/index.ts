@@ -1,3 +1,4 @@
+import { DurableObject } from "cloudflare:workers";
 import OAuthProvider, {
   AuthorizationError,
   CimdFetchError,
@@ -6,7 +7,7 @@ import OAuthProvider, {
   authorizationErrorRedirect,
   insufficientScope,
 } from "@cloudflare/workers-oauth-provider";
-import type { ConsentDescription, OAuthHelpers, OAuthResourceContext } from "@cloudflare/workers-oauth-provider";
+import type { ConsentDescription, OAuthErrorInternal, OAuthHelpers, OAuthResourceContext } from "@cloudflare/workers-oauth-provider";
 import { SignJWT, base64url, createRemoteJWKSet, importJWK, jwtVerify } from "jose";
 import type { JWK, JWTPayload } from "jose";
 
@@ -22,6 +23,11 @@ const MIN_REFRESH_TOKEN_TTL_SECONDS = ACCESS_TOKEN_TTL_SECONDS + 60;
 const MAX_REFRESH_TOKEN_TTL_SECONDS = 2_592_000; // 30 days, in this and every earlier release.
 // A revoked grant's marker outlives any grant: a grant never lasts longer than the refresh window it was issued with.
 const REVOKED_GRANT_TTL_SECONDS = MAX_REFRESH_TOKEN_TTL_SECONDS + 86_400;
+// Window during which a concurrent or retried refresh with the just-rotated token receives the same new token pair.
+const IDEMPOTENT_REFRESH_WINDOW_SECONDS = 30;
+// Bounded history of retired refresh token SHA-256 hashes per grant for stolen-token reuse detection.
+const MAX_RETIRED_TOKEN_HASHES = 16;
+const MAX_TOKEN_BODY_BYTES = 65_536;
 const REFDESK_JWT_TTL_SECONDS = 60;
 const UPSTREAM_TIMEOUT_MS = 10_000;
 const CLOCK_TOLERANCE_SECONDS = 30;
@@ -55,6 +61,8 @@ const NO_STORE = { "Cache-Control": "no-store" };
 export interface Env {
   OAUTH_KV: KVNamespace;
   OAUTH_PROVIDER: OAuthHelpers;
+  /** Optional per-grant Durable Object that serializes refresh rotation and handles short-window retries. */
+  REFRESH_COORDINATOR?: DurableObjectNamespace;
   IDP_PROVIDER: string;
   OIDC_CLIENT_ID: string;
   OIDC_CLIENT_SECRET: string;
@@ -833,13 +841,29 @@ function refuseDisallowedRedirects(config: Config) {
   };
 }
 
-function createProvider(config: Config): OAuthProvider<Env> {
+function logOAuthError(error: {
+  status: number;
+  code: string;
+  internal?: OAuthErrorInternal;
+}): void {
+  // Log only fixed OAuth error codes and internal category/reason slugs: never tokens, emails, user IDs or caller text.
+  console.warn(JSON.stringify({
+    event: "oauth_error",
+    status: error.status,
+    code: error.code,
+    ...(error.internal?.category ? { category: error.internal.category } : {}),
+    ...(error.internal?.reason ? { reason: error.internal.reason } : {}),
+  }));
+}
+
+function createProvider(config: Config, onRefreshProps?: (props: GrantProps) => void): OAuthProvider<Env> {
   return new OAuthProvider<Env>({
     apiRoute: MCP_PATH,
     apiHandler: { fetch: (request, env, ctx) => proxyMcp(request, env, ctx as OAuthResourceContext<unknown>, config) },
     defaultHandler: { fetch: (request, env) => routeDefault(request, env, config) },
     authorizeEndpoint: "/authorize",
     tokenEndpoint: "/token",
+    onError: logOAuthError,
     // Dynamic Client Registration, for clients without CIMD, unless DISABLE_DCR: then /register is not advertised and
     // answers 404, while CIMD clients and clients already registered keep signing in.
     ...(config.dcrEnabled ? { clientRegistrationEndpoint: "/register" } : {}),
@@ -857,21 +881,35 @@ function createProvider(config: Config): OAuthProvider<Env> {
       if (grantType === GrantType.REFRESH_TOKEN) {
         if (config.refreshTokenTtlSeconds === 0) {
           // A refresh token from before refresh was turned off: revoked, so turning refresh back on cannot revive it.
-          return revokeAndRefuse(env.OAUTH_KV, userId, grantId, "Refresh tokens are disabled. Sign in again to use Refdesk.");
+          return revokeAndRefuse(
+            env.OAUTH_KV, userId, grantId, "Refresh tokens are disabled. Sign in again to use Refdesk.", "refresh_disabled",
+          );
         }
         // A refresh that a refresh-enabled version had already accepted can write a revoked grant back to KV after the
         // revocation. Its marker outlives it, so this grant ends here instead.
         if (await grantWasRevoked(env.OAUTH_KV, userId, grantId)) {
-          return revokeAndRefuse(env.OAUTH_KV, userId, grantId, "This session has ended. Sign in again to use Refdesk.");
+          return revokeAndRefuse(
+            env.OAUTH_KV, userId, grantId, "This session has ended. Sign in again to use Refdesk.", "grant_revoked",
+          );
         }
       }
       if (isGrantProps(props, config.idp)) {
         const groups = resolveCurrentGroups(config, props);
-        if (groups.length > 0) return { newProps: { ...props, groups } };
+        if (groups.length > 0) {
+          const nextProps = { ...props, groups };
+          if (grantType === GrantType.REFRESH_TOKEN) onRefreshProps?.(nextProps);
+          return { newProps: nextProps };
+        }
       }
       // The provider catches invalid_grant and revokes this grant before replying. Its revocation is best effort, which
       // is enough here: every later use of a grant that survives comes back through these group checks.
-      throw new OAuthError("invalid_grant", { description: "Sign in again to use Refdesk." });
+      throw new OAuthError("invalid_grant", {
+        description: "Sign in again to use Refdesk.",
+        internal: {
+          category: grantType === GrantType.REFRESH_TOKEN ? "refresh-token-grant" : "authorization-code-grant",
+          reason: "no_groups",
+        },
+      });
     },
   });
 }
@@ -888,7 +926,7 @@ function createProvider(config: Config): OAuthProvider<Env> {
  *
  * A KV failure at any step answers a retryable 503 instead, so the client tries again.
  */
-async function revokeAndRefuse(kv: KVNamespace, userId: string, grantId: string, description: string): Promise<never> {
+async function revokeGrantDurably(kv: KVNamespace, userId: string, grantId: string): Promise<void> {
   try {
     await kv.put(`revoked_grant:${userId}:${grantId}`, "revoked", { expirationTtl: REVOKED_GRANT_TTL_SECONDS });
     const prefix = `token:${userId}:${grantId}:`;
@@ -903,7 +941,20 @@ async function revokeAndRefuse(kv: KVNamespace, userId: string, grantId: string,
     console.warn("Could not revoke a refused Refdesk OAuth grant; answering temporarily_unavailable.");
     throw sessionNotEnded();
   }
-  throw new OAuthError("invalid_grant", { description });
+}
+
+async function revokeAndRefuse(
+  kv: KVNamespace,
+  userId: string,
+  grantId: string,
+  description: string,
+  reason: string,
+): Promise<never> {
+  await revokeGrantDurably(kv, userId, grantId);
+  throw new OAuthError("invalid_grant", {
+    description,
+    internal: { category: "refresh-token-grant", reason },
+  });
 }
 
 async function grantWasRevoked(kv: KVNamespace, userId: string, grantId: string): Promise<boolean> {
@@ -921,28 +972,579 @@ function sessionNotEnded(): OAuthError {
     description: "Refdesk could not check or end this session. Try again shortly.",
     statusCode: 503,
     headers: { "Retry-After": "5" },
+    internal: { category: "refresh-token-grant", reason: "kv_unavailable" },
   });
 }
 
+interface StoredGrantRecord {
+  id?: string;
+  clientId?: string;
+  userId?: string;
+  scope?: string[];
+  encryptedProps?: string;
+  expiresAt?: number;
+  resource?: string | string[];
+  refreshTokenId?: string;
+  refreshTokenWrappedKey?: string;
+  previousRefreshTokenId?: string;
+  previousRefreshTokenWrappedKey?: string;
+  [key: string]: unknown;
+}
+
+interface RotationShadow {
+  refreshTokenId: string;
+  refreshTokenWrappedKey: string;
+  previousRefreshTokenId?: string;
+  previousRefreshTokenWrappedKey?: string;
+  encryptedProps: string;
+  expiresAt?: number;
+  resource?: string | string[];
+  retiredTokenHashes: string[];
+}
+
+interface GraceTokenResponse {
+  access_token: string;
+  token_type: string;
+  expires_in: number;
+  refresh_token: string;
+  scope: string;
+  resource?: string;
+}
+
+interface GraceSecret {
+  responseBody: GraceTokenResponse;
+  grantProps: GrantProps;
+}
+
+interface StoredGrace {
+  consumedTokenHash: string;
+  requestBindingHash: string;
+  encrypted: { iv: string; data: string };
+  graceExpiresAtMs: number;
+  accessTokenExpiresAtMs: number;
+}
+
+interface ParsedRefreshRequest {
+  bodyText: string;
+  params: URLSearchParams;
+  userId: string;
+  grantId: string;
+  refreshToken: string;
+}
+
+async function sha256Bytes(value: string): Promise<Uint8Array> {
+  return new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value)));
+}
+
+async function sha256Hex(value: string): Promise<string> {
+  const bytes = await sha256Bytes(value);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function constantTimeEqualStrings(a: string, b: string): boolean {
+  const bytesA = new TextEncoder().encode(a);
+  const bytesB = new TextEncoder().encode(b);
+  if (bytesA.byteLength !== bytesB.byteLength) return false;
+  const subtle = crypto.subtle as SubtleCrypto & { timingSafeEqual?: (x: ArrayBufferView, y: ArrayBufferView) => boolean };
+  if (typeof subtle.timingSafeEqual === "function") return subtle.timingSafeEqual(bytesA, bytesB);
+  let diff = 0;
+  for (let i = 0; i < bytesA.length; i++) diff |= bytesA[i]! ^ bytesB[i]!;
+  return diff === 0;
+}
+
+async function deriveGraceKey(refreshToken: string, usages: ("encrypt" | "decrypt")[]): Promise<CryptoKey> {
+  return crypto.subtle.importKey("raw", await sha256Bytes(refreshToken), "AES-GCM", false, usages);
+}
+
+async function encryptGracePayload(refreshToken: string, secret: GraceSecret): Promise<{ iv: string; data: string }> {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const key = await deriveGraceKey(refreshToken, ["encrypt"]);
+  const plaintext = new TextEncoder().encode(JSON.stringify(secret));
+  const ciphertext = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, plaintext));
+  return { iv: base64url.encode(iv), data: base64url.encode(ciphertext) };
+}
+
+async function decryptGracePayload(
+  refreshToken: string,
+  stored: { iv: string; data: string },
+): Promise<GraceSecret | null> {
+  try {
+    const key = await deriveGraceKey(refreshToken, ["decrypt"]);
+    const iv = base64url.decode(stored.iv);
+    const data = base64url.decode(stored.data);
+    const plaintext = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, data);
+    return JSON.parse(new TextDecoder().decode(plaintext)) as GraceSecret;
+  } catch {
+    return null;
+  }
+}
+
+async function readBoundedText(request: Request, maxBytes: number): Promise<string | null> {
+  const contentLength = request.headers.get("content-length");
+  if (contentLength !== null && Number(contentLength) > maxBytes) return null;
+  const clone = request.clone();
+  const reader = clone.body?.getReader();
+  if (!reader) return "";
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel();
+        return null;
+      }
+      chunks.push(value);
+    }
+  } catch {
+    return null;
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(merged);
+}
+
+async function parseRefreshRequest(request: Request): Promise<ParsedRefreshRequest | null> {
+  if (request.method !== "POST") return null;
+  if (new URL(request.url).pathname !== "/token") return null;
+  const mediaType = (request.headers.get("content-type") ?? "").split(";")[0]?.trim().toLowerCase();
+  if (mediaType !== "application/x-www-form-urlencoded") return null;
+  const bodyText = await readBoundedText(request, MAX_TOKEN_BODY_BYTES);
+  if (bodyText === null) return null;
+  const params = new URLSearchParams(bodyText);
+  if (params.getAll("grant_type").length !== 1 || params.get("grant_type") !== GrantType.REFRESH_TOKEN) return null;
+  if (params.getAll("refresh_token").length !== 1) return null;
+  const refreshToken = params.get("refresh_token") ?? "";
+  const parts = refreshToken.split(":");
+  if (parts.length !== 3) return null;
+  const [userId, grantId, secret] = parts;
+  if (!userId || !grantId || !secret || userId.length > 512 || grantId.length > 128) return null;
+  return { bodyText, params, userId, grantId, refreshToken };
+}
+
+/**
+ * Bind an idempotent grace replay to the caller's exact credentials, scope and resource. Returns null for
+ * `private_key_jwt` assertions (`client_assertion`), which must always be verified fresh by the provider.
+ */
+async function computeRequestBindingHash(request: Request, params: URLSearchParams): Promise<string | null> {
+  if (params.has("client_assertion") || params.has("client_assertion_type")) return null;
+  const material = JSON.stringify([
+    request.headers.get("authorization") ?? "",
+    params.get("client_id") ?? "",
+    params.get("client_secret") ?? "",
+    params.get("scope") ?? "",
+    [...params.getAll("resource")].sort(),
+  ]);
+  return sha256Hex(material);
+}
+
+function oauthErrorResponse(error: OAuthError): Response {
+  logOAuthError({ status: error.statusCode, code: error.code, internal: error.options.internal });
+  return Response.json(
+    { error: error.code, error_description: error.description },
+    { status: error.statusCode, headers: { ...NO_STORE, ...error.options.headers } },
+  );
+}
+
+function overlayGrantRecord(raw: StoredGrantRecord, shadow: RotationShadow): StoredGrantRecord {
+  const merged: StoredGrantRecord = {
+    ...raw,
+    refreshTokenId: shadow.refreshTokenId,
+    refreshTokenWrappedKey: shadow.refreshTokenWrappedKey,
+    encryptedProps: shadow.encryptedProps,
+  };
+  if (shadow.previousRefreshTokenId !== undefined) {
+    merged.previousRefreshTokenId = shadow.previousRefreshTokenId;
+    merged.previousRefreshTokenWrappedKey = shadow.previousRefreshTokenWrappedKey;
+  } else {
+    delete merged.previousRefreshTokenId;
+    delete merged.previousRefreshTokenWrappedKey;
+  }
+  if (shadow.expiresAt !== undefined) merged.expiresAt = shadow.expiresAt;
+  if (shadow.resource !== undefined) merged.resource = shadow.resource;
+  return merged;
+}
+
+function createGrantOverlayKv(
+  base: KVNamespace,
+  grantKey: string,
+  grantRecord: StoredGrantRecord,
+  callbacks: { onPut: (written: StoredGrantRecord) => void; onDelete: () => void },
+): KVNamespace {
+  return new Proxy(base, {
+    get(target, prop, receiver) {
+      if (prop === "get") {
+        return async (key: string, options?: unknown) => {
+          if (key === grantKey) {
+            const type = typeof options === "string" ? options : (options as { type?: string } | undefined)?.type;
+            return type === "json" ? structuredClone(grantRecord) : JSON.stringify(grantRecord);
+          }
+          return (target.get as (k: string, o?: unknown) => Promise<unknown>).call(target, key, options);
+        };
+      }
+      if (prop === "put") {
+        return async (key: string, value: string, options?: KVNamespacePutOptions) => {
+          await target.put(key, value, options);
+          if (key === grantKey) {
+            try {
+              callbacks.onPut(JSON.parse(value) as StoredGrantRecord);
+            } catch {
+              // Ignore non-JSON writes; only structured grant records update the shadow.
+            }
+          }
+        };
+      }
+      if (prop === "delete") {
+        return async (key: string) => {
+          await target.delete(key);
+          if (key === grantKey) callbacks.onDelete();
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
+
+function cloneTokenRequest(request: Request, bodyText: string): Request {
+  return new Request(request.url, { method: request.method, headers: request.headers, body: bodyText });
+}
+
+/**
+ * Per-grant Durable Object that serializes refresh token rotation, shields rotation from Cloudflare KV's eventual
+ * consistency, returns the same rotated token pair to concurrent/retried refreshes within 30 seconds, and revokes the
+ * grant if a retired refresh token is replayed after the grace window (stolen-token reuse detection).
+ */
+export class RefreshCoordinator extends DurableObject<Env> {
+  private pending: Promise<void> = Promise.resolve();
+  private runtime?: Promise<{ config: Config; provider: OAuthProvider<Env> }>;
+  private capturedRefreshProps: GrantProps | undefined;
+
+  private serialize<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.pending.then(fn, fn);
+    this.pending = next.then(() => undefined, () => undefined);
+    return next;
+  }
+
+  private getRuntime(): Promise<{ config: Config; provider: OAuthProvider<Env> }> {
+    if (!this.runtime) {
+      this.runtime = loadConfig(this.env).then((config) => ({
+        config,
+        provider: createProvider(config, (props) => {
+          this.capturedRefreshProps = props;
+        }),
+      }));
+    }
+    return this.runtime;
+  }
+
+  private async clearState(): Promise<void> {
+    await this.ctx.storage.delete(["shadow", "grace"]);
+  }
+
+  private async scheduleCleanup(shadow: RotationShadow | undefined, grace: StoredGrace | undefined): Promise<void> {
+    const candidates: number[] = [];
+    if (grace) candidates.push(grace.graceExpiresAtMs);
+    if (shadow?.expiresAt !== undefined) candidates.push((shadow.expiresAt + 60) * 1000);
+    if (candidates.length > 0 && typeof this.ctx.storage.setAlarm === "function") {
+      await this.ctx.storage.setAlarm(Math.min(...candidates));
+    }
+  }
+
+  async alarm(): Promise<void> {
+    await this.serialize(async () => {
+      const nowMs = Date.now();
+      let shadow = await this.ctx.storage.get<RotationShadow>("shadow");
+      let grace = await this.ctx.storage.get<StoredGrace>("grace");
+      if (grace && nowMs >= grace.graceExpiresAtMs) {
+        await this.ctx.storage.delete("grace");
+        grace = undefined;
+      }
+      if (shadow?.expiresAt !== undefined && nowMs >= shadow.expiresAt * 1000) {
+        await this.clearState();
+        shadow = undefined;
+        grace = undefined;
+      }
+      await this.scheduleCleanup(shadow, grace);
+    });
+  }
+
+  async fetch(request: Request): Promise<Response> {
+    let config: Config;
+    let provider: OAuthProvider<Env>;
+    try {
+      ({ config, provider } = await this.getRuntime());
+    } catch (error) {
+      if (!(error instanceof ConfigError)) throw error;
+      console.error("Refdesk OAuth Worker is misconfigured:", error.message);
+      return Response.json({ error: "server_misconfigured" }, { status: 500, headers: NO_STORE });
+    }
+    const parsed = await parseRefreshRequest(request);
+    if (!parsed) return provider.fetch(request, this.env, this.ctx as unknown as ExecutionContext);
+
+    return this.serialize(() => this.handleSerializedRefresh(request, parsed, config, provider));
+  }
+
+  private async handleSerializedRefresh(
+    request: Request,
+    parsed: ParsedRefreshRequest,
+    config: Config,
+    provider: OAuthProvider<Env>,
+  ): Promise<Response> {
+    const { bodyText, params, userId, grantId, refreshToken } = parsed;
+    const grantKey = `grant:${userId}:${grantId}`;
+    const tokenHash = await sha256Hex(refreshToken);
+    const nowMs = Date.now();
+    const bindingHash = await computeRequestBindingHash(request, params);
+    const execCtx = this.ctx as unknown as ExecutionContext;
+
+    let rawKvGrant: StoredGrantRecord | null;
+    try {
+      rawKvGrant = await this.env.OAUTH_KV.get<StoredGrantRecord>(grantKey, { type: "json" });
+    } catch {
+      console.warn("Could not read a Refdesk OAuth grant from KV; answering temporarily_unavailable.");
+      return oauthErrorResponse(sessionNotEnded());
+    }
+    if (!rawKvGrant) {
+      await this.clearState();
+      return provider.fetch(cloneTokenRequest(request, bodyText), this.env, execCtx);
+    }
+
+    if (config.refreshTokenTtlSeconds === 0) {
+      const response = await provider.fetch(cloneTokenRequest(request, bodyText), this.env, execCtx);
+      if (response.status !== 503) await this.clearState();
+      return response;
+    }
+    let revoked: boolean;
+    try {
+      revoked = await grantWasRevoked(this.env.OAUTH_KV, userId, grantId);
+    } catch (error) {
+      if (error instanceof OAuthError) return oauthErrorResponse(error);
+      throw error;
+    }
+    if (revoked) {
+      const response = await provider.fetch(cloneTokenRequest(request, bodyText), this.env, execCtx);
+      if (response.status !== 503) await this.clearState();
+      return response;
+    }
+
+    let shadow = await this.ctx.storage.get<RotationShadow>("shadow");
+    let grace = await this.ctx.storage.get<StoredGrace>("grace");
+    if (grace && nowMs >= grace.graceExpiresAtMs) {
+      await this.ctx.storage.delete("grace");
+      grace = undefined;
+    }
+
+    // Reconcile KV with DO shadow: if an older Worker version rotated the grant directly in KV ahead of this shadow,
+    // adopt KV; otherwise overlay the strongly-consistent shadow over possibly stale KV edge reads.
+    let effectiveGrant: StoredGrantRecord = rawKvGrant;
+    if (shadow) {
+      if (rawKvGrant.refreshTokenId !== shadow.refreshTokenId && rawKvGrant.previousRefreshTokenId === shadow.refreshTokenId) {
+        await this.clearState();
+        shadow = undefined;
+        grace = undefined;
+        effectiveGrant = rawKvGrant;
+      } else {
+        effectiveGrant = overlayGrantRecord(rawKvGrant, shadow);
+      }
+    }
+
+    // 1. Short-window idempotent replay for concurrent/retried refreshes with the exact token that was just rotated.
+    if (grace && nowMs < grace.graceExpiresAtMs && constantTimeEqualStrings(tokenHash, grace.consumedTokenHash)) {
+      if (bindingHash !== null && constantTimeEqualStrings(bindingHash, grace.requestBindingHash)) {
+        const secret = await decryptGracePayload(refreshToken, grace.encrypted);
+        if (secret) {
+          if (!isGrantProps(secret.grantProps, config.idp) || resolveCurrentGroups(config, secret.grantProps).length === 0) {
+            try {
+              await revokeAndRefuse(this.env.OAUTH_KV, userId, grantId, "Sign in again to use Refdesk.", "no_groups");
+            } catch (error) {
+              if (error instanceof OAuthError) {
+                if (error.statusCode !== 503) await this.clearState();
+                return oauthErrorResponse(error);
+              }
+              throw error;
+            }
+          }
+          const remainingSec = Math.floor((grace.accessTokenExpiresAtMs - nowMs) / 1000);
+          if (remainingSec >= 1) {
+            return Response.json(
+              { ...secret.responseBody, expires_in: remainingSec },
+              { status: 200, headers: NO_STORE },
+            );
+          }
+        }
+      }
+      // Same consumed token within the grace window, but with mismatched client credentials/scope/resource (or a
+      // private_key_jwt assertion): do NOT let the provider rotate via previousRefreshTokenId and clobber the current token.
+      const withoutPrev = { ...effectiveGrant };
+      delete withoutPrev.previousRefreshTokenId;
+      delete withoutPrev.previousRefreshTokenWrappedKey;
+      const overlayKv = createGrantOverlayKv(this.env.OAUTH_KV, grantKey, withoutPrev, {
+        onPut: () => undefined,
+        onDelete: () => undefined,
+      });
+      return provider.fetch(cloneTokenRequest(request, bodyText), { ...this.env, OAUTH_KV: overlayKv }, execCtx);
+    }
+
+    // 2. Stolen-token reuse detection: presenting a real previously-rotated token from a confirmed 200 rotation after
+    // the grace window (or after the client already moved on to a newer token) revokes the whole grant durably.
+    // Tokens from an incomplete 503 write (not in retiredTokenHashes) and unknown/forged tokens do not revoke the
+    // grant, preventing false lockouts on retry and preventing unauthenticated DoS revocation.
+    const isCurrent = typeof effectiveGrant.refreshTokenId === "string" &&
+      constantTimeEqualStrings(tokenHash, effectiveGrant.refreshTokenId);
+    const isUnretiredPrevious = typeof effectiveGrant.previousRefreshTokenId === "string" &&
+      constantTimeEqualStrings(tokenHash, effectiveGrant.previousRefreshTokenId);
+    if (!isCurrent) {
+      const isRetiredRealToken =
+        shadow?.retiredTokenHashes.some((retired) => constantTimeEqualStrings(tokenHash, retired)) ?? false;
+      if (isRetiredRealToken) {
+        try {
+          await revokeAndRefuse(
+            this.env.OAUTH_KV,
+            userId,
+            grantId,
+            "This session has ended. Sign in again to use Refdesk.",
+            "refresh_token_reuse_detected",
+          );
+        } catch (error) {
+          if (error instanceof OAuthError) {
+            if (error.statusCode !== 503) await this.clearState();
+            return oauthErrorResponse(error);
+          }
+          throw error;
+        }
+      }
+      if (!isUnretiredPrevious) {
+        // Forged/unknown token: pass through with authoritative grant so the provider logs refresh_token_mismatch.
+        const overlayKv = createGrantOverlayKv(this.env.OAUTH_KV, grantKey, effectiveGrant, {
+          onPut: () => undefined,
+          onDelete: () => undefined,
+        });
+        return provider.fetch(cloneTokenRequest(request, bodyText), { ...this.env, OAUTH_KV: overlayKv }, execCtx);
+      }
+    }
+
+    // 3. Normal rotation of the current refresh token: clear any old grace entry (client has proven receipt of current).
+    if (grace) {
+      await this.ctx.storage.delete("grace");
+      grace = undefined;
+    }
+    let writtenGrant: StoredGrantRecord | undefined;
+    let grantDeleted = false;
+    this.capturedRefreshProps = undefined;
+    const overlayKv = createGrantOverlayKv(this.env.OAUTH_KV, grantKey, effectiveGrant, {
+      onPut: (written) => {
+        writtenGrant = written;
+      },
+      onDelete: () => {
+        grantDeleted = true;
+      },
+    });
+    let response: Response;
+    let capturedProps: GrantProps | undefined;
+    try {
+      response = await provider.fetch(cloneTokenRequest(request, bodyText), { ...this.env, OAUTH_KV: overlayKv }, execCtx);
+      capturedProps = this.capturedRefreshProps;
+    } finally {
+      this.capturedRefreshProps = undefined;
+    }
+
+    if (grantDeleted) {
+      await this.clearState();
+      return response;
+    }
+
+    if (response.status === 200 && writtenGrant?.refreshTokenId && writtenGrant.refreshTokenWrappedKey && writtenGrant.encryptedProps) {
+      const priorRetired = shadow?.retiredTokenHashes ?? [];
+      const retiredTokenHashes = [tokenHash, ...priorRetired.filter((h) => h !== tokenHash)].slice(0, MAX_RETIRED_TOKEN_HASHES);
+      const nextShadow: RotationShadow = {
+        refreshTokenId: writtenGrant.refreshTokenId,
+        refreshTokenWrappedKey: writtenGrant.refreshTokenWrappedKey,
+        previousRefreshTokenId: writtenGrant.previousRefreshTokenId,
+        previousRefreshTokenWrappedKey: writtenGrant.previousRefreshTokenWrappedKey,
+        encryptedProps: writtenGrant.encryptedProps,
+        expiresAt: writtenGrant.expiresAt,
+        resource: writtenGrant.resource,
+        retiredTokenHashes,
+      };
+      await this.ctx.storage.put("shadow", nextShadow);
+
+      let nextGrace: StoredGrace | undefined;
+      if (bindingHash !== null && capturedProps) {
+        try {
+          const responseBody = (await response.clone().json()) as GraceTokenResponse;
+          if (typeof responseBody.access_token === "string" && typeof responseBody.refresh_token === "string" && typeof responseBody.expires_in === "number") {
+            const encrypted = await encryptGracePayload(refreshToken, { responseBody, grantProps: capturedProps });
+            nextGrace = {
+              consumedTokenHash: tokenHash,
+              requestBindingHash: bindingHash,
+              encrypted,
+              graceExpiresAtMs: nowMs + IDEMPOTENT_REFRESH_WINDOW_SECONDS * 1000,
+              accessTokenExpiresAtMs: nowMs + responseBody.expires_in * 1000,
+            };
+            await this.ctx.storage.put("grace", nextGrace);
+          }
+        } catch {
+          // Best-effort grace cache: rotation itself already succeeded.
+        }
+      }
+      await this.scheduleCleanup(nextShadow, nextGrace);
+    }
+
+    return response;
+  }
+}
+
 // Settings are fixed for an isolate's lifetime, so parse and import them once per env.
-const deployments = new WeakMap<Env, Promise<OAuthProvider<Env>>>();
+const deployments = new WeakMap<Env, Promise<{ config: Config; provider: OAuthProvider<Env> }>>();
+const warnedMissingCoordinator = new WeakSet<Env>();
 
 export default {
   async fetch(request, env, ctx) {
     let deployment = deployments.get(env);
     if (!deployment) {
-      deployment = loadConfig(env).then(createProvider);
+      deployment = loadConfig(env).then((config) => ({ config, provider: createProvider(config) }));
       deployments.set(env, deployment);
     }
+    let config: Config;
     let provider: OAuthProvider<Env>;
     try {
-      provider = await deployment;
+      ({ config, provider } = await deployment);
     } catch (error) {
       if (!(error instanceof ConfigError)) throw error;
       // Fail closed on every route until the deployment is fixed.
       console.error("Refdesk OAuth Worker is misconfigured:", error.message);
       return Response.json({ error: "server_misconfigured" }, { status: 500, headers: NO_STORE });
     }
+
+    const parsedRefresh = await parseRefreshRequest(request);
+    if (parsedRefresh) {
+      if (env.REFRESH_COORDINATOR) {
+        let grantExists = false;
+        try {
+          grantExists = (await env.OAUTH_KV.get(`grant:${parsedRefresh.userId}:${parsedRefresh.grantId}`)) !== null;
+        } catch {
+          // Let the provider or coordinator surface the KV failure cleanly.
+          grantExists = true;
+        }
+        if (grantExists) {
+          const id = env.REFRESH_COORDINATOR.idFromName(`grant:${parsedRefresh.userId}:${parsedRefresh.grantId}`);
+          return env.REFRESH_COORDINATOR.get(id).fetch(cloneTokenRequest(request, parsedRefresh.bodyText));
+        }
+        return provider.fetch(cloneTokenRequest(request, parsedRefresh.bodyText), env, ctx);
+      }
+      if (config.refreshTokenTtlSeconds > 0 && !warnedMissingCoordinator.has(env)) {
+        warnedMissingCoordinator.add(env);
+        console.warn("REFRESH_COORDINATOR Durable Object binding is not configured; concurrent refresh tokens may race.");
+      }
+    }
+
     return provider.fetch(request, env, ctx);
   },
 } satisfies ExportedHandler<Env>;

@@ -166,6 +166,8 @@ groups. To give a user groups directly, key `USER_GROUPS_JSON` by their object I
 
 | Setting | Kind | Example | Meaning |
 | --- | --- | --- | --- |
+| `OAUTH_KV` | KV namespace | `OAUTH_KV` | Stores client registrations, grants, access tokens and `revoked_grant:` markers |
+| `REFRESH_COORDINATOR` | Durable Object | `RefreshCoordinator` | Per-grant SQLite Durable Object that serializes refresh rotation and handles concurrent refreshes (required for reliable refresh when `REFRESH_TOKEN_TTL_SECONDS > 0`; supported on the Workers Free plan) |
 | `IDP_PROVIDER` | var | `google` | `google` or `entra` |
 | `OIDC_CLIENT_ID` | var | from the identity provider | Upstream OAuth client ID |
 | `OIDC_CLIENT_SECRET` | secret | from the identity provider | Upstream OAuth client secret |
@@ -222,6 +224,38 @@ original seven-day expiry, and raising it does not lengthen existing grants eith
 an immediate cutover to the shorter window,
 [revoke the existing grants in KV](#revoke-grants-in-kv) after the new setting is live,
 and their users sign in again.
+
+### Concurrent refreshes and reuse detection (`RefreshCoordinator`)
+
+Cloudflare KV is eventually consistent and has no atomic compare-and-set. Without
+coordination, two chats or dashboard panels refreshing the same expired access token at
+the same second both rotate the grant in KV (`A -> B` and `A -> C`); last write wins,
+and whichever caller stored `B` fails every later refresh with `invalid_grant`
+(`refresh_token_mismatch`), forcing a new sign-in even though the grant is still valid.
+
+`wrangler.jsonc` binds a SQLite-backed Durable Object (`REFRESH_COORDINATOR`, supported
+on the Cloudflare Workers Free plan) keyed by grant (`grant:<user>:<grantId>`):
+
+- **Serialized rotation and strongly-consistent shadow.** Every refresh for a grant runs
+  sequentially inside that grant's Durable Object, which keeps a shadow of the grant's
+  hashed rotation state in Durable Object storage so stale KV reads at another Cloudflare
+  edge location cannot reject a freshly rotated token.
+- **30-second idempotent grace window.** Concurrent or retried refreshes presenting the
+  just-rotated token within 30 seconds — with the same client credentials, scope and
+  resource, while the grant is still live and permitted — receive the same rotated access
+  and refresh token pair (with adjusted `expires_in`). The cached response is encrypted at
+  rest with AES-256-GCM keyed by the consumed refresh token and deleted by an alarm after
+  30 seconds, or immediately once the client uses the new refresh token.
+- **Stolen-token reuse detection.** Presenting a previously rotated refresh token after
+  the 30-second grace window (or after the client has already rotated forward to a newer
+  token) revokes the whole grant durably (`revoked_grant:` marker, access tokens and
+  grant deleted) and logs `refresh_token_reuse_detected`. Presenting an unknown or forged
+  secret returns `invalid_grant` (`refresh_token_mismatch`) without revoking the
+  legitimate user's grant, and unknown grant IDs never instantiate a Durable Object.
+- **Upgrading an existing Worker.** Add the `durable_objects` binding and `migrations`
+  block (`new_sqlite_classes: ["RefreshCoordinator"]`) from `wrangler.jsonc` before
+  deploying. If `REFRESH_TOKEN_TTL_SECONDS` is non-zero without `REFRESH_COORDINATOR`
+  bound, the Worker logs a warning and falls back to uncoordinated KV refreshes.
 
 ### Upgrading from the seven-day default
 
@@ -345,8 +379,19 @@ requester's email, delete their rows from the sink table.
   code still fails at the identity provider (single-use codes and PKCE). Blocking a second
   callback with a *different* valid code for the same browser transaction needs a Durable
   Object for an atomic claim.
+- **Logs and observability.** `wrangler.jsonc` enables Cloudflare Workers Logs
+  (`"observability": { "enabled": true }`). Keep Workers Observability enabled in
+  production (either in `wrangler.jsonc` or in the Cloudflare dashboard under
+  **Workers & Pages → Settings → Observability**) so you can see why a user was asked to
+  sign in again. Every OAuth refusal — including refused refreshes — is logged as
+  structured JSON:
+  `{"event":"oauth_error","status":400,"code":"invalid_grant","category":"refresh-token-grant","reason":"..."}`
+  with fixed reason codes (`refresh_token_mismatch`, `refresh_token_reuse_detected`,
+  `refresh_token_expired`, `grant_not_found`, `refresh_disabled`, `grant_revoked`,
+  `no_groups`, `client_mismatch`, `kv_unavailable`) and never logs tokens, emails, user
+  IDs or request bodies.
 - **Test.** `npm ci && npm test && npm run typecheck` run the Worker offline against
-  in-memory KV and simulated Google, Entra and Refdesk endpoints.
+  in-memory KV, Durable Objects and simulated Google, Entra and Refdesk endpoints.
 
 ### Revoke grants in KV
 

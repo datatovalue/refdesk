@@ -2,7 +2,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import OAuthProvider, { CimdFetchError } from "@cloudflare/workers-oauth-provider";
 import { SignJWT, base64url, createLocalJWKSet, exportJWK, generateKeyPair, importJWK, jwtVerify } from "jose";
 import type { JWK } from "jose";
-import worker from "../src/index";
+import worker, { RefreshCoordinator } from "../src/index";
 import type { Env } from "../src/index";
 
 const ORIGIN = "https://mcp.acme.example";
@@ -144,6 +144,116 @@ class FailingKV extends MemoryKV {
   }
 }
 
+/** In-memory strongly-consistent Durable Object storage, persistent per DO name across Worker config redeploys. */
+class MemoryDOStorage {
+  entries = new Map<string, unknown>();
+  alarmAt: number | null = null;
+
+  async get<T = unknown>(key: string): Promise<T | undefined> {
+    const value = this.entries.get(key);
+    return value === undefined ? undefined : (structuredClone(value) as T);
+  }
+
+  async put(key: string, value: unknown): Promise<void> {
+    this.entries.set(key, structuredClone(value));
+  }
+
+  async delete(keyOrKeys: string | string[]): Promise<boolean | number> {
+    if (Array.isArray(keyOrKeys)) {
+      let count = 0;
+      for (const k of keyOrKeys) if (this.entries.delete(k)) count++;
+      return count;
+    }
+    return this.entries.delete(keyOrKeys);
+  }
+
+  async setAlarm(scheduledTime: number | Date): Promise<void> {
+    this.alarmAt = scheduledTime instanceof Date ? scheduledTime.getTime() : scheduledTime;
+  }
+
+  async getAlarm(): Promise<number | null> {
+    return this.alarmAt;
+  }
+
+  async deleteAlarm(): Promise<void> {
+    this.alarmAt = null;
+  }
+}
+
+/**
+ * Simulates a Cloudflare Durable Object namespace: one single-owner RefreshCoordinator instance per (name, env),
+ * backed by persistent per-name storage so redeploys with changed Worker vars share DO storage while restarting the
+ * isolate with the new env.
+ */
+class MemoryDurableObjectNamespace {
+  private readonly storages: Map<string, MemoryDOStorage>;
+  private readonly instances = new Map<string, RefreshCoordinator>();
+  private readonly getEnv: () => Env;
+  createdIds: string[] = [];
+
+  constructor(storages: Map<string, MemoryDOStorage>, getEnv: () => Env) {
+    this.storages = storages;
+    this.getEnv = getEnv;
+  }
+
+  idFromName(name: string): DurableObjectId {
+    return { toString: () => name, name, equals: (other: DurableObjectId) => other.toString() === name } as DurableObjectId;
+  }
+
+  storageFor(name: string): MemoryDOStorage | undefined {
+    return this.storages.get(name);
+  }
+
+  get(id: DurableObjectId): DurableObjectStub {
+    const name = id.toString();
+    let instance = this.instances.get(name);
+    if (!instance) {
+      let storage = this.storages.get(name);
+      if (!storage) {
+        storage = new MemoryDOStorage();
+        this.storages.set(name, storage);
+        this.createdIds.push(name);
+      }
+      const state = {
+        id,
+        storage,
+        waitUntil() {},
+        passThroughOnException() {},
+        blockConcurrencyWhile: <T>(fn: () => Promise<T>) => fn(),
+      } as unknown as DurableObjectState;
+      instance = new RefreshCoordinator(state, this.getEnv());
+      this.instances.set(name, instance);
+    }
+    const target = instance;
+    return {
+      id,
+      name,
+      fetch: (input: RequestInfo | URL, init?: RequestInit) => {
+        const req = input instanceof Request ? input : new Request(input, init);
+        return target.fetch(req);
+      },
+      alarm: () => target.alarm(),
+    } as unknown as DurableObjectStub;
+  }
+
+  async runAlarm(name: string): Promise<void> {
+    const stub = this.get(this.idFromName(name)) as unknown as { alarm: () => Promise<void> };
+    await stub.alarm();
+  }
+}
+
+// Persistent DO storage per KV instance so makeEnv(overrides, env.kv) models a Cloudflare Worker redeploy.
+const doStoragesByKv = new WeakMap<MemoryKV, Map<string, MemoryDOStorage>>();
+
+function doStoragesFor(kv: MemoryKV): Map<string, MemoryDOStorage> {
+  let map = doStoragesByKv.get(kv);
+  if (!map) {
+    map = new Map();
+    doStoragesByKv.set(kv, map);
+  }
+  return map;
+}
+
 async function s256(value: string) {
   return base64url.encode(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value))));
 }
@@ -267,11 +377,21 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-type Settings = Partial<Record<Exclude<keyof Env, "OAUTH_KV" | "OAUTH_PROVIDER">, string | undefined>>;
+type Settings = Partial<Record<Exclude<keyof Env, "OAUTH_KV" | "OAUTH_PROVIDER" | "REFRESH_COORDINATOR">, string | undefined>>;
 
-function makeEnv(overrides: Settings = {}, kv = new MemoryKV()): Env & { kv: MemoryKV } {
-  return {
+type TestEnv = Env & { kv: MemoryKV; coordinator?: MemoryDurableObjectNamespace };
+
+function makeEnv(
+  overrides: Settings = {},
+  kv = new MemoryKV(),
+  options: { coordinator?: boolean } = {},
+): TestEnv {
+  let envRef!: TestEnv;
+  const useCoordinator = options.coordinator ?? true;
+  const coordinator = useCoordinator ? new MemoryDurableObjectNamespace(doStoragesFor(kv), () => envRef) : undefined;
+  envRef = {
     OAUTH_KV: kv as unknown as KVNamespace,
+    ...(coordinator ? { REFRESH_COORDINATOR: coordinator as unknown as DurableObjectNamespace, coordinator } : {}),
     kv,
     IDP_PROVIDER: "google",
     OIDC_CLIENT_ID,
@@ -282,7 +402,8 @@ function makeEnv(overrides: Settings = {}, kv = new MemoryKV()): Env & { kv: Mem
     REFDESK_AUDIENCE: RESOURCE,
     REFDESK_SIGNING_PRIVATE_JWK: JSON.stringify(workerPrivateJwk),
     ...overrides,
-  } as unknown as Env & { kv: MemoryKV };
+  } as unknown as TestEnv;
+  return envRef;
 }
 
 function entraEnv(overrides: Settings = {}, kv?: MemoryKV) {
@@ -865,6 +986,399 @@ describe("POST /token", () => {
     const { expires_in } = await response.json() as typeof original;
     expect(expires_in).toBeGreaterThanOrEqual(659);
     expect(expires_in).toBeLessThanOrEqual(660);
+  });
+
+  it("reproduces the KV concurrent-refresh race when REFRESH_COORDINATOR is unbound and logs refresh_token_mismatch", async () => {
+    const warn = vi.spyOn(console, "warn");
+    const env = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "604800" }, new MemoryKV(), { coordinator: false });
+    const flow = await signIn(env);
+    const original = await accessToken(env, flow);
+
+    const [firstResponse, secondResponse] = await Promise.all([
+      refreshAccessToken(env, flow.clientId, original.refresh_token),
+      refreshAccessToken(env, flow.clientId, original.refresh_token),
+    ]);
+    expect(firstResponse.status).toBe(200);
+    expect(secondResponse.status).toBe(200);
+    const first = (await firstResponse.json()) as typeof original;
+    const second = (await secondResponse.json()) as typeof original;
+    expect(first.refresh_token).not.toBe(second.refresh_token);
+
+    // Last write wins in KV: the first caller's refresh token is overwritten, leaving the grant alive with no revocation.
+    const fromFirst = await refreshAccessToken(env, flow.clientId, first.refresh_token);
+    expect(fromFirst.status).toBe(400);
+    expect(await fromFirst.json()).toMatchObject({ error: "invalid_grant" });
+    expect(env.kv.keys("grant:")).toHaveLength(1);
+    expect(env.kv.keys("revoked_grant:")).toHaveLength(0);
+
+    const fromSecond = await refreshAccessToken(env, flow.clientId, second.refresh_token);
+    expect(fromSecond.status).toBe(200);
+
+    const logs = warn.mock.calls.map((args) => String(args[0]));
+    expect(logs.some((line) => line.includes('"reason":"refresh_token_mismatch"'))).toBe(true);
+    expect(logs.some((line) => line.includes("REFRESH_COORDINATOR"))).toBe(true);
+    for (const line of logs) {
+      expect(line).not.toContain(first.refresh_token ?? "");
+      expect(line).not.toContain(original.refresh_token ?? "");
+      expect(line.toLowerCase()).not.toContain(ALICE);
+    }
+  });
+
+  it("handles two concurrent refreshes with the same token without invalidating the first caller's refresh token", async () => {
+    const env = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "604800" });
+    const flow = await signIn(env);
+    const original = await accessToken(env, flow);
+
+    const [firstResponse, secondResponse] = await Promise.all([
+      refreshAccessToken(env, flow.clientId, original.refresh_token),
+      refreshAccessToken(env, flow.clientId, original.refresh_token),
+    ]);
+    expect(firstResponse.status).toBe(200);
+    expect(secondResponse.status).toBe(200);
+    const first = (await firstResponse.json()) as typeof original;
+    const second = (await secondResponse.json()) as typeof original;
+
+    // Both concurrent callers receive the exact same rotated token pair, so whichever one the client persists works.
+    expect(first.refresh_token).toBe(second.refresh_token);
+    expect(first.access_token).toBe(second.access_token);
+    expect(first.refresh_token).not.toBe(original.refresh_token);
+    expect((await postMcp(env, first.access_token)).status).toBe(200);
+
+    // Next refresh with the rotated token succeeds cleanly.
+    const next = await refreshAccessToken(env, flow.clientId, first.refresh_token);
+    expect(next.status).toBe(200);
+    const rotated = (await next.json()) as typeof original;
+    expect(rotated.refresh_token).not.toBe(first.refresh_token);
+    expect((await postMcp(env, rotated.access_token)).status).toBe(200);
+  });
+
+  it("handles a dashboard burst of eight simultaneous refreshes with one KV rotation", async () => {
+    const env = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "604800" });
+    const flow = await signIn(env);
+    const original = await accessToken(env, flow);
+    const putSpy = vi.spyOn(env.kv, "put");
+
+    const responses = await Promise.all(
+      Array.from({ length: 8 }, () => refreshAccessToken(env, flow.clientId, original.refresh_token)),
+    );
+    const bodies = await Promise.all(responses.map(async (r) => {
+      expect(r.status).toBe(200);
+      return (await r.json()) as typeof original;
+    }));
+    for (const body of bodies) {
+      expect(body.refresh_token).toBe(bodies[0]!.refresh_token);
+      expect(body.access_token).toBe(bodies[0]!.access_token);
+    }
+    const grantPuts = putSpy.mock.calls.filter(([key]) => key.startsWith("grant:"));
+    expect(grantPuts).toHaveLength(1);
+  });
+
+  it("replays the rotated pair with decremented expires_in on a retry within 30 seconds and keeps DO storage ciphertext-only", async () => {
+    const env = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "604800" });
+    const flow = await signIn(env);
+    const original = await accessToken(env, flow);
+
+    const first = (await (await refreshAccessToken(env, flow.clientId, original.refresh_token)).json()) as typeof original;
+    const [grantKey] = env.kv.keys("grant:");
+    const doStorage = env.coordinator?.storageFor(grantKey!);
+    expect(doStorage).toBeDefined();
+    const serializedStorage = JSON.stringify([...doStorage!.entries.entries()]);
+    expect(serializedStorage).not.toContain(first.access_token);
+    expect(serializedStorage).not.toContain(first.refresh_token ?? "");
+    expect(serializedStorage).not.toContain(original.refresh_token ?? "");
+    expect(serializedStorage.toLowerCase()).not.toContain(ALICE);
+
+    advanceClock(12);
+    const retryResponse = await refreshAccessToken(env, flow.clientId, original.refresh_token);
+    expect(retryResponse.status).toBe(200);
+    const retry = (await retryResponse.json()) as typeof original;
+    expect(retry.refresh_token).toBe(first.refresh_token);
+    expect(retry.access_token).toBe(first.access_token);
+    expect(retry.expires_in).toBeLessThanOrEqual(888);
+    expect(retry.expires_in).toBeGreaterThanOrEqual(887);
+
+    // Alarm cleans up grace once the 30-second window passes, and cleans up shadow after grant expiry.
+    advanceClock(20);
+    await env.coordinator!.runAlarm(grantKey!);
+    expect(doStorage!.entries.has("grace")).toBe(false);
+    expect(doStorage!.entries.has("shadow")).toBe(true);
+
+    advanceClock(604_900);
+    await env.coordinator!.runAlarm(grantKey!);
+    expect(doStorage!.entries.has("shadow")).toBe(false);
+  });
+
+  it("survives stale KV edge reads immediately after rotation via the strongly-consistent DO shadow", async () => {
+    const env = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "604800" });
+    const flow = await signIn(env);
+    const original = await accessToken(env, flow);
+    const [grantKey] = env.kv.keys("grant:");
+    const preRotationGrant = env.kv.entries.get(grantKey!)!.value;
+
+    const first = (await (await refreshAccessToken(env, flow.clientId, original.refresh_token)).json()) as typeof original;
+    // Simulate a different edge location whose KV cache still holds the pre-rotation grant record.
+    env.kv.entries.set(grantKey!, { ...env.kv.entries.get(grantKey!)!, value: preRotationGrant });
+
+    const secondResponse = await refreshAccessToken(env, flow.clientId, first.refresh_token);
+    expect(secondResponse.status).toBe(200);
+    const second = (await secondResponse.json()) as typeof original;
+    expect(second.refresh_token).not.toBe(first.refresh_token);
+    expect((await postMcp(env, second.access_token)).status).toBe(200);
+  });
+
+  it("detects stolen-token reuse after the 30-second grace window and revokes the whole grant durably", async () => {
+    const warn = vi.spyOn(console, "warn");
+    const env = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "604800" });
+    const flow = await signIn(env);
+    const original = await accessToken(env, flow);
+
+    const rotated = (await (await refreshAccessToken(env, flow.clientId, original.refresh_token)).json()) as typeof original;
+    expect((await postMcp(env, rotated.access_token)).status).toBe(200);
+
+    // After the 30-second grace window, replaying the old token A signals token theft and revokes the grant.
+    advanceClock(31);
+    const reuse = await refreshAccessToken(env, flow.clientId, original.refresh_token);
+    expect(reuse.status).toBe(400);
+    expect(await reuse.json()).toMatchObject({ error: "invalid_grant" });
+    expect(env.kv.keys("grant:")).toHaveLength(0);
+    expect(env.kv.keys("token:")).toHaveLength(0);
+    expect(env.kv.keys("revoked_grant:")).toHaveLength(1);
+    expect((await postMcp(env, rotated.access_token)).status).toBe(401);
+    expect((await refreshAccessToken(env, flow.clientId, rotated.refresh_token)).status).toBe(400);
+
+    const logs = warn.mock.calls.map((args) => String(args[0]));
+    expect(logs.some((line) => line.includes('"reason":"refresh_token_reuse_detected"'))).toBe(true);
+    for (const line of logs) {
+      expect(line).not.toContain(original.refresh_token ?? "");
+      expect(line).not.toContain(rotated.refresh_token ?? "");
+      expect(line.toLowerCase()).not.toContain(ALICE);
+    }
+  });
+
+  it("closes the grace window as soon as the rotated token is used and revokes on replay of any retired token", async () => {
+    const env = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "604800" });
+    const flow = await signIn(env);
+    const tokenA = await accessToken(env, flow);
+
+    const tokenB = (await (await refreshAccessToken(env, flow.clientId, tokenA.refresh_token)).json()) as typeof tokenA;
+    // Client uses B immediately (still within 30s of A->B): this proves client got B and retires A permanently.
+    const tokenC = (await (await refreshAccessToken(env, flow.clientId, tokenB.refresh_token)).json()) as typeof tokenA;
+    expect(tokenC.refresh_token).not.toBe(tokenB.refresh_token);
+
+    // Replaying A (now two rotations old, still within 30s!) revokes the grant immediately.
+    const reuse = await refreshAccessToken(env, flow.clientId, tokenA.refresh_token);
+    expect(reuse.status).toBe(400);
+    expect(await reuse.json()).toMatchObject({ error: "invalid_grant" });
+    expect(env.kv.keys("grant:")).toHaveLength(0);
+    expect(env.kv.keys("revoked_grant:")).toHaveLength(1);
+    expect((await refreshAccessToken(env, flow.clientId, tokenC.refresh_token)).status).toBe(400);
+  });
+
+  it("does not revoke a live grant when a forged refresh token is presented, and never instantiates a DO for unknown grants", async () => {
+    const warn = vi.spyOn(console, "warn");
+    const env = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "604800" });
+    const flow = await signIn(env);
+    const original = await accessToken(env, flow);
+    const [userId, grantId] = original.refresh_token!.split(":");
+
+    // Nonexistent grant never wakes a Durable Object.
+    const unknown = await refreshAccessToken(env, flow.clientId, "ghost-user:ghost-grant:not-real");
+    expect(unknown.status).toBe(400);
+    expect(env.coordinator!.createdIds).toEqual([]);
+
+    const rotated = (await (await refreshAccessToken(env, flow.clientId, original.refresh_token)).json()) as typeof original;
+    // Forged secret against the real grant fails with refresh_token_mismatch WITHOUT revoking the legitimate session.
+    const forged = await refreshAccessToken(env, flow.clientId, `${userId}:${grantId}:forged-secret-guess`);
+    expect(forged.status).toBe(400);
+    expect(await forged.json()).toMatchObject({ error: "invalid_grant" });
+    expect(env.kv.keys("grant:")).toHaveLength(1);
+    expect(env.kv.keys("revoked_grant:")).toHaveLength(0);
+
+    // Legitimate client holding the rotated token still refreshes cleanly.
+    const next = await refreshAccessToken(env, flow.clientId, rotated.refresh_token);
+    expect(next.status).toBe(200);
+
+    const logs = warn.mock.calls.map((args) => String(args[0]));
+    expect(logs.some((line) => line.includes('"reason":"grant_not_found"'))).toBe(true);
+    expect(logs.some((line) => line.includes('"reason":"refresh_token_mismatch"'))).toBe(true);
+    for (const line of logs) {
+      expect(line).not.toContain("forged-secret-guess");
+      expect(line.toLowerCase()).not.toContain(ALICE);
+    }
+  });
+
+  it("refuses grace replay when client credentials differ or user groups were removed during the 30-second window", async () => {
+    const env = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "604800" });
+    const flow = await signIn(env);
+    const otherClient = await registerClient(env, "Other client");
+    const original = await accessToken(env, flow);
+
+    const rotated = (await (await refreshAccessToken(env, flow.clientId, original.refresh_token)).json()) as typeof original;
+    // Different client presenting A within 30s is refused and does NOT clobber the rotated token.
+    const wrongClient = await refreshAccessToken(env, otherClient, original.refresh_token);
+    expect(wrongClient.status).toBe(400);
+    expect(await wrongClient.json()).toMatchObject({ error: "invalid_grant" });
+    expect(env.kv.keys("grant:")).toHaveLength(1);
+
+    // Removing the user's groups during the 30s grace window immediately refuses and revokes on replay.
+    const removed = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "604800", USER_GROUPS_JSON: "{}" }, env.kv);
+    const replayAfterRemoval = await refreshAccessToken(removed, flow.clientId, original.refresh_token);
+    expect(replayAfterRemoval.status).toBe(400);
+    expect(await replayAfterRemoval.json()).toMatchObject({ error: "invalid_grant" });
+    expect(env.kv.keys("grant:")).toHaveLength(0);
+    expect(env.kv.keys("revoked_grant:")).toHaveLength(1);
+    expect((await postMcp(removed, rotated.access_token)).status).toBe(401);
+  });
+
+  it("allows retrying the original refresh token after a partial 503 token-write failure without false reuse revocation", async () => {
+    const kv = new FailingKV();
+    const env = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "604800" }, kv);
+    const flow = await signIn(env);
+    const original = await accessToken(env, flow);
+
+    // Grant write succeeds, then access-token write fails with a transient KV error.
+    kv.failNext = { operation: "put", prefix: "token:" };
+    await expect(refreshAccessToken(env, flow.clientId, original.refresh_token)).rejects.toThrow("KV is unavailable");
+
+    // Client never received a new refresh token, so it retries with original.refresh_token and must succeed.
+    const retry = await refreshAccessToken(env, flow.clientId, original.refresh_token);
+    expect(retry.status).toBe(200);
+    const refreshed = (await retry.json()) as typeof original;
+    expect(refreshed.refresh_token).not.toBe(original.refresh_token);
+    expect((await postMcp(env, refreshed.access_token)).status).toBe(200);
+  });
+
+  it("stops replaying during the 30-second grace window when the grant is deleted in KV or refresh is disabled", async () => {
+    // Manual KV deletion takes effect immediately during the grace window.
+    const env1 = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "604800" });
+    const flow1 = await signIn(env1);
+    const orig1 = await accessToken(env1, flow1);
+    expect((await refreshAccessToken(env1, flow1.clientId, orig1.refresh_token)).status).toBe(200);
+    await env1.kv.delete(env1.kv.keys("grant:")[0]!);
+    const afterDelete = await refreshAccessToken(env1, flow1.clientId, orig1.refresh_token);
+    expect(afterDelete.status).toBe(400);
+    expect(await afterDelete.json()).toMatchObject({ error: "invalid_grant" });
+
+    // Turning REFRESH_TOKEN_TTL_SECONDS off during the grace window revokes immediately instead of replaying.
+    const warn = vi.spyOn(console, "warn");
+    const env2 = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "604800" });
+    const flow2 = await signIn(env2);
+    const orig2 = await accessToken(env2, flow2);
+    expect((await refreshAccessToken(env2, flow2.clientId, orig2.refresh_token)).status).toBe(200);
+    const disabled = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "0" }, env2.kv);
+    const afterDisable = await refreshAccessToken(disabled, flow2.clientId, orig2.refresh_token);
+    expect(afterDisable.status).toBe(400);
+    expect(env2.kv.keys("grant:")).toHaveLength(0);
+    expect(env2.kv.keys("revoked_grant:")).toHaveLength(1);
+    const logs = warn.mock.calls.map((args) => String(args[0]));
+    expect(logs.some((line) => line.includes('"reason":"refresh_disabled"'))).toBe(true);
+  });
+
+  it("refuses wrong client_secret during the 30-second grace window without clobbering the rotated token", async () => {
+    const env = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "604800" });
+    const reg = await call(env, "/register", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        client_name: "Confidential client",
+        redirect_uris: [CLIENT_REDIRECT],
+        token_endpoint_auth_method: "client_secret_post",
+      }),
+    });
+    expect(reg.status).toBe(201);
+    const { client_id: clientId, client_secret: clientSecret } = (await reg.json()) as {
+      client_id: string;
+      client_secret: string;
+    };
+    const browser = new Browser();
+    const verifier = "verifier-for-confidential-client-1234567890";
+    const query = await authorizeQuery(clientId, verifier);
+    const consent = await call(env, `/authorize?${query}`, {}, browser);
+    const handle = /name="handle" value="([^"]+)"/.exec(await consent.text())?.[1] ?? "";
+    const upstreamRedirect = await call(env, "/authorize", {
+      method: "POST",
+      body: new URLSearchParams({ handle, decision: "approve" }),
+    }, browser);
+    const upstream = new URL(upstreamRedirect.headers.get("Location") ?? "");
+    const code = network.issueCode(upstream);
+    const cb = await callback(env, browser, { code, state: upstream.searchParams.get("state") ?? "" });
+    const oauthCode = new URL(cb.headers.get("Location") ?? "").searchParams.get("code") ?? "";
+    const tokenResp = await call(env, "/token", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code: oauthCode,
+        redirect_uri: CLIENT_REDIRECT,
+        client_id: clientId,
+        client_secret: clientSecret,
+        code_verifier: verifier,
+        resource: RESOURCE,
+      }),
+    });
+    expect(tokenResp.status).toBe(200);
+    const initial = (await tokenResp.json()) as { access_token: string; refresh_token: string };
+
+    const refreshWith = (secret: string, rt: string) => call(env, "/token", {
+      method: "POST",
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        client_id: clientId,
+        client_secret: secret,
+        refresh_token: rt,
+      }),
+    });
+
+    const first = (await (await refreshWith(clientSecret, initial.refresh_token)).json()) as typeof initial;
+    // Wrong client_secret within 30s must be refused and must NOT rotate or overwrite `first.refresh_token`.
+    const badSecret = await refreshWith("wrong-client-secret", initial.refresh_token);
+    expect(badSecret.status).toBe(401);
+    // Same valid secret within 30s still replays `first`.
+    const validRetry = await refreshWith(clientSecret, initial.refresh_token);
+    expect(validRetry.status).toBe(200);
+    expect(((await validRetry.json()) as typeof initial).refresh_token).toBe(first.refresh_token);
+    // Rotating forward with `first.refresh_token` still works.
+    expect((await refreshWith(clientSecret, first.refresh_token)).status).toBe(200);
+  });
+
+  it("logs structured refusal reasons without tokens or emails across refresh error classes", async () => {
+    const warn = vi.spyOn(console, "warn");
+    const env = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "960" });
+    const flow = await signIn(env);
+    const original = await accessToken(env, flow);
+
+    // Inside the final 60s before KV TTL expiry, the grant is still in KV and logs refresh_token_expired.
+    advanceClock(905);
+    const expired = await refreshAccessToken(env, flow.clientId, original.refresh_token);
+    expect(expired.status).toBe(400);
+
+    // Past KV TTL expiry, the grant is gone and logs grant_not_found.
+    advanceClock(60);
+    expect((await refreshAccessToken(env, flow.clientId, original.refresh_token)).status).toBe(400);
+
+    // Group removal logs no_groups.
+    const env2 = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "604800" });
+    const flow2 = await signIn(env2);
+    const original2 = await accessToken(env2, flow2);
+    const removed = makeEnv({ REFRESH_TOKEN_TTL_SECONDS: "604800", USER_GROUPS_JSON: "{}" }, env2.kv);
+    expect((await refreshAccessToken(removed, flow2.clientId, original2.refresh_token)).status).toBe(400);
+
+    const parsedLogs = warn.mock.calls
+      .map((args) => String(args[0]))
+      .filter((line) => line.startsWith("{"))
+      .map((line) => JSON.parse(line) as { event?: string; reason?: string; status?: number; code?: string });
+    const reasons = parsedLogs.filter((entry) => entry.event === "oauth_error").map((entry) => entry.reason);
+    expect(reasons).toContain("refresh_token_expired");
+    expect(reasons).toContain("grant_not_found");
+    expect(reasons).toContain("no_groups");
+
+    for (const args of warn.mock.calls) {
+      const line = String(args[0]);
+      expect(line).not.toContain(original.refresh_token ?? "");
+      expect(line).not.toContain(original2.refresh_token ?? "");
+      expect(line).not.toContain(original.access_token);
+      expect(line.toLowerCase()).not.toContain(ALICE);
+    }
   });
 
   it("revokes the grant and its access token when groups are removed before refresh", async () => {
