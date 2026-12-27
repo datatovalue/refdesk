@@ -72,6 +72,7 @@ from refdesk.source_status import (
     STATUS_READ_TIMEOUT_S,
     StatusValidationError,
     build_status_query,
+    is_check_timestamp_stale,
     parse_status_rows,
 )
 from refdesk.spec import estate_groups
@@ -469,12 +470,19 @@ def source_status_checks(bq: Any, config: GatewayConfig) -> tuple[list[Check], l
         return checks, warnings
 
     checked_col = cfg.columns.checked_at_utc
-    has_checked = checked_col is not None and any(r.get(checked_col) is not None for r in raw_rows)
+    has_all_checked = (
+        checked_col is not None
+        and bool(raw_rows)
+        and all(r.get(checked_col) is not None for r in raw_rows)
+    )
     table_modified_utc: datetime | None = None
-    if not has_checked:
+    is_view_without_checked = False
+    if not has_all_checked:
         try:
             tbl = bq.get_table(cfg.table, retry=_METADATA_RETRY, timeout=METADATA_TIMEOUT_S)
-            if getattr(tbl, "modified", None) is not None:
+            if str(getattr(tbl, "table_type", "TABLE") or "TABLE").upper() == "VIEW":
+                is_view_without_checked = True
+            elif getattr(tbl, "modified", None) is not None:
                 mod = tbl.modified
                 table_modified_utc = (mod if mod.tzinfo else mod.replace(tzinfo=timezone.utc)).astimezone(timezone.utc)
         except Exception:
@@ -494,7 +502,14 @@ def source_status_checks(bq: Any, config: GatewayConfig) -> tuple[list[Check], l
         return checks, warnings
 
     now_utc = datetime.now(timezone.utc)
-    if snapshot.checked_at_utc is None or (now_utc - snapshot.checked_at_utc).total_seconds() > cfg.max_age_s:
+    if not snapshot.rows:
+        checks.append(Check("source_status", "", cfg.table, FAIL, "source_status_empty"))
+    elif is_view_without_checked:
+        checks.append(Check("source_status", "", cfg.table, FAIL, "source_status_view_missing_checked_at"))
+    elif any(
+        is_check_timestamp_stale(r.checked_at_utc or snapshot.table_modified_utc, now_utc, cfg.max_age_s)
+        for r in snapshot.rows
+    ):
         checks.append(Check("source_status", "", cfg.table, FAIL, "source_status_stale"))
     else:
         checks.append(Check("source_status", "", cfg.table, PASS, "source_status_ok"))

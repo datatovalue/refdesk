@@ -8,8 +8,8 @@ When an upstream feed stops loading while downstream marts keep rebuilding, ware
 2. Strict row parsing for both `ARRAY` columns (`ARRAY<STRING>`, `ARRAY<DATE>`) and flat comma-separated `STRING`
    columns required under `bigquery.strict_flat_schema`.
 3. Cross-date-safe overlap matching (from earliest affected day onward by default; opt-in exact-date matching for
-   tables declared in `exact_date_tables`).
-4. 100% gateway-authored warning summaries rendered only from typed columns and strict ASCII source identifiers.
+   tables declared in `exact_date_tables`), mixed direct+view safety, and per-row freshness checks.
+4. Gateway-authored warning summaries rendered from typed columns and strict no-space ASCII source identifiers.
 """
 from __future__ import annotations
 
@@ -21,19 +21,22 @@ from typing import Any, Literal
 
 TableKey = tuple[str, str, str]  # (project, dataset, table)
 
-SOURCE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _.-]{0,63}$", re.ASCII)
+# Strict no-space ASCII slug identifier (rejects plain-English sentences while allowing names like retail_pos_feed, eu-v2.1).
+SOURCE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$", re.ASCII)
 COLUMN_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$", re.ASCII)
 PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$", re.ASCII)
-IDENT_RE = re.compile(r"^[A-Za-z0-9_]{1,128}$", re.ASCII)
+DATASET_ID_RE = re.compile(r"^[A-Za-z0-9_]{1,128}$", re.ASCII)
+TABLE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$", re.ASCII)
 ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$", re.ASCII)
 
 MAX_STATUS_ROWS = 500
 MAX_SOURCES_SHOWN = 10
 MAX_DATE_RANGES_IN_SUMMARY = 5
-MAX_MISSING_DATES_PER_SOURCE = 60
+MAX_MISSING_DATES_PER_SOURCE = 14
 STATUS_READ_TIMEOUT_S = 5.0
 STATUS_FAILURE_CACHE_S = 60.0
 MAX_CONCURRENT_STATUS_READS = 2
+FUTURE_CHECK_TOLERANCE_S = 300  # >5 min in the future fails freshness check (prevents year-2099 sentinel bypass)
 
 SOURCE_STATUS_INSTRUCTION = (
     "If a tool result carries a source completeness warning, name the affected source and missing dates, note that "
@@ -42,7 +45,8 @@ SOURCE_STATUS_INSTRUCTION = (
 )
 
 UNAVAILABLE_SUMMARY = (
-    "Source completeness could not be checked; treat recent figures as unverified for missing upstream feeds."
+    "Source completeness warning: source completeness could not be checked; "
+    "treat recent figures as unverified for missing upstream feeds."
 )
 
 
@@ -99,7 +103,7 @@ def parse_table_ref(
     parts = cleaned.split(".")
     if len(parts) == 1:
         table = parts[0]
-        if not IDENT_RE.fullmatch(table):
+        if not TABLE_ID_RE.fullmatch(table):
             raise ValueError(f"`{setting}` has an invalid table name `{cleaned[:80]}`.")
         if not default_dataset:
             raise ValueError(
@@ -109,12 +113,12 @@ def parse_table_ref(
         return (data_project, default_dataset, table)
     if len(parts) == 2:
         dataset, table = parts
-        if not IDENT_RE.fullmatch(dataset) or not IDENT_RE.fullmatch(table):
+        if not DATASET_ID_RE.fullmatch(dataset) or not TABLE_ID_RE.fullmatch(table):
             raise ValueError(f"`{setting}` has an invalid `dataset.table` reference `{cleaned[:80]}`.")
         return (data_project, dataset, table)
     if len(parts) == 3:
         project, dataset, table = parts
-        if not PROJECT_ID_RE.fullmatch(project) or not IDENT_RE.fullmatch(dataset) or not IDENT_RE.fullmatch(table):
+        if not PROJECT_ID_RE.fullmatch(project) or not DATASET_ID_RE.fullmatch(dataset) or not TABLE_ID_RE.fullmatch(table):
             raise ValueError(f"`{setting}` has an invalid `project.dataset.table` reference `{cleaned[:80]}`.")
         if project_map:
             project = project_map.get(project.lower(), project)
@@ -177,7 +181,7 @@ class SourceStatusConfig:
                 f"`source_status.table` must be a resolved `project.dataset.table` reference (got {self.table!r:.80})."
             )
         proj, ds, tbl = self.table.split(".")
-        if not (PROJECT_ID_RE.fullmatch(proj) and IDENT_RE.fullmatch(ds) and IDENT_RE.fullmatch(tbl)):
+        if not (PROJECT_ID_RE.fullmatch(proj) and DATASET_ID_RE.fullmatch(ds) and TABLE_ID_RE.fullmatch(tbl)):
             raise ValueError(f"`source_status.table` has an invalid reference `{self.table[:80]}`.")
         if not isinstance(self.columns, SourceStatusColumns):
             raise ValueError("`source_status.columns` must be a SourceStatusColumns instance.")
@@ -187,7 +191,7 @@ class SourceStatusConfig:
             raise ValueError("`source_status.exact_date_tables` must be a tuple of `project.dataset.table` strings.")
         for entry in self.exact_date_tables:
             ep, ed, et = entry.split(".")
-            if not (PROJECT_ID_RE.fullmatch(ep) and IDENT_RE.fullmatch(ed) and IDENT_RE.fullmatch(et)):
+            if not (PROJECT_ID_RE.fullmatch(ep) and DATASET_ID_RE.fullmatch(ed) and TABLE_ID_RE.fullmatch(et)):
                 raise ValueError(f"`source_status.exact_date_tables` has an invalid reference `{entry[:80]}`.")
         _require_int_range(self.cache_ttl_s, 0, 3600, "source_status.cache_ttl_s")
         _require_int_range(self.max_age_s, 60, 604800, "source_status.max_age_s")
@@ -213,6 +217,14 @@ def build_status_query(config: SourceStatusConfig) -> str:
     return f"SELECT {cols} FROM `{config.table}` LIMIT {MAX_STATUS_ROWS + 1}"
 
 
+def is_check_timestamp_stale(ts: datetime | None, now_utc: datetime, max_age_s: int) -> bool:
+    """True if `ts` is missing, older than `max_age_s`, or >5 min in the future (guarding sentinel timestamps)."""
+    if ts is None:
+        return True
+    age = (now_utc - ts).total_seconds()
+    return age > max_age_s or age < -FUTURE_CHECK_TOLERANCE_S
+
+
 @dataclass(frozen=True)
 class SourceStatusRow:
     """One parsed, validated row from the source-status table."""
@@ -231,20 +243,39 @@ class SourceStatusRow:
     def is_unhealthy(self) -> bool:
         return self.is_late or (self.missing_days is not None and self.missing_days > 0) or bool(self.missing_dates)
 
-    @property
-    def earliest_affected_date(self) -> date | None:
+    def has_unexplained_missing_days(self, ref_date: date | None) -> bool:
+        """True when `missing_days` exceeds what `missing_dates` plus any late tail through `ref_date` can explain."""
+        if self.missing_days is None or self.missing_days <= 0:
+            return False
+        if self.is_late:
+            if self.complete_through is None or self.complete_through >= date.max:
+                return True
+            if ref_date is None:
+                return not self.missing_dates
+            tail_days = max(0, (ref_date - self.complete_through).days)
+            if self.missing_dates:
+                earlier_listed = sum(1 for d in self.missing_dates if d <= self.complete_through)
+                after_listed = sum(1 for d in self.missing_dates if d > self.complete_through)
+                accounted = earlier_listed + max(tail_days, after_listed)
+            else:
+                accounted = tail_days
+            return self.missing_days > accounted
+        return self.missing_days > len(self.missing_dates)
+
+    def earliest_affected_date(self, ref_date: date | None = None) -> date | None:
         """Earliest date affected by this source's gap/delay, or None when the start date cannot be bounded."""
         if not self.is_unhealthy:
             return None
-        # Late with unknown complete_through, or missing_days without dates and without a late tail: unbounded start.
-        if self.is_late and self.complete_through is None:
+        if self.is_late and (self.complete_through is None or self.complete_through >= date.max):
+            return None
+        if self.has_unexplained_missing_days(ref_date):
             return None
         if not self.is_late and not self.missing_dates and (self.missing_days is not None and self.missing_days > 0):
             return None
         candidates: list[date] = []
         if self.missing_dates:
             candidates.append(self.missing_dates[0])
-        if self.is_late and self.complete_through is not None:
+        if self.is_late and self.complete_through is not None and self.complete_through < date.max:
             candidates.append(self.complete_through + timedelta(days=1))
         return min(candidates) if candidates else None
 
@@ -256,13 +287,14 @@ class SourceStatusSnapshot:
     status: Literal["ok", "stale", "unavailable"]
     rows: tuple[SourceStatusRow, ...] = ()
     checked_at_utc: datetime | None = None
+    table_modified_utc: datetime | None = None
     sanitized_count: int = 0
     error_class: str = ""
     reason: str = ""
 
 
 def sanitize_source_name(raw: Any) -> tuple[str, bool]:
-    """Keep strict ASCII identifiers; replace anything else with `unnamed_source` so untrusted text never reaches LLMs."""
+    """Keep strict no-space ASCII identifiers; replace anything else with `unnamed_source`."""
     if isinstance(raw, str):
         cleaned = raw.strip()
         if SOURCE_NAME_RE.fullmatch(cleaned):
@@ -413,6 +445,7 @@ def parse_status_rows(
     rows: list[SourceStatusRow] = []
     sanitized_count = 0
     latest_checked: datetime | None = None
+    mod_utc = table_modified_utc.astimezone(timezone.utc) if table_modified_utc is not None else None
 
     for raw in raw_rows:
         for req in (cols.source, cols.tables, cols.complete_through, cols.is_late):
@@ -462,13 +495,12 @@ def parse_status_rows(
             )
         )
 
-    checked_at_utc = latest_checked or (
-        table_modified_utc.astimezone(timezone.utc) if table_modified_utc is not None else None
-    )
+    checked_at_utc = latest_checked or mod_utc
     return SourceStatusSnapshot(
         status="ok",
         rows=tuple(rows),
         checked_at_utc=checked_at_utc,
+        table_modified_utc=mod_utc,
         sanitized_count=sanitized_count,
     )
 
@@ -507,7 +539,7 @@ def format_max_age(seconds: int) -> str:
     return f"{seconds} seconds"
 
 
-def _describe_source(row: SourceStatusRow) -> str:
+def _describe_source(row: SourceStatusRow, display_source: str) -> str:
     state = "is late" if row.is_late else "has missing data"
     details: list[str] = []
     if row.complete_through is not None:
@@ -524,28 +556,31 @@ def _describe_source(row: SourceStatusRow) -> str:
     elif row.missing_dates:
         details.append(f"missing dates: {format_missing_dates(row.missing_dates)}")
     if details:
-        return f"{row.source} {state} ({', '.join(details)})"
-    return f"{row.source} {state}"
+        return f"{display_source} {state} ({', '.join(details)})"
+    return f"{display_source} {state}"
 
 
-def _window_overlaps_exact(row: SourceStatusRow, q_start: date | None, q_end: date | None) -> bool:
+def _window_overlaps_exact(
+    row: SourceStatusRow, q_start: date | None, q_end: date | None, *, ref_date: date | None,
+) -> bool:
     """Exact-date overlap rule for tables declared in `exact_date_tables`."""
+    if row.has_unexplained_missing_days(ref_date):
+        return True
     if row.is_late:
-        if q_end is None or row.complete_through is None or q_end > row.complete_through:
+        if q_end is None or row.complete_through is None or row.complete_through >= date.max or q_end > row.complete_through:
             return True
     if row.missing_dates:
         for d in row.missing_dates:
             if (q_start is None or d >= q_start) and (q_end is None or d <= q_end):
                 return True
     elif not row.is_late and row.missing_days is not None and row.missing_days > 0:
-        # Missing days reported without specific dates and without a late tail: match conservatively.
         return True
     return False
 
 
-def _window_overlaps_cross_date(row: SourceStatusRow, q_end: date | None) -> bool:
+def _window_overlaps_cross_date(row: SourceStatusRow, q_end: date | None, *, ref_date: date | None) -> bool:
     """Default cross-date-safe rule: matches any query reaching on or after the earliest affected day."""
-    earliest = row.earliest_affected_date
+    earliest = row.earliest_affected_date(ref_date)
     return q_end is None or earliest is None or q_end >= earliest
 
 
@@ -557,6 +592,7 @@ def evaluate_source_status(
     referenced_tables: Sequence[TableKey],
     table_windows: Mapping[str, Sequence[tuple[date | None, date | None]] | None],
     now_utc: datetime,
+    hidden_tables: frozenset[str] = frozenset(),
 ) -> dict[str, Any] | None:
     """Return the `source_status` payload to attach to a tool result, or None when healthy/unaffected."""
     if snapshot.status == "unavailable":
@@ -566,30 +602,45 @@ def evaluate_source_status(
             "summary": UNAVAILABLE_SUMMARY,
         }
 
-    is_stale = (
-        snapshot.status == "stale"
-        or snapshot.checked_at_utc is None
-        or (now_utc - snapshot.checked_at_utc).total_seconds() > config.max_age_s
-    )
+    # Empty status table cannot confirm any source is healthy (e.g. half-finished truncate-and-reload).
+    if not snapshot.rows:
+        return {
+            "status": "stale",
+            "scope": "table_only",
+            "summary": (
+                "Source completeness warning: source completeness status table is empty; "
+                "recent figures may reflect unrecorded feed delays."
+            ),
+            **({"checked_at_utc": snapshot.checked_at_utc.isoformat()} if snapshot.checked_at_utc else {}),
+        }
+
     direct_keys = {physical_table_key(*k) for k in direct_tables}
-    all_keys = direct_keys | {physical_table_key(*k) for k in referenced_tables}
+    ref_keys = {physical_table_key(*k) for k in referenced_tables}
+    all_keys = direct_keys | ref_keys
+    # If the SQL directly named any view (expanded into base tables in `referenced_tables`), a base table in `ref_keys`
+    # may also have been read through that view under a different date filter: never let a historical direct read mask it.
+    has_direct_view = bool(direct_keys - ref_keys)
     exact_keys = config.exact_date_keys
 
-    matched: list[SourceStatusRow] = []
+    relevant_rows: list[SourceStatusRow] = []
+    matched: list[tuple[SourceStatusRow, str]] = []  # (row, display_source)
     any_table_only = False
 
     for row in snapshot.rows:
-        if not row.is_unhealthy:
-            continue
         row_keys = [physical_table_key(*t) for t in row.tables if physical_table_key(*t) in all_keys]
         if not row_keys:
             continue
+        relevant_rows.append(row)
+        if not row.is_unhealthy:
+            continue
 
+        effective_ts = row.checked_at_utc or snapshot.table_modified_utc
+        ref_date = (effective_ts or now_utc).date()
         row_matched = False
         row_table_only = False
         for mkey in row_keys:
-            if mkey not in direct_keys:
-                # Matched only via a base table behind a view: date axis may differ or not be exposed directly.
+            if mkey not in direct_keys or (has_direct_view and mkey in ref_keys):
+                # Reached via a view (exclusively or alongside a direct read): fall back to table-level matching.
                 row_matched = True
                 row_table_only = True
                 continue
@@ -601,30 +652,52 @@ def evaluate_source_status(
             exact = mkey in exact_keys
             for q_start, q_end in windows:
                 if exact:
-                    if _window_overlaps_exact(row, q_start, q_end):
+                    if _window_overlaps_exact(row, q_start, q_end, ref_date=ref_date):
                         row_matched = True
                 else:
-                    if _window_overlaps_cross_date(row, q_end):
+                    if _window_overlaps_cross_date(row, q_end, ref_date=ref_date):
                         row_matched = True
         if row_matched:
-            matched.append(row)
+            # If the row matched ONLY via base tables the caller may not query directly, keep the warning and dates
+            # while masking the source label so hidden upstream table names do not leak through authorized views.
+            all_hidden = bool(hidden_tables) and all(mkey in hidden_tables for mkey in row_keys)
+            display_source = "unnamed_source" if all_hidden else row.source
+            matched.append((row, display_source))
             if row_table_only:
                 any_table_only = True
 
-    checked_iso = snapshot.checked_at_utc.isoformat() if snapshot.checked_at_utc is not None else None
+    # Evaluate staleness on the queried tables' rows (healthy or unhealthy) so a fresh unrelated row never masks a
+    # stale check; if no status row maps to the queried tables, check whether the snapshot itself is stale.
+    rows_for_age = relevant_rows if relevant_rows else list(snapshot.rows)
+    effective_times = [r.checked_at_utc or snapshot.table_modified_utc for r in rows_for_age]
+    stale_times = [ts for ts in effective_times if is_check_timestamp_stale(ts, now_utc, config.max_age_s)]
+    is_stale = snapshot.status == "stale" or bool(stale_times)
+    valid_times = [ts for ts in effective_times if ts is not None]
+    reported_ts: datetime | None
+    if is_stale:
+        non_none_stale = [ts for ts in stale_times if ts is not None]
+        reported_ts = min(non_none_stale) if non_none_stale else None
+    else:
+        reported_ts = min(valid_times) if valid_times else snapshot.checked_at_utc
+    checked_iso = reported_ts.isoformat() if reported_ts is not None else None
 
     if not matched and not is_stale:
         return None
 
     if is_stale:
-        if checked_iso is not None:
+        if reported_ts is not None and (reported_ts - now_utc).total_seconds() > FUTURE_CHECK_TOLERANCE_S:
             stale_note = (
-                f"Source completeness status was last checked at {checked_iso} "
+                f"Source completeness warning: source completeness status has a future check timestamp "
+                f"({checked_iso}); recent figures may reflect unrecorded feed delays."
+            )
+        elif checked_iso is not None:
+            stale_note = (
+                f"Source completeness warning: source completeness status was last checked at {checked_iso} "
                 f"(older than {format_max_age(config.max_age_s)}); recent figures may reflect unrecorded feed delays."
             )
         else:
             stale_note = (
-                "Source completeness status has no recorded check timestamp; "
+                "Source completeness warning: source completeness status has no recorded check timestamp; "
                 "recent figures may reflect unrecorded feed delays."
             )
         if not matched:
@@ -643,7 +716,7 @@ def evaluate_source_status(
     shown = matched[:MAX_SOURCES_SHOWN]
     overflow = len(matched) - len(shown)
 
-    parts = [_describe_source(row) for row in shown]
+    parts = [_describe_source(row, display) for row, display in shown]
     if overflow > 0:
         parts.append(f"+{overflow} more incomplete {'source' if overflow == 1 else 'sources'}")
     sources_clause = "; ".join(parts)
@@ -651,7 +724,9 @@ def evaluate_source_status(
     summary_parts: list[str] = []
     if stale_note:
         summary_parts.append(stale_note)
-    summary_parts.append(f"Source completeness warning: {sources_clause}.")
+        summary_parts.append(f"Known incomplete sources: {sources_clause}.")
+    else:
+        summary_parts.append(f"Source completeness warning: {sources_clause}.")
     if scope == "table_only":
         summary_parts.append("The query date range could not be determined; verify whether its dates overlap.")
     summary_parts.append(
@@ -660,9 +735,9 @@ def evaluate_source_status(
     )
 
     sources_payload: list[dict[str, Any]] = []
-    for row in shown:
+    for row, display in shown:
         item: dict[str, Any] = {
-            "source": row.source,
+            "source": display,
             "complete_through": row.complete_through.isoformat() if row.complete_through is not None else None,
             "is_late": row.is_late,
         }

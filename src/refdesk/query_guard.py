@@ -1646,6 +1646,8 @@ def extract_query_date_windows(
     table-level matching rather than assuming no overlap.
     """
     windows: dict[str, list[tuple[datetime.date | None, datetime.date | None]] | None] = {}
+    # Match check_ast_and_policies: `_partition_dates` compares naive UTC datetimes.
+    now = _utc_now(now_utc).replace(tzinfo=None)
     for read in ast_facts.table_reads:
         key = physical_key(*read.table)
         if key in windows and windows[key] is None:
@@ -1658,7 +1660,7 @@ def extract_query_date_windows(
         if not preds:
             windows[key] = None
             continue
-        first, last = _partition_dates(preds, now_utc)
+        first, last = _partition_dates(preds, now)
         if first is None and last is None:
             windows[key] = None
             continue

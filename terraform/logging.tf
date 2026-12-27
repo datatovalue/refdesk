@@ -28,7 +28,7 @@ resource "google_logging_project_sink" "telemetry_events" {
     "resource.type=\"cloud_run_revision\"",
     "resource.labels.service_name=\"${var.service_name}\"",
     "jsonPayload.logger=\"refdesk\"",
-    "jsonPayload.event=(\"request_received\" OR \"request\" OR \"table_inspect\" OR \"metric_lookup\" OR \"concept_lookup\" OR \"policy_denied\" OR \"query\" OR \"query_rejected\" OR \"query_error\")",
+    "jsonPayload.event=(\"request_received\" OR \"request\" OR \"table_inspect\" OR \"metric_lookup\" OR \"concept_lookup\" OR \"policy_denied\" OR \"query\" OR \"query_rejected\" OR \"query_error\" OR \"source_status_check\")",
   ])
   unique_writer_identity = true
 

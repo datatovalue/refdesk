@@ -21,7 +21,7 @@ Refdesk publishes eight warehouse-agnostic **JSON Schema 2020-12** contracts in 
 Written to stdout on every request and tool call (except `GET /health`) and routed by Cloud Logging to `mcp_telemetry`.
 
 - **Required:** `event`, `logger` (`"refdesk"`), `severity` (`DEBUG` | `INFO` | `WARNING` | `ERROR`).
-- **`event`:** `request_received`, `request`, `table_inspect`, `metric_lookup`, `concept_lookup`, `policy_denied`, `query`, `query_rejected`, `query_error`, `feedback`.
+- **`event`:** `request_received`, `request`, `table_inspect`, `metric_lookup`, `concept_lookup`, `policy_denied`, `query`, `query_rejected`, `query_error`, `feedback`, `source_status_check`.
 - **Identity and correlation:** `rid` (per HTTP request), `trace_id` (from `X-Cloud-Trace-Context` or MCP `_meta.traceparent`), `mcp_session_id`, `client`, `actor_id` (`a_<32hex>` in OAuth mode), `actor_groups`.
 - **Query and cost:** `job_id`, `sql_fingerprint` (16 hex characters), `referenced_tables`, `referenced_columns`, `question_category` (`kpi_lookup` | `trend` | `breakdown` | `comparison` | `diagnostic` | `exploration` | `other`), `has_date_filter`, `dry_run_bytes`, `bytes_billed`, `cache_hit`, `slot_ms`, `query_duration_ms`, `rows_returned`, `total_rows`, `truncated`, `truncated_reason`, `empty_result`.
 - **Questions:** `question_id` (`^[a-z0-9][a-z0-9_-]{1,63}$`) on every event of a `get_question` evidence run. `v_recurring_queries`, `v_demand_clusters`, `v_metric_and_table_gaps` and `v_friction_sessions` leave those events out: evidence the data team asked for is not demand.
