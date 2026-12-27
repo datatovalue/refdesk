@@ -2217,3 +2217,247 @@ def test_view_without_metrics_or_conflicting_date_fields_and_date_columns_overri
     gw_path.write_text(yaml.safe_dump(gw, sort_keys=False), encoding="utf-8")
     with pytest.raises(ValueError, match="more than once"):
         load_gateway_config(gw_path, env={})
+
+
+def test_r5_rollup_null_opt_out_discovery_ignored_nested_views_duplicates_untyped_and_exact_date(tmp_path):
+    """Covers all Round 5 findings: null opt-out, discovery-only metrics ignored, nested-view UNION/JOIN fallback,
+    duplicate YAML keys, untyped contracted column refusal, inspect undeclared warning, and exact DATE `>` / `IN`."""
+    from refdesk.config import ColumnSpec, MetricSpec, load_gateway_config
+    from refdesk.query_guard import resolve_table_date_column
+
+    view_key = ("acme-analytics", "curated_mart", "v_orders")
+    status_row = {
+        "source": "retail_pos_feed",
+        "tables": "v_orders",
+        "complete_through": date(2026, 12, 20),
+        "loaded_through": date(2026, 12, 20),
+        "is_late": True,
+        "missing_dates": "2026-12-21, 2026-12-22, 2026-12-23, 2026-12-24, 2026-12-25, 2026-12-26",
+        "checked_at_utc": _fresh_check(),
+    }
+
+    # 1. Opus R5 P2-1: `date_columns: {v_orders: null}` opts out even when an executable metric names `week_start_date`
+    # (or even when a table has a `partition_field`), keeping `table_only` warnings on current-period rollups.
+    weekly_metric = MetricSpec(
+        metric_id="metric:commerce/weekly_tickets", name="weekly_tickets", display_name="Weekly Tickets",
+        description="", sql_expression="SUM(tickets)", source_tables=("dataset:commerce/v_orders",),
+        executable=True, date_field="week_start_date",
+    )
+    cfg_opt_out = _view_estate_cfg(
+        metrics=(weekly_metric,),
+        date_columns=(("acme-analytics.curated_mart.v_orders", None),),
+        strict=False,
+    )
+    assert resolve_table_date_column(cfg_opt_out, view_key) is None
+    rt_opt = GatewayRuntime(
+        cfg_opt_out,
+        bq_client=StatusFakeBQ(
+            status_rows=[status_row],
+            rows=[{"total_tickets": 100}],
+            referenced_tables=[_ref("acme-analytics", "raw_upstream", "orders_base")],
+        ),
+    )
+    for sql in (
+        "SELECT SUM(tickets) AS total_tickets FROM curated_mart.v_orders WHERE week_start_date = '2026-12-21'",
+        "SELECT SUM(tickets) AS total_tickets FROM curated_mart.v_orders WHERE week_start_date IN ('2026-12-14', '2026-12-21')",
+    ):
+        res = rt_opt.run_query(sql)
+        assert res["source_status"]["status"] == "incomplete"
+        assert res["source_status"]["scope"] == "table_only"
+
+    # 2. Astra R5 #1 & Opus R5 P3-2: discovery-only metric (`executable=False`) NEVER sets the inferred date column.
+    disc_metric = MetricSpec(
+        metric_id="metric:commerce/disc_tickets", name="disc_tickets", display_name="Discovery Tickets",
+        description="", sql_expression="SUM(tickets)", source_tables=("dataset:commerce/v_orders",),
+        executable=False, date_field="week_start_date",
+    )
+    cfg_disc = _view_estate_cfg(metrics=(disc_metric,), strict=False)
+    assert resolve_table_date_column(cfg_disc, view_key) is None
+    # Multi-table metric is also ignored.
+    multi_metric = MetricSpec(
+        metric_id="metric:commerce/multi", name="multi", display_name="Multi",
+        description="", sql_expression="SUM(tickets)",
+        source_tables=("dataset:commerce/v_orders", "dataset:commerce/orders_daily"),
+        executable=False, date_field="date",
+    )
+    assert resolve_table_date_column(_view_estate_cfg(metrics=(multi_metric,), strict=False), view_key) is None
+
+    # 3. Astra R5 #2: nested view (`v_orders` UNION ALL / JOIN `v_orders_recent`) with base-only dry-run falls back to table_only.
+    recent_view = TableSpec(
+        dataset_id="dataset:commerce/v_orders_recent",
+        project="acme-analytics",
+        dataset="curated_mart",
+        table="v_orders_recent",
+        physical_type="view",
+        partition_field=None,
+        columns=_view_estate_cfg(strict=False).tables[-1].columns,
+    )
+    recent_rule = replace(
+        ACME.policies[0],
+        rule_id="commerce.marketing_read_v_orders_recent",
+        resource_id="dataset:commerce/v_orders_recent",
+    )
+    base_cfg = _view_estate_cfg(strict=False)
+    cfg_nested = replace(
+        base_cfg,
+        tables=(*base_cfg.tables, recent_view),
+        policies=(*base_cfg.policies, recent_rule),
+    )
+    rt_nested = GatewayRuntime(
+        cfg_nested,
+        bq_client=StatusFakeBQ(
+            status_rows=[status_row],
+            rows=[{"total_tickets": 100}],
+            referenced_tables=[_ref("acme-analytics", "raw_upstream", "orders_base")],
+        ),
+    )
+    nested_union = (
+        "SELECT SUM(tickets) AS total_tickets FROM curated_mart.v_orders WHERE date BETWEEN '2026-11-01' AND '2026-11-30' "
+        "UNION ALL "
+        "SELECT SUM(tickets) AS total_tickets FROM curated_mart.v_orders_recent WHERE date BETWEEN '2026-12-21' AND '2026-12-26'"
+    )
+    r_fresh = rt_nested.run_query(nested_union)
+    r_cached = rt_nested.run_query(nested_union)
+    assert r_fresh["source_status"]["scope"] == "table_only"
+    assert r_cached["source_status"]["scope"] == "table_only" and r_cached["served_from"] == "refdesk_cache"
+    nested_join = (
+        "SELECT SUM(a.tickets) AS total_tickets FROM curated_mart.v_orders a "
+        "JOIN curated_mart.v_orders_recent b ON a.country = b.country "
+        "WHERE a.date BETWEEN '2026-11-01' AND '2026-11-30' AND b.date BETWEEN '2026-12-21' AND '2026-12-26'"
+    )
+    assert rt_nested.run_query(nested_join)["source_status"]["scope"] == "table_only"
+
+    # 4. Astra R5 #3: identical duplicate YAML keys in `source_status.date_columns` are rejected before PyYAML collapses them.
+    estate = tmp_path / "estate_dup"
+    shutil.copytree(ACME_CONFIG.parent, estate)
+    gw_path = estate / "gateway.yaml"
+    base_yaml = gw_path.read_text(encoding="utf-8")
+    dup_yaml = (
+        base_yaml
+        + "\nsource_status:\n  table: ops_monitoring.source_status\n  date_columns:\n"
+        + "    orders_daily: order_date\n    orders_daily: order_date\n"
+    )
+    gw_path.write_text(dup_yaml, encoding="utf-8")
+    with pytest.raises(ValueError, match="twice"):
+        load_gateway_config(gw_path, env={})
+
+    # Null opt-out loads cleanly from YAML, and `inspect` warns on undeclared table in `date_columns` (Opus P3-3).
+    null_and_typo_yaml = (
+        base_yaml
+        + "\nsource_status:\n  table: ops_monitoring.source_status\n  date_columns:\n"
+        + "    orders_daily: null\n    orders_dialy: order_date\n"
+    )
+    gw_path.write_text(null_and_typo_yaml, encoding="utf-8")
+    loaded_null = load_gateway_config(gw_path, env={})
+    assert loaded_null.table_date_columns["acme-analytics.curated_mart.orders_daily"] is None
+    # Verify `refdesk inspect` warns about undeclared `orders_dialy`.
+    import io
+    from contextlib import redirect_stderr, redirect_stdout
+
+    out_buf, err_buf = io.StringIO(), io.StringIO()
+    with redirect_stdout(out_buf), redirect_stderr(err_buf):
+        rc = cli.cmd_inspect(SimpleNamespace(config=str(gw_path)))
+    assert rc == 0
+    inspected = json.loads(out_buf.getvalue())
+    assert any("orders_dialy" in w for w in inspected["warnings"])
+    assert inspected["source_status"]["date_columns"]["acme-analytics.curated_mart.orders_daily"] is None
+
+    # 5. Astra R5 #4: contracted column with missing/empty `type` is rejected for explicit `date_columns`.
+    untyped_spec = TableSpec(
+        dataset_id="dataset:commerce/v_untyped",
+        project="acme-analytics",
+        dataset="curated_mart",
+        table="v_untyped",
+        physical_type="view",
+        columns=(ColumnSpec(name="blank", data_type="", personal_data="none"),),
+    )
+    with pytest.raises(ValueError, match="untyped"):
+        replace(
+            ACME,
+            tables=(*ACME.tables, untyped_spec),
+            source_status=SourceStatusConfig(
+                table="acme-analytics.ops_monitoring.source_status",
+                date_columns=(("acme-analytics.curated_mart.v_untyped", "blank"),),
+            ),
+        )
+
+    # 6. Astra R5 #6: exact_date_tables on contracted DATE column excludes `>` strict lower bound and disjoint `IN` holes,
+    # while TIMESTAMP keeps sub-day behavior and cross-date still warns on `IN` reaching after the hole.
+    exact_view_cfg = replace(
+        _view_estate_cfg(strict=False),
+        source_status=SourceStatusConfig(
+            table="acme-analytics.ops_monitoring.source_status",
+            exact_date_tables=("acme-analytics.curated_mart.v_orders",),
+        ),
+    )
+    dec21_hole = [{
+        "source": "partner_feed",
+        "tables": "v_orders",
+        "complete_through": date(2026, 12, 26),
+        "loaded_through": date(2026, 12, 26),
+        "is_late": False,
+        "missing_days": 1,
+        "missing_dates": "2026-12-21",
+        "checked_at_utc": _fresh_check(),
+    }]
+    rt_exact = GatewayRuntime(
+        exact_view_cfg,
+        bq_client=StatusFakeBQ(
+            status_rows=dec21_hole,
+            rows=[{"total_tickets": 50}],
+            referenced_tables=[_ref("acme-analytics", "raw_upstream", "orders_base")],
+        ),
+    )
+    assert "source_status" not in rt_exact.run_query(
+        "SELECT SUM(tickets) AS total_tickets FROM curated_mart.v_orders WHERE date > DATE '2026-12-21'"
+    )
+    assert "source_status" not in rt_exact.run_query(
+        "SELECT SUM(tickets) AS total_tickets FROM curated_mart.v_orders WHERE date IN (DATE '2026-12-20', DATE '2026-12-22')"
+    )
+    # Cross-date (not in exact_date_tables) STILL warns when `IN` includes Dec 22 after Dec 21 hole.
+    rt_cross = GatewayRuntime(
+        _view_estate_cfg(strict=False),
+        bq_client=StatusFakeBQ(
+            status_rows=dec21_hole,
+            rows=[{"total_tickets": 50}],
+            referenced_tables=[_ref("acme-analytics", "raw_upstream", "orders_base")],
+        ),
+    )
+    assert rt_cross.run_query(
+        "SELECT SUM(tickets) AS total_tickets FROM curated_mart.v_orders WHERE date IN (DATE '2026-12-20', DATE '2026-12-22')"
+    )["source_status"]["status"] == "incomplete"
+
+    # TIMESTAMP column keeps sub-day strict lower bound (`ts > '2026-12-21'` still covers 2026-12-21).
+    ts_view = TableSpec(
+        dataset_id="dataset:commerce/v_ts",
+        project="acme-analytics",
+        dataset="curated_mart",
+        table="v_ts",
+        physical_type="view",
+        columns=(
+            ColumnSpec(name="event_ts", data_type="TIMESTAMP", personal_data="none"),
+            ColumnSpec(name="tickets", data_type="INT64", personal_data="none"),
+        ),
+    )
+    ts_rule = replace(ACME.policies[0], rule_id="commerce.marketing_read_v_ts", resource_id="dataset:commerce/v_ts")
+    ts_cfg = replace(
+        exact_view_cfg,
+        tables=(*exact_view_cfg.tables, ts_view),
+        policies=(*exact_view_cfg.policies, ts_rule),
+        source_status=SourceStatusConfig(
+            table="acme-analytics.ops_monitoring.source_status",
+            exact_date_tables=("acme-analytics.curated_mart.v_ts",),
+            date_columns=(("acme-analytics.curated_mart.v_ts", "event_ts"),),
+        ),
+    )
+    rt_ts = GatewayRuntime(
+        ts_cfg,
+        bq_client=StatusFakeBQ(
+            status_rows=[{**dec21_hole[0], "tables": "v_ts"}],
+            rows=[{"total_tickets": 50}],
+            referenced_tables=[_ref("acme-analytics", "raw_upstream", "orders_base")],
+        ),
+    )
+    assert rt_ts.run_query(
+        "SELECT SUM(tickets) AS total_tickets FROM curated_mart.v_ts WHERE event_ts > TIMESTAMP '2026-12-21 00:00:00 UTC'"
+    )["source_status"]["status"] == "incomplete"

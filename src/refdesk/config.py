@@ -702,6 +702,8 @@ class GatewayConfig:
             if not isinstance(self.source_status, SourceStatusConfig):
                 raise ValueError(f"`source_status` must be a SourceStatusConfig or None (got {self.source_status!r:.80}).")
             for fq_table, col_name in self.source_status.date_columns:
+                if col_name is None:
+                    continue
                 spec = self.find_physical(*fq_table.split("."))
                 if spec is not None and spec.columns:
                     col = spec.column_map().get(col_name.lower())
@@ -710,10 +712,10 @@ class GatewayConfig:
                             f"`source_status.date_columns[{fq_table}]` names column `{col_name}`, which is not in "
                             f"`{spec.short_name}`'s contract."
                         )
-                    if col.data_type and canonical_type(col.data_type) not in ("DATE", "DATETIME", "TIMESTAMP"):
+                    if canonical_type(col.data_type) not in ("DATE", "DATETIME", "TIMESTAMP"):
                         raise ValueError(
-                            f"`source_status.date_columns[{fq_table}]` names `{col.name}` ({col.data_type}), which "
-                            "must be DATE, DATETIME, or TIMESTAMP."
+                            f"`source_status.date_columns[{fq_table}]` names `{col.name}` "
+                            f"({col.data_type or 'untyped'}), which must be typed DATE, DATETIME, or TIMESTAMP."
                         )
         self._check_questions_datasets_unserved()  # with or without questions: answers may exist from before
         if any(metric.executable for metric in self.metrics) and not self.allow_invalid_metrics:
@@ -747,6 +749,52 @@ class GatewayConfig:
         # `default=str`: a value json cannot encode (e.g. a YAML date that reached a spec) must not fail every query.
         encoded = json.dumps(material, sort_keys=True, separators=(",", ":"), default=str)
         return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+    @cached_property
+    def table_date_columns(self) -> dict[str, str | None]:
+        """Cached map of `physical_key` -> date-axis column name (or None when explicitly opted out).
+
+        Precedence per physical table/view:
+        1. Explicit `source_status.date_columns` entry (including `None` opt-out for period-start/cohort views).
+        2. `TableSpec.partition_field`.
+        3. Unique non-empty `date_field` agreed on by all executable single-table metrics on that physical table/view
+           (must be a contracted DATE/DATETIME/TIMESTAMP column when the table has a contract).
+        """
+        out: dict[str, str | None] = {}
+        if self.source_status is not None:
+            out.update(self.source_status.date_column_map)
+        physical = self.physical_tables()
+        for pk, spec in physical.items():
+            if pk not in out and spec.partition_field:
+                out[pk] = spec.partition_field
+        lookup = self.table_lookup()
+        metric_candidates: dict[str, dict[str, str]] = {}
+        for metric in self.metrics:
+            if not metric.executable or len(metric.source_tables) != 1:
+                continue
+            df = metric.date_field.strip() if metric.date_field else ""
+            if not df:
+                continue
+            found = lookup.get(metric.source_tables[0].lower())
+            if found is None:
+                continue
+            pk = found.physical_key
+            if pk in out:
+                continue
+            metric_candidates.setdefault(pk, {}).setdefault(df.lower(), df)
+        for pk, cols in metric_candidates.items():
+            if len(cols) != 1:
+                continue
+            chosen = next(iter(cols.values()))
+            spec = physical.get(pk)
+            if spec is not None and spec.columns:
+                col_spec = spec.column_map().get(chosen.lower())
+                if col_spec is None or canonical_type(col_spec.data_type) not in ("DATE", "DATETIME", "TIMESTAMP"):
+                    continue
+                out[pk] = col_spec.name
+            else:
+                out[pk] = chosen
+        return out
 
     def table_lookup(self) -> dict[str, TableSpec]:
         """Map multiple convenient identifiers, lowercased, -> TableSpec, for display lookups (`find_table`). A declared
@@ -1435,13 +1483,13 @@ def _load_source_status(
     if raw_date_cols is None:
         raw_date_cols = {}
     if not isinstance(raw_date_cols, dict):
-        raise ValueError("`source_status.date_columns` must be a mapping of table reference to date column name.")
-    date_columns: list[tuple[str, str]] = []
+        raise ValueError("`source_status.date_columns` must be a mapping of table reference to date column name or null.")
+    date_columns: list[tuple[str, str | None]] = []
     seen_date_cols: set[str] = set()
     for raw_tbl, raw_col in raw_date_cols.items():
-        if not isinstance(raw_tbl, str) or not isinstance(raw_col, str):
+        if not isinstance(raw_tbl, str) or (raw_col is not None and not isinstance(raw_col, str)):
             raise ValueError(
-                "`source_status.date_columns` entries must map a string table reference to a string column name."
+                "`source_status.date_columns` entries must map a string table reference to a string column name or null."
             )
         dkey = parse_table_ref(
             raw_tbl,
@@ -1455,7 +1503,7 @@ def _load_source_status(
         if pk in seen_date_cols:
             raise ValueError(f"`source_status.date_columns` specifies `{fq}` more than once.")
         seen_date_cols.add(pk)
-        date_columns.append((fq, raw_col.strip()))
+        date_columns.append((fq, None if raw_col is None else raw_col.strip()))
     kwargs: dict[str, Any] = {
         "table": ".".join(table_key),
         "columns": columns,
@@ -1469,31 +1517,39 @@ def _load_source_status(
 
 
 class _GatewayYamlLoader(yaml.SafeLoader):
-    """SafeLoader that refuses a key given twice on the way to `bigquery.project_map`, which PyYAML would resolve
-    last-wins: a second source (directly or through a `<<` merge), `project_map:` or `bigquery:` must never silently
+    """SafeLoader that refuses a key given twice on the way to `bigquery.project_map` or `source_status.date_columns`,
+    which PyYAML would resolve last-wins: a repeated entry (directly or through a `<<` merge) must never silently
     pick one target. Elsewhere in gateway.yaml a repeated key still keeps the last, as before."""
 
+    _CHECKED_PATHS = (
+        ("bigquery", "project_map", None),
+        ("source_status", "date_columns", None),
+    )
+
     def construct_document(self, node):
-        current, path = node, []
-        # At the top level only `bigquery` is checked, inside it only `project_map`, and inside the map every key.
-        for name in ("bigquery", "project_map", None):
-            if not isinstance(current, yaml.MappingNode):
-                break
-            self.flatten_mapping(current)  # resolves `<<` merges in place, as construction would
-            seen: dict[str, yaml.Node] = {}
-            for key_node, value_node in current.value:
-                if not isinstance(key_node, yaml.ScalarNode) or name not in (None, key_node.value):
-                    continue
-                if key_node.value in seen:
-                    raise ValueError(
-                        f"gateway.yaml line {key_node.start_mark.line + 1}: {'.'.join(path) or 'the top level'} gives "
-                        f"key {key_node.value!r:.80} twice, and YAML would silently keep the last. List it once."
-                    )
-                seen[key_node.value] = value_node
-            if name is None or name not in seen:
-                break
-            current = seen[name]
-            path.append(name)
+        flattened: set[int] = set()
+        for steps in self._CHECKED_PATHS:
+            current, path = node, []
+            for name in steps:
+                if not isinstance(current, yaml.MappingNode):
+                    break
+                if id(current) not in flattened:
+                    self.flatten_mapping(current)  # resolves `<<` merges in place, as construction would
+                    flattened.add(id(current))
+                seen: dict[str, yaml.Node] = {}
+                for key_node, value_node in current.value:
+                    if not isinstance(key_node, yaml.ScalarNode) or name not in (None, key_node.value):
+                        continue
+                    if key_node.value in seen:
+                        raise ValueError(
+                            f"gateway.yaml line {key_node.start_mark.line + 1}: {'.'.join(path) or 'the top level'} gives "
+                            f"key {key_node.value!r:.80} twice, and YAML would silently keep the last. List it once."
+                        )
+                    seen[key_node.value] = value_node
+                if name is None or name not in seen:
+                    break
+                current = seen[name]
+                path.append(name)
         return super().construct_document(node)
 
 

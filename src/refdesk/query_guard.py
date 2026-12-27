@@ -1635,46 +1635,81 @@ def _partition_dates(predicates: list[exp.Expr], now: datetime.datetime) -> tupl
 
 
 def resolve_table_date_column(config: GatewayConfig, table_key: TableKey) -> str | None:
-    """Resolve the single known date-axis column for `table_key` when extracting query date windows.
+    """Resolve the single known date-axis column for `table_key` when extracting query date windows (O(1) cached).
 
     Precedence:
-    1. Explicit `source_status.date_columns` entry for this physical table/view.
+    1. Explicit `source_status.date_columns` entry for this physical table/view (including `None` opt-out).
     2. `TableSpec.partition_field` (physical partition column).
-    3. Unique `date_field` agreed on by all single-table metrics declared on this physical table/view (validated
-       against the table's contract when present and typed as DATE/DATETIME/TIMESTAMP).
+    3. Unique `date_field` agreed on by all executable single-table metrics declared on this physical table/view
+       (validated against the table's contract as DATE/DATETIME/TIMESTAMP when contracted).
 
-    Returns None when no unambiguous date-axis column is known (never guesses from arbitrary DATE columns such as
-    `week_start_date` or `month_start_date`), so callers fall back to table-level matching.
+    Returns None when opted out or when no unambiguous date-axis column is known, so callers fall back to table-level
+    matching.
     """
-    key = physical_key(*table_key)
-    if config.source_status is not None:
-        explicit = config.source_status.date_column_map.get(key)
-        if explicit:
-            return explicit
-    spec = config.find_physical(*table_key)
-    if spec is not None and spec.partition_field:
-        return spec.partition_field
-    # Derive from single-table metrics declared on this table/view when all that name a `date_field` agree on one.
-    candidates: dict[str, str] = {}
-    for metric in config.metrics:
-        if len(metric.source_tables) != 1 or not metric.date_field or not metric.date_field.strip():
+    return config.table_date_columns.get(physical_key(*table_key))
+
+
+_MAX_DISJOINT_IN_WINDOWS = 64
+
+
+def _date_column_windows(
+    predicates: list[exp.Expr], now: datetime.datetime, *, is_date_only: bool,
+) -> list[tuple[datetime.date | None, datetime.date | None]]:
+    """Extract one or more `(start_date, end_date)` windows from ANDed `predicates` on a table's date-axis column.
+
+    For a known `DATE` column (`is_date_only=True`), a strict lower bound (`date > DATE '2026-12-21'`) advances to the
+    next whole day (`2026-12-22`), and evaluable `IN (...)` lists of up to 64 values produce disjoint point windows
+    intersected with any other ANDed bounds so `exact_date_tables` does not warn on excluded middle dates.
+    """
+    lowers: list[datetime.date] = []
+    uppers: list[datetime.date] = []
+    in_sets: list[list[tuple[datetime.date, datetime.date]]] = []
+    for pred in predicates:
+        if (
+            isinstance(pred, exp.In)
+            and not _zone_shifted(pred.this)
+            and 1 <= len(pred.expressions) <= _MAX_DISJOINT_IN_WINDOWS
+        ):
+            ranges = [_constant_range(v, now) for v in pred.expressions]
+            if ranges and all(ranges):
+                in_sets.append([(r[0].date(), r[1].date()) for r in ranges if r is not None])
+                continue
+        try:
+            lower, upper = _predicate_bounds(pred, now)
+        except OverflowError:
             continue
-        found = config.find_table(metric.source_tables[0])
-        if found is None or found.physical_key != key:
-            continue
-        col_name = metric.date_field.strip()
-        candidates.setdefault(col_name.lower(), col_name)
-    if len(candidates) != 1:
-        return None
-    chosen = next(iter(candidates.values()))
-    if spec is not None and spec.columns:
-        col_spec = spec.column_map().get(chosen.lower())
-        if col_spec is None:
-            return None
-        if col_spec.data_type and canonical_type(col_spec.data_type) not in ("DATE", "DATETIME", "TIMESTAMP"):
-            return None
-        return col_spec.name
-    return chosen
+        if lower is not None:
+            d_lo = lower.date()
+            if is_date_only and lower.time() != datetime.time(0, 0) and d_lo < datetime.date.max:
+                d_lo = d_lo + datetime.timedelta(days=1)
+            lowers.append(d_lo)
+        if upper is not None:
+            uppers.append(upper.date())
+    env_start = max(lowers) if lowers else None
+    env_end = min(uppers) if uppers else None
+    if not in_sets:
+        return [] if (env_start is None and env_end is None) else [(env_start, env_end)]
+    intervals: list[tuple[datetime.date | None, datetime.date | None]] = [(env_start, env_end)]
+    for choices in in_sets:
+        next_intervals: list[tuple[datetime.date | None, datetime.date | None]] = []
+        for a, b in intervals:
+            for c, d in choices:
+                lo = max(x for x in (a, c) if x is not None) if (a is not None or c is not None) else None
+                hi = min(x for x in (b, d) if x is not None) if (b is not None or d is not None) else None
+                if lo is not None and hi is not None and lo > hi:
+                    continue
+                next_intervals.append((lo, hi))
+        if len(next_intervals) > _MAX_DISJOINT_IN_WINDOWS:
+            lo_all = min((x[0] for x in next_intervals if x[0] is not None), default=None)
+            hi_all = max((x[1] for x in next_intervals if x[1] is not None), default=None)
+            intervals = [(lo_all, hi_all)]
+        else:
+            intervals = list(dict.fromkeys(next_intervals))
+    if not intervals:
+        # Contradictory ANDed bounds: fall back to the conservative overall envelope.
+        first, last = _partition_dates(predicates, now)
+        return [] if (first is None and last is None) else [(first, last)]
+    return intervals
 
 
 def extract_query_date_windows(
@@ -1682,21 +1717,23 @@ def extract_query_date_windows(
     config: GatewayConfig,
     now_utc: datetime.datetime,
 ) -> dict[str, tuple[tuple[datetime.date | None, datetime.date | None], ...] | None]:
-    """Per-table `(start_date, end_date)` windows extracted from `ast_facts.table_reads` via `_partition_dates`.
+    """Per-table `(start_date, end_date)` windows extracted from `ast_facts.table_reads`.
 
-    Keyed by `physical_key(project, dataset, table)`. Uses `resolve_table_date_column` (explicit `date_columns`,
-    `partition_field`, or unique metric `date_field`). A value of `None` means at least one read of that table has no
-    known date-axis column or no evaluable predicate on it (`OR`, `DATE_TRUNC`, subquery, wrong date column), so
-    callers fall back to table-level matching rather than assuming no overlap.
+    Keyed by `physical_key(project, dataset, table)`. Uses `config.table_date_columns` (explicit `date_columns`,
+    `partition_field`, or unique executable metric `date_field`). A value of `None` means at least one read of that
+    table has no known date-axis column (or was opted out via `date_columns: {table: null}`) or has no evaluable
+    predicate on it (`OR`, `DATE_TRUNC`, subquery, wrong date column), so callers fall back to table-level matching.
     """
     windows: dict[str, list[tuple[datetime.date | None, datetime.date | None]] | None] = {}
     # Match check_ast_and_policies: `_partition_dates` compares naive UTC datetimes.
     now = _utc_now(now_utc).replace(tzinfo=None)
+    date_cols = config.table_date_columns
+    physical = config.physical_tables()
     for read in ast_facts.table_reads:
         key = physical_key(*read.table)
         if key in windows and windows[key] is None:
             continue
-        date_col = resolve_table_date_column(config, read.table)
+        date_col = date_cols.get(key)
         if not date_col:
             windows[key] = None
             continue
@@ -1704,13 +1741,16 @@ def extract_query_date_windows(
         if not preds:
             windows[key] = None
             continue
-        first, last = _partition_dates(preds, now)
-        if first is None and last is None:
+        spec = physical.get(key)
+        col_spec = spec.column_map().get(date_col.lower()) if spec is not None and spec.columns else None
+        is_date_only = col_spec is not None and canonical_type(col_spec.data_type) == "DATE"
+        extracted = _date_column_windows(preds, now, is_date_only=is_date_only)
+        if not extracted:
             windows[key] = None
             continue
         bucket = windows.setdefault(key, [])
         assert bucket is not None
-        bucket.append((first, last))
+        bucket.extend(extracted)
     return {key: (tuple(val) if val is not None else None) for key, val in windows.items()}
 
 

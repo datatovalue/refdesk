@@ -121,6 +121,12 @@ def cmd_inspect(args: argparse.Namespace) -> int:
                 warnings.append(
                     f"`source_status.exact_date_tables` names `{exact}`, which is not a declared table in this estate."
                 )
+        for dtable, _ in cfg.source_status.date_columns:
+            dp, dd, dt_name = dtable.split(".")
+            if declared and physical_key(dp, dd, dt_name) not in declared:
+                warnings.append(
+                    f"`source_status.date_columns` names `{dtable}`, which is not a declared table in this estate."
+                )
         sp, sd, _ = cfg.source_status.table_key
         in_allowed = any(p.lower() == sp.lower() and d == sd for p, d in cfg.allowed_datasets)
         if cfg.strict_flat_schema and in_allowed:

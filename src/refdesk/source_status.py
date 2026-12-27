@@ -174,7 +174,7 @@ class SourceStatusConfig:
     cache_ttl_s: int = 300
     max_age_s: int = 86400
     max_bytes_billed_mib: int = 100
-    date_columns: tuple[tuple[str, str], ...] = ()  # (canonical `project.dataset.table`, column_name)
+    date_columns: tuple[tuple[str, str | None], ...] = ()  # (canonical `project.dataset.table`, column_name or None opt-out)
 
     def __post_init__(self) -> None:
         if not isinstance(self.table, str) or len(self.table.split(".")) != 3:
@@ -198,11 +198,12 @@ class SourceStatusConfig:
         _require_int_range(self.max_age_s, 60, 604800, "source_status.max_age_s")
         _require_int_range(self.max_bytes_billed_mib, 10, 1024, "source_status.max_bytes_billed_mib")
         if not isinstance(self.date_columns, tuple) or not all(
-            isinstance(pair, tuple) and len(pair) == 2 and isinstance(pair[0], str) and isinstance(pair[1], str)
+            isinstance(pair, tuple) and len(pair) == 2 and isinstance(pair[0], str)
+            and (pair[1] is None or isinstance(pair[1], str))
             for pair in self.date_columns
         ):
             raise ValueError(
-                "`source_status.date_columns` must be a tuple of `(project.dataset.table, column_name)` pairs."
+                "`source_status.date_columns` must be a tuple of `(project.dataset.table, column_name | None)` pairs."
             )
         seen_date_keys: set[str] = set()
         for entry, col in self.date_columns:
@@ -215,7 +216,8 @@ class SourceStatusConfig:
             if pk in seen_date_keys:
                 raise ValueError(f"`source_status.date_columns` specifies `{entry}` more than once.")
             seen_date_keys.add(pk)
-            _validate_column_name(col, f"source_status.date_columns[{entry}]", required=True)
+            if col is not None:
+                _validate_column_name(col, f"source_status.date_columns[{entry}]", required=True)
 
     @property
     def table_key(self) -> TableKey:
@@ -231,7 +233,7 @@ class SourceStatusConfig:
         return frozenset(physical_table_key(*t.split(".")) for t in self.exact_date_tables)
 
     @property
-    def date_column_map(self) -> dict[str, str]:
+    def date_column_map(self) -> dict[str, str | None]:
         return {physical_table_key(*t.split(".")): col for t, col in self.date_columns}
 
 
@@ -681,8 +683,9 @@ def evaluate_source_status(
         row_table_only = False
         for mkey in row_keys:
             other_direct_views = direct_view_keys - {mkey}
-            if mkey not in direct_keys or (other_direct_views and mkey in ref_keys):
-                # Reached via a view (exclusively or alongside a direct read): fall back to table-level matching.
+            if mkey not in direct_keys or (other_direct_views and (mkey in ref_keys or mkey in direct_view_keys)):
+                # Reached via a view (exclusively, alongside a base-table direct read, or alongside a second view that
+                # could wrap `mkey` after dry-run expansion): fall back to table-level matching.
                 row_matched = True
                 row_table_only = True
                 continue
