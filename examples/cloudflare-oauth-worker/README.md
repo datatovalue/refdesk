@@ -236,23 +236,32 @@ and whichever caller stored `B` fails every later refresh with `invalid_grant`
 `wrangler.jsonc` binds a SQLite-backed Durable Object (`REFRESH_COORDINATOR`, supported
 on the Cloudflare Workers Free plan) keyed by grant (`grant:<user>:<grantId>`):
 
-- **Serialized rotation and strongly-consistent shadow.** Every refresh for a grant runs
-  sequentially inside that grant's Durable Object through the real `OAuthProvider`. The
-  Durable Object stores the last written grant record (ciphertext and hashes, matching
-  `OAUTH_KV`) and one `token:<hash>` status entry (`live` or `retired`) per refresh token
-  seen, so stale KV reads at another Cloudflare edge location cannot reject a freshly
-  rotated token. All Durable Object storage for a grant is deallocated (`deleteAll()`)
-  by an alarm once the grant expires.
+- **Serialized rotation, client revocation and strongly-consistent shadow.** Every
+  refresh and RFC 7009 revocation for a grant runs sequentially inside that grant's
+  Durable Object through the real `OAuthProvider`. The Durable Object stores the last
+  written grant record (ciphertext and hashes, matching `OAUTH_KV`) and one
+  `token:<hash>` status entry (`live` or `retired`) per refresh token seen, so stale KV
+  reads at another Cloudflare edge location cannot reject a freshly rotated token or
+  resurrect a client-revoked grant (client refresh-token revocations also write a
+  `revoked_grant:` marker). All Durable Object storage for a grant is deallocated
+  (`deleteAll()`) by an alarm once the grant expires.
 - **30-second idempotent grace window and lost-answer recovery.** The Durable Object
   keeps the most recent rotated response in memory only (never written to Durable Object
-  storage) for 30 seconds. Concurrent or retried refreshes presenting the just-rotated
-  token `A` within 30 seconds run a full provider dry run (re-verifying client
-  authentication — including `client_secret` and `private_key_jwt` assertions — groups,
-  revocation, scope and CORS headers, without rotating again) and return the same rotated
-  pair `(AT, B)` with adjusted `expires_in`. If the client never received `B` (for
-  example, a dropped connection) and retries `A` after 30 seconds, `A` is still unretired
-  until `B` has been presented, so the retry rotates cleanly instead of signing the user
-  out (retiring the unused `B`).
+  storage) for 30 seconds, held awake by a pending timer across Cloudflare's ~10-second
+  idle hibernation (up to 30 seconds of billed Durable Object duration per refresh).
+  Within a single uninterrupted instance — and while the grant stays eligible under the
+  provider's rules, including its 60-second minimum remaining lifetime before grant
+  expiry — concurrent or retried refreshes presenting the just-rotated token `A` within
+  30 seconds run a full provider dry run (re-verifying client authentication, including
+  `client_secret` and `private_key_jwt` assertions, groups, revocation, scope and CORS
+  headers, without rotating again) and return the same rotated pair `(AT, B)` with
+  adjusted `expires_in`. If the client never received `B` (for example, a dropped
+  connection) and retries `A` after 30 seconds — or after a Durable Object restart
+  (deploy or crash) during the window — `A` is still unretired until `B` has been
+  presented, so a single client rotates cleanly instead of being signed out (retiring the
+  unused `B`). If two independent panels split across a Durable Object restart inside the
+  30-second window, they can receive different pairs and the older pair's next refresh
+  will trigger reuse revocation, requiring sign-in.
 - **Stolen-token reuse detection.** Once the client presents `B` (proving it received `B`),
   `A` is marked `retired` in Durable Object storage for the lifetime of the grant.
   Similarly, if `A` is rotated again after a lost response (producing `C`), the unused `B`
@@ -417,10 +426,10 @@ requester's email, delete their rows from the sink table.
   `{"event":"oauth_error","status":400,"code":"invalid_grant","category":"refresh-token-grant","reason":"..."}`
   carrying fixed reason codes (`refresh_token_mismatch`, `refresh_token_reuse_detected`,
   `refresh_token_expired`, `grant_not_found`, `refresh_disabled`, `grant_revoked`,
-  `no_groups`, `client_mismatch`, `kv_unavailable`) and never tokens, emails, user IDs
-  or request bodies. Note that `@cloudflare/workers-oauth-provider` also emits its own
-  non-structured warnings outside `onError` (for example, failed CIMD metadata fetches
-  naming the client's `client_id` URL).
+  `no_groups`, `client_mismatch`, `kv_unavailable`, `coordinator_unavailable`) and never
+  tokens, emails, user IDs or request bodies. Note that `@cloudflare/workers-oauth-provider`
+  also emits its own non-structured warnings outside `onError` (for example, failed CIMD
+  metadata fetches naming the client's `client_id` URL).
 - **Test.** `npm ci && npm test && npm run typecheck` run the Worker offline against
   in-memory KV, Durable Objects and simulated Google, Entra and Refdesk endpoints.
 
