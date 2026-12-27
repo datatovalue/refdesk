@@ -1,3 +1,4 @@
+import { DurableObject } from "cloudflare:workers";
 import OAuthProvider, {
   AuthorizationError,
   CimdFetchError,
@@ -6,7 +7,7 @@ import OAuthProvider, {
   authorizationErrorRedirect,
   insufficientScope,
 } from "@cloudflare/workers-oauth-provider";
-import type { ConsentDescription, OAuthHelpers, OAuthResourceContext } from "@cloudflare/workers-oauth-provider";
+import type { ConsentDescription, OAuthErrorInternal, OAuthHelpers, OAuthResourceContext } from "@cloudflare/workers-oauth-provider";
 import { SignJWT, base64url, createRemoteJWKSet, importJWK, jwtVerify } from "jose";
 import type { JWK, JWTPayload } from "jose";
 
@@ -22,6 +23,8 @@ const MIN_REFRESH_TOKEN_TTL_SECONDS = ACCESS_TOKEN_TTL_SECONDS + 60;
 const MAX_REFRESH_TOKEN_TTL_SECONDS = 2_592_000; // 30 days, in this and every earlier release.
 // A revoked grant's marker outlives any grant: a grant never lasts longer than the refresh window it was issued with.
 const REVOKED_GRANT_TTL_SECONDS = MAX_REFRESH_TOKEN_TTL_SECONDS + 86_400;
+// Window during which a concurrent or retried refresh with the just-rotated token receives the same new token pair.
+const IDEMPOTENT_REFRESH_WINDOW_SECONDS = 30;
 const REFDESK_JWT_TTL_SECONDS = 60;
 const UPSTREAM_TIMEOUT_MS = 10_000;
 const CLOCK_TOLERANCE_SECONDS = 30;
@@ -55,6 +58,8 @@ const NO_STORE = { "Cache-Control": "no-store" };
 export interface Env {
   OAUTH_KV: KVNamespace;
   OAUTH_PROVIDER: OAuthHelpers;
+  /** Optional per-grant Durable Object that serializes refresh rotation and handles short-window retries. */
+  REFRESH_COORDINATOR?: DurableObjectNamespace;
   IDP_PROVIDER: string;
   OIDC_CLIENT_ID: string;
   OIDC_CLIENT_SECRET: string;
@@ -833,6 +838,21 @@ function refuseDisallowedRedirects(config: Config) {
   };
 }
 
+function logOAuthError(error: {
+  status: number;
+  code: string;
+  internal?: OAuthErrorInternal;
+}): void {
+  // Log only fixed OAuth error codes and internal category/reason slugs: never tokens, emails, user IDs or caller text.
+  console.warn(JSON.stringify({
+    event: "oauth_error",
+    status: error.status,
+    code: error.code,
+    ...(error.internal?.category ? { category: error.internal.category } : {}),
+    ...(error.internal?.reason ? { reason: error.internal.reason } : {}),
+  }));
+}
+
 function createProvider(config: Config): OAuthProvider<Env> {
   return new OAuthProvider<Env>({
     apiRoute: MCP_PATH,
@@ -840,6 +860,7 @@ function createProvider(config: Config): OAuthProvider<Env> {
     defaultHandler: { fetch: (request, env) => routeDefault(request, env, config) },
     authorizeEndpoint: "/authorize",
     tokenEndpoint: "/token",
+    onError: logOAuthError,
     // Dynamic Client Registration, for clients without CIMD, unless DISABLE_DCR: then /register is not advertised and
     // answers 404, while CIMD clients and clients already registered keep signing in.
     ...(config.dcrEnabled ? { clientRegistrationEndpoint: "/register" } : {}),
@@ -857,12 +878,16 @@ function createProvider(config: Config): OAuthProvider<Env> {
       if (grantType === GrantType.REFRESH_TOKEN) {
         if (config.refreshTokenTtlSeconds === 0) {
           // A refresh token from before refresh was turned off: revoked, so turning refresh back on cannot revive it.
-          return revokeAndRefuse(env.OAUTH_KV, userId, grantId, "Refresh tokens are disabled. Sign in again to use Refdesk.");
+          return revokeAndRefuse(
+            env.OAUTH_KV, userId, grantId, "Refresh tokens are disabled. Sign in again to use Refdesk.", "refresh_disabled",
+          );
         }
         // A refresh that a refresh-enabled version had already accepted can write a revoked grant back to KV after the
         // revocation. Its marker outlives it, so this grant ends here instead.
         if (await grantWasRevoked(env.OAUTH_KV, userId, grantId)) {
-          return revokeAndRefuse(env.OAUTH_KV, userId, grantId, "This session has ended. Sign in again to use Refdesk.");
+          return revokeAndRefuse(
+            env.OAUTH_KV, userId, grantId, "This session has ended. Sign in again to use Refdesk.", "grant_revoked",
+          );
         }
       }
       if (isGrantProps(props, config.idp)) {
@@ -871,7 +896,13 @@ function createProvider(config: Config): OAuthProvider<Env> {
       }
       // The provider catches invalid_grant and revokes this grant before replying. Its revocation is best effort, which
       // is enough here: every later use of a grant that survives comes back through these group checks.
-      throw new OAuthError("invalid_grant", { description: "Sign in again to use Refdesk." });
+      throw new OAuthError("invalid_grant", {
+        description: "Sign in again to use Refdesk.",
+        internal: {
+          category: grantType === GrantType.REFRESH_TOKEN ? "refresh-token-grant" : "authorization-code-grant",
+          reason: "no_groups",
+        },
+      });
     },
   });
 }
@@ -888,7 +919,7 @@ function createProvider(config: Config): OAuthProvider<Env> {
  *
  * A KV failure at any step answers a retryable 503 instead, so the client tries again.
  */
-async function revokeAndRefuse(kv: KVNamespace, userId: string, grantId: string, description: string): Promise<never> {
+async function revokeGrantDurably(kv: KVNamespace, userId: string, grantId: string): Promise<void> {
   try {
     await kv.put(`revoked_grant:${userId}:${grantId}`, "revoked", { expirationTtl: REVOKED_GRANT_TTL_SECONDS });
     const prefix = `token:${userId}:${grantId}:`;
@@ -903,7 +934,20 @@ async function revokeAndRefuse(kv: KVNamespace, userId: string, grantId: string,
     console.warn("Could not revoke a refused Refdesk OAuth grant; answering temporarily_unavailable.");
     throw sessionNotEnded();
   }
-  throw new OAuthError("invalid_grant", { description });
+}
+
+async function revokeAndRefuse(
+  kv: KVNamespace,
+  userId: string,
+  grantId: string,
+  description: string,
+  reason: string,
+): Promise<never> {
+  await revokeGrantDurably(kv, userId, grantId);
+  throw new OAuthError("invalid_grant", {
+    description,
+    internal: { category: "refresh-token-grant", reason },
+  });
 }
 
 async function grantWasRevoked(kv: KVNamespace, userId: string, grantId: string): Promise<boolean> {
@@ -921,28 +965,383 @@ function sessionNotEnded(): OAuthError {
     description: "Refdesk could not check or end this session. Try again shortly.",
     statusCode: 503,
     headers: { "Retry-After": "5" },
+    internal: { category: "refresh-token-grant", reason: "kv_unavailable" },
   });
 }
 
+/** The grant fields refresh rotation reads. The provider owns the full record. */
+interface StoredGrant {
+  refreshTokenId: string;
+  previousRefreshTokenId?: string;
+  expiresAt?: number;
+}
+
+async function sha256Hex(value: string): Promise<string> {
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value)));
+  return Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+/** The grant a `POST /token` refresh or RFC 7009 revocation names, or null for any other request. */
+async function grantTokenTarget(request: Request) {
+  if (request.method !== "POST" || new URL(request.url).pathname !== "/token") return null;
+  const mediaType = (request.headers.get("content-type") ?? "").split(";")[0]?.trim().toLowerCase();
+  if (mediaType !== "application/x-www-form-urlencoded") return null;
+  const params = new URLSearchParams(await request.clone().text());
+  const grantTypes = params.getAll("grant_type");
+  let kind: "refresh" | "revoke";
+  let token: string;
+  if (grantTypes.length === 1 && grantTypes[0] === GrantType.REFRESH_TOKEN) {
+    if (params.getAll("refresh_token").length !== 1) return null;
+    kind = "refresh";
+    token = params.get("refresh_token") ?? "";
+  } else if (grantTypes.every((value) => value === "") && params.getAll("token").length === 1) {
+    kind = "revoke";
+    token = params.get("token") ?? "";
+  } else {
+    return null;
+  }
+  const [userId, grantId, secret, ...rest] = token.split(":");
+  if (!userId || !grantId || !secret || rest.length > 0) return null;
+  return { kind, token, userId, grantId, grantKey: `grant:${userId}:${grantId}` };
+}
+
+/** Match the provider's CORS and cache headers on coordinator-originated fallback errors. */
+function withTokenCors(request: Request, response: Response): Response {
+  const origin = request.headers.get("Origin");
+  if (!origin) return response;
+  const headers = new Headers(response.headers);
+  headers.set("Access-Control-Allow-Origin", origin);
+  headers.set("Access-Control-Allow-Methods", "*");
+  headers.set("Access-Control-Allow-Headers", "Authorization, *");
+  headers.set("Access-Control-Max-Age", "86400");
+  headers.append("Vary", "Origin");
+  headers.append("Access-Control-Expose-Headers", "WWW-Authenticate, Retry-After");
+  return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+}
+
+function unavailableTokenResponse(request: Request, reason: string, kind: "refresh" | "revoke"): Response {
+  const err = sessionNotEnded();
+  logOAuthError({
+    status: err.statusCode,
+    code: err.code,
+    internal: { category: kind === "revoke" ? "token-revocation" : "refresh-token-grant", reason },
+  });
+  return withTokenCors(request, Response.json(
+    { error: err.code, error_description: err.description },
+    { status: err.statusCode, headers: { ...NO_STORE, Pragma: "no-cache", ...err.options.headers } },
+  ));
+}
+
+/** Wrap a KV call so plain KV outages classify as `kv_unavailable` while preserving provider 429 rate-limit handling. */
+async function kvCall<T>(op: () => Promise<T>): Promise<T> {
+  try {
+    return await op();
+  } catch (error) {
+    if (error instanceof OAuthError) throw error;
+    if (error instanceof Error && /429 Too Many Requests/i.test(error.message)) throw error;
+    console.warn("Refdesk OAuth KV operation failed; answering temporarily_unavailable.");
+    throw sessionNotEnded();
+  }
+}
+
+/** OAUTH_KV as the provider sees it during one coordinated grant operation. Without `write` it is a dry run. */
+function grantKv(
+  kv: KVNamespace,
+  grantKey: string,
+  tokenPrefix: string,
+  read: () => Promise<StoredGrant | null>,
+  onDelete: (key: string) => Promise<void>,
+  write?: (grant: StoredGrant) => Promise<void>,
+  beforeGrantDelete?: () => Promise<void>,
+): KVNamespace {
+  const issues = (key: string) => key === grantKey || key.startsWith("token:");
+  return {
+    get: (key: string, options?: "json") => (key === grantKey ? read() : kvCall(() => kv.get(key, options as "json"))),
+    put: async (key: string, value: string, options?: KVNamespacePutOptions) => {
+      if (!write && issues(key)) return;
+      await kvCall(() => kv.put(key, value, options));
+      if (key === grantKey) await write?.(JSON.parse(value) as StoredGrant);
+    },
+    delete: async (key: string) => {
+      if (key === grantKey && beforeGrantDelete) await beforeGrantDelete();
+      await kvCall(() => kv.delete(key));
+      if (key === grantKey || key.startsWith(tokenPrefix)) await onDelete(key);
+    },
+    list: (options?: KVNamespaceListOptions) => kvCall(() => kv.list(options)),
+  } as unknown as KVNamespace;
+}
+
+/**
+ * Per-grant Durable Object that runs refreshes and RFC 7009 revocations one at a time through the real OAuthProvider:
+ * - Storage holds the last written grant (shielding rotation from stale KV edge reads), `revoked` once revoked here,
+ *   and `token:<hash>` ("live" or "retired") for every refresh token seen on this grant (never plaintext tokens).
+ * - Memory holds only the most recent rotated response for 30 seconds, kept awake by a pending timer so Cloudflare's
+ *   ~10s idle hibernation does not drop it early: concurrent or retried refreshes presenting the same token within a
+ *   single uninterrupted instance (while still eligible under the provider's rules, including its 60s expiry floor)
+ *   run a full provider dry run (re-checking client auth including private_key_jwt, groups, revocation, scope and
+ *   CORS) and receive that same rotated pair with adjusted `expires_in`.
+ * - A lost refresh response retried after 30 seconds (or after an isolate restart) still rotates cleanly because the
+ *   previous token is only retired once its successor is presented (and conversely, retrying the previous token retires
+ *   the unused successor).
+ * - Presenting any retired token revokes the entire grant durably (`refresh_token_reuse_detected`).
+ */
+export class RefreshCoordinator extends DurableObject<Env> {
+  private queue: Promise<unknown> = Promise.resolve();
+  private last?: { tokenHash: string; accessTokenKey?: string; issuedAt: number; body: { access_token?: string; expires_in: number } };
+  private lastTimer?: ReturnType<typeof setTimeout>;
+
+  private clearLast(): void {
+    this.last = undefined;
+    if (this.lastTimer !== undefined) {
+      clearTimeout(this.lastTimer);
+      this.lastTimer = undefined;
+    }
+  }
+
+  fetch(request: Request): Promise<Response> {
+    const response = this.queue.then(() => this.handle(request));
+    this.queue = response.catch(() => undefined);
+    return response;
+  }
+
+  /** The grant has expired: deallocate all Durable Object storage for it. */
+  async alarm(): Promise<void> {
+    this.clearLast();
+    await this.ctx.storage.deleteAll();
+  }
+
+  private async handle(request: Request): Promise<Response> {
+    let provider: OAuthProvider<Env>;
+    try {
+      ({ provider } = await deploymentFor(this.env));
+    } catch (error) {
+      if (!(error instanceof ConfigError)) throw error;
+      console.error("Refdesk OAuth Worker is misconfigured:", error.message);
+      return Response.json({ error: "server_misconfigured" }, { status: 500, headers: NO_STORE });
+    }
+    const target = await grantTokenTarget(request);
+    if (!target) return provider.fetch(request, this.env, this.ctx as unknown as ExecutionContext);
+
+    const { kind, userId, grantId, grantKey } = target;
+    const tokenPrefix = `token:${userId}:${grantId}:`;
+    const { OAUTH_KV: kv } = this.env;
+    const { storage } = this.ctx;
+
+    if (kind === "revoke") {
+      let grant: StoredGrant | null = null;
+      const read = async () => {
+        const fromKv = await kvCall(() => kv.get<StoredGrant>(grantKey, "json"));
+        if (await storage.get("revoked")) {
+          if (fromKv) await revokeGrantDurably(kv, userId, grantId);
+          return null;
+        }
+        if (!fromKv) {
+          this.clearLast();
+          await storage.deleteAll();
+          return null;
+        }
+        const known = await storage.get(`token:${fromKv.refreshTokenId}`);
+        grant = known ? (await storage.get<StoredGrant>("grant")) ?? fromKv : fromKv;
+        return structuredClone(grant);
+      };
+      const beforeGrantDelete = async () => {
+        this.clearLast();
+        try {
+          await kv.put(`revoked_grant:${userId}:${grantId}`, "revoked", { expirationTtl: REVOKED_GRANT_TTL_SECONDS });
+        } catch {
+          console.warn("Could not record a client-revoked Refdesk OAuth grant; answering temporarily_unavailable.");
+          throw sessionNotEnded();
+        }
+        await Promise.all([
+          storage.put("revoked", true),
+          grant?.expiresAt ? storage.setAlarm((grant.expiresAt + 60) * 1000) : undefined,
+        ]);
+      };
+      const onDelete = async (key: string) => {
+        if (key === grantKey || key === this.last?.accessTokenKey) this.clearLast();
+      };
+      const overlayEnv = {
+        ...this.env,
+        OAUTH_KV: grantKv(kv, grantKey, tokenPrefix, read, onDelete, undefined, beforeGrantDelete),
+      };
+      try {
+        return await provider.fetch(request, overlayEnv, this.ctx as unknown as ExecutionContext);
+      } catch (error) {
+        if (error instanceof OAuthError && error.statusCode === 503) {
+          return unavailableTokenResponse(request, error.options.internal?.reason ?? "kv_unavailable", "revoke");
+        }
+        throw error;
+      }
+    }
+
+    const tokenHash = await sha256Hex(target.token);
+
+    if (this.last && Date.now() - this.last.issuedAt >= IDEMPOTENT_REFRESH_WINDOW_SECONDS * 1000) {
+      this.clearLast();
+    }
+    const replay = this.last?.tokenHash === tokenHash ? this.last : undefined;
+    const age = replay ? Math.floor((Date.now() - replay.issuedAt) / 1000) : 0;
+    const replaying = replay !== undefined && age < IDEMPOTENT_REFRESH_WINDOW_SECONDS && replay.body.expires_in - age >= 1;
+
+    let grant: StoredGrant | null = null;
+    // The provider reads the grant AFTER authenticating the client, and turns any OAuthError thrown here into a
+    // standard RFC + CORS response logged through `onError`.
+    const read = async () => {
+      const fromKv = await kvCall(() => kv.get<StoredGrant>(grantKey, "json"));
+      if (await storage.get("revoked")) {
+        if (fromKv) {
+          await revokeGrantDurably(kv, userId, grantId);
+        }
+        throw new OAuthError("invalid_grant", {
+          description: "This session has ended. Sign in again to use Refdesk.",
+          internal: { category: "refresh-token-grant", reason: "grant_revoked" },
+        });
+      }
+      if (!fromKv) {
+        this.clearLast();
+        await storage.deleteAll();
+        return null;
+      }
+      // If KV holds a token this object has never seen, another Worker version rotated the grant: adopt KV and
+      // retire any earlier token hashes this object was holding that are no longer active in KV.
+      const known = await storage.get(`token:${fromKv.refreshTokenId}`);
+      if (!known) {
+        const previous = await storage.get<StoredGrant>("grant");
+        if (previous) {
+          const active = new Set([fromKv.refreshTokenId, fromKv.previousRefreshTokenId].filter(Boolean));
+          const stale = [previous.refreshTokenId, previous.previousRefreshTokenId].filter(
+            (hash): hash is string => Boolean(hash) && !active.has(hash),
+          );
+          await Promise.all(stale.map((hash) => storage.put(`token:${hash}`, "retired")));
+        }
+      }
+      if ((await storage.get(`token:${tokenHash}`)) === "retired") {
+        this.clearLast();
+        await Promise.all([
+          storage.put("revoked", true),
+          fromKv.expiresAt ? storage.setAlarm((fromKv.expiresAt + 60) * 1000) : undefined,
+        ]);
+        await revokeGrantDurably(kv, userId, grantId);
+        throw new OAuthError("invalid_grant", {
+          description: "This session has ended. Sign in again to use Refdesk.",
+          internal: { category: "refresh-token-grant", reason: "refresh_token_reuse_detected" },
+        });
+      }
+      grant = known ? (await storage.get<StoredGrant>("grant")) ?? fromKv : fromKv;
+      return structuredClone(grant);
+    };
+
+    const onDelete = async (key: string) => {
+      this.clearLast();
+      if (key === grantKey) {
+        await Promise.all([
+          storage.put("revoked", true),
+          grant?.expiresAt ? storage.setAlarm((grant.expiresAt + 60) * 1000) : undefined,
+        ]);
+      }
+    };
+
+    // Runs right after KV writes the new grant (before the access token write), so a token-write failure loses nothing.
+    const write = async (written: StoredGrant) => {
+      this.clearLast();
+      // Presenting the current token retires its predecessor; presenting the previous token retires its unused successor.
+      const retired = tokenHash === grant?.refreshTokenId ? grant.previousRefreshTokenId : grant?.refreshTokenId;
+      await Promise.all([
+        storage.put("grant", written),
+        storage.put(`token:${tokenHash}`, "live"),
+        storage.put(`token:${written.refreshTokenId}`, "live"),
+        retired ? storage.put(`token:${retired}`, "retired") : undefined,
+        written.expiresAt ? storage.setAlarm((written.expiresAt + 60) * 1000) : undefined,
+      ]);
+    };
+
+    const overlayEnv = {
+      ...this.env,
+      OAUTH_KV: grantKv(kv, grantKey, tokenPrefix, read, onDelete, replaying ? undefined : write),
+    };
+    let response: Response;
+    try {
+      response = await provider.fetch(request, overlayEnv, this.ctx as unknown as ExecutionContext);
+    } catch (error) {
+      if (error instanceof OAuthError && error.statusCode === 503) {
+        return unavailableTokenResponse(request, error.options.internal?.reason ?? "kv_unavailable", "refresh");
+      }
+      throw error;
+    }
+    if (response.status !== 200) return response;
+
+    if (replaying) {
+      const headers = new Headers(response.headers);
+      headers.delete("content-length");
+      return new Response(JSON.stringify({ ...replay.body, expires_in: replay.body.expires_in - age }), {
+        status: response.status,
+        statusText: response.statusText,
+        headers,
+      });
+    }
+
+    this.clearLast();
+    const body = (await response.clone().json()) as { access_token?: string; expires_in: number };
+    const accessTokenKey = typeof body.access_token === "string" ? `${tokenPrefix}${await sha256Hex(body.access_token)}` : undefined;
+    const last = { tokenHash, accessTokenKey, issuedAt: Date.now(), body };
+    this.last = last;
+    // A pending timer keeps this object in memory across Cloudflare's ~10s idle hibernation for the full 30s window.
+    this.lastTimer = setTimeout(() => {
+      if (this.last === last) this.clearLast();
+    }, IDEMPOTENT_REFRESH_WINDOW_SECONDS * 1000);
+    return response;
+  }
+}
+
 // Settings are fixed for an isolate's lifetime, so parse and import them once per env.
-const deployments = new WeakMap<Env, Promise<OAuthProvider<Env>>>();
+const deployments = new WeakMap<Env, Promise<{ config: Config; provider: OAuthProvider<Env> }>>();
+
+function deploymentFor(env: Env) {
+  let deployment = deployments.get(env);
+  if (!deployment) {
+    deployment = loadConfig(env).then((config) => {
+      if (config.refreshTokenTtlSeconds > 0 && !env.REFRESH_COORDINATOR) {
+        console.warn("REFRESH_COORDINATOR Durable Object binding is not configured; concurrent refresh tokens may race.");
+      }
+      return { config, provider: createProvider(config) };
+    });
+    deployments.set(env, deployment);
+  }
+  return deployment;
+}
 
 export default {
   async fetch(request, env, ctx) {
-    let deployment = deployments.get(env);
-    if (!deployment) {
-      deployment = loadConfig(env).then(createProvider);
-      deployments.set(env, deployment);
-    }
     let provider: OAuthProvider<Env>;
     try {
-      provider = await deployment;
+      ({ provider } = await deploymentFor(env));
     } catch (error) {
       if (!(error instanceof ConfigError)) throw error;
       // Fail closed on every route until the deployment is fixed.
       console.error("Refdesk OAuth Worker is misconfigured:", error.message);
       return Response.json({ error: "server_misconfigured" }, { status: 500, headers: NO_STORE });
     }
+
+    const target = env.REFRESH_COORDINATOR ? await grantTokenTarget(request) : null;
+    if (env.REFRESH_COORDINATOR && target) {
+      let grantPresent: boolean;
+      try {
+        grantPresent = (await env.OAUTH_KV.get(target.grantKey)) !== null;
+      } catch {
+        console.warn("Could not read a Refdesk OAuth grant from KV; answering temporarily_unavailable.");
+        return unavailableTokenResponse(request, "kv_unavailable", target.kind);
+      }
+      // Only a grant that exists gets a Durable Object (unknown grant IDs go straight to the provider).
+      if (grantPresent) {
+        try {
+          return await env.REFRESH_COORDINATOR.get(env.REFRESH_COORDINATOR.idFromName(target.grantKey)).fetch(request);
+        } catch (error) {
+          console.warn("Refdesk OAuth refresh coordinator failed:", error instanceof Error ? error.name : "Error");
+          return unavailableTokenResponse(request, "coordinator_unavailable", target.kind);
+        }
+      }
+    }
+
     return provider.fetch(request, env, ctx);
   },
 } satisfies ExportedHandler<Env>;
