@@ -237,44 +237,52 @@ and whichever caller stored `B` fails every later refresh with `invalid_grant`
 on the Cloudflare Workers Free plan) keyed by grant (`grant:<user>:<grantId>`):
 
 - **Serialized rotation and strongly-consistent shadow.** Every refresh for a grant runs
-  sequentially inside that grant's Durable Object, which keeps a shadow of the grant's
-  hashed rotation state in Durable Object storage so stale KV reads at another Cloudflare
-  edge location cannot reject a freshly rotated token.
-- **30-second idempotent grace window and lost-answer recovery.** Concurrent or retried
-  refreshes presenting the just-rotated token `A` within 30 seconds — with the same client
-  credentials, scope and resource, while the grant is still live and permitted — receive
-  the same rotated access and refresh token pair `(AT, B)` (with adjusted `expires_in`).
-  The cached response is encrypted at rest with AES-256-GCM keyed by `A` and deleted by an
-  alarm after 30 seconds, or immediately once the client uses `B`. If the client never
-  received `B` (for example, a dropped connection) and retries `A` after 30 seconds, `A`
-  is still unretired until `B` has been presented, so the retry rotates cleanly instead of
-  signing the user out.
+  sequentially inside that grant's Durable Object through the real `OAuthProvider`. The
+  Durable Object stores the last written grant record (ciphertext and hashes, matching
+  `OAUTH_KV`) and one `token:<hash>` status entry (`live` or `retired`) per refresh token
+  seen, so stale KV reads at another Cloudflare edge location cannot reject a freshly
+  rotated token. All Durable Object storage for a grant is deallocated (`deleteAll()`)
+  by an alarm once the grant expires.
+- **30-second idempotent grace window and lost-answer recovery.** The Durable Object
+  keeps the most recent rotated response in memory only (never written to Durable Object
+  storage) for 30 seconds. Concurrent or retried refreshes presenting the just-rotated
+  token `A` within 30 seconds run a full provider dry run (re-verifying client
+  authentication — including `client_secret` and `private_key_jwt` assertions — groups,
+  revocation, scope and CORS headers, without rotating again) and return the same rotated
+  pair `(AT, B)` with adjusted `expires_in`. If the client never received `B` (for
+  example, a dropped connection) and retries `A` after 30 seconds, `A` is still unretired
+  until `B` has been presented, so the retry rotates cleanly instead of signing the user
+  out (retiring the unused `B`).
 - **Stolen-token reuse detection.** Once the client presents `B` (proving it received `B`),
-  `A` is marked retired. If `A` (or any earlier retired token) is presented again later,
-  the Worker revokes the whole grant durably (`revoked_grant:` marker, access tokens and
-  grant deleted) and logs `{"event":"oauth_error","status":400,"code":"invalid_grant","category":"refresh-token-grant","reason":"refresh_token_reuse_detected"}`.
-  Presenting an unknown or forged secret returns `invalid_grant` (`refresh_token_mismatch`)
-  without revoking the legitimate user's grant, and unknown grant IDs never instantiate a
-  Durable Object. If `refresh_token_reuse_detected` ever fires for a normal user (for
-  example, a client holding independent per-tab copies of one refresh token across more
-  than one rotation), the user recovers by signing in again; check Workers Logs for the
-  frequency of `refresh_token_reuse_detected` before deciding whether a client needs
-  special handling.
+  `A` is marked `retired` in Durable Object storage for the lifetime of the grant.
+  Similarly, if `A` is rotated again after a lost response (producing `C`), the unused `B`
+  is marked `retired` so two diverging holders are both caught. If any retired token is
+  presented later, the Worker revokes the whole grant durably (`revoked_grant:` marker,
+  access tokens and grant deleted, and `revoked` recorded in the Durable Object so stale
+  KV cannot serve it) and logs `{"event":"oauth_error","status":400,"code":"invalid_grant","category":"refresh-token-grant","reason":"refresh_token_reuse_detected"}`.
+  Unknown or forged secrets return `invalid_grant` (`refresh_token_mismatch`) without
+  revoking the legitimate user's grant, and unknown grant IDs never instantiate a Durable
+  Object. If `refresh_token_reuse_detected` ever fires for a normal user (for example, a
+  client holding independent per-tab copies of one refresh token across rotations), the
+  user recovers by signing in again; check Workers Logs for the frequency of
+  `refresh_token_reuse_detected` before deciding whether a client needs special handling.
 - **Upgrading an install with signed-in users (and rolling back).**
-  1. Add `"observability": { "enabled": true }` and the `durable_objects` + `migrations`
-     (`new_sqlite_classes: ["RefreshCoordinator"]`) blocks from `wrangler.jsonc`, then
-     deploy.
-  2. **First refresh after the upgrade:** Existing grants already in `OAUTH_KV` have no
-     Durable Object state yet. On their first refresh, `RefreshCoordinator` reads the
+  1. Add `"observability"` (with `"invocation_logs": false`) and the `durable_objects` +
+     `migrations` (`new_sqlite_classes: ["RefreshCoordinator"]`) blocks from
+     `wrangler.jsonc`, keep your positive `REFRESH_TOKEN_TTL_SECONDS`, then deploy.
+  2. **First refresh after the upgrade:** Existing live grants already in `OAUTH_KV` have
+     no Durable Object state yet. On their first refresh, `RefreshCoordinator` reads the
      existing grant straight from `OAUTH_KV`, rotates it normally and seeds its shadow —
      signed-in users keep working with no forced sign-ins.
-  3. **Rolling back to an earlier Worker version:** Every rotation through
-     `RefreshCoordinator` also writes the updated grant and access tokens back to
-     `OAUTH_KV`, so rolling back keeps active grants and access tokens valid in KV (allow
-     up to KV's normal 60-second propagation for any rotation that happened seconds before
-     rollback). When rolling back temporarily, keep the `RefreshCoordinator` class export
-     in the rolled-back bundle (or add a `deleted_classes` migration only when permanently
-     removing the Durable Object). If `REFRESH_TOKEN_TTL_SECONDS` is non-zero without
+  3. **Rolling back to an earlier Worker version:** Cloudflare refuses `wrangler rollback`
+     across a Durable Object class addition. To roll back, redeploy the earlier Worker
+     code with the `RefreshCoordinator` class export kept (use a `deleted_classes`
+     migration only when permanently removing the Durable Object). Every rotation through
+     `RefreshCoordinator` writes the updated grant and access tokens back to `OAUTH_KV`,
+     so active grants stay valid on rollback once KV propagates (usually within 60
+     seconds, best effort). If you later deploy `RefreshCoordinator` again after one or
+     more rotations on the older version, it recognizes the unseen KV token and adopts
+     KV's newer grant state cleanly. If `REFRESH_TOKEN_TTL_SECONDS` is non-zero without
      `REFRESH_COORDINATOR` bound, the Worker logs a warning and falls back to
      uncoordinated KV refreshes.
 
@@ -400,17 +408,19 @@ requester's email, delete their rows from the sink table.
   code still fails at the identity provider (single-use codes and PKCE). Blocking a second
   callback with a *different* valid code for the same browser transaction needs a Durable
   Object for an atomic claim.
-- **Logs and observability.** `wrangler.jsonc` enables Cloudflare Workers Logs
-  (`"observability": { "enabled": true }`). Keep Workers Observability enabled in
-  production (either in `wrangler.jsonc` or in the Cloudflare dashboard under
-  **Workers & Pages → Settings → Observability**) so you can see why a user was asked to
-  sign in again. Every OAuth refusal — including refused refreshes — is logged as
-  structured JSON:
+- **Logs and observability.** `wrangler.jsonc` enables Cloudflare Workers Logs with
+  `"invocation_logs": false` (`"observability": { "enabled": true, "logs": { "enabled": true, "invocation_logs": false } }`).
+  Keeping `invocation_logs` off (or setting `"redact_query_string": true` if you turn
+  invocation logs on) prevents Cloudflare from recording `/oidc/callback` query strings
+  (`code`, `state`). Every OAuth refusal handled by the provider's `onError` hook or the
+  coordinator fallback emits a structured JSON line:
   `{"event":"oauth_error","status":400,"code":"invalid_grant","category":"refresh-token-grant","reason":"..."}`
-  with fixed reason codes (`refresh_token_mismatch`, `refresh_token_reuse_detected`,
+  carrying fixed reason codes (`refresh_token_mismatch`, `refresh_token_reuse_detected`,
   `refresh_token_expired`, `grant_not_found`, `refresh_disabled`, `grant_revoked`,
-  `no_groups`, `client_mismatch`, `kv_unavailable`) and never logs tokens, emails, user
-  IDs or request bodies.
+  `no_groups`, `client_mismatch`, `kv_unavailable`) and never tokens, emails, user IDs
+  or request bodies. Note that `@cloudflare/workers-oauth-provider` also emits its own
+  non-structured warnings outside `onError` (for example, failed CIMD metadata fetches
+  naming the client's `client_id` URL).
 - **Test.** `npm ci && npm test && npm run typecheck` run the Worker offline against
   in-memory KV, Durable Objects and simulated Google, Entra and Refdesk endpoints.
 
@@ -421,9 +431,11 @@ keys, so delete both. `<user>` is `google%3A<sub>` or `entra%3A<oid>`; use the b
 prefixes `grant:` and `token:` to sign everyone out.
 
 A token request that read a grant before you deleted it writes that grant back to KV, with
-a new access token, when it finishes. Code exchanges do this as well as refreshes, and
-Worker settings cannot stop both (`REFRESH_TOKEN_TTL_SECONDS: "0"` still redeems codes), so
-close the token endpoint while you sweep:
+a new access token, when it finishes — and with `RefreshCoordinator` bound, a stale KV
+read that still returns the pre-rotation grant can also let the coordinator's shadow
+write the grant back without a `revoked_grant:` marker. Code exchanges and refreshes both
+write grants, and Worker settings cannot stop both (`REFRESH_TOKEN_TTL_SECONDS: "0"`
+still redeems codes), so **blocking `/token` before sweeping is required**:
 
 1. **Block `/token`.** In the Cloudflare dashboard for the Worker's zone, add a WAF custom
    rule with the action *Block* and the expression
